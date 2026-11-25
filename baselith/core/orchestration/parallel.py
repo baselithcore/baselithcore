@@ -8,14 +8,19 @@ concurrently to reduce end-to-end latency.
 import asyncio
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
-from enum import Enum
 from typing import Any
-from uuid import uuid4
 
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.autonomy import DESTRUCTIVE
 from baselith.core.orchestration.enforcement import enforce_tool_invocation
+from baselith.core.orchestration.hook_identity import ambient_tenant
+from baselith.core.orchestration.parallel_hooks import dispatch_parallel_post
+from baselith.core.orchestration.parallel_types import (
+    ExecutionPlan,
+    ToolCall,
+    ToolResult,
+    ToolStatus,
+)
 from baselith.core.orchestration.tool_output import (
     sanitize_tool_output,
     truncate_tool_output,
@@ -23,53 +28,13 @@ from baselith.core.orchestration.tool_output import (
 
 logger = get_logger(__name__)
 
-
-class ToolStatus(Enum):
-    """Execution status of a tool call."""
-
-    PENDING = "pending"
-    RUNNING = "running"
-    COMPLETED = "completed"
-    FAILED = "failed"
-    SKIPPED = "skipped"
-
-
-@dataclass
-class ToolCall:
-    """Represents a tool invocation request."""
-
-    id: str = field(default_factory=lambda: str(uuid4())[:8])
-    tool_name: str = ""
-    parameters: dict[str, Any] = field(default_factory=dict)
-    dependencies: list[str] = field(default_factory=list)
-    """IDs of tool calls that must complete before this one."""
-
-    status: ToolStatus = ToolStatus.PENDING
-    timeout_seconds: float = 30.0
-
-
-@dataclass
-class ToolResult:
-    """Result of a tool execution."""
-
-    call_id: str
-    tool_name: str
-    success: bool
-    result: Any = None
-    error: str | None = None
-    execution_time_ms: float = 0.0
-
-
-@dataclass
-class ExecutionPlan:
-    """Execution plan with parallelization analysis."""
-
-    calls: list[ToolCall]
-    parallel_groups: list[list[str]]
-    """Groups of tool call IDs that can run in parallel."""
-
-    total_estimated_latency_ms: float = 0.0
-    parallelization_factor: float = 1.0
+__all__ = [
+    "ExecutionPlan",
+    "ParallelToolExecutor",
+    "ToolCall",
+    "ToolResult",
+    "ToolStatus",
+]
 
 
 class ParallelToolExecutor:
@@ -98,6 +63,9 @@ class ParallelToolExecutor:
         loop_budget: Any | None = None,
         contract_validator: Any | None = None,
         tool_hooks: Any | None = None,
+        *,
+        agent_id: str | None = None,
+        run_id: str | None = None,
     ):
         """
         Initialize parallel executor.
@@ -123,6 +91,9 @@ class ParallelToolExecutor:
                 ``pre`` hooks may veto a call (it is then skipped) and whose
                 ``post`` hooks observe every finished call. ``None`` uses the
                 process-wide default registry (a no-op when empty).
+            agent_id: The calling agent, put on both hook phases; defaults to
+                the name ``contract_validator`` declares, else ``None``.
+            run_id: The run-level id the calls belong to, on both phases.
         """
         self.max_parallel = max_parallel
         self.default_timeout = default_timeout
@@ -137,6 +108,10 @@ class ParallelToolExecutor:
         self.loop_budget = loop_budget
         self.contract_validator = contract_validator
         self.tool_hooks = tool_hooks
+        from baselith.core.orchestration.hook_identity import declared_agent_name
+
+        self.agent_id = agent_id or declared_agent_name(contract_validator)
+        self.run_id = run_id
         self._tools: dict[str, Callable] = {}
         self._tool_categories: dict[str, str] = {}
         # Lazy-init: ``asyncio.Semaphore`` binds to the loop active at
@@ -315,19 +290,29 @@ class ParallelToolExecutor:
         # loops make. This used to re-implement three of them by hand and skip
         # the rest. A denial skips the call (fail-closed) and never raises into
         # the surrounding gather.
+        # Tenant read once per call: the pre event, the rate limiter, the audit
+        # record and the post event all name the same one.
+        tenant_id = ambient_tenant()
         try:
-            await enforce_tool_invocation(
+            rewritten = await enforce_tool_invocation(
                 {
                     "contract_validator": self.contract_validator,
                     "autonomy_policy": self.autonomy_policy,
                     "human_intervention": self.human_intervention,
                     "loop_budget": self.loop_budget,
                     "tool_hooks": self.tool_hooks,
+                    "tenant_id": tenant_id,
+                    "agent_id": self.agent_id,
+                    "run_id": self.run_id,
                 },
                 call.tool_name,
                 self._tool_categories.get(call.tool_name, DESTRUCTIVE),
                 args=call.parameters,
+                accepts_rewrite=True,
             )
+            if rewritten is not None and not isinstance(rewritten, dict):
+                # Never fall back to the unredacted arguments.
+                raise PermissionError("redacted arguments are not a mapping")
         except Exception as e:
             call.status = ToolStatus.SKIPPED
             logger.warning(
@@ -342,6 +327,9 @@ class ParallelToolExecutor:
                 error=str(e),
             )
 
+        # A pre-hook's redaction changes what the tool receives, never the
+        # call record: ``call.parameters`` stays what was asked for.
+        run_parameters = rewritten if rewritten is not None else call.parameters
         async with self._get_semaphore():
             try:
                 timeout = call.timeout_seconds or self.default_timeout
@@ -353,10 +341,11 @@ class ParallelToolExecutor:
                     if remaining is not None:
                         timeout = max(min(timeout, remaining), 0.001)
                 result = await asyncio.wait_for(
-                    handler(**call.parameters),
+                    handler(**run_parameters),
                     timeout=timeout,
                 )
                 call.status = ToolStatus.COMPLETED
+                raw_result = result
 
                 if isinstance(result, str):
                     # Same observation hygiene as the sequential ReAct path:
@@ -368,7 +357,14 @@ class ParallelToolExecutor:
                         truncate_tool_output(result), source=call.tool_name
                     )
                 elapsed_ms = (time.perf_counter() - start) * 1000
-                await self._dispatch_post(call, ok=True, elapsed_ms=elapsed_ms)
+                await self._dispatch_post(
+                    call,
+                    tenant_id=tenant_id,
+                    ok=True,
+                    elapsed_ms=elapsed_ms,
+                    args=run_parameters,
+                    result=raw_result,
+                )
                 return ToolResult(
                     call_id=call.id,
                     tool_name=call.tool_name,
@@ -380,7 +376,11 @@ class ParallelToolExecutor:
             except TimeoutError:
                 call.status = ToolStatus.FAILED
                 await self._dispatch_post(
-                    call, ok=False, elapsed_ms=(time.perf_counter() - start) * 1000
+                    call,
+                    tenant_id=tenant_id,
+                    ok=False,
+                    elapsed_ms=(time.perf_counter() - start) * 1000,
+                    args=run_parameters,
                 )
                 return ToolResult(
                     call_id=call.id,
@@ -392,7 +392,12 @@ class ParallelToolExecutor:
                 call.status = ToolStatus.FAILED
                 logger.error(f"Tool {call.tool_name} failed: {e}")
                 await self._dispatch_post(
-                    call, ok=False, elapsed_ms=(time.perf_counter() - start) * 1000
+                    call,
+                    tenant_id=tenant_id,
+                    ok=False,
+                    elapsed_ms=(time.perf_counter() - start) * 1000,
+                    args=run_parameters,
+                    result=str(e),
                 )
                 return ToolResult(
                     call_id=call.id,
@@ -402,34 +407,32 @@ class ParallelToolExecutor:
                 )
 
     async def _dispatch_post(
-        self, call: ToolCall, *, ok: bool, elapsed_ms: float
+        self,
+        call: ToolCall,
+        *,
+        ok: bool,
+        elapsed_ms: float,
+        args: Any | None = None,
+        result: Any | None = None,
+        tenant_id: str | None = None,
     ) -> None:
-        """Fire ``post`` hooks for a finished call.
+        """Fire ``post`` hooks for a finished call (never raises).
 
-        Post hooks are observers by contract (the registry swallows their
-        failures), so this never affects the tool's result. Without it the
-        deterministic side-effect bus was write-only: operators could register
-        "always audit writes" hooks that core never called.
+        Body in :func:`baselith.core.orchestration.parallel_hooks.dispatch_parallel_post`
+        (module size cap).
         """
-        from baselith.core.orchestration.hooks import (
-            ToolHookEvent,
-            get_tool_hook_registry,
+        await dispatch_parallel_post(
+            self.tool_hooks,
+            call.tool_name,
+            self._tool_categories.get(call.tool_name, DESTRUCTIVE),
+            ok=ok,
+            elapsed_ms=elapsed_ms,
+            args=args,
+            result=result,
+            tenant_id=tenant_id,
+            agent_id=self.agent_id,
+            run_id=self.run_id,
         )
-
-        hooks = self.tool_hooks
-        if hooks is None:
-            hooks = get_tool_hook_registry()
-        try:
-            await hooks.dispatch_post(
-                ToolHookEvent(
-                    tool_name=call.tool_name,
-                    category=self._tool_categories.get(call.tool_name, DESTRUCTIVE),
-                    phase="post",
-                    metadata={"ok": ok, "elapsed_ms": round(elapsed_ms, 3)},
-                )
-            )
-        except Exception:  # pragma: no cover - observers never break a tool
-            logger.debug("tool_post_hook_dispatch_failed", exc_info=True)
 
     def get_stats(self) -> dict[str, Any]:
         """

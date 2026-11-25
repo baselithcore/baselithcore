@@ -470,6 +470,14 @@ and no `config:` sub-key (a nested layout is never matched, and the plugin runs 
 it had no entry). The whole entry — `enabled` included — is passed to
 `initialize(config)`.
 
+One key of the entry is read by the core and is not a plugin setting:
+`grants:`, the list of capabilities the operator grants to the plugin on this
+host (today only `tool_hooks.args`). Do not use the name for a setting of your
+own. Unlike the rest of the entry, `grants:` is honoured only in a block named
+exactly as the plugin's manifest `name`, with no directory-name or `-`/`_`
+alias. See
+[Plugin System › Operator grants](../core-modules/plugins.md#operator-grants).
+
 Which plugins run follows one rule (`baselith.core.plugins.config_file.plugin_enabled`),
 shared by discovery, startup auto-activation and `baselith plugin sync`: with no
 config file every discovered plugin runs; once the file lists anything, only the

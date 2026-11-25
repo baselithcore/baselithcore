@@ -188,6 +188,11 @@ async def drive(
     response_format = agent._response_format()
     system = system_prompt_for(agent.system_prompt, bool(agent._tools))
     context = gate_context(agent)
+    # The run the calls belong to, for the tool hooks' events: the caller's
+    # id, else the durable run's (never the per-scope ledger id below).
+    hook_run_id = run_id or getattr(checkpoint, "run_id", None)
+    if hook_run_id:
+        context["run_id"] = hook_run_id
 
     if checkpoint is not None and not run_id:
         # A child scope (a crew task, a workflow node) has its own ledger id:

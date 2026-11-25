@@ -142,7 +142,7 @@ agent.reveal_tools(["stocks"])         # from inside a tool: advertised from the
 
 Both loop errors derive from `AgentLoopError`, itself a `RuntimeError` (so an existing `except RuntimeError` keeps working), and carry `.tool_calls_made` so a host can tell its user what the agent was stuck on.
 | `BudgetExceededError` | A `LoopBudget` cap was hit — the ambient one, or the run's own default budget (`loop_limits`). Fail-closed — a runaway loop cannot keep dispatching tools. |
-| `ApprovalPendingError` | A tool needs a human decision that is not available yet; the run pauses **durably**. Only reachable when the agent was given an `autonomy_policy`; without one the approval gate is inert. |
+| `ApprovalPendingError` | A tool needs a human decision that is not available yet; the run pauses **durably**. Reachable when the agent was given an `autonomy_policy`, or when a [tool pre-hook](#tool-hooks-on-a-typed-agent) required approval for the call; with neither, the approval gate does not ask. |
 
 The last two are new failure modes for callers that previously only had to handle
 validation and iteration exhaustion. Both come from the shared enforcement
@@ -306,6 +306,45 @@ the [ReAct executor](reasoning.md#concurrent-multi-tool-turns) already had:
     for it. The agent stops waiting and reports the timeout, and bounding the
     work itself — a client-side timeout on your HTTP call, say — stays the
     tool's job.
+
+### Tool hooks on a typed agent
+
+The gate each call passes is the shared enforcement chokepoint, so the
+[tool hooks](orchestration.md#tool-hooks-hookspy) registered for a tool apply
+to a typed agent too. Pre-hooks run after the contract and plugin-capability
+checks and before the approval gate; post-hooks run after the tool returned.
+The hooks come from the process-wide registry, or from a `ToolHookRegistry`
+set on the agent as `_tool_hooks`.
+
+What a pre-hook's answer does to the run:
+
+| The hook | The typed loop |
+|---|---|
+| refuses the call | The model receives a failed `tool_result` with the refusal; the run continues. |
+| requires approval | The call goes through the approval gate even when the agent has no `autonomy_policy`. The gate uses the approval channel and the checkpoint a host set on the agent (`_human_intervention`, `_checkpoint`): with a checkpoint and no channel the run pauses (`ApprovalPendingError`); with neither, the call is refused and the model receives a failed `tool_result`. |
+| has personal data masked in the arguments | The tool runs with the masked copy. The ledger key and the checkpoint step keep the arguments the model asked for, so a retry or a resume of the run still lands on the same key and replays. |
+
+Both events of a call name the same agent, run and tenant:
+
+- `agent_id` is an `agent_id` attribute a host set on the agent, else the
+  name of the agent's contract (when a host gave the agent a contract
+  validator), else `None`.
+- `run_id` is the `run_id` passed to `agent.run`, else the checkpoint's. It
+  is the run-level id on both phases. Inside a child checkpoint scope (a
+  crew task, a workflow node) the ledger keys its calls under
+  `<run id>/<scope path>`; that ledger id is never put on a hook event.
+- `tenant_id` is the tenant bound to the request context.
+
+The `post` event also carries the digest of the arguments the tool ran with
+and `ok` / `elapsed_ms` in `metadata`. A hook that is granted views reads
+the tool's own return value, before the untrusted-output envelope is put
+around it.
+
+`prepare_tool_call` in `baselith/core/agent/_tool_dispatch.py` gates a call for
+a caller that then runs it itself, so it cannot apply masked arguments: a
+pre-hook that asks for a redaction refuses the call there. `gate_tool_call`
+is the variant that also returns the call to run, with the masked arguments
+when there are any, and is what the loop uses.
 
 ## Relationship to the orchestrator
 

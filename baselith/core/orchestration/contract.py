@@ -124,6 +124,11 @@ class ContractValidator:
             Draft7Validator.check_schema(schema)
             self._schema_validator = Draft7Validator(schema)
 
+    @property
+    def agent_name(self) -> str:
+        """The name the contract declares for its agent."""
+        return self._contract.name
+
     def check_tool_call(self, tool_name: str) -> None:
         """Raise ``ContractViolationError`` if ``tool_name`` is not permitted."""
         if self._allowed_tools and tool_name not in self._allowed_tools:

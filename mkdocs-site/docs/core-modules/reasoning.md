@@ -303,6 +303,19 @@ runtime gates as the parallel executor before it runs:
   ([`ContractValidator`](orchestration.md)), a tool absent from
   `allowed_tools` or listed in `must_not` is rejected; the denial is returned
   to the model as an error observation so the loop can adapt.
+- **Tool pre-hooks** — the [tool hooks](orchestration.md#tool-hooks-hookspy)
+  registered for the tool run next, before anyone is asked to approve. A hook
+  that refuses the call becomes an error observation. A hook that requires
+  approval sends the call through the autonomy gate below whatever its
+  category. A hook that has personal data masked in the arguments changes
+  what the tool receives: the tool runs with the masked copy, while the
+  checkpoint step and the idempotency-ledger key keep the arguments the model
+  asked for, so a resumed run still finds the step and replays it. If the
+  core cannot apply what the hook asked (a path that matches nothing, a value
+  it cannot inspect), or the masked value no longer fits the call, the call
+  is refused rather than run with the original arguments. The hooks come
+  from the process-wide registry, or from a `ToolHookRegistry` set on the
+  agent as `_tool_hooks`.
 - **Autonomy gate** — always active: an agent constructed without an
   `autonomy_policy` defaults to `AutonomyPolicy()` (`SUPERVISED`). Tools whose
   `ToolDefinition.category` (`read_only` | `mutating` | `destructive` |
@@ -330,6 +343,22 @@ these automatically from the request context (`autonomy_policy`,
 `human_intervention`, `contract_validator`, `loop_budget`, `checkpoint`), so
 ReAct runs get the same gating and caps as `parallel_tools`. Standalone
 agents constructed without gates behave as before.
+
+After each call the loop dispatches the `post` phase of the tool hooks. The
+event carries the digest of the arguments the tool ran with and `ok` /
+`elapsed_ms` in `metadata`, and names the same agent, run and tenant as the
+`pre` event of the call:
+
+- `agent_id` is the agent's `agent_id` attribute, else the name of its
+  contract (`AgentContract.name`), else `None`. The orchestrated path sets
+  the attribute from `context["agent_id"]` when the orchestration context
+  has one.
+- `run_id` is the checkpoint's `run_id`, or `None` without a checkpoint.
+- `tenant_id` is the tenant bound to the request context.
+
+A hook that is granted views reads the tool's own return value, before the
+untrusted-output envelope is put around it. Post hooks are observers: a
+failing one is logged and never changes the observation.
 
 **Observation hygiene** — every tool observation is deterministically
 truncated (head + tail kept, `BASELITH_TOOL_OUTPUT_MAX_CHARS`, default
@@ -692,7 +721,11 @@ without starting from zero. The granularity is **one LLM call**:
 `[EXECUTE]…[/EXECUTE]` in a thought runs model-written code in the sandbox, so
 each run passes through the enforcement chokepoint
 (`enforce_tool_invocation(..., "execute_code", "mutating", args={"code": …})`):
-contract, autonomy approval, budget and audit apply as for any other tool. The
+contract, tool pre-hooks, autonomy approval, budget and audit apply as for any
+other tool, in the chokepoint's order. When a pre-hook had personal data masked
+in the arguments, the sandbox runs the masked `code`, never the original. The
+hook event takes its `agent_id` and `run_id` from the enforcement context; no
+`post` event is dispatched for a sandbox run. The
 orchestration context is passed as `solve(..., enforcement_context=…)` (the
 `reasoning_agent` plugin does); with none, the default `SUPERVISED` policy
 applies and, with no approval channel, the execution is refused and the thought

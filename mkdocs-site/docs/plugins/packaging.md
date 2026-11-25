@@ -114,6 +114,7 @@ hash_surface_version: 5           # Written by `baselith plugin sign`. Advisory.
 | `environment_variables` | ❌        | Required environment variables: names, or mappings with `name`, `description`, `required` |
 | `entry_point`           | ❌        | Which class to instantiate, as `module:Class` (also `:Class` or a bare `Class`). The module half resolves inside the plugin's own package. Without it the loader falls back to finding the single concrete `Plugin` subclass in `plugin.py` — see [Entry points](#entry-point). |
 | `permissions`           | ❌        | What the plugin is allowed to do — see [Permissions](#permissions). `integrity_sha256` proves *which code* runs; this declares what that code may do. |
+| `system`                | ❌        | `true` marks the plugin as platform **infrastructure** rather than a user-facing app (default `false`). A system plugin is hidden from user-facing navigation and catalogs and its UI tabs default to admin-only; this governs visibility, not whether its routes can be reached. Its [tenancy mode cannot be overridden at runtime](../advanced/multi-tenancy.md#overriding-the-declared-mode-at-runtime), and it is one of the four conditions for [tool-hook views](#tool-hook-views). |
 | `integrity_sha256`      | ❌        | Hex SHA-256 over everything the plugin ships and runs, **this manifest included** — see [What is hashed](#integrity) for the exact surface. Verified before `exec_module`; mismatch refuses load. In production a plugin without this field is refused by default (fail-closed) unless `BASELITH_ALLOW_UNSIGNED_IN_PROD=true`; set `BASELITH_REQUIRE_SIGNED_PLUGINS=true` to reject unsigned plugins in every environment. Compute via `baselith plugin sign` or `baselith.core.plugins.integrity.compute_plugin_hash()`. |
 | `signature_ed25519`     | ❌        | Hex Ed25519 signature over `integrity_sha256`, written by the signing tools. Checked against the trust roots / trust store when `BASELITH_REQUIRE_PLUGIN_SIGNATURES=true` — see [Trusted publishers](../advanced/security.md#plugin-trust-store). |
 | `hash_surface_version`  | ❌        | Which generation of the hashed surface `integrity_sha256` was computed under — currently `5`. **Advisory only**: it is written after the digest and excluded from it, so verification never reads it. Use it for display and "needs re-signing" nudges. |
@@ -312,12 +313,17 @@ permissions:
   tools: ["search_knowledge_base", "scrape_url"]
   secrets: ["MY_PLUGIN_API_KEY"]
   filesystem: ["./data/plugins/my-plugin"]
+  tool_hooks: ["args"]              # only for a system plugin, see "Tool-hook views"
 ```
 
 `*` grants everything; `*.example.com` matches any subdomain but neither the
 apex nor `api.example.com.evil.net`. **Declare `"*"` honestly** where egress is
 driven by the user — a scraper reaches whatever URL it is given, and saying so
 tells an operator more than a list that is quietly incomplete.
+
+`tool_hooks` is a different kind of key: it is a request, not an allowlist,
+and it takes effect only together with an operator grant in
+`configs/plugins.yaml`. See [Tool-hook views](#tool-hook-views).
 
 An **empty** block is a statement ("this plugin needs nothing"). A **missing**
 block only means the manifest predates the mechanism. The two are treated
@@ -346,6 +352,7 @@ cannot brick plugins written before the block existed. Same shape as
 | `tools` | ✅ | `baselith.core.orchestration.enforcement.enforce_tool_invocation` |
 | `secrets` | ✅ | `baselith.core.security.secrets.get_secret` |
 | `filesystem` | ❌ | parsed and surfaced only — see below |
+| `tool_hooks` | ✅ (not staged by `BASELITH_PLUGIN_PERMISSIONS`) | `baselith.core.plugins.hook_grants.resolve_hook_args_grant` — see [Tool-hook views](#tool-hook-views) |
 
 **Egress.** Every outbound plugin request already passes the SSRF guard, which
 is where the per-plugin decision is made — the guard screens the *address*, the
@@ -367,6 +374,73 @@ comparable chokepoint — it is `open()` — so a guard would imply a guarantee
 that does not exist. The block is parsed, exposed through
 `PluginMetadata.to_dict()` and surfaced by the marketplace; treat it as
 documentation until this table says otherwise.
+
+### Tool-hook views {#tool-hook-views}
+
+A [tool hook](../core-modules/orchestration.md#tool-hooks-hookspy) normally
+learns a tool's name, its category and a digest of the arguments. A hook
+registered with `wants_args=True` asks for a masked, bounded, read-only copy
+of the arguments and of the tool's result. That is data about every call of
+every tenant, so `permissions.tool_hooks: ["args"]` alone grants nothing. The
+views are handed over only when all four conditions hold:
+
+| Condition | Where it is stated |
+| --- | --- |
+| The plugin is a system plugin | `system: true` in the manifest |
+| The plugin asks for the views | `permissions.tool_hooks: ["args"]` in the manifest |
+| The plugin verifies | The plugin directory matches `integrity_sha256` (written by `baselith plugin sign`) in strict mode, which does not honour `BASELITH_SKIP_INTEGRITY_CHECK` and refuses a missing hash or one over a superseded hash surface. When the deployment configures publisher trust (`BASELITH_PLUGIN_TRUST_ROOTS`, `BASELITH_PLUGIN_TRUST_STORE` or `BASELITH_REQUIRE_PLUGIN_SIGNATURES=true`), `signature_ed25519` must also be a trusted signature over that hash |
+| The operator consents | `tool_hooks.args` under `grants:` in `configs/plugins.yaml`, in a block named exactly as the plugin's `name` |
+
+```yaml title="manifest.yaml"
+name: my_guard
+system: true
+permissions:
+  tool_hooks: ["args"]
+```
+
+```yaml title="configs/plugins.yaml"
+my_guard:
+  enabled: true
+  grants:
+    - tool_hooks.args
+```
+
+`grants:` is a list under the plugin's own entry, beside `enabled`. It is the
+operator's half: the manifest is what the author asks for and is covered by
+the content hash, the config entry is what the host allows. `tool_hooks.args`
+is the only grant the core reads today. The block must be named exactly as
+the plugin's `name`: the directory name and the `-`/`_` variant that enable
+and configure a plugin elsewhere do not count for a grant.
+
+**What the verification proves.** A content hash proves that the directory
+matches its manifest. It does not prove who wrote them: anyone who can edit
+the directory can compute the hash again. Without a trust store the
+operator's `grants:` entry is therefore the real gate. With one, the
+manifest's request is also attributable to a publisher whose key the
+deployment trusts. See [Signing](#integrity) and
+[Trusted publishers](../advanced/security.md#plugin-trust-store).
+
+`tool_hooks` is not part of the `BASELITH_PLUGIN_PERMISSIONS` rollout: the
+flag does not relax or tighten it. A plugin that fails any condition still
+loads and its hooks still run; they receive no view. The answer is resolved
+at the first dispatch that needs it:
+
+- a **grant** is remembered until the plugin is unloaded, disabled or
+  reloaded, or the process restarts. Removing the operator's entry while the
+  plugin stays loaded does not withdraw it;
+- a **refusal** is remembered for 60 seconds, so adding the grant or signing
+  the plugin again takes effect without a restart;
+- a check that could not be made (the config cannot be read, hashing failed)
+  is neither: it is tried again a few seconds later.
+
+Each first answer and each change of answer is written to the audit trail as
+`tool.hook_grant`, a system event with the deciding condition in
+`details.reason`.
+
+A view is masked for credentials, not for personal data: an IBAN or a phone
+number in an argument is readable by a granted hook. What the views mask,
+what they leave, and how a hook asks the core to mask more are in
+[Orchestration › Argument and result views](../core-modules/orchestration.md#argument-and-result-views).
 
 ### What this is not
 

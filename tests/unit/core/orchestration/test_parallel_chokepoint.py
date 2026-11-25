@@ -69,3 +69,40 @@ async def test_pre_hook_sees_the_registered_category() -> None:
     assert [(e.tool_name, e.category, e.phase) for e in seen] == [
         ("lookup", "read_only", "pre")
     ]
+
+
+async def test_parallel_call_runs_with_redacted_parameters() -> None:
+    from baselith.core.orchestration.hook_views import args_digest
+    from baselith.core.orchestration.hooks import RedactArgs
+
+    hooks = ToolHookRegistry(args_grant=lambda owner: True)
+    seen: list[ToolHookEvent] = []
+
+    async def mask(event: ToolHookEvent):
+        return RedactArgs(("email",))
+
+    async def observe(event: ToolHookEvent) -> None:
+        seen.append(event)
+
+    hooks.register("pre", "send", mask)
+    hooks.register("post", "send", observe, wants_args=True, owner="guard")
+    executor = ParallelToolExecutor(
+        autonomy_policy=AutonomyPolicy(level=AutonomyLevel.FULLY_AUTONOMOUS),
+        tool_hooks=hooks,
+    )
+    received: list[dict] = []
+
+    async def send(to: str) -> str:
+        received.append({"to": to})
+        return f"sent to {to}"
+
+    executor.register_tool("send", send, category="read_only")
+    call = ToolCall(tool_name="send", parameters={"to": "jane@example.com"})
+
+    results = await executor.execute_parallel([call])
+
+    assert results[0].success
+    assert received == [{"to": "[EMAIL_REDACTED]"}]
+    assert call.parameters == {"to": "jane@example.com"}
+    assert seen[0].args_digest == args_digest({"to": "[EMAIL_REDACTED]"})
+    assert seen[0].result_view == "sent to [EMAIL_REDACTED]"

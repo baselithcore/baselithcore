@@ -22,6 +22,7 @@ from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.tool_output import escape_untrusted_markers
 from baselith.core.reasoning.react_ledger import ToolLedgerMixin, observation_is_error
 from baselith.core.reasoning.react_tool_gate import (
+    ArgumentRewrite,
     build_gate_context,
     dispatch_post_hook,
     gate_denial,
@@ -50,6 +51,15 @@ def _unknown_tool_message(name: str, tools: dict[str, ToolDefinition]) -> str:
     return (
         f"Error: unknown tool '{escape_untrusted_markers(name)}'. "
         f"Available tools: {list(tools)}"
+    )
+
+
+def _shape_denial(name: str) -> str:
+    """Refuse a call whose redacted arguments no longer fit the call's shape."""
+    from baselith.core.orchestration.hook_decisions import ToolHookDenied
+
+    return gate_denial(
+        name, ToolHookDenied("redacted arguments do not match the call's shape")
     )
 
 
@@ -82,6 +92,10 @@ class ToolExecutionMixin(ToolLedgerMixin):
     _max_consecutive_tool_failures: int | None
     _failure_streak: int
     _stall_guard: Any | None
+    #: Stable identifier of this agent for the tool-hook events; a host sets
+    #: it (the orchestrator, from its context). Unset, the contract's declared
+    #: name is used, else nothing.
+    agent_id: str | None = None
 
     async def _execute_tool(self, name: str, args_raw: str) -> str:
         """Execute a text-parsed tool call (positional args from raw string)."""
@@ -117,7 +131,9 @@ class ToolExecutionMixin(ToolLedgerMixin):
             return []
 
         observations: list[str | None] = [None] * len(calls)
-        runnable: list[tuple[int, ToolDefinition, dict[str, Any]]] = []
+        # (index, tool, model kwargs, kwargs to run with): the model's kwargs
+        # key the ledger and the checkpoint, the run kwargs reach the tool.
+        runnable: list[tuple[int, ToolDefinition, dict[str, Any], dict[str, Any]]] = []
 
         for index, (name, arguments) in enumerate(calls):
             tool = self._tools.get(name)
@@ -133,11 +149,17 @@ class ToolExecutionMixin(ToolLedgerMixin):
                 continue
             # Propagates ApprovalPendingError / BudgetExceededError, which must
             # abort the turn before any later tool in it executes.
-            denial = await self._enforce_tool_gates(tool, args=kwargs)
-            if denial is not None:
-                observations[index] = denial
+            gated = await self._enforce_tool_gates(tool, args=kwargs)
+            if isinstance(gated, str):
+                observations[index] = gated
                 continue
-            runnable.append((index, tool, kwargs))
+            run_kwargs = kwargs
+            if isinstance(gated, ArgumentRewrite):
+                if not isinstance(gated.args, dict):
+                    observations[index] = _shape_denial(tool.name)
+                    continue
+                run_kwargs = gated.args
+            runnable.append((index, tool, kwargs, run_kwargs))
 
         if runnable:
             if self._checkpoint is not None:
@@ -146,19 +168,27 @@ class ToolExecutionMixin(ToolLedgerMixin):
                 # every pass, and concurrent per-step saves would interleave
                 # version bumps in the store. Correctness of resume beats
                 # intra-turn latency here.
-                for index, tool, kwargs in runnable:
-                    observations[index] = await self._invoke_tool(tool, (), kwargs)
+                for index, tool, kwargs, run_kwargs in runnable:
+                    observations[index] = await self._invoke_tool(
+                        tool, (), kwargs, run_kwargs=run_kwargs
+                    )
             else:
                 gate = asyncio.Semaphore(MAX_PARALLEL_TOOL_CALLS)
 
-                async def _run(tool: ToolDefinition, kwargs: dict[str, Any]) -> str:
+                async def _run(
+                    tool: ToolDefinition,
+                    kwargs: dict[str, Any],
+                    run_kwargs: dict[str, Any],
+                ) -> str:
                     async with gate:
-                        return await self._invoke_tool(tool, (), kwargs)
+                        return await self._invoke_tool(
+                            tool, (), kwargs, run_kwargs=run_kwargs
+                        )
 
                 results = await asyncio.gather(
-                    *(_run(tool, kwargs) for _, tool, kwargs in runnable)
+                    *(_run(tool, kw, run_kw) for _, tool, kw, run_kw in runnable)
                 )
-                for (index, _, _), observation in zip(runnable, results, strict=True):
+                for (index, *_), observation in zip(runnable, results, strict=True):
                     observations[index] = observation
 
         return [o if o is not None else "" for o in observations]
@@ -196,7 +226,7 @@ class ToolExecutionMixin(ToolLedgerMixin):
 
     async def _enforce_tool_gates(
         self, tool: ToolDefinition, args: Any | None = None
-    ) -> str | None:
+    ) -> str | ArgumentRewrite | None:
         """Push one invocation through the single enforcement chokepoint.
 
         Delegates to :func:`baselith.core.orchestration.enforcement.enforce_tool_invocation`
@@ -213,7 +243,9 @@ class ToolExecutionMixin(ToolLedgerMixin):
 
         Returns:
             An error-observation string when the call is denied — the loop
-            continues and the model can adapt — or None when it may proceed.
+            continues and the model can adapt —, an :class:`ArgumentRewrite`
+            when it may proceed with arguments a pre-hook had redacted, or
+            None when it may proceed as asked.
 
         Raises:
             ApprovalPendingError: Durable human-in-the-loop pause.
@@ -224,18 +256,19 @@ class ToolExecutionMixin(ToolLedgerMixin):
         from baselith.core.orchestration.limits import BudgetExceededError
 
         try:
-            await enforce_tool_invocation(
+            rewritten = await enforce_tool_invocation(
                 build_gate_context(self),
                 tool.name,
                 tool.normalized_category(),
                 args=args,
+                accepts_rewrite=True,
             )
         except (ApprovalPendingError, BudgetExceededError):
             # Fail-closed by design: the run pauses durably, or aborts.
             raise
         except Exception as exc:
             return gate_denial(tool.name, exc)
-        return None
+        return ArgumentRewrite(rewritten) if rewritten is not None else None
 
     def _note_tool_outcome(self, observation: str) -> str | None:
         """Track the consecutive-failure streak; return an escalation message
@@ -274,10 +307,22 @@ class ToolExecutionMixin(ToolLedgerMixin):
             if invalid is not None:
                 return invalid
 
-        denial = await self._enforce_tool_gates(tool, args=kwargs or list(args))
-        if denial is not None:
-            return denial
-
+        gated = await self._enforce_tool_gates(tool, args=kwargs or list(args))
+        if isinstance(gated, str):
+            return gated
+        if isinstance(gated, ArgumentRewrite):
+            # The gate saw ``kwargs`` when there were any, else the positional
+            # list, and hands back the same shape redacted.
+            if kwargs and isinstance(gated.args, dict):
+                return await self._invoke_tool(
+                    tool, args, kwargs, run_kwargs=gated.args
+                )
+            if not kwargs and isinstance(gated.args, list):
+                return await self._invoke_tool(
+                    tool, args, kwargs, run_args=tuple(gated.args)
+                )
+            # Never fall back to the unredacted arguments.
+            return _shape_denial(tool.name)
         return await self._invoke_tool(tool, args, kwargs)
 
     async def _invoke_tool_uncheckpointed(
@@ -305,9 +350,14 @@ class ToolExecutionMixin(ToolLedgerMixin):
             async with asyncio.timeout(timeout):
                 return await coro
 
-        async def _finish(observation: str, ok: bool) -> str:
+        async def _finish(observation: str, ok: bool, raw: Any = None) -> str:
             await dispatch_post_hook(
-                self, tool, ok=ok, elapsed_ms=(time.perf_counter() - started) * 1000
+                self,
+                tool,
+                ok=ok,
+                elapsed_ms=(time.perf_counter() - started) * 1000,
+                args=kwargs or list(args),
+                result=observation if raw is None else raw,
             )
             return observation
 
@@ -318,7 +368,8 @@ class ToolExecutionMixin(ToolLedgerMixin):
                 # the failure streak); everything else is bounded, scanned and
                 # sealed in the untrusted envelope.
                 observation, ok = render_observation(name, result)
-                return await _finish(observation, ok)
+                # Hooks read the tool's own value, not the envelope around it.
+                return await _finish(observation, ok, result)
             except TimeoutError:
                 # Also reachable via a tool's own socket timeout (builtin
                 # TimeoutError subclasses OSError, so this clause must come

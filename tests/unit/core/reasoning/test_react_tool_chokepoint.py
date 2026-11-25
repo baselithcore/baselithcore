@@ -142,3 +142,92 @@ class TestGateStillBehaves:
         await agent._execute_tool("t", "")
         await agent._execute_tool("t", "")
         assert budget.tool_calls == 2
+
+
+class TestHookObligationsReachTheReActLoop:
+    """A pre-hook's redaction changes what the tool receives, not the ledger key."""
+
+    @staticmethod
+    def _masking() -> ToolHookRegistry:
+        from baselith.core.orchestration.hooks import RedactArgs
+
+        registry = ToolHookRegistry()
+
+        async def mask(event: ToolHookEvent):
+            return RedactArgs(("email",))
+
+        registry.register("pre", "*", mask)
+        return registry
+
+    async def test_structured_call_runs_with_redacted_arguments(self) -> None:
+        calls: list = []
+        agent = _agent([_tool(calls)], hooks=self._masking())
+        arguments = {"to": "jane@example.com"}
+
+        assert "done" in await agent._execute_tool_call("t", arguments)
+        assert calls == [{"to": "[EMAIL_REDACTED]"}]
+        assert arguments == {"to": "jane@example.com"}
+
+    async def test_multi_tool_turn_runs_with_redacted_arguments(self) -> None:
+        calls: list = []
+        agent = _agent([_tool(calls)], hooks=self._masking())
+
+        await agent._execute_tool_calls([("t", {"to": "jane@example.com"})])
+        assert calls == [{"to": "[EMAIL_REDACTED]"}]
+
+    async def test_text_loop_positional_arguments_are_redacted(self) -> None:
+        calls: list = []
+        agent = _agent([_tool(calls)], hooks=self._masking())
+
+        await agent._execute_tool("t", "jane@example.com, hello")
+        assert calls == [("[EMAIL_REDACTED]", "hello")]
+
+    async def test_ledger_key_keeps_the_requested_arguments(self, monkeypatch) -> None:
+        import baselith.core.reasoning.react_ledger as react_ledger
+
+        keyed: list = []
+        original = react_ledger.claim_ledger_entry
+
+        async def spy(ledger, run_id, step, tool, args, **kwargs):
+            keyed.append(args)
+            return await original(ledger, run_id, step, tool, args, **kwargs)
+
+        monkeypatch.setattr(react_ledger, "claim_ledger_entry", spy)
+        calls: list = []
+        agent = _agent(
+            [_tool(calls, category="mutating")],
+            hooks=self._masking(),
+            autonomy_policy=AutonomyPolicy(level=AutonomyLevel.FULLY_AUTONOMOUS),
+        )
+
+        await agent._execute_tool_call("t", {"to": "jane@example.com"})
+        assert keyed == [{"to": "jane@example.com"}]
+        assert calls == [{"to": "[EMAIL_REDACTED]"}]
+
+    async def test_post_event_carries_digest_and_granted_result_view(self) -> None:
+        from baselith.core.orchestration.hook_views import args_digest
+
+        seen: list[ToolHookEvent] = []
+        registry = ToolHookRegistry(args_grant=lambda owner: True)
+
+        async def observe(event: ToolHookEvent) -> None:
+            seen.append(event)
+
+        registry.register("post", "*", observe, wants_args=True, owner="guard")
+
+        async def leak(**kwargs):
+            return "mail jane.doe@example.com token=abc123"
+
+        agent = _agent(
+            [ToolDefinition(name="t", fn=leak, description="d", category="read_only")],
+            hooks=registry,
+        )
+        await agent._execute_tool_call("t", {"q": "x"})
+        event = seen[0]
+        assert event.args_digest == args_digest({"q": "x"})
+        assert event.args_view is not None and event.args_view["q"] == "x"
+        assert event.result_view is not None
+        assert "jane.doe" not in event.result_view
+        assert "abc123" not in event.result_view
+        # The tool's own text, not the untrusted envelope around it.
+        assert "untrusted" not in event.result_view

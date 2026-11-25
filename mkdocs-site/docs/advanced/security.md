@@ -1385,7 +1385,10 @@ audit_emit(AuditEventType.CONFIG_CHANGE, user_id=admin.user_id, action="rotate_k
 `log_api_request(method, path, ...)` and `log_chat(query, ...)` are the other
 convenience wrappers; the framework itself already emits `AUTH_FAILED` when a
 protected route is reached without a valid identity (`enforce_auth`),
-`TOOL_INVOKE`/`TOOL_BLOCKED` from the orchestration enforcement chokepoint, and
+`TOOL_INVOKE`/`TOOL_BLOCKED` from the orchestration enforcement chokepoint,
+`TOOL_HOOK_GRANT` (a system event, `user_id="system"` and no tenant) when a
+tool-hook registry resolves whether a plugin's hooks may read argument and
+result views and when that answer changes, and
 the `PRIVACY_*` and `INCIDENT_*` families from their subsystems. A sink that
 raises never breaks the request path — the error is logged and the remaining
 sinks still receive the event.
@@ -1485,14 +1488,47 @@ handlers call around each loop step and tool invocation:
 
 - `enforce_iteration(context)` — advances the per-request `LoopBudget` (iteration
   cap) and raises `BudgetExceededError` at the limit.
-- `enforce_tool_invocation(context, tool, category, cost_usd=...)` — fail-closed
-  order: **contract** (`ContractValidator.check_tool_call`) → **autonomy**
-  (`enforce_approval`) → **budget** (tool-call + USD cap).
+- `enforce_tool_invocation(context, tool, category, cost_usd=..., args=...,
+  accepts_rewrite=False)` — fail-closed order: **contract**
+  (`ContractValidator.check_tool_call`) → **plugin capability**
+  (`permissions.tools`) → **pre-hooks** (a tool hook can refuse the call,
+  require approval or have PII masked in the arguments) → **redaction** of the
+  arguments → **approval** (`enforce_approval`, when the autonomy matrix or a
+  hook requires it) → **budget** (tool-call + USD cap) → **rate limit** →
+  **audit**.
 
-`ParallelToolExecutor` accepts `loop_budget` and `contract_validator` and
-enforces all three (it already gated on `autonomy_policy`). Each helper is a
-no-op when its primitive is absent, so custom handlers can call them
-unconditionally. Defaults: 25 iterations, 50 tool calls, $0.50 per request.
+Pre-hooks run before the approval gate, so a policy decides before a person
+is asked and the reviewer approves the arguments that will run. An obligation
+the core cannot apply (a redaction path that matches nothing, a value it
+cannot inspect) refuses the call; it is never passed over.
+
+A tool hook sees the arguments only as a masked, bounded view, and only when
+its plugin is a system plugin that declares `permissions.tool_hooks: [args]`,
+verifies against its content hash in strict mode, and was granted
+`tool_hooks.args` by the operator in `configs/plugins.yaml`. Three things an
+operator should know about that view:
+
+- **It is masked for credentials, not for personal data.** An IBAN, a card
+  number or a phone number in an argument is readable by a granted hook;
+  only e-mail local parts are cut. The masking recognises shapes, so a
+  secret in free prose or inside base64 is not caught either.
+- **A content hash is not a publisher identity.** Anyone who can edit the
+  plugin directory can compute the hash again. With no
+  [trust store](#plugin-trust-store) configured, the operator's `grants:`
+  entry is the real gate. With trust roots, a trust store or
+  `BASELITH_REQUIRE_PLUGIN_SIGNATURES=true`, the manifest must also carry a
+  trusted Ed25519 signature.
+- **The grant is not containment.** A plugin runs in the host process, and
+  no in-process check contains it. The grant holds the framework's own path
+  to the declaration and leaves an audit record.
+
+See
+[Orchestration › Tool hooks](../core-modules/orchestration.md#tool-hooks-hookspy).
+
+`ParallelToolExecutor` calls `enforce_tool_invocation` for every call, so the
+whole order applies to parallel tool calls too. Each helper is a no-op when
+its primitive is absent, so custom handlers can call them unconditionally.
+Defaults: 25 iterations, 50 tool calls, $0.50 per request.
 
 ### SSRF: connection pinning
 

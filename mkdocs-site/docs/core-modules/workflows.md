@@ -154,9 +154,20 @@ to the reviewer.
 !!! warning "TOOL nodes are gated under an orchestrator"
     `execute(..., gate_context=context)` (what `WorkflowFlowHandler` and
     `Orchestrator.register_workflow` pass for you) routes every `TOOL` call
-    through the same enforcement chokepoint as the Agent and ReAct loops:
-    agent contract, plugin capability, autonomy approval, tool-call budget,
-    rate limit, pre-hooks and the audit trail. Declare the node's risk with
+    through the same enforcement chokepoint as the Agent and ReAct loops, in
+    its order: agent contract, plugin capability, tool pre-hooks, argument
+    redaction, autonomy approval, tool-call budget, rate limit and the audit
+    trail. When a pre-hook had personal data masked in the arguments, the
+    node calls the tool with the masked copy. A redaction the core cannot
+    apply fails the node instead of falling back to the original arguments:
+    a path that matches nothing, a value it cannot inspect (a set, `bytes`,
+    an object) in the upstream output, or, with `config["arguments"]`, a
+    masked value that is no longer a mapping. The hook event takes its
+    `tenant_id`, `agent_id` and `run_id` from the orchestration context
+    (`run_id` falls back to the checkpoint's). `TOOL` nodes dispatch no
+    `post` hook. See
+    [Orchestration › Tool hooks](orchestration.md#tool-hooks-hookspy).
+    Declare the node's risk with
     `config["category"]` (`read_only`, `mutating`, `destructive` or
     `external_side_effect`), for example
     `.tool("lookup", tool_id="lookup", category="read_only")`. A node that

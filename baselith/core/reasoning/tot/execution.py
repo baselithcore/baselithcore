@@ -42,12 +42,16 @@ async def run_thought_code(sandbox: Any, code: str) -> str:
     """
     output = "Tool execution failed"
     try:
-        await enforce_tool_invocation(
+        rewritten = await enforce_tool_invocation(
             ENFORCEMENT_CONTEXT.get() or {"autonomy_policy": AutonomyPolicy()},
             "execute_code",
             "mutating",
             args={"code": code},
+            accepts_rewrite=True,
         )
+        if rewritten is not None:
+            # A pre-hook had the code redacted: run that, never the original.
+            code = rewritten["code"]
         result = await sandbox.execute_code_async(code)
         output = result.stdout if result.exit_code == 0 else result.stderr
     except Exception as exc:

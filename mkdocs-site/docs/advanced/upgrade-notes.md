@@ -428,7 +428,7 @@ used with `enforce_approval` must accept an optional `args_digest` on
 A workflow run by the orchestrator (`WorkflowFlowHandler`,
 `Orchestrator.register_workflow`) now pushes every `TOOL` node call through
 `enforce_tool_invocation`, like the Agent and ReAct loops: agent contract,
-plugin capability, autonomy approval, tool-call budget, rate limit, pre-hooks
+plugin capability, pre-hooks, autonomy approval, tool-call budget, rate limit
 and audit. Before, a `TOOL` node called its function directly, so the same tool
 was gated in a chat turn and free in a workflow.
 
@@ -459,6 +459,52 @@ denied call is still skipped with a failed `ToolResult`, never raised.
 
 **What can break:** a `pre` hook registered for a tool that used to be ignored
 in a parallel run now vetoes it.
+
+### Tool pre-hooks run before the approval gate, and their return value counts
+
+`enforce_tool_invocation` ran the tool pre-hooks last, after the approval,
+budget and rate-limit gates. It now runs them right after the contract and
+plugin-capability checks: contract → plugin capability → pre-hooks →
+redaction → approval → budget → rate limit → audit. A policy decides before a
+person is asked, and the reviewer approves the arguments that will run.
+
+A pre-hook's return value used to be ignored. It is now read: `None` allows,
+`RequireApproval` and `RedactArgs` (or a list or tuple of them) are
+obligations the chokepoint applies, and any other value refuses the call. The
+whole contract is in
+[Orchestration › Tool hooks](../core-modules/orchestration.md#tool-hooks-hookspy).
+
+**What can break:**
+
+- A pre-hook that returns something other than `None` (a `bool`, a `dict`)
+  now blocks every call it matches, with `ToolHookDenied` and the rule
+  `hook.invalid_return`. Return `None` to allow.
+- A pre-hook now also runs for calls that a later gate refuses. A hook that
+  counts or logs "about to run" sees calls that never ran because a reviewer
+  denied them or a budget was exhausted. Observe finished calls in a `post`
+  hook.
+- A hand-written registry placed at `context["tool_hooks"]` must return
+  `None` or a `PreHookOutcome` from `dispatch_pre`; another value refuses the
+  call. A `dispatch_pre(event)` that does not take `args` keeps working.
+- `enforce_tool_invocation` returns the arguments to execute with when a
+  pre-hook had personal data masked in them, and `None` otherwise. A caller
+  that runs the tool itself passes `accepts_rewrite=True` and executes with
+  the returned value. Without it, a hook that asks for a redaction refuses
+  the call on that path.
+- The argument preview on a pending approval (`args_preview`) is masked with
+  the stricter pass of the tool-hook views: a value under a credential-named
+  key is blanked, URL userinfo and cookie headers are masked. A reviewer UI
+  that showed such a value in clear now shows `[REDACTED]`.
+
+Nothing else moves for existing code: `ToolHookEvent` gained `agent_id`,
+`run_id`, `args_view`, `result_view`, `args_view_complete` and
+`result_view_complete`, all defaulted; `register()` returns a callable that
+removes the registration, where it returned `None`; `post` events dispatched
+by the core loops now carry `tenant_id`, `args_digest`, `agent_id` and
+`run_id`; `ParallelToolExecutor` accepts `agent_id=` and `run_id=`; the
+`tool.invoke` / `tool.blocked` audit records gain `hook_rules`,
+`approval_required_by_hook`, `redacted_kinds` and `redaction_matches` when a
+hook returned an obligation.
 
 ### Plugin core bounds name the public core release
 

@@ -614,6 +614,21 @@ await audit.log(
 Convenience helpers `log_auth`, `log_api_request`, and `log_chat` wrap the
 common event types.
 
+The tool path has three members of `AuditEventType`. `TOOL_INVOKE`
+(`tool.invoke`) and `TOOL_BLOCKED` (`tool.blocked`) are written by the
+orchestration enforcement chokepoint, one per gated tool call.
+`TOOL_HOOK_GRANT` (`tool.hook_grant`) is written by the tool-hook registry the
+first time it resolves whether a plugin's hooks may read argument and result
+views, and each time that answer changes: `resource` is the plugin, `action`
+is `tool_hooks.args`, `success` says whether the views are granted and
+`details.reason` names the condition that decided. It is a **system event**:
+the request during which the grant happened to be resolved did not decide
+it, so the registry builds the `AuditEvent` itself with `user_id="system"`
+and no tenant and hands it to `AuditLogger.log_event`, which does not fill
+in the request-bound identity the way `log` does. The full list of events
+and their sources is in
+[Audit Trail › What gets recorded](audit-trail.md#what-gets-recorded).
+
 `user_id` and `tenant_id` are optional, in `log` and in `audit_emit()` alike.
 Left out, each defaults to the identity bound to the request context
 (`baselith.core.context`), so a call site several layers below the route still
@@ -806,6 +821,37 @@ plus OAuth `code` values (a numeric `code`, an HTTP status, is kept).
 `safe_snippet` redacts before it truncates, collapses control characters to a
 single line and bounds the length. `baselith.core.connectors` builds every error message
 with them.
+
+`redact_value(value)` is the same module's pass for a **structured** value
+that is about to be handed to code the caller does not own. It is the pass the
+log pipeline runs on every structured field, as a public function: a `dict`
+entry whose key names a credential is replaced with `[REDACTED]`, and every
+remaining string has its e-mail local parts and inline credentials masked.
+Lists and tuples are walked; a value of any other type is returned as is. The
+input is never mutated: a `dict`, `list`, `tuple` or `str` comes back as a
+redacted copy.
+
+```python
+from baselith.core.observability.redaction import redact_value
+
+redact_value({"to": "john.smith@example.com", "api_key": "sk-live", "n": 3})
+# {"to": "joh***@example.com", "api_key": "[REDACTED]", "n": 3}
+```
+
+Unlike the log processor it does not consult `LOG_MASKING_ENABLED`: it always
+masks.
+
+!!! note "Tool-hook views and approval previews use a stricter pass"
+    What a tool hook is shown of a call's arguments and result, and what a
+    reviewer is shown on an approval request, is **not** masked with this
+    module's log passes. It goes through a dedicated pass in
+    `baselith/core/orchestration/hook_redaction.py`, which adds Unicode
+    normalisation, URL userinfo, cookie headers, credential-named query
+    parameters, credential keys judged by word and prefix-shaped tokens on
+    top of `redact_text`. Log masking is unchanged by it: a key such as
+    `max_tokens` is still masked in a log field (substring rule) and
+    readable in a hook view (word rule). See
+    [Orchestration › What a view masks](orchestration.md#what-a-view-masks-and-what-it-does-not).
 
 The patterns run on text an outside party controls, so they are written to stay
 linear and complete: the keyword is found by a lookahead confined to one word,
