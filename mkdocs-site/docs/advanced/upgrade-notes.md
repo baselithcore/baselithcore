@@ -596,6 +596,13 @@ as before. See
   by `[KIND_REDACTED]`, and counts as one in `redaction_matches`. An argument
   that normalisation does not change is masked in place as before. See
   [Orchestration › Obfuscated values](../core-modules/orchestration.md#redaction-obfuscated-values).
+- **An IBAN in groups of four is masked whole.** The `iban` pattern matched
+  only the compact form, so `DE89 3704 0044 0532 0130 00` lost its middle to the
+  card pattern and came out as `DE89 [CREDIT_CARD_REDACTED] 00`. It now matches
+  both forms, is listed before `credit_card`, and a hook redaction applies its
+  kinds in the order of the PII table. Text the card pattern used to mask first
+  and a pattern listed after it no longer sees is now reported under `iban`.
+  See [Orchestration › The order kinds are applied in](../core-modules/orchestration.md#redaction-kind-order).
 - **`record_approval_decision`** gained four defaulted keywords,
   `expected_tool`, `expected_digest`, `allow_overwrite` and `reason_out`, and
   `baselith.core.orchestration.checkpoint_approvals` the three reason constants

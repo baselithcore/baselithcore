@@ -3148,6 +3148,14 @@ a mapping).
     view says so (`args_view_complete` is `False`), and the rule has to
     treat what it did not see as unknown.
 
+#### The order kinds are applied in {#redaction-kind-order}
+
+A `RedactArgs` names its kinds in any order; the core applies them in the order
+of the PII table (`baselith.core.guardrails.config.PII_PATTERNS`), which lists
+the specific patterns first. An `iban` therefore always runs before
+`credit_card`, whichever the hook listed first, so a spaced IBAN is masked whole
+and not eaten in the middle by the card pattern.
+
 #### Custom registries and executors
 
 `context["tool_hooks"]` accepts any object with `dispatch_pre` and

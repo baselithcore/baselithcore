@@ -665,7 +665,11 @@ Regex PII redaction covers `email`, `phone`, `ssn`, `credit_card`,
 tax code) — replacing each match with `[TYPE_REDACTED]`. The IBAN regex
 carries a length floor (country code + 2 check digits + 11–30 BBAN
 characters), so short uppercase tokens that merely *look* IBAN-shaped are not
-redacted. The same pass redacts **credential-shaped tokens** — the operator's
+redacted. It matches the compact form (`DE89370400440532013000`) and the
+printed groups of four (`DE89 3704 0044 0532 0130 00`), and `iban` is listed
+before `credit_card` so the specific pattern runs first: otherwise the card
+pattern would mask the middle of a spaced IBAN and leave its country, check
+digits and tail readable. The same pass redacts **credential-shaped tokens** — the operator's
 PII — so a model that echoes a key it saw in a tool result cannot leak it to
 every reader of the transcript: `aws_access_key` (`AKIA…`),
 `api_key_prefixed` (`sk-…`), `github_token` (`ghp_…`/`gho_…`), `jwt`

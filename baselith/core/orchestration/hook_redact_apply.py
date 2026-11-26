@@ -163,6 +163,11 @@ class _Rule:
                     rule=redaction.rule,
                 )
             self.kinds.append((kind, pattern))
+        # Apply the kinds in the order of the PII table, not the caller's: the
+        # table lists the specific patterns first (an IBAN before the card
+        # pattern that would otherwise eat the middle of a spaced one).
+        order = {name: index for index, name in enumerate(COMPILED_PII_PATTERNS)}
+        self.kinds.sort(key=lambda item: order[item[0]])
         try:
             self.paths = [parse_redaction_path(p) for p in redaction.paths]
         except ValueError as exc:
