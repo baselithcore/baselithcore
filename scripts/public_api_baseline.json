@@ -795,11 +795,16 @@
       "MCPClient",
       "MCPConnectionPool",
       "MCPServer",
+      "MCPServerRef",
       "MCPToolAdapter",
       "MCPToolError",
+      "ToolListReview",
+      "ToolListReviewer",
       "make_mcp_tool_fns",
       "mount_configured_servers",
-      "report_progress"
+      "register_tool_list_reviewer",
+      "report_progress",
+      "review_tool_list"
     ],
     "baselith.core.memory": [
       "AgentMemory",

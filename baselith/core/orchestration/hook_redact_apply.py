@@ -11,7 +11,19 @@ original through whenever it cannot honour what was asked:
   ``list``, ``tuple``, a mapping, ``str``, a number, ``bool`` or ``None``;
 - a selected number whose digits match a requested kind (it cannot be masked
   without changing its type);
-- an unknown kind, no kind at all, or a malformed path.
+- an unknown kind, no kind at all, or a malformed path;
+- an obligation with ``require_match=True`` whose kinds matched nothing in
+  the leaves it selects (checked after every case above).
+
+**Obfuscated values.** The view a hook reads is normalised (NFKC, invisible
+format characters dropped), the real arguments are not: an IBAN written with a
+zero-width space or a soft hyphen, or with fullwidth letters, would be found on
+the view and missed here. So a selected string leaf whose normalised form
+differs from it is also matched in that form, and when a kind matches there
+the **whole leaf** becomes ``[KIND_REDACTED]``: the leaf carried the data in
+an obfuscated form whose position in the raw text cannot be trusted, so the
+mask is coarse but never leaves a fragment behind. A leaf that normalisation
+does not change is masked in place, exactly as before.
 
 Dictionary **keys are never redacted**: a key is part of the call's shape, and
 rewriting it would change which argument a value is. A hook that suspects PII
@@ -31,6 +43,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from baselith.core.orchestration.hook_decisions import RedactArgs, ToolHookDenied
+from baselith.core.orchestration.hook_redaction import normalise_text
 
 __all__ = [
     "RedactionResult",
@@ -133,6 +146,9 @@ class _Rule:
         from baselith.core.guardrails.config import COMPILED_PII_PATTERNS
 
         self.rule = redaction.rule
+        self.require_match = bool(getattr(redaction, "require_match", False))
+        #: Leaves (and substitutions) of this obligation's kinds found so far.
+        self.hits = 0
         if not redaction.kinds:
             raise ToolHookDenied(
                 "a pre-hook asked for redaction without naming any PII kind",
@@ -165,6 +181,25 @@ class _Rule:
 _SCALARS = (bool, type(None))
 
 
+def _mask_leaf(
+    value: str, kind: str, pattern: re.Pattern[str], obfuscated: bool
+) -> tuple[str, int]:
+    """Mask ``kind`` in one string leaf: ``(new value, substitutions)``.
+
+    An obfuscated leaf (one normalisation changes) whose normalised form
+    still holds the kind is replaced whole; otherwise matches are replaced in
+    place.
+    """
+    mask = f"[{kind.upper()}_REDACTED]"
+    if obfuscated and pattern.search(normalise_text(value)):
+        return mask, 1
+    return pattern.subn(mask, value)
+
+
+def _holds(text: str, normalised: str, pattern: re.Pattern[str]) -> bool:
+    return bool(pattern.search(text) or pattern.search(normalised))
+
+
 class _Redactor:
     def __init__(self, redactions: Iterable[RedactArgs]) -> None:
         self.rules = [_Rule(r) for r in redactions]
@@ -185,11 +220,7 @@ class _Redactor:
             rule.note(path)
         active = self._active(path)
         if isinstance(value, str):
-            for rule in active:
-                for kind, pattern in rule.kinds:
-                    value, count = pattern.subn(f"[{kind.upper()}_REDACTED]", value)
-                    self.matches += count
-            return value
+            return self._mask_string(value, active) if active else value
         if isinstance(value, Mapping):
             return {k: self.copy(v, (*path, str(k))) for k, v in value.items()}
         if isinstance(value, list):
@@ -206,6 +237,21 @@ class _Redactor:
         self._refuse(active, f"a {type(value).__name__} value", path)
         return value  # pragma: no cover - _refuse always raises
 
+    def _mask_string(self, original: str, active: list[_Rule]) -> str:
+        normalised = normalise_text(original)
+        obfuscated = normalised != original
+        value = original
+        for rule in active:
+            for kind, pattern in rule.kinds:
+                value, count = _mask_leaf(value, kind, pattern, obfuscated)
+                self.matches += count
+                if count:
+                    rule.hits += count
+                elif rule.require_match and _holds(original, normalised, pattern):
+                    # An earlier obligation of this call masked it already.
+                    rule.hits += 1
+        return value
+
     def finish(self) -> None:
         for rule in self.rules:
             for pattern, matched in zip(rule.paths, rule.matched, strict=True):
@@ -215,6 +261,13 @@ class _Redactor:
                         "in the arguments",
                         rule=rule.rule,
                     )
+        for rule in self.rules:
+            if rule.require_match and rule.hits == 0:
+                raise ToolHookDenied(
+                    "a pre-hook required argument redaction and nothing in the "
+                    "arguments matched it",
+                    rule=rule.rule,
+                )
 
 
 def redaction_result(args: Any, redactions: Sequence[RedactArgs]) -> RedactionResult:
@@ -222,8 +275,10 @@ def redaction_result(args: Any, redactions: Sequence[RedactArgs]) -> RedactionRe
 
     Each string leaf a redaction selects (its ``paths``, every leaf when
     empty) has each named kind replaced by ``[KIND_REDACTED]``, using the
-    core's own compiled PII patterns. Containers are rebuilt (a mapping
-    becomes a ``dict``), so the caller's object is never mutated.
+    core's own compiled PII patterns; a leaf that holds the kind only in its
+    normalised form is replaced whole (see the module docstring). Containers
+    are rebuilt (a mapping becomes a ``dict``), so the caller's object is
+    never mutated.
 
     Args:
         args: The real arguments. Never mutated.
@@ -233,8 +288,9 @@ def redaction_result(args: Any, redactions: Sequence[RedactArgs]) -> RedactionRe
         The rewritten copy and the number of substitutions.
 
     Raises:
-        ToolHookDenied: The obligation cannot be honoured (see the module
-            docstring for every case).
+        ToolHookDenied: The obligation cannot be honoured, or one with
+            ``require_match=True`` matched nothing (see the module docstring
+            for every case).
     """
     redactor = _Redactor(redactions)
     rewritten = redactor.copy(args)

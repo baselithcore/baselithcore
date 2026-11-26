@@ -364,6 +364,9 @@ callers that already handle a blocked outbound target handle this too.
 passes; the permission check sits beside the contract check, because both
 answer "may this tool run at all?" before the approval and budget questions of
 whether it should. A refusal raises `baselith.core.plugins.access.ToolNotPermittedError`.
+An executor that does not call `enforce_tool_invocation` does not apply the
+declaration either; the kinds of executor that do not are listed under
+[What is not gated](../architecture/agentic-patterns.md#what-is-not-gated).
 
 **Secrets.** `get_secret` consults the declaration before resolving the value,
 so a refused read never materialises the credential. A refusal raises

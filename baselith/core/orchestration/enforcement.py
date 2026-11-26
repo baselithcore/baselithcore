@@ -135,17 +135,21 @@ async def _run_pre_hooks(
     context: Mapping[str, Any], tool_name: str, category: str, args: Any | None
 ) -> PreHookOutcome:
     """Dispatch the pre-hooks and read their obligations (fail closed)."""
+    from baselith.core.orchestration.hook_identity import resolve_hook_identity
     from baselith.core.orchestration.hooks import ToolHookEvent
 
     hooks = _hooks_for(context)
+    agent_id, run_id = resolve_hook_identity(
+        _optional_str(context.get("agent_id")), _run_id(context)
+    )
     event = ToolHookEvent(
         tool_name=tool_name,
         category=category,
         phase="pre",
         tenant_id=context.get("tenant_id"),
         args_digest=_args_digest(args) if args is not None else None,
-        agent_id=_optional_str(context.get("agent_id")),
-        run_id=_run_id(context),
+        agent_id=agent_id,
+        run_id=run_id,
     )
     dispatch = hooks.dispatch_pre
     # A duck-typed registry that predates argument views takes the event only.

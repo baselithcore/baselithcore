@@ -78,9 +78,11 @@ declarative `MCP_SERVERS` registry and the `MCP_CLIENT_*` / `MCP_POOL_*` /
 stdio script runs until an operator approves a directory -,
 `MCP_STDIO_TRUSTED_BIN_DIRS`, `MCP_STDIO_ALLOWED_MODULES`,
 `MCP_STDIO_ALLOWED_ENV_KEYS`) under
-[MCP › Command Allowlist](mcp.md#command-allowlist), the durable MCP task
-store (`MCP_TASK_STORE_BACKEND`: `auto` / `memory` / `postgres`) under
-[MCP](mcp.md), and sandbox metering
+[MCP › Command Allowlist](mcp.md#command-allowlist), the per-reviewer budget
+of the tool-list review (`MCP_TOOL_REVIEW_TIMEOUT_SECONDS`, default `2.0`)
+under [MCP › Reviewing a server's tool list](mcp.md#tool-list-review), the
+durable MCP task store (`MCP_TASK_STORE_BACKEND`: `auto` / `memory` /
+`postgres`) under [MCP](mcp.md), and sandbox metering
 (`SANDBOX_COST_PER_COMPUTE_SECOND`) and the per-call resource ceilings
 (`SANDBOX_MAX_MEMORY_MB`, `SANDBOX_MAX_TMPFS_MB`, `SANDBOX_MAX_TIMEOUT`) under
 [Services › Sandbox Configuration](services.md#sandbox-configuration), the

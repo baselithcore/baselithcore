@@ -55,6 +55,11 @@ from baselith.core.orchestration.hook_decisions import (
     collect_pre_hook_result,
 )
 from baselith.core.orchestration.hook_grant_cache import GrantCache
+from baselith.core.orchestration.hook_identity import (
+    HookScope,
+    current_hook_scope,
+    hook_run_scope,
+)
 from baselith.core.orchestration.hook_views import (
     apply_redactions,
     build_args_view,
@@ -431,6 +436,7 @@ __all__ = [
     "HookArgsGrant",
     "HookBinding",
     "HookPhase",
+    "HookScope",
     "PreHookOutcome",
     "RedactArgs",
     "RequireApproval",
@@ -444,8 +450,10 @@ __all__ = [
     "build_args_view_status",
     "build_result_view",
     "build_result_view_status",
+    "current_hook_scope",
     "dispatch_post_event",
     "forget_tool_hook_grant",
     "get_tool_hook_registry",
+    "hook_run_scope",
     "reset_tool_hook_registry",
 ]

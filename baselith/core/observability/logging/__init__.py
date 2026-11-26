@@ -30,6 +30,7 @@ from baselith.core.config import get_app_config
 from ._levels import get_log_level, set_log_level
 from ._processors import _count_log_record, add_otel_context
 from ._safe_logger import SafeLogger
+from ._url_filter import install_url_masking_filter
 
 # Check if structlog is available (soft dependency for lean environments).
 try:
@@ -125,6 +126,8 @@ def configure_logging(
     log_level_str = level or config.log_level_console
     use_json = json_output if json_output is not None else config.log_json
     log_level = getattr(logging, log_level_str.upper(), logging.INFO)
+    # HTTP client libraries log full request URLs; mask them on every path.
+    install_url_masking_filter()
 
     if not STRUCTLOG_AVAILABLE:
         # Resilient fallback to basic logging to avoid system failure.

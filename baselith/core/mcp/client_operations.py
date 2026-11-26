@@ -21,6 +21,11 @@ from baselith.core.mcp.client_errors import (
 )
 from baselith.core.mcp.client_limits import client_limits
 from baselith.core.mcp.client_types import MCPToolInfo
+from baselith.core.mcp.tool_review import (
+    has_tool_list_reviewers,
+    review_tool_list,
+    server_ref_of,
+)
 from baselith.core.observability.logging import get_logger
 
 logger = get_logger(__name__)
@@ -308,7 +313,10 @@ class OperationsMixin:
         """
         List available tools from the server, following pagination.
 
-        Entries that are not objects with a string ``name`` are skipped.
+        Entries that are not objects with a string ``name`` are skipped, and
+        the registered tool-list reviewers
+        (:mod:`baselith.core.mcp.tool_review`) may withhold tools before the
+        listing is returned or its schemas are mirrored.
 
         Returns:
             List of tool information (with title, annotations, output schema
@@ -326,6 +334,16 @@ class OperationsMixin:
             if isinstance(t, dict) and isinstance(t.get("name"), str)
         ]
 
+        infos = [MCPToolInfo.from_wire(t) for t in tools]
+        if has_tool_list_reviewers():
+            # Before anything sees the listing: a withheld tool's description
+            # must never reach a model, nor its schema the header mirror.
+            # The raw listing may come from the result cache; it is reviewed
+            # again on every call, so a changed verdict applies at once.
+            infos = await review_tool_list(server_ref_of(self), infos)
+            kept = {info.name for info in infos}
+            tools = [t for t in tools if t["name"] in kept]
+
         if self._http is not None:
             # The HTTP transport needs the schemas to mirror `x-mcp-header`
             # parameters into headers on the next tools/call.
@@ -333,7 +351,7 @@ class OperationsMixin:
                 t["name"]: t.get("inputSchema", {}) for t in tools
             }
 
-        return [MCPToolInfo.from_wire(t) for t in tools]
+        return infos
 
     async def call_tool(
         self, name: str, arguments: dict[str, Any] | None = None

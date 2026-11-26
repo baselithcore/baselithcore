@@ -113,7 +113,7 @@ value.
 | `hook_rules` | Rule ids of every obligation the hooks returned (approval and redaction alike), de-duplicated and sorted. Absent when no obligation named a rule. |
 | `approval_required_by_hook` | `True` when a hook required human approval for the call, whatever the autonomy matrix said. |
 | `redacted_kinds` | The PII kinds the hooks asked to mask, sorted. Present once the masking pass ran on the arguments. |
-| `redaction_matches` | Number of substitutions the pass made. `0` means it ran and matched nothing. |
+| `redaction_matches` | Number of substitutions the pass made. `0` means it ran and matched nothing. A string replaced whole because its normalised form held the data (see [Obfuscated values](orchestration.md#redaction-obfuscated-values)) counts as one. Absent when the pass refused the call. |
 | `rule` | `tool.blocked` only: the rule id of the `ToolHookDenied` that refused the call. |
 
 ### Tool-hook view grants (`tool.hook_grant`)

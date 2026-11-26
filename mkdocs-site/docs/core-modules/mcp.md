@@ -759,11 +759,15 @@ request against the next replica.
 ```plaintext
 baselith/core/mcp/
 ├── __init__.py                 # exports: MCPClient, MCPConnectionPool, MCPServer, MCPToolAdapter,
-│                               #   MCPToolError, make_mcp_tool_fns, mount_configured_servers, report_progress
+│                               #   MCPToolError, make_mcp_tool_fns, mount_configured_servers, report_progress,
+│                               #   register_tool_list_reviewer, review_tool_list, ToolListReview,
+│                               #   ToolListReviewer, MCPServerRef
 ├── client.py                   # MCPClient (consume tools; stdio + HTTP)
 ├── client_handshake.py         # client-side era probe (server/discover → modern?)
 ├── client_operations.py        # tools / resources calls + MRTR retry loop
 ├── client_types.py             # MCPToolInfo
+├── tool_review.py              # tool-list reviewers: register_tool_list_reviewer, server identity
+├── server_identity.py          # the path rule of an HTTP server identity (lives in observability/url_masking.py)
 ├── client_errors.py            # MCPToolError
 ├── cache.py                    # client-side ttlMs / cacheScope cache
 ├── pool.py                     # MCPConnectionPool (many servers at once)
@@ -803,12 +807,14 @@ baselith/core/mcp/
 └── types.py                    # MCPTool, MCPResource, MCPResourceTemplate, MCPPrompt
 ```
 
-The package exports eight public symbols:
+The package exports thirteen public symbols:
 
 ```python
 from baselith.core.mcp import (
     MCPClient, MCPConnectionPool, MCPServer, MCPToolAdapter, MCPToolError,
     make_mcp_tool_fns, mount_configured_servers, report_progress,
+    MCPServerRef, ToolListReview, ToolListReviewer,
+    register_tool_list_reviewer, review_tool_list,
 )
 ```
 
@@ -860,7 +866,7 @@ The constructor signature is
 `MCPClient(server_script=None, command=None, url=None, http_headers=None,
 input_provider=None, client_capabilities=None, *, auth=None,
 on_unauthorized=None, allowed_hosts=None, max_response_bytes=None,
-httpx_transport=None)`; the keyword-only arguments are covered in
+httpx_transport=None, server_name=None)`; the keyword-only arguments are covered in
 [Third-party servers: the security model](#third-party-servers-the-security-model):
 
 - `server_script` / `command` — a local stdio server; `command` overrides
@@ -877,6 +883,10 @@ httpx_transport=None)`; the keyword-only arguments are covered in
   JSON-RPC error.
 - `client_capabilities` — capabilities advertised on every modern request;
   derived from `input_provider` when omitted.
+- `server_name` — the name the server goes by in the pool or in `MCP_SERVERS`,
+  handed to the [tool-list reviewers](#tool-list-review) as
+  `MCPServerRef.name`. `MCPConnectionPool` sets it when it registers a client
+  and the client has none; a client built by hand has `server_name = None`.
 
 `connect()` establishes the protocol era and returns an `MCPServerInfo`; you
 can also pass `server_script` / `command` / `env` / `url` directly to
@@ -1084,6 +1094,11 @@ Safety posture, in order:
   cleaned and cut at 500 characters, while the structure (`type`, `properties`,
   `required`) is left alone so argument validation still works. The walk is
   bounded to 8 levels and 2000 nodes; what lies beyond is dropped.
+- **Reviewed before it is mounted** — the listing `mount_configured_servers`
+  reads goes through the registered
+  [tool-list reviewers](#tool-list-review), so a tool one of them withheld is
+  absent from the returned map and from the definitions built from it. With no
+  reviewer registered nothing changes.
 
 ### Tool execution errors
 
@@ -1188,7 +1203,9 @@ server's `readOnlyHint` lower the friction in front of its own tool.
 depth, `separators=(",", ":")`, `ensure_ascii=False`, a missing output schema
 as `null`. `title` and `annotations` are not hashed. Store the hash when a tool
 is approved and treat a different hash as a changed contract (a "rug pull")
-until it is approved again.
+until it is approved again. To keep a tool whose hash changed away from the
+model, withhold it in a [tool-list reviewer](#tool-list-review) rather than
+refusing the call later.
 
 Pagination is bounded: `MCP_CLIENT_MAX_PAGES` (20) and `MCP_CLIENT_MAX_ITEMS`
 (1000); a cursor the server repeats, or either bound, raises
@@ -1331,6 +1348,230 @@ await pool.close((tenant, user, "notion"))   # e.g. after a failure
 
 A leased client is never evicted or expired; when every slot is leased a new
 key raises `MCPPoolExhaustedError`. `connect()` failures are not cached.
+
+### Reviewing a server's tool list {#tool-list-review}
+
+A tool's `description` is text the server wrote, and a model reads it as an
+instruction. A tool that a policy has quarantined (a contract that changed
+since someone approved it, a server nobody vetted, a description that looks
+like an injection) has to be withheld **before** anything registers it with a
+model. Refusing the call later is too late: the description has already been
+in the prompt by then. The tool-list review is the seam for that decision: a
+process-wide registry of reviewers that `MCPClient.list_tools()` runs on every
+listing, after the wire entries are parsed and before the listing is returned
+or the HTTP transport mirrors its schemas.
+
+The core ships the registry and no reviewer. What counts as quarantined is the
+decision of whatever registers one: a plugin, a host application.
+
+```python
+from collections.abc import Sequence
+
+from baselith.core.mcp import (
+    MCPClient,
+    MCPServerRef,
+    ToolListReview,
+    register_tool_list_reviewer,
+)
+from baselith.core.mcp.client_types import MCPToolInfo
+
+# Server identity -> {tool name: the spec_hash someone approved}.
+APPROVED: dict[str, dict[str, str]] = {}
+
+
+async def pin_contracts(
+    server: MCPServerRef, tools: Sequence[MCPToolInfo]
+) -> ToolListReview:
+    approved = APPROVED.get(server.identity, {})
+    allowed = frozenset(t.name for t in tools if approved.get(t.name) == t.spec_hash)
+    return ToolListReview(
+        allowed=allowed,
+        reasons={t.name: "not approved" for t in tools if t.name not in allowed},
+    )
+
+
+unregister = register_tool_list_reviewer(
+    pin_contracts, owner="my_guard", fail_closed=True
+)
+
+async with MCPClient(url="https://mcp.example.com/mcp") as client:
+    tools = await client.list_tools()   # only the approved, unchanged tools
+
+# when the component that owns the reviewer shuts down
+unregister()
+```
+
+#### The registry
+
+| Name | What it is |
+| ---- | ---------- |
+| `register_tool_list_reviewer(reviewer, *, owner, fail_closed=True)` | Adds a reviewer for every listing in the process. `owner` (a plugin or component name, `ValueError` when blank) is logged with every failure and every withheld tool. Returns a callable that removes exactly this registration; calling it again does nothing. |
+| `ToolListReviewer` | The reviewer type: `async (server: MCPServerRef, tools: Sequence[MCPToolInfo]) -> ToolListReview \| None`. It receives a read-only sequence and must not mutate the descriptors. |
+| `ToolListReview(allowed=None, reasons={})` | The verdict. `allowed` is a `frozenset` of the tool names that may go on, and `None` allows every tool. `reasons` is a short reason per excluded tool, for the reviewer's own records: the core never reads it, and logs names only. |
+| `MCPServerRef(identity, transport, name=None)` | Which server the listing came from (see [Server identity](#server-identity)). |
+| `review_tool_list(server, tools)` | The function `list_tools()` calls. Returns the tools every registered reviewer allowed. |
+
+All five are exported from `baselith.core.mcp`. `reset_tool_list_reviewers()`
+in `baselith.core.mcp.tool_review` removes every reviewer, for tests.
+
+#### What a verdict does
+
+- **A duplicated name is withheld whole.** With at least one reviewer
+  registered, a tool name that appears more than once in one listing is
+  dropped, **every copy of it**, before the first reviewer runs; no reviewer
+  ever sees it. MCP tool names are unique per server and a reviewer allows by
+  name, so a server that listed an approved `read_file` next to a different
+  `read_file` would otherwise get both through on one verdict. Names compare
+  exactly: `read_file` and `Read_File` are two tools, because MCP names are
+  case-sensitive. The drop is logged at WARNING as
+  `mcp_tool_list_duplicate_names_withheld`, with the server, the number of
+  entries withheld and up to 20 names. A duplicated name is also left out of
+  the schemas the HTTP transport keeps, like any withheld tool. With no
+  reviewer registered nothing is checked and the listing is returned as the
+  server sent it.
+- **Order.** Reviewers run in registration order, and each sees the list the
+  previous ones left.
+- **Intersection.** A reviewer that returns `None`, or a `ToolListReview` with
+  `allowed=None`, has no opinion and keeps everything. Otherwise the list is
+  cut to the tools named in `allowed`, in the server's order, whatever the
+  order of the set. A name in `allowed` that the server did not list adds
+  nothing. The result is the intersection of every reviewer's allowed set, so
+  a later reviewer can only remove tools, never put one back.
+- **Fail closed, by default.** A reviewer that raises, returns anything but a
+  `ToolListReview` or `None`, or runs past the timeout is handled by its own
+  `fail_closed`. `True` (the default) withholds the **whole** listing of that
+  server: `list_tools()` returns `[]` and later reviewers do not run. `False`
+  ignores that reviewer's verdict and the listing goes on to the next. Either
+  way the failure is logged at WARNING as `mcp_tool_review_failed`, with the
+  owner, the server and the exception's class name, never its message.
+- **The consequence of failing closed.** The registry is process-wide and a
+  reviewer sees every listing, so a fail-closed reviewer that cannot answer
+  (its policy store is down, say) withholds the tools of every server it fails
+  for, which in an outage is all of them. The servers stay connected and
+  `mount_configured_servers` still reports them, with an empty tool list,
+  until the reviewer recovers and the next listing runs. Register a reviewer
+  with `fail_closed=False` only when a missing verdict should mean "no
+  objection".
+- **Timeout.** Each reviewer gets `MCP_TOOL_REVIEW_TIMEOUT_SECONDS` (default
+  `2.0`, must be greater than `0`) per listing. It is a per-reviewer budget,
+  not a total, and the reviewer's coroutine is cancelled when it is spent.
+- **Nothing registered, nothing done.** With no reviewer registered `list_tools()`
+  builds nothing extra and returns the listing as the server sent it.
+- **Records.** When a reviewer withholds tools, one DEBUG record,
+  `mcp_tool_review_withheld`, carries the owner, the server, the count and up
+  to 20 tool names.
+
+#### Server identity {#server-identity}
+
+`MCPServerRef.identity` names the server a listing came from and never carries
+a credential:
+
+| Transport | `identity` | Left out on purpose |
+| --------- | ---------- | ------------------- |
+| `http` | `url:<scheme>://<host>[:port]<path>`, scheme and host lower-cased, the port only when the URL names one, and every path segment that is not plainly safe written `<h:` + 16 hex digits + `>` (see below). `https://alice:s3cret@MCP.Example.com:8443/v1/mcp?k=v#f` is `url:https://mcp.example.com:8443/v1/mcp`. | User info, query string and fragment. A URL that cannot be parsed is named `url:sha256:<hex>`, a digest of its text, so it stays stable without echoing what it carries. |
+| `stdio` | `stdio:<sha256 hex>` of the resolved command and its arguments, joined with NUL. | The environment, which is where a stdio server's credentials live. |
+
+`MCPServerRef.transport` is `"http"` or `"stdio"`. `MCPServerRef.name` is
+`MCPClient.server_name`: the pool or `MCP_SERVERS` name, or `None` for a client
+built by hand. A name is a label whoever configured the pool chose, while the
+identity is derived from where the client connected, so key anything you keep
+per server on the identity. A client that lists without having connected
+through `MCPClient.connect()` (a test double, a subclass) is named
+`unknown`.
+
+The identity is computed by `http_server_identity(url)` and
+`stdio_server_identity(argv)` in `baselith.core.mcp.tool_review`; they are not
+re-exported from `baselith.core.mcp`.
+
+**Path segments: an allowlist.** Hosted MCP servers are often addressed by a
+capability URL, where the path itself is the credential
+(`https://mcp.example.com/api/mcp/s/<SECRET>/mcp`). User info, query and
+fragment are already gone from the identity, so the path is the part left to
+mask. A rule that recognised the shapes of secrets would always miss one (a
+16-character token, twelve hex digits, a key made of letters only), so the
+identity does the reverse: it lists what is plainly **not** a secret and
+digests everything else. A `/`-separated segment of the path is kept as
+written **only** when it is one of these:
+
+| Kept | Rule | Examples |
+| ---- | ---- | -------- |
+| An empty segment | the one before the leading `/`, between a doubled `//`, after a trailing `/` | `/a//b` keeps its empty middle segment |
+| A plain word | `^[A-Za-z][A-Za-z_-]{0,14}$`: a letter, then at most 14 letters, `_` or `-`, so 15 characters at most | `mcp`, `sse`, `api`, `servers`, `my-server` |
+| A short version or number | `^v?[0-9]{1,3}(\.[0-9]{1,2})?$` | `v1`, `2`, `1.0`, `v2.10` |
+
+Every other segment becomes `<h:` + the first 16 hex digits of the SHA-256 of
+the segment as written + `>`. "As written" is literal: the digest is taken over
+the UTF-8 bytes of the segment as it stands in the URL, and a percent-encoded
+segment is never decoded first (it is never plain, so it is always digested).
+
+```python
+from baselith.core.mcp.tool_review import http_server_identity
+
+http_server_identity("https://mcp.example.com/api/mcp/s/EXAMPLE-token-0123456789abcdef/mcp")
+# 'url:https://mcp.example.com/api/mcp/s/<h:53833191892a248b>/mcp'
+```
+
+The digest is stable, so the same URL always names the same server, and two
+URLs that differ only in that segment are two servers. It also means a rotated
+secret is a new identity: anything you keep per server, such as the contracts
+someone approved, starts empty for it. The same two helpers are importable from
+`baselith.core.mcp.server_identity`: `mask_secret_path(path)` masks a whole
+path, `segment_looks_secret(segment)` is the predicate, and `DIGEST_HEX_CHARS`
+(`16`) is the digest length. The predicate's name is historical: it does not
+recognise secrets, it answers `True` for every segment that is **not**
+plainly safe. The implementation lives in
+`baselith.core.observability.url_masking`, where the log pipeline uses the same
+rule (see [Observability › URL masking](observability-module.md#url-masking)).
+
+!!! note "The rule errs towards hiding"
+    A segment that is neither a plain word nor a short number is digested
+    even when it is harmless: `tenant42`, `2024-11-05`, `sse.json` and a name
+    longer than 15 characters such as `analytics-reporting-server-prod-eu` all
+    become `<h:...>`, so `https://mcp.example.com/tenant42/mcp` has the
+    identity `url:https://mcp.example.com/<h:9ac0829c186ed5cb>/mcp`. The
+    identity is still stable and still tells servers apart; it is only
+    opaque. To key something on a server you know by its URL, compute the
+    identity with `http_server_identity(url)` instead of writing it out by
+    hand.
+
+**What the client logs.** The client writes the identity, never the URL, where
+it logs the server. The `mcp_client_connected` record of an HTTP server
+carries `server=<identity>` (it carried `url=<the URL>` before), and the OAuth
+client's "OAuth endpoint must use https" error quotes the identity of the
+endpoint instead of the URL. The `mcp_client_connecting` record of a stdio
+server lists the command with each argument passed through
+`mask_urls_in_text`, since a launcher for a remote server often takes the
+capability URL as an argument. What `httpx` itself logs about the request is
+masked by a log filter, described under
+[Observability › URL masking](observability-module.md#url-masking).
+
+#### What it covers, and what it does not
+
+- **Every listing.** The review is inside `MCPClient.list_tools()`, so every
+  caller goes through it: `MCPConnectionPool.list_all_tools()`,
+  `mount_configured_servers` (so the tool names it returns, and the
+  definitions `make_mcp_tool_fns` builds from them, are the reviewed ones),
+  and any code that calls `client.list_tools()` itself. A withheld tool is
+  also left out of the schemas the HTTP transport keeps to mirror
+  `x-mcp-header` parameters.
+- **Tools only.** Resources, resource templates and prompts are not reviewed,
+  and neither is the server side: `MCPServer` answering `tools/list` to its own
+  clients is unchanged.
+- **A listing, not a call.** `call_tool()` does not consult the reviewers: a
+  caller that names a withheld tool still sends the request. The call-time
+  controls (the autonomy category, tool hooks, the approval gate) stay what they
+  were. A tool definition you build from a list of names you assembled yourself
+  was not reviewed either.
+- **A tool already registered is not recalled.** A definition registered with a
+  model or a tool registry from an earlier listing stays registered; the new
+  verdict reaches it only when the caller lists again and replaces it.
+- **A changed contract shows at the next listing.** Reviewers run on every
+  `list_tools()` call, including one answered from the client's
+  [result cache](#result-caching): the cache holds the raw listing and the
+  review is applied again each time, so a changed verdict applies at once. A
+  change the *server* made (a new description, a new hash) is seen when the
+  client next gets a fresh listing: the `ttlMs` ends, or a `list_changed`
+  notification arrives.
 
 ---
 
@@ -1709,6 +1950,7 @@ MCP_CLIENT_MAX_LINE_BYTES=4194304
 MCP_CLIENT_TOTAL_DEADLINE_SECONDS=60.0
 MCP_CLIENT_MAX_PAGES=20
 MCP_CLIENT_MAX_ITEMS=1000
+MCP_TOOL_REVIEW_TIMEOUT_SECONDS=2.0      # per tool-list reviewer, seconds; must be > 0
 MCP_POOL_MAX_CLIENTS=64
 MCP_POOL_IDLE_SECONDS=300.0
 MCP_OAUTH_TIMEOUT_SECONDS=15.0
@@ -1747,5 +1989,6 @@ auto-retried. The client-side settings on `MCPConfig` are:
 | `MCP_CLIENT_MAX_LINE_BYTES` | `4194304` | Cap on one stdio frame |
 | `MCP_CLIENT_TOTAL_DEADLINE_SECONDS` | `60.0` | Wall-clock deadline for one HTTP request, covering the whole SSE stream |
 | `MCP_CLIENT_MAX_PAGES` / `MCP_CLIENT_MAX_ITEMS` | `20` / `1000` | Pagination bounds for `list_tools()` / `list_resources()` |
+| `MCP_TOOL_REVIEW_TIMEOUT_SECONDS` | `2.0` | Budget of each [tool-list reviewer](#tool-list-review) per listing, in seconds (greater than `0`); a reviewer that takes longer is handled by its own `fail_closed` |
 | `MCP_POOL_MAX_CLIENTS` / `MCP_POOL_IDLE_SECONDS` | `64` / `300.0` | `KeyedMCPClientPool` size cap and idle lifetime |
 | `MCP_OAUTH_TIMEOUT_SECONDS` / `MCP_OAUTH_MAX_RESPONSE_BYTES` | `15.0` / `262144` | `OAuthClient` per-call deadline and response cap |

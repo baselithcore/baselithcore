@@ -361,11 +361,18 @@ async def dispatch_post_hook(
         result: What the tool produced, before the untrusted envelope (or the
             runtime's error text): the source of a granted hook's view.
         run_id: The run-level id the pre event carried; the checkpoint's
-            when omitted. Never a per-scope ledger id.
+            when omitted, then the ambient
+            :func:`~baselith.core.orchestration.hook_identity.hook_run_scope`.
+            Never a per-scope ledger id.
         agent_id: The agent the pre event named; derived from ``agent`` the
-            way :func:`build_gate_context` derives it when omitted.
+            way :func:`build_gate_context` derives it when omitted, then the
+            ambient hook scope.
     """
-    from baselith.core.orchestration.hook_identity import agent_id_of, run_id_of
+    from baselith.core.orchestration.hook_identity import (
+        agent_id_of,
+        resolve_hook_identity,
+        run_id_of,
+    )
     from baselith.core.orchestration.hook_views import args_digest
     from baselith.core.orchestration.hooks import (
         ToolHookEvent,
@@ -374,6 +381,12 @@ async def dispatch_post_hook(
     )
 
     hooks = getattr(agent, "_tool_hooks", None) or get_tool_hook_registry()
+    # Explicit ids first, then the ambient hook scope: the same resolution
+    # the chokepoint applies to the pre event.
+    agent_id, run_id = resolve_hook_identity(
+        agent_id or agent_id_of(agent),
+        run_id or run_id_of(getattr(agent, "_checkpoint", None)),
+    )
     try:
         await dispatch_post_event(
             hooks,
@@ -384,8 +397,8 @@ async def dispatch_post_hook(
                 tenant_id=_ambient_tenant(),
                 args_digest=args_digest(args) if args is not None else None,
                 metadata={"ok": ok, "elapsed_ms": round(elapsed_ms, 3)},
-                agent_id=agent_id or agent_id_of(agent),
-                run_id=run_id or run_id_of(getattr(agent, "_checkpoint", None)),
+                agent_id=agent_id,
+                run_id=run_id,
             ),
             args=args,
             result=result,

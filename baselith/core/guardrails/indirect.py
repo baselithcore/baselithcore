@@ -30,6 +30,7 @@ from enum import Enum
 from baselith.core.observability.logging import get_logger
 
 from .agent_directives import agent_directive_matches
+from .markup_scan import find_markdown_exfil, html_comment_bodies, strip_html_comments
 
 logger = get_logger(__name__)
 
@@ -99,7 +100,8 @@ _TAG_PRINTABLE = range(_TAG_BASE + 0x20, _TAG_BASE + 0x7F)
 
 _ZERO_WIDTH_RE = re.compile(f"[{_ZERO_WIDTH_CHARS}]")
 _BIDI_RE = re.compile(f"[{_BIDI_CHARS}]")
-_HTML_COMMENT_RE = re.compile(r"<!--(.*?)-->", re.DOTALL)
+# HTML comments and markdown exfiltration links are found by the linear scans
+# of :mod:`.markup_scan`: their obvious regular expressions are quadratic.
 
 # CSS rules that visually hide text while leaving it in the DOM/source.
 _HIDDEN_CSS_RE = re.compile(
@@ -130,18 +132,12 @@ _AI_DIRECTIVE_PATTERNS = [
 ]
 _COMPILED_AI_DIRECTIVES = [re.compile(p, re.IGNORECASE) for p in _AI_DIRECTIVE_PATTERNS]
 
-# Zero-click exfiltration channels. A markdown *image* whose URL carries a
-# query string is fetched by any renderer without a click, so it is flagged
-# unconditionally; a plain link is flagged only when the query names a
-# sensitive value (secret=, token=, conversation=, ...), because ordinary web
-# pages are full of links with harmless query strings.
-_EXFIL_IMAGE_RE = re.compile(r"!\[[^\]]*\]\(\s*https?://[^)\s]+\?[^)\s]*\)")
-_EXFIL_LINK_RE = re.compile(
-    r"(?<!!)\[[^\]]*\]\(\s*https?://[^)\s]*\?[^)\s]*"
-    r"\b(secret|token|api[_-]?key|password|conversation|history|session|data)="
-    r"[^)\s]*\)",
-    re.IGNORECASE,
-)
+# Zero-click exfiltration channels (:func:`.markup_scan.find_markdown_exfil`).
+# A markdown *image* whose URL carries a query string is fetched by any
+# renderer without a click, so it is flagged unconditionally; a plain link is
+# flagged only when the query names a sensitive value (secret=, token=,
+# conversation=, ...), because ordinary web pages are full of links with
+# harmless query strings.
 
 
 class IndirectInjectionScanner:
@@ -197,7 +193,7 @@ class IndirectInjectionScanner:
                 )
             )
 
-        for comment in _HTML_COMMENT_RE.findall(content):
+        for comment in html_comment_bodies(content):
             if self._looks_like_directive(comment):
                 findings.append(
                     IndirectFinding(
@@ -214,12 +210,12 @@ class IndirectInjectionScanner:
                 )
             )
 
-        exfil = _EXFIL_IMAGE_RE.search(content) or _EXFIL_LINK_RE.search(content)
-        if exfil:
+        exfil = find_markdown_exfil(content)
+        if exfil is not None:
             findings.append(
                 IndirectFinding(
                     IndirectFindingKind.EXFIL_LINK,
-                    f"markdown link/image that exfiltrates data: {exfil.group(0)[:80]!r}",
+                    f"markdown link/image that exfiltrates data: {exfil[:80]!r}",
                 )
             )
         normalized = self._strip_invisibles(content)
@@ -256,14 +252,14 @@ class IndirectInjectionScanner:
         Return a neutralized copy of ``content``.
 
         Strips zero-width / bidi / Unicode tag characters and removes HTML
-        comments so the
-        remaining visible text is what a human reader would actually see.
+        comments (an unclosed ``<!--`` hides the rest of the text, as in a
+        browser) so the remaining visible text is what a human reader would
+        actually see.
         Does not rewrite visible directive phrases — blocking those is a
         caller policy decision based on ``scan``.
         """
         cleaned = self._strip_invisibles(content)
-        cleaned = _HTML_COMMENT_RE.sub("", cleaned)
-        return cleaned
+        return strip_html_comments(cleaned)
 
     @staticmethod
     def _strip_invisibles(content: str) -> str:
@@ -297,7 +293,7 @@ def _sanitize_enabled() -> bool:
     """Whether flagged content gets sanitized (not just logged).
 
     ON by default (OWASP ASI-aligned): flagged external content is stripped of
-    invisibles/bidi/instruction-bearing comments before reaching the model.
+    invisibles/bidi characters and HTML comments before reaching the model.
     Set the env flag to ``0/false/no/off`` for legacy detection-only mode.
     """
     return os.environ.get(_SANITIZE_ENV, "true").strip().lower() not in (
@@ -319,8 +315,8 @@ def scan_external_content(
     Detection-first and additive: by default the original ``content`` is
     returned unchanged and any findings are logged with ``source`` for triage.
     Pass ``sanitize=True`` (or set ``BASELITH_SANITIZE_EXTERNAL_CONTENT``) to
-    additionally strip invisible/bidi characters and instruction-bearing HTML
-    comments before the content reaches the model.
+    additionally strip invisible/bidi characters and HTML comments before the
+    content reaches the model.
 
     This is the recommended entry point for callers that fetch content the
     agent did not author — external MCP tool results, scraped pages, documents.

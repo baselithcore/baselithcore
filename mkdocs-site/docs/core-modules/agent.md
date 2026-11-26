@@ -328,17 +328,43 @@ Both events of a call name the same agent, run and tenant:
 
 - `agent_id` is an `agent_id` attribute a host set on the agent, else the
   name of the agent's contract (when a host gave the agent a contract
-  validator), else `None`.
-- `run_id` is the `run_id` passed to `agent.run`, else the checkpoint's. It
-  is the run-level id on both phases. Inside a child checkpoint scope (a
-  crew task, a workflow node) the ledger keys its calls under
-  `<run id>/<scope path>`; that ledger id is never put on a hook event.
+  validator), else the `agent_id` of the ambient
+  [`hook_run_scope`](orchestration.md#hook-run-scope), else the agent's
+  `name` attribute when the run [generated its own scope](orchestration.md#generated-run-identity),
+  else `None`.
+- `run_id` is the `run_id` passed to `agent.run`, else the checkpoint's, else
+  the `run_id` of the ambient `hook_run_scope`, else a
+  [generated one](orchestration.md#generated-run-identity). It is the run-level id on
+  both phases. Inside a child checkpoint scope (a crew task, a workflow node)
+  the ledger keys its calls under `<run id>/<scope path>`; that ledger id is
+  never put on a hook event.
 - `tenant_id` is the tenant bound to the request context.
 
 The `post` event also carries the digest of the arguments the tool ran with
 and `ok` / `elapsed_ms` in `metadata`. A hook that is granted views reads
 the tool's own return value, before the untrusted-output envelope is put
 around it.
+
+A host that runs the agent inside its own loop, with no checkpoint, can name
+its calls for the hooks without a `run_id`: `with hook_run_scope(run_id=...,
+agent_id=...): await agent.run(prompt)`. Unlike a `run_id` passed to
+`agent.run`, the scope never turns the idempotency ledger on and never
+reaches a ledger key. See
+[Orchestration › Naming the calls of a host that owns its tool loop](orchestration.md#hook-run-scope).
+
+A run that nothing names, with no checkpoint, no `run_id` and no host scope,
+names itself for the hooks. `run` and `run_events` bind a
+generated run id, a new one per run and the same on both phases of every call
+in it, and the agent's `name` as the agent id when the agent has such an
+attribute (the class does not define one) and nothing else names the agent. A
+checkpoint, a `run_id` passed to `agent.run` and a host scope always win, and
+the generated id never reaches the idempotency ledger, a checkpoint, an audit
+record or an approval request. A `run_events` stream binds it only while the
+next event is being produced, so the code consuming the stream never finds it
+set between events. Each task of a `Crew` and each turn of a group chat that
+wraps `agent.run` is its own run with its own id; a `hook_run_scope` around the
+crew gives them all one. See
+[Orchestration › Runs nobody named](orchestration.md#generated-run-identity).
 
 `prepare_tool_call` in `baselith/core/agent/_tool_dispatch.py` gates a call for
 a caller that then runs it itself, so it cannot apply masked arguments: a

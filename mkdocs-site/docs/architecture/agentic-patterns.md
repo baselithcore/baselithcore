@@ -499,6 +499,11 @@ async with MCPClient(server_script="/srv/mcp/server.py") as client:
     )
 ```
 
+A server's tool descriptions are read by the model as instructions. A policy
+that has quarantined a tool withholds it from the listing, before it is
+registered, by registering a reviewer with `register_tool_list_reviewer`; see
+[MCP › Reviewing a server's tool list](../core-modules/mcp.md#tool-list-review).
+
 To **expose** your own functions as MCP tools, register them on an `MCPServer`
 through the `MCPToolAdapter`:
 
@@ -995,7 +1000,9 @@ live under `baselith/core/` and stay out of the way of plugin code.
 | Workflow-as-handler bridge (durable node replay, `HUMAN` approval gates, crews/colonies as nodes, first-class intent registration) | `baselith/core/workflows/flow_handler.py`, `baselith/core/workflows/executor.py`, `baselith/core/workflows/adapters.py` | `Orchestrator.register_workflow`, `WorkflowFlowHandler`, `WorkflowExecutor.execute(checkpoint=...)`, `WorkflowBuilder.human`, `CrewNodeAdapter`, `ColonyNodeAdapter` | [Workflow Engine](../core-modules/workflows.md#orchestrator-bridge-workflowflowhandler) |
 | Declarative agent spec | `baselith/core/orchestration/contract.py` | `AgentContract`, `ContractValidator`, `load_contract` | [Orchestration](../core-modules/orchestration.md) |
 | Autonomy spectrum (incl. `self_modify` category) | `baselith/core/orchestration/autonomy.py` | `AutonomyLevel`, `AutonomyPolicy`, `AutonomyUpgradeGate`, `enforce_approval`, `ApprovalRequiredError`, `SELF_MODIFY` | [Orchestration](../core-modules/orchestration.md) |
-| Tool-invocation chokepoint (contract → plugin capability → pre-hooks → redaction → approval → budget → rate limit → audit; every tool loop goes through it: Agent, ReAct, `ParallelToolExecutor`, workflow `TOOL` nodes). Pre-hooks veto, require approval or have PII masked in the arguments (an obligation the core cannot apply refuses the call); masked, bounded argument and result views, flagged when incomplete, only for a granted plugin | `baselith/core/orchestration/enforcement.py`, `hooks.py`, `hook_decisions.py`, `hook_views.py`, `hook_redaction.py`, `hook_redact_apply.py`, `hook_grant_cache.py`, `hook_identity.py`, `rate_limit.py`, `baselith/core/plugins/hook_grants.py` | `enforce_tool_invocation`, `ToolHookRegistry`, `get_tool_hook_registry`, `ToolHookDenied`, `RequireApproval`, `RedactArgs`, `ToolRateLimiter` | [Orchestration](../core-modules/orchestration.md#tool-hooks-hookspy) |
+| Tool-invocation chokepoint (contract → plugin capability → pre-hooks → redaction → approval → budget → rate limit → audit; the model-driven executors of the core go through it: typed `Agent`, ReAct, `ParallelToolExecutor`, the swarm handler's sub-tasks, the sandboxed code of a Tree-of-Thoughts thought, workflow `TOOL` nodes, and a test pins that set by call site; [what is not gated](#what-is-not-gated) is listed below). Pre-hooks veto, require approval or have PII masked in the arguments (an obligation the core cannot apply refuses the call; a value hidden by invisible or fullwidth characters is replaced whole; `RedactArgs(require_match=True)` refuses the call when nothing matched); masked, bounded argument and result views, flagged when incomplete, only for a granted plugin; a host that owns its tool loop names its calls for the hooks with an ambient `hook_run_scope`, and a typed `Agent` or ReAct run nobody named binds a generated run id (and the agent's `name`) the same way, per run (hook events only, never a ledger, checkpoint or audit record) | `baselith/core/orchestration/enforcement.py`, `hooks.py`, `hook_decisions.py`, `hook_views.py`, `hook_redaction.py`, `hook_redact_apply.py`, `hook_grant_cache.py`, `hook_identity.py`, `rate_limit.py`, `baselith/core/plugins/hook_grants.py` | `enforce_tool_invocation`, `ToolHookRegistry`, `get_tool_hook_registry`, `ToolHookDenied`, `RequireApproval`, `RedactArgs`, `ToolRateLimiter`, `hook_run_scope`, `current_hook_scope`, `HookScope`, `generated_run_scope`, `run_identity_scope`, `identified_stream` | [Orchestration](../core-modules/orchestration.md#tool-hooks-hookspy) |
+| Tool-list review of external MCP servers (reviewers registered process-wide; a quarantined tool is withheld before it is registered with a model, not refused at call time; a reviewer that fails withholds the whole listing unless it is registered fail-open; a tool name listed twice is withheld whole before any reviewer runs; the server identity a reviewer sees keeps a path segment only when it is a plain word or a short version, and digests every other one) | `baselith/core/mcp/tool_review.py`, `baselith/core/mcp/server_identity.py`, `baselith/core/mcp/client_operations.py`, `baselith/core/mcp/pool.py` | `register_tool_list_reviewer`, `ToolListReview`, `MCPServerRef`, `review_tool_list`, `MCPClient.server_name`, `MCP_TOOL_REVIEW_TIMEOUT_SECONDS` | [MCP](../core-modules/mcp.md#tool-list-review) |
+| Pending approvals as a read API (newest first, never the person's prompt, cross-tenant reads under the system tenant only when no tenant is asked for) and a decision bound to the request the reviewer saw (tool and argument digest, optional refusal to overwrite, one compare-and-set with a bounded retry, a reason for a refusal) | `baselith/core/orchestration/checkpoint_approvals.py` | `list_pending_approvals`, `PendingApproval`, `MAX_PENDING_APPROVALS`, `record_approval_decision(expected_tool=, expected_digest=, allow_overwrite=, reason_out=)`, `DECISION_NO_PENDING`, `DECISION_MISMATCH`, `DECISION_ALREADY_DECIDED` | [Orchestration](../core-modules/orchestration.md#listing-the-pending-approvals-list_pending_approvals) and [binding a decision](../core-modules/orchestration.md#binding-a-decision) |
 | Indirect-injection scan of tool observations (on by default; kill switch `BASELITH_INDIRECT_SCAN_TOOL_OUTPUT`) | `baselith/core/orchestration/tool_output.py`, `baselith/core/guardrails/indirect.py` | `sanitize_tool_output`, `scan_external_content` | [Guardrails](../core-modules/guardrails.md#indirect-injection-scanning) |
 | Untrusted-output envelope (provenance boundary the model is told to distrust; **not idempotent** — one seam only) | `baselith/core/orchestration/tool_output.py` | `wrap_untrusted`, `unwrap_untrusted`, `escape_untrusted_markers`, `UNTRUSTED_OUTPUT_SYSTEM_RULE` | [Orchestration](../core-modules/orchestration.md#untrusted-output-envelope) |
 | Neutral message history (tool-call correlation, `is_error`, verbatim thinking, stable cache prefix) | `baselith/core/services/llm/messages.py`, `message_runtime.py` | `Message`, `ToolUseBlock`, `ToolResultBlock`, `ThinkingBlock`, `to_anthropic`, `to_openai`, `message_from_result`, `render_as_prompt`, `MessageCapableProvider` | [Neutral Message API](../core-modules/messages.md) |
@@ -1064,3 +1071,31 @@ live under `baselith/core/` and stay out of the way of plugin code.
     green when no provider credentials are configured, exits `1` on a
     pass-rate regression, and uploads a JSON report artifact. Details:
     [Evaluation](../core-modules/evaluation.md#the-shipped-ci-gate).
+
+### What is not gated
+
+Not every executor that calls a tool passes the chokepoint above. These do
+not, and for each of them the controls of the chokepoint (contract, plugin
+capability, tool hooks, redaction, approval, budget, rate limit, audit) do not
+apply:
+
+| Kind of executor | What stands in for the chokepoint |
+|------------------|-----------------------------------|
+| A vision or computer-use loop that drives a screen or a browser with its own action set | Its own tool filter or, for a browser, the SSRF guard. |
+| A copilot-style loop that calls the model with its own tool list and runs the tools directly | Whatever the loop itself applies. |
+| Workflow `HTTP` and `CODE` nodes | The author of the workflow, not a model, chose the call or the code. The `HTTP` node has the framework's egress screening and the `CODE` node runs in the sandbox, off by default. |
+| The platform's own inbound MCP server, answering `tools/call` from an MCP client | Its own autonomy refusal: a tool whose category needs approval is rejected, because an MCP transport has no human channel. |
+
+A core test, `tests/unit/core/orchestration/test_chokepoint_coverage.py`,
+holds the two sets. It scans the source tree with `ast` and compares the
+`(file, enclosing function)` pairs that call `enforce_tool_invocation` with a
+pinned set, so an executor that stops calling it, or a new one that starts,
+fails the test until the set is changed on purpose. The list of executors that
+do not pass it, `KNOWN_UNGATED_EXECUTORS`, is documentation rather than
+detection: the test only checks that each file it names still exists, so a
+deleted executor forces the entry to be removed. A new executor that runs
+model-chosen tools should call the chokepoint, and belongs in the pinned set.
+
+A plugin that owns a loop of this kind can send its tool calls through
+`enforce_tool_invocation` itself, as the executors above do; the core does not
+gate a loop it does not run.

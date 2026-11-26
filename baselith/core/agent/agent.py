@@ -339,7 +339,8 @@ class Agent[OutputT]:
                 and every effectful tool executes again. Calls are keyed by
                 their content and occurrence in the run, not their position,
                 so a retry whose model asks in a different order still
-                replays them. Defaults to ``checkpoint.run_id``.
+                replays them. Defaults to ``checkpoint.run_id``; with neither,
+                only the tool-hook events get a generated id (``drive_run``).
             checkpoint: Optional
                 :class:`~baselith.core.orchestration.checkpoint.CheckpointManager`
                 (e.g. from ``init_checkpoint(..., resume=True)``), or a scope
@@ -364,11 +365,11 @@ class Agent[OutputT]:
                 agent was given an ``autonomy_policy``; without one the
                 approval gate is inert (see the constructor).
         """
-        from baselith.core.agent._loop import drive
+        from baselith.core.agent._loop import drive_run
 
         with self._bound_budget():
             async with contextlib.aclosing(
-                drive(
+                drive_run(
                     self,
                     prompt,
                     history=history,
@@ -478,12 +479,12 @@ class Agent[OutputT]:
         Leaving the iteration early (``break``/``aclose``) stops the loop:
         no further model call or tool runs.
         """
-        from baselith.core.agent._loop import drive
+        from baselith.core.agent._loop import drive_run
 
         try:
             with self._bound_budget():
                 async with contextlib.aclosing(
-                    drive(
+                    drive_run(
                         self,
                         prompt,
                         history=history,

@@ -350,11 +350,25 @@ event carries the digest of the arguments the tool ran with and `ok` /
 `pre` event of the call:
 
 - `agent_id` is the agent's `agent_id` attribute, else the name of its
-  contract (`AgentContract.name`), else `None`. The orchestrated path sets
-  the attribute from `context["agent_id"]` when the orchestration context
-  has one.
-- `run_id` is the checkpoint's `run_id`, or `None` without a checkpoint.
+  contract (`AgentContract.name`), else the `agent_id` of the ambient
+  [`hook_run_scope`](orchestration.md#hook-run-scope), else the agent's `name`
+  attribute when the run generated its own scope (below), else `None`. The
+  orchestrated path sets the attribute from `context["agent_id"]` when the
+  orchestration context has one.
+- `run_id` is the checkpoint's `run_id`, else the `run_id` of the ambient
+  `hook_run_scope`, else the generated run id of the run (below).
 - `tenant_id` is the tenant bound to the request context.
+
+The generated scope is the last step of both lookups. A `ReActAgent.run` with
+no checkpoint and no host `hook_run_scope` that names a run binds, around the
+whole loop, a fresh run id (32 hex characters, one per `run` call, the same on
+the `pre` and `post` event of every call in it) and, when the agent carries a
+non-empty string `name` attribute (the class does not define one) and nothing
+else names the agent, that name as the agent id. A checkpoint's `run_id` and a
+host scope always win, and nothing is generated for them. The generated id is
+for hook events only: it never reaches a ledger, a checkpoint, an audit record
+or an approval request, and `ReActResult` does not carry it. See
+[Orchestration › Runs nobody named](orchestration.md#generated-run-identity).
 
 A hook that is granted views reads the tool's own return value, before the
 untrusted-output envelope is put around it. Post hooks are observers: a
@@ -724,8 +738,9 @@ each run passes through the enforcement chokepoint
 contract, tool pre-hooks, autonomy approval, budget and audit apply as for any
 other tool, in the chokepoint's order. When a pre-hook had personal data masked
 in the arguments, the sandbox runs the masked `code`, never the original. The
-hook event takes its `agent_id` and `run_id` from the enforcement context; no
-`post` event is dispatched for a sandbox run. The
+hook event takes its `agent_id` and `run_id` from the enforcement context (then
+from the ambient [`hook_run_scope`](orchestration.md#hook-run-scope), when one
+is bound); no `post` event is dispatched for a sandbox run. The
 orchestration context is passed as `solve(..., enforcement_context=…)` (the
 `reasoning_agent` plugin does); with none, the default `SUPERVISED` policy
 applies and, with no approval channel, the execution is refused and the thought

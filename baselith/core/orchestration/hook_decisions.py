@@ -102,12 +102,21 @@ class RedactArgs:
             audit trail records the rule and the kinds, not this text.
         rule: Identifier of the rule that asked; recorded under
             ``hook_rules``.
+        require_match: Keyword-only. When True, a pass that masks nothing of
+            this obligation's kinds in the real arguments **denies** the call
+            (``ToolHookDenied`` with this ``rule``) instead of letting it run
+            unchanged. For a hook that detected the data on its normalised
+            view: the raw arguments may write it differently (invisible or
+            fullwidth characters), and "redacted" must never be recorded for
+            a call that went out unmasked. A value an earlier obligation of
+            the same call already masked counts as matched.
     """
 
     kinds: tuple[str, ...]
     paths: tuple[str, ...] = field(default_factory=tuple)
     reason: str = ""
     rule: str | None = None
+    require_match: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         # Frozen: normalise through object.__setattr__ so a caller may pass a

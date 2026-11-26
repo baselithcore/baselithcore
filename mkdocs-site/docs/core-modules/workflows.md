@@ -164,8 +164,9 @@ to the reviewer.
     an object) in the upstream output, or, with `config["arguments"]`, a
     masked value that is no longer a mapping. The hook event takes its
     `tenant_id`, `agent_id` and `run_id` from the orchestration context
-    (`run_id` falls back to the checkpoint's). `TOOL` nodes dispatch no
-    `post` hook. See
+    (`run_id` falls back to the checkpoint's, and `agent_id` and `run_id` then
+    to the ambient [`hook_run_scope`](orchestration.md#hook-run-scope)).
+    `TOOL` nodes dispatch no `post` hook. See
     [Orchestration › Tool hooks](orchestration.md#tool-hooks-hookspy).
     Declare the node's risk with
     `config["category"]` (`read_only`, `mutating`, `destructive` or

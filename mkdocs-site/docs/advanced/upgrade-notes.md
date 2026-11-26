@@ -506,6 +506,147 @@ by the core loops now carry `tenant_id`, `args_digest`, `agent_id` and
 `approval_required_by_hook`, `redacted_kinds` and `redaction_matches` when a
 hook returned an obligation.
 
+### New seams for tool-loop hosts, MCP tool lists and approval reviewers
+
+Four additions, all additive. Nothing that exists changes behaviour: with none
+of them used, every call, event, listing and setting behaves as before.
+
+- **`hook_run_scope`.** A host that owns its tool loop binds an ambient
+  `run_id` and `agent_id` around its calls (`baselith.core.orchestration.hooks`,
+  also `current_hook_scope` and `HookScope`). The tool-hook events of those
+  calls carry them when the call has no id of its own. It reaches hook events
+  only, never a ledger key, a checkpoint, an approval request or an audit
+  record, and it never turns the idempotency ledger on. Outside a scope,
+  `agent_id` and `run_id` resolve as they did. See
+  [Orchestration › Naming the calls of a host that owns its tool loop](../core-modules/orchestration.md#hook-run-scope).
+- **Tool-list reviewers.** `register_tool_list_reviewer`, `ToolListReview`,
+  `MCPServerRef` and `review_tool_list` (`baselith.core.mcp`) let a policy
+  withhold a tool from an MCP server's listing before anything registers it
+  with a model. `MCPClient` gained a defaulted keyword, `server_name`, and
+  `MCPConnectionPool` sets it on the clients it registers when they have none.
+  The review is read through the new `MCP_TOOL_REVIEW_TIMEOUT_SECONDS`
+  (default `2.0`), and only when a reviewer is registered: the core ships none,
+  and with none `MCPClient.list_tools()` returns the server's listing untouched.
+  See [MCP › Reviewing a server's tool list](../core-modules/mcp.md#tool-list-review).
+- **`list_pending_approvals`.** A read API beside `record_approval_decision`
+  (`baselith.core.orchestration.checkpoint_approvals`), returning
+  `PendingApproval` entries, newest first, without the person's prompt. The
+  `GET /approvals` route is unchanged. See
+  [Orchestration › Listing the pending approvals](../core-modules/orchestration.md#listing-the-pending-approvals-list_pending_approvals).
+- **A test that pins the gated executors.** `test_chokepoint_coverage.py`
+  holds the set of call sites of `enforce_tool_invocation` and a documented list
+  of the executors that do not call it. It changes no executor; the list is
+  under [What is not gated](../architecture/agentic-patterns.md#what-is-not-gated).
+
+### Unnamed runs label their hook events, and the new seams are tighter
+
+Additive, with one difference you can observe: the tool-hook events of a run
+that nothing named now carry ids. Everything else below applies only to code
+that uses the seams of the entry above, or to arguments a redaction could not
+see before.
+
+**What now differs.** A typed `Agent` run or a `ReActAgent` run with no
+checkpoint, no `run_id` passed to `agent.run` and no host `hook_run_scope`
+used to send `run_id=None` (and `agent_id=None`, unless the agent had an
+`agent_id` attribute or a contract) on the `pre` and `post` events of every
+call. They now carry:
+
+- a generated `run_id` (32 hex characters), one per run, the same on both
+  phases of every call of that run. Two runs of one agent get two ids, and each
+  member run of a `Crew` (or of a group-chat participant that wraps
+  `agent.run`) is a run of its own;
+- as `agent_id`, the agent's `name` attribute, when the agent object has a
+  non-empty string one and neither it nor an ambient scope names the agent
+  otherwise. Neither `Agent` nor `ReActAgent` defines `name`, so an agent
+  nobody gave one still has `agent_id=None`.
+
+A hook that read `run_id is None` as "this call is outside any run", for
+example to skip a check or to share one bucket of state, now sees an id and
+takes the other branch. A checkpoint's `run_id`, a `run_id` passed to
+`agent.run` and a host's `hook_run_scope` always win, and nothing is generated
+for them. A run started from inside another run's tool call, in the same task
+context, takes the outer run's ids. Calls made outside those two entry points (a
+`ParallelToolExecutor` on its own, a workflow `TOOL` node, a custom caller of
+`enforce_tool_invocation`) still carry `None` unless something names them.
+
+The generated ids reach hook events only. They never become an idempotency-ledger
+key, a checkpoint id, an audit-record field or an approval request, and no
+result object carries them, so ledgers, resumes and approvals behave exactly
+as before. See
+[Orchestration › Runs nobody named](../core-modules/orchestration.md#generated-run-identity).
+
+**Other changes**, in the order of the entry above:
+
+- **Tool-list reviewers.** With at least one reviewer registered, a tool name
+  listed more than once in one listing is withheld, every copy of it, before the
+  first reviewer runs (names compare case-sensitively). The identity of an HTTP
+  server carries no credential in its path: a segment is kept only when it is a
+  plain word or a short version, and every other one is a digest (the rule, and
+  what differs for an identity computed before it, are in the entry
+  "Unclosed comments, MCP identities and URLs in logs" below). With no reviewer
+  registered nothing changes. Rules:
+  [MCP › Server identity](../core-modules/mcp.md#server-identity).
+- **`RedactArgs` gained `require_match`**, keyword-only, default `False`. With
+  `True`, a redaction that masked nothing of its kinds refuses the call instead
+  of letting it run unchanged.
+- **A redaction no longer misses obfuscated data.** A string argument that
+  NFKC normalisation or invisible-character stripping changes, and that holds a
+  requested kind only in its normalised form (an IBAN with a zero-width space,
+  fullwidth digits), reached the tool unmasked before. It is now replaced whole
+  by `[KIND_REDACTED]`, and counts as one in `redaction_matches`. An argument
+  that normalisation does not change is masked in place as before. See
+  [Orchestration › Obfuscated values](../core-modules/orchestration.md#redaction-obfuscated-values).
+- **`record_approval_decision`** gained four defaulted keywords,
+  `expected_tool`, `expected_digest`, `allow_overwrite` and `reason_out`, and
+  `baselith.core.orchestration.checkpoint_approvals` the three reason constants
+  `DECISION_NO_PENDING`, `DECISION_MISMATCH` and `DECISION_ALREADY_DECIDED`.
+  Left at their defaults the call records into any pending request, replaces an
+  existing decision and raises on a store conflict at once, as it did. See
+  [Orchestration › Binding a decision to the request the reviewer saw](../core-modules/orchestration.md#binding-a-decision).
+
+### Unclosed comments, MCP identities and URLs in logs
+
+Three behaviours change and none has a setting. Two alter what a function
+returns, the third what is written to a log.
+
+**What now differs.**
+
+- **`IndirectInjectionScanner.sanitize()` after an unclosed `<!--`.** The
+  comment now runs to the end of the text, as a browser reads it, so
+  `sanitize()` removes everything from a stray `<!--` on. It used to leave the
+  text after the marker in place. `scan()` takes that tail as the body of a
+  comment and reports `html_comment` when it reads as an instruction; it
+  reported nothing. A text whose comments are all closed gives the result it
+  gave. `scan_external_content` sanitizes only content the scan flagged, so a
+  page with a stray `<!--` and nothing else suspicious still comes back whole,
+  and a flagged page cut off inside a comment comes back shortened at it. Code
+  that stores the sanitized text of truncated pages now stores less of it.
+- **The comment, markdown-link and secret-assignment scans are linear.** The
+  scanner's HTML-comment and exfiltrating-link scans and the code reviewer's
+  secret-assignment pattern no longer backtrack. They find the same matches,
+  apart from the unclosed comment above; a 64 KB hostile text that took them
+  seconds (more than 20 s for the link scan) takes milliseconds. See
+  [Guardrails › Linear-time scans](../core-modules/guardrails.md#linear-time-scans).
+- **The log field `url=` is `server=`.** The `mcp_client_connected` record of an
+  HTTP client carried `url=<the URL as given>` and now carries
+  `server=<identity>`; the URL is never logged. A log query, dashboard or alert
+  that reads `url` on that event has to read `server`. The `command` of the
+  `mcp_client_connecting` record has the URLs inside its arguments masked, and
+  the "OAuth endpoint must use https" error quotes the endpoint's identity
+  instead of the URL cut at 120 characters.
+- **`httpx` and `httpcore` log records are masked.** `configure_logging()`
+  mounts a filter on those loggers, so a line such as
+  `HTTP Request: POST https://host/s/<token>/mcp?token=<value>` is written with
+  the URL masked: userinfo removed, each path segment that is not a plain word
+  or a short number a `<h:...>` digest, credential-like query values
+  `[REDACTED]`, the fragment dropped. Scheme, host and port are kept. A search
+  of the logs for a request URL by a path segment or a query value no longer
+  finds it. See
+  [Observability › URL masking](../core-modules/observability-module.md#url-masking).
+
+Rules and examples:
+[MCP › Server identity](../core-modules/mcp.md#server-identity).
+
 ### Plugin core bounds name the public core release
 
 `min_core_version` / `max_core_version` are compared with `CORE_VERSION`
@@ -1007,6 +1148,7 @@ blank value counts as unset.
 | `BASELITH_PLUGIN_TASK_CANCEL_TIMEOUT` | `10` | Seconds teardown waits for a plugin's cancelled background tasks. `0` means cancel and do not wait. |
 | `MCP_TOOL_CALL_TIMEOUT_SECONDS` | `60.0` | Server-side deadline on one `tools/call`. `0` disables. |
 | `MCP_MAX_TOOL_RESULT_BYTES` | `1048576` | Cap on a serialized tool result; over it, text collapses into a truncated block and `structuredContent` is dropped. `0` disables. |
+| `MCP_TOOL_REVIEW_TIMEOUT_SECONDS` | `2.0` | Budget of each MCP tool-list reviewer per listing, in seconds (greater than `0`). Read only when a reviewer is registered; the core registers none. |
 | `AUDIT_CHAIN_HMAC_KEY` | unset | Keys the audit chain digest (HMAC-SHA256 instead of plain SHA-256). |
 | `ORCHESTRATOR_HITL_CALLBACK_THREADS` | `8` | Width of the dedicated pool blocking human-in-the-loop callbacks run on. |
 

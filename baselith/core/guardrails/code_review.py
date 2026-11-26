@@ -81,11 +81,13 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 #: Tolerates a type annotation (``token: str = "..."``) and dict-key form
 #: (``"api_key": "..."``). f-strings do not match (the ``f`` prefix breaks
 #: the quote adjacency), which is correct: interpolated values are not
-#: literal credentials.
+#: literal credentials. The identifier is "a word containing a keyword", read
+#: as a lookahead then a possessive run: the backtracking ``\w*kw\w*`` form was
+#: quadratic on one long word (``"token" * 13_000`` took ~1.8 s).
 _ENTROPY_ASSIGNMENT_RE = re.compile(
-    r"(?i)[\"']?\b\w*(?:secret|token|password|api_?key)\w*\b[\"']?"
-    r"\s*(?::\s*[A-Za-z_.\[\], ]{0,40})?"
-    r"\s*[=:]\s*"
+    r"(?i)[\"']?\b(?=\w*?(?:secret|token|password|api_?key))\w++[\"']?"
+    r"\s*+(?::\s*[A-Za-z_.\[\], ]{0,40})?"
+    r"\s*[=:]\s*+"
     r"(?P<quote>[\"'])(?P<value>[^\"'\n]{20,})(?P=quote)"
 )
 

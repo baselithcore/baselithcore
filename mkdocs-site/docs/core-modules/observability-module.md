@@ -6,7 +6,9 @@ The `baselith/core/observability/` module provides structured logging, OpenTelem
 
 ```txt
 baselith/core/observability/
-├── logging.py    # Structured logging (structlog / stdlib fallback) + trace↔log correlation
+├── logging/      # Structured logging (structlog / stdlib fallback) + trace↔log correlation
+│                 #   _url_filter.py: masks the URLs httpx / httpcore log
+├── url_masking.py # mask_url, mask_urls_in_text: URLs made safe for a log line or an identity
 ├── tracing.py    # Tracer API (homegrown spans bridged into the OTel SDK)
 ├── span_exporters.py # Where homegrown spans go (console / memory / OTel bridge)
 ├── span_sink.py  # In-process fan-out of completed spans (dashboards, tests)
@@ -809,6 +811,82 @@ userinfo from a connection string, including a username-only token
 everything up to the authority's last `@`, for scheme-relative URLs
 (`//user:pw@host`) as well. Anything that is not a `str` comes back as
 `[REDACTED]`.
+
+## URL masking
+
+A URL can carry a credential in four places: the userinfo (`user:pw@`), the
+query (`?token=`), the fragment, and the path itself, which is how hosted
+services publish a *capability URL* (`https://host/api/s/<SECRET>/mcp`).
+`redact_url_credentials` above handles the first. `mask_url(url)` and
+`mask_urls_in_text(text)` in `baselith.core.observability.url_masking` handle
+all four, for a URL that is about to be written into a log line, an error
+message or an identifier. They are not re-exported from
+`baselith.core.observability`.
+
+```python
+from baselith.core.observability.url_masking import mask_url, mask_urls_in_text
+
+mask_url("https://user:pw@api.example.com:8443/v1/hooks/EXAMPLEtokenValue123/run?token=abc&page=2#frag")
+# 'https://api.example.com:8443/v1/hooks/<h:e8cb833be5436765>/run?token=[REDACTED]&page=2'
+
+mask_urls_in_text('HTTP Request: POST https://api.example.com/s/Zx9qWert7Yu1/mcp "HTTP/1.1 200 OK"')
+# 'HTTP Request: POST https://api.example.com/s/<h:722bd9fb30e3cd85>/mcp "HTTP/1.1 200 OK"'
+```
+
+| Part of the URL | What `mask_url` does |
+| --------------- | -------------------- |
+| Scheme, host, port | Kept. |
+| Userinfo | Removed, with `redact_url_credentials`. |
+| Path | An allowlist, not a list of secret shapes. A `/`-separated segment is kept only when it is empty, a plain word (`^[A-Za-z][A-Za-z_-]{0,14}$`) or a short version or number (`^v?[0-9]{1,3}(\.[0-9]{1,2})?$`). Every other segment becomes `<h:` + the first 16 hex digits of the SHA-256 of the segment as written + `>`. |
+| Query | Each `key=value` pair is judged on its own. The value becomes `[REDACTED]` when the key names a credential (the structured-key rule of [Log masking](#log-masking), so `max_tokens` counts) or the value is not plain by the path rule. A key that is not plain is redacted whole. |
+| Fragment | Dropped. |
+| A URL that cannot be parsed | `[REDACTED]`. |
+
+The path rule is the one the MCP client uses to name a server (see
+[MCP › Server identity](mcp.md#server-identity)), and the helpers it needs
+(`mask_secret_path`, `segment_looks_secret`, `DIGEST_HEX_CHARS`) are
+re-exported from `baselith.core.mcp.server_identity` unchanged. The digest is
+stable, so one URL always reads the same in a log and two URLs that differ only
+in a secret segment stay distinguishable, and a rule that errs towards hiding
+means a harmless segment such as `tenant42` or `2024-11-05` is digested too.
+
+`mask_urls_in_text` runs `mask_url` on every `scheme://...` run of a message.
+A message with no `://` is returned as it is, without running the expression.
+A URL match stops at whitespace, quotes and angle brackets, so a segment that
+is already masked (`<h:...>`) ends it: masking is idempotent, and masking a
+masked message changes nothing.
+
+### The `httpx` and `httpcore` log filter
+
+`httpx` logs every request at INFO as `HTTP Request: POST <full URL> "HTTP/1.1 200 OK"`,
+with the URL passed as a `%s` argument, so a secret in it would reach the log
+whatever the structlog processors do to the fields of an entry.
+`configure_logging()` mounts a `UrlMaskingFilter`
+(`baselith/core/observability/logging/_url_filter.py`) on the loggers `httpx`,
+`httpcore` and five `httpcore` children (`httpcore.connection`,
+`httpcore.http11`, `httpcore.http2`, `httpcore.proxy`, `httpcore.socks`). A
+logger's filter applies only to records created on that very logger, which is
+why the children are named one by one. Loggers outside that list are not
+filtered.
+
+- **Before any handler.** The filter rewrites the formatted message through
+  `mask_urls_in_text`, so every handler receives the masked text.
+- **Installed on every path.** `configure_logging()` is what
+  `ensure_configured()` (the API factory, the migrations environment) and
+  `ensure_logging_configured()` call, and it installs the filter before it
+  checks for `structlog`, so the stdlib fallback is covered too.
+- **Idempotent.** A logger that already carries the filter is left alone, so
+  calling `configure_logging()` again adds no second filter. A record already
+  masked is not rewritten.
+- **Cheap.** The expression runs only when the formatted message contains
+  `://`.
+- **Never drops a record, never raises.** A record whose message cannot be
+  formatted or masked is kept with the text
+  `[log message withheld: its URLs could not be masked]`, not written raw.
+
+The MCP client does not rely on the filter for its own records: it logs
+`server=<identity>` and never the URL (see
+[MCP › Server identity](mcp.md#server-identity)).
 
 ## Redacting third-party text
 
