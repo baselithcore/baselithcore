@@ -437,6 +437,7 @@
           "file": {
             "contentMediaType": "application/octet-stream",
             "description": "txt, md, csv, tsv, json, pdf, docx, xlsx or pptx",
+            "format": "binary",
             "title": "File",
             "type": "string"
           },
@@ -491,6 +492,7 @@
           "file": {
             "contentMediaType": "application/octet-stream",
             "description": "txt, md, csv, tsv, json, pdf, docx, xlsx or pptx",
+            "format": "binary",
             "title": "File",
             "type": "string"
           },
