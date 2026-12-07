@@ -1,5 +1,5 @@
 name: example-plugin
-version: 0.2.0
+version: 0.2.1
 description: Example plugin demonstrating the plugin system
 author: White-Label Team
 tags:
@@ -16,5 +16,5 @@ permissions:
   tools: []
   secrets: []
   filesystem: []
-integrity_sha256: e4d754c1a2967d5ae95b8fee0fafa0bdd1c668340de80f13a5725008f541ec59
+integrity_sha256: 233d7cc21d6bb52ce7dfb5bed5da0db0588fd528779da10ac5808c06730c939b
 hash_surface_version: 5

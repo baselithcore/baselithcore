@@ -103,7 +103,7 @@ never the whole catalog. On duplicate names the first provider (plugins
 sorted by name) wins and the duplicate is logged.
 
 See [baselith/plugins/example-plugin/skills/structured-summary/SKILL.md](https://github.com/baselithcore/baselithcore/blob/main/baselith/plugins/example-plugin/skills/structured-summary/SKILL.md)
-for the reference skill.
+for the reference skill; it carries the three sections above.
 
 ## Runtime flow
 
