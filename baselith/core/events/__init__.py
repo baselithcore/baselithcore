@@ -25,6 +25,12 @@ from typing import TYPE_CHECKING
 from baselith.core.events.bus import EventBus, get_event_bus, reset_event_bus
 from baselith.core.events.durable import DEFAULT_CONSUMER_GROUP, DurableEventBridge
 from baselith.core.events.names import EventNames
+from baselith.core.events.routed import (
+    RoutedEventBridge,
+    get_routed_bridge,
+    register_routed_bridge,
+    unregister_routed_bridge,
+)
 from baselith.core.events.stream import (
     DEFAULT_STREAM_MAXLEN,
     EventStream,
@@ -72,6 +78,11 @@ __all__ = [
     "InMemoryEventStream",
     "StreamRecord",
     "StreamStats",
+    # Routed bridge between two processes
+    "RoutedEventBridge",
+    "get_routed_bridge",
+    "register_routed_bridge",
+    "unregister_routed_bridge",
     # Validation & DLQ
     "DeadLetterEntry",
     "DeadLetterQueue",

@@ -209,3 +209,52 @@ class TestBridgeOverRedis:
         assert {"order_id": 7} in seen
         assert bridge.stats.consumed >= 1
         assert await stream.pending_count(GROUP) == 0
+
+
+class TestLostGroup:
+    async def test_redis_nogroup_is_a_missing_group(self, stream):
+        """The reply Redis sends once the group is gone maps to the core error."""
+        from baselith.core.events.stream import StreamGroupMissingError
+
+        await stream.ensure_group(GROUP)
+        await stream._client.xgroup_destroy(stream.key, GROUP)
+        with pytest.raises(StreamGroupMissingError, match="^NOGROUP "):
+            await stream.read(GROUP, "c1", block_ms=0)
+        with pytest.raises(StreamGroupMissingError, match="^NOGROUP "):
+            await stream.reclaim(GROUP, "c1", min_idle_ms=0)
+
+    async def test_the_bridge_recreates_a_destroyed_group_and_resumes(self, stream):
+        """A Redis restarted without its data, reduced to its effect."""
+        import asyncio
+
+        from baselith.core.events.bus import EventBus
+        from baselith.core.events.durable import DurableEventBridge
+
+        seen: list[dict] = []
+        bus = EventBus()
+
+        async def handler(data):
+            seen.append(data)
+
+        bus.subscribe("order.paid", handler)
+        bridge = DurableEventBridge(
+            stream, bus=bus, group=GROUP, consumer="pod-1", block_ms=50
+        )
+        await bridge.start()
+        try:
+            await stream._client.xgroup_destroy(stream.key, GROUP)
+            for _ in range(100):
+                if bridge.stats.extra.get("group_recreated"):
+                    break
+                await asyncio.sleep(0.05)
+            assert bridge.stats.extra.get("group_recreated") == 1
+            await stream.append(_event(order_id=8))
+            for _ in range(100):
+                if {"order_id": 8} in seen:
+                    break
+                await asyncio.sleep(0.05)
+        finally:
+            await bridge.stop(timeout=5)
+
+        assert {"order_id": 8} in seen
+        assert bridge.consume_failing is False

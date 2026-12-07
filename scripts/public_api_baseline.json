@@ -618,13 +618,17 @@
       "EventValidationError",
       "Handler",
       "InMemoryEventStream",
+      "RoutedEventBridge",
       "StreamRecord",
       "StreamStats",
       "SyncHandler",
       "get_dead_letter_queue",
       "get_event_bus",
+      "get_routed_bridge",
       "get_schema_registry",
-      "reset_event_bus"
+      "register_routed_bridge",
+      "reset_event_bus",
+      "unregister_routed_bridge"
     ],
     "baselith.core.exploration": [
       "ExplorationResult",
