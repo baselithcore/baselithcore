@@ -376,3 +376,83 @@ class TestPosture:
         assert body["ok"] is True and body["checked"] == 1
         assert threads and threads[0] != loop_thread[0]
         sink.close()
+
+
+#: Route groups (the first segment after ``/compliance``) the governance
+#: artefacts own: they leave core, so each operation is announced as deprecated.
+LEAVING_GROUPS = frozenset(
+    {
+        "documentation",
+        "fria",
+        "ropa",
+        "post-market",
+        "risk-management",
+        "instructions",
+        "dpia",
+    }
+)
+
+#: What core keeps: the inventory, the deployment posture, the audit check and
+#: the Art. 22 routes, which serve ``baselith.core.privacy.automated_decisions``.
+KEPT_GROUPS = frozenset(
+    {
+        "systems",
+        "summary",
+        "pending-registration",
+        "automated-decisions",
+        "profile",
+        "audit",
+    }
+)
+
+
+class TestLeavingRoutesAreDeprecated:
+    """Release A announces the removal in the OpenAPI document; nothing is removed."""
+
+    @staticmethod
+    def _operations() -> dict[tuple[str, str], dict]:
+        schema = _client().app.openapi()
+        return {
+            (method.upper(), path): operation
+            for path, item in schema["paths"].items()
+            for method, operation in item.items()
+        }
+
+    @staticmethod
+    def _group(path: str) -> str:
+        return path.removeprefix("/compliance/").split("/")[0]
+
+    def test_leaving_routes_are_deprecated_in_openapi(self):
+        operations = self._operations()
+
+        leaving = {
+            key: op
+            for key, op in operations.items()
+            if self._group(key[1]) in LEAVING_GROUPS
+        }
+        assert len(leaving) == 17
+        assert {self._group(path) for _, path in leaving} == LEAVING_GROUPS
+        for (method, path), operation in leaving.items():
+            assert operation.get("deprecated") is True, f"{method} {path}"
+
+    def test_kept_routes_are_not_deprecated(self):
+        operations = self._operations()
+
+        kept = {
+            key: op
+            for key, op in operations.items()
+            if self._group(key[1]) in KEPT_GROUPS
+        }
+        assert len(kept) == 11
+        assert {self._group(path) for _, path in kept} == KEPT_GROUPS
+        for (method, path), operation in kept.items():
+            assert not operation.get("deprecated"), f"{method} {path}"
+
+    def test_every_route_is_one_or_the_other(self):
+        groups = {self._group(path) for _, path in self._operations()}
+
+        assert groups == LEAVING_GROUPS | KEPT_GROUPS
+
+    def test_a_deprecated_route_still_answers(self, client):
+        assert client.get("/compliance/fria").status_code == 200
+        assert client.get("/compliance/documentation").status_code == 200

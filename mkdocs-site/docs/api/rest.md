@@ -104,6 +104,13 @@ handshake has no response a client reliably reads `Deprecation`/`Link`
 headers from, so the deprecation is announced here only. Move WebSocket
 clients to `/v1/chat/ws`.
 
+One announced exception to the `/v1` contract: 17 `/v1/compliance/...`
+operations (the documentation, FRIA, ROPA, post-market, risk-management,
+instructions and DPIA groups) are announced for removal in 1.7. They carry the
+OpenAPI `deprecated` flag only; no runtime `Deprecation` header is sent for them.
+The [upgrade notes](../advanced/upgrade-notes.md#the-compliance-governance-artefacts-move-out-of-baselith-core-in-17)
+list them.
+
 Set `API_V1_ENABLED=false` to disable the `/v1` copies; the unprefixed paths
 are then the only ones and are not marked deprecated.
 

@@ -2,6 +2,7 @@
 title: Regulatory Compliance Matrix
 description: Which article maps to which module, and what the framework deliberately does not do
 ---
+<!-- markdownlint-disable MD046 -->
 
 A framework cannot be "compliant". Compliance attaches to a **deployed system
 and the organisation running it** — the same library can be deployed inside a
@@ -16,6 +17,31 @@ stated gaps is worth more to an auditor than a green wall of checkmarks.
 Everything below is **opt-in and default-off**. See
 [compliance profiles](../core-modules/compliance.md#compliance-profiles) for
 turning on a coherent set and having startup verify it.
+
+!!! warning "Moves out of baselith-core in 1.7"
+    Seven rows below name code that **moves out of `baselith-core` in 1.7, with
+    no replacement shipped in this package**: Art. 9 (risk management), Art. 11 +
+    Annex IV (technical documentation), Art. 13 (instructions for use), Art. 27
+    (FRIA), Art. 72 (post-market monitoring) and, under GDPR, Art. 30 (ROPA) and
+    Art. 35 (DPIA) — together with the review sweep over them, their seven
+    SQLite stores in `baselith.core.compliance.persistence`
+    (`SQLiteTechnicalDocumentationStore`, `SQLiteFriaStore`, `SQLiteRopaStore`,
+    `SQLitePostMarketStore`, `SQLiteRiskManagementStore`,
+    `SQLiteInstructionsStore` and `SQLiteDpiaStore`) and the SOC 2 readiness
+    engine. The AI-system inventory (Art. 5 screening, Art. 6 classification, the
+    registry), the deployment-posture check, the SOC 2 evidence-collector seam and,
+    in `persistence`, `RecordExistsError`, `SQLiteJsonStore` and
+    `SQLiteAiSystemStore` stay.
+
+    Since 1.6, reading those names from `baselith.core.compliance` or
+    `baselith.core.compliance.soc2` emits a `DeprecationWarning` (the stores in
+    `persistence` are announced here, because importing that module does not
+    warn), and the matching `/compliance/...` admin routes (documentation, fria,
+    ropa, post-market, risk-management, instructions, dpia) are marked
+    `deprecated` in the OpenAPI document. Nothing stops working before 1.7, and
+    the `COMPLIANCE_*` environment variables are unchanged. Details:
+    [AI Governance & Compliance](../core-modules/compliance.md) and the
+    [upgrade notes](upgrade-notes.md#the-compliance-governance-artefacts-move-out-of-baselith-core-in-17).
 
 ## EU AI Act (Regulation (EU) 2024/1689)
 

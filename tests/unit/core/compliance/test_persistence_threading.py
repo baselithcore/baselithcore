@@ -11,7 +11,11 @@ import sqlite3
 import threading
 from typing import Any
 
-from baselith.core.compliance.persistence import SQLiteAiSystemStore
+from baselith.core.compliance import persistence
+from baselith.core.compliance.persistence import (
+    SQLiteAiSystemStore,
+    SQLiteJsonStore,
+)
 from baselith.core.compliance.types import AiSystem, RiskCategory
 
 
@@ -55,3 +59,28 @@ class TestEventLoopIsNotBlocked:
         # One statement per operation, none of them on the loop thread.
         assert len(probe.threads) == 4
         assert loop_thread not in probe.threads
+
+
+class TestJsonStoreBaseIsPublic:
+    """A subclass that adds its own table needs the base; it must not be private."""
+
+    def test_json_store_base_is_public(self):
+        assert issubclass(SQLiteAiSystemStore, SQLiteJsonStore)
+        assert "SQLiteJsonStore" in persistence.__all__
+
+    def test_all_names_the_public_surface(self):
+        assert sorted(persistence.__all__) == sorted(
+            [
+                "RecordExistsError",
+                "SQLiteAiSystemStore",
+                "SQLiteDpiaStore",
+                "SQLiteFriaStore",
+                "SQLiteInstructionsStore",
+                "SQLiteJsonStore",
+                "SQLitePostMarketStore",
+                "SQLiteRiskManagementStore",
+                "SQLiteRopaStore",
+                "SQLiteTechnicalDocumentationStore",
+            ]
+        )
+        assert all(hasattr(persistence, name) for name in persistence.__all__)

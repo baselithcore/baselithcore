@@ -12782,6 +12782,7 @@
     },
     "/v1/compliance/documentation": {
       "get": {
+        "deprecated": true,
         "description": "List Annex IV technical documentation, with the missing sections named.",
         "operationId": "list_documentation_v1_compliance_documentation_get",
         "parameters": [
@@ -12883,6 +12884,7 @@
     },
     "/v1/compliance/documentation/draft": {
       "post": {
+        "deprecated": true,
         "description": "Draft an Annex IV document from a registered system's known facts.",
         "operationId": "draft_documentation_v1_compliance_documentation_draft_post",
         "parameters": [
@@ -12928,6 +12930,7 @@
     },
     "/v1/compliance/dpia": {
       "get": {
+        "deprecated": true,
         "description": "List DPIAs. ``blocked_only`` returns those that may not start processing.",
         "operationId": "list_dpia_v1_compliance_dpia_get",
         "parameters": [
@@ -13024,6 +13027,7 @@
     },
     "/v1/compliance/dpia/{assessment_id}/complete": {
       "post": {
+        "deprecated": true,
         "description": "Mark a DPIA complete, refusing while Art. 35(7) elements are missing.\n\nCompleting does not by itself unlock processing: with a high residual risk,\nArt. 36(1) prior consultation is still owed and ``may_start_processing``\nstays false.",
         "operationId": "complete_dpia_v1_compliance_dpia__assessment_id__complete_post",
         "parameters": [
@@ -13070,6 +13074,7 @@
     },
     "/v1/compliance/dpia/{assessment_id}/prior-consultation": {
       "post": {
+        "deprecated": true,
         "description": "Record the Art. 36(1) consultation of the supervisory authority.",
         "operationId": "record_prior_consultation_v1_compliance_dpia__assessment_id__prior_consultation_post",
         "parameters": [
@@ -13116,6 +13121,7 @@
     },
     "/v1/compliance/fria": {
       "get": {
+        "deprecated": true,
         "description": "List Art. 27 FRIAs, with the missing statutory elements named.",
         "operationId": "list_fria_v1_compliance_fria_get",
         "parameters": [
@@ -13217,6 +13223,7 @@
     },
     "/v1/compliance/instructions": {
       "get": {
+        "deprecated": true,
         "description": "List Art. 13 instructions, with the missing elements named.",
         "operationId": "list_instructions_v1_compliance_instructions_get",
         "parameters": [
@@ -13319,6 +13326,7 @@
     },
     "/v1/compliance/instructions/draft": {
       "post": {
+        "deprecated": true,
         "description": "Draft Art. 13 instructions from the registry, risk file and Art. 72 plan.",
         "operationId": "draft_instructions_endpoint_v1_compliance_instructions_draft_post",
         "requestBody": {
@@ -13364,6 +13372,7 @@
     },
     "/v1/compliance/instructions/{instructions_id}": {
       "get": {
+        "deprecated": true,
         "description": "Fetch one set of instructions, rendered for the deployer.",
         "operationId": "get_instructions_v1_compliance_instructions__instructions_id__get",
         "parameters": [
@@ -13410,6 +13419,7 @@
     },
     "/v1/compliance/instructions/{instructions_id}/issue": {
       "post": {
+        "deprecated": true,
         "description": "Mark instructions as issued to deployers.\n\nRefused while Art. 13(3) elements are missing: instructions that omit the\nlimitations or the oversight measures leave the deployer unable to perform\nits own Art. 26 duties.",
         "operationId": "issue_instructions_v1_compliance_instructions__instructions_id__issue_post",
         "parameters": [
@@ -13531,6 +13541,7 @@
     },
     "/v1/compliance/post-market": {
       "get": {
+        "deprecated": true,
         "description": "List Art. 72 monitoring plans, flagging overdue reviews.",
         "operationId": "list_post_market_v1_compliance_post_market_get",
         "parameters": [
@@ -13622,6 +13633,7 @@
     },
     "/v1/compliance/post-market/{plan_id}/observe": {
       "post": {
+        "deprecated": true,
         "description": "Record a production measurement against a plan and evaluate its threshold.",
         "operationId": "record_observation_v1_compliance_post_market__plan_id__observe_post",
         "parameters": [
@@ -13677,6 +13689,7 @@
     },
     "/v1/compliance/post-market/{plan_id}/review": {
       "post": {
+        "deprecated": true,
         "description": "Record a plan review, resetting the Art. 72(1) cadence.",
         "operationId": "review_plan_v1_compliance_post_market__plan_id__review_post",
         "parameters": [
@@ -13746,6 +13759,7 @@
     },
     "/v1/compliance/risk-management": {
       "get": {
+        "deprecated": true,
         "description": "List Art. 9 risk files, with missing elements and open risks named.",
         "operationId": "list_risk_files_v1_compliance_risk_management_get",
         "parameters": [
@@ -13848,6 +13862,7 @@
     },
     "/v1/compliance/risk-management/{file_id}": {
       "get": {
+        "deprecated": true,
         "description": "Fetch one Art. 9 risk file, rendered as Annex IV section 5.",
         "operationId": "get_risk_file_v1_compliance_risk_management__file_id__get",
         "parameters": [
@@ -13894,6 +13909,7 @@
     },
     "/v1/compliance/risk-management/{file_id}/review": {
       "post": {
+        "deprecated": true,
         "description": "Record an Art. 9(1) systematic review.\n\nRefused while risks remain open \u2014 a review signed over untreated,\nunverified or unaccepted risks records something that did not happen.",
         "operationId": "review_risk_file_v1_compliance_risk_management__file_id__review_post",
         "parameters": [
@@ -13940,6 +13956,7 @@
     },
     "/v1/compliance/ropa": {
       "get": {
+        "deprecated": true,
         "description": "List the GDPR Art. 30 register, with the missing elements named.",
         "operationId": "list_ropa_v1_compliance_ropa_get",
         "parameters": [

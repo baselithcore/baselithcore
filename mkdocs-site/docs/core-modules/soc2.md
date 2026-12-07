@@ -2,6 +2,27 @@
 title: SOC 2 Readiness
 description: Scopes, controls, hash-anchored evidence and an auditor's package against the AICPA Trust Services Criteria
 ---
+<!-- markdownlint-disable MD046 -->
+
+!!! warning "Moves out of baselith-core in 1.7"
+    The SOC 2 engine described on this page — scopes, controls, evidence,
+    readiness, the criteria catalogue, the starter controls, the auditor's
+    package and the `soc2` stores — **moves out of `baselith-core` in 1.7. No
+    replacement is shipped in this package.**
+
+    Since 1.6, reading any of its names from `baselith.core.compliance.soc2`
+    emits a `DeprecationWarning` that names 1.7. Until then every name keeps
+    working and returns the same object as before. Importing from a defining
+    submodule (`baselith.core.compliance.soc2.service`, `...soc2.types`) does
+    not warn, but those modules leave in 1.7 as well.
+
+    What stays is the evidence-collector seam in
+    `baselith.core.compliance.evidence`: `EvidenceDraft`, `EvidenceOutcome`,
+    `CollectorSpec`, `register_evidence_collector` and `registered_collectors`.
+    A plugin that registers collectors imports them from there; reading the same
+    names from `soc2` warns and points at that module. The `COMPLIANCE_*`
+    environment variables are unchanged. See the
+    [upgrade notes](../advanced/upgrade-notes.md#the-compliance-governance-artefacts-move-out-of-baselith-core-in-17).
 
 `baselith/core/compliance/soc2/` prepares an organisation for a **SOC 2**
 attestation. SOC 2 is not a statute with a clock: an independent CPA firm issues
@@ -49,7 +70,8 @@ Every change to a scope or control, and every export of the package, is on the
 trail too.
 
 Evidence is **written once**. `Soc2Store.save_evidence` adds a record and
-raises `RecordExistsError` (a `ValueError`, exported by
+raises `RecordExistsError` (a `ValueError`, defined in
+`baselith.core.compliance.persistence`, which stays, and re-exported by
 `baselith.core.compliance.soc2`) on a second save under the same
 id, in both bundled stores: nothing replaces what an auditor may already have
 been shown. A `collected_at` passed to `record_evidence` must carry a timezone;
@@ -76,6 +98,15 @@ change log) calls `register_evidence_collector(name, run, description=...,
 criteria=(...))` at start-up. Core never imports a plugin. Access to the platform
 (CC6) is the obvious case: the identity store belongs to a plugin, so its
 evidence is collected there.
+
+The registry and the types a collector returns live in
+`baselith.core.compliance.evidence`, independent of the rest of this package, and
+that module stays in core when the engine leaves.
+
+Importing only the bare `baselith.core.compliance.soc2` package no longer
+registers the five built-in collectors: they register when
+`baselith.core.compliance.soc2.collectors` or `...soc2.service` is imported, or
+when a seam name is read through `soc2`.
 
 **A collector reports what it found, not what would look good.** A broken audit
 chain, an overdue incident obligation, an unmet posture requirement or a missing
