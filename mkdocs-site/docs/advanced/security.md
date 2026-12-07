@@ -442,7 +442,12 @@ always did. Set `ORCHESTRATOR_CREW_HANDOFF=protected` (or pass
 is bounded to the tool-output budget, scanned, and wrapped in the same
 untrusted-content envelope tool results get, with the sentence that tells the
 model what the envelope means. This is a layer, not a guarantee: small models were
-measured to follow an instruction written inside an enveloped output. See
+measured to follow an instruction written inside an enveloped output. `strict`
+(`handoff=STRICT_HANDOFF`) goes one step further and withholds each paragraph the
+scan flags as an instruction to the model or an exfiltration link, which is what
+stopped that obedience in the same measurement; it loses a legitimate paragraph
+that quotes an injection phrase and does not catch what the scan does not
+recognise. See
 [Agent › Handing output from one task to the next](../core-modules/agent.md#handing-output-from-one-task-to-the-next).
 
 ### Log Injection (Untrusted Values in Log Lines)

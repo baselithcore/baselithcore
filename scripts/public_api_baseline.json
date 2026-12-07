@@ -129,6 +129,7 @@
       "ReviewDecision",
       "ReviewVerdict",
       "RoundRobinSelector",
+      "STRICT_HANDOFF",
       "SpeakerSelector",
       "Task",
       "TaskResult",

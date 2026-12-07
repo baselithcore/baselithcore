@@ -211,7 +211,7 @@ class OrchestrationConfig(BaseSettings):
         "fan-out over a caller-supplied task list would open that many "
         "simultaneous provider calls (429 storm + unmetered cost spike).",
     )
-    crew_handoff: Literal["raw", "protected"] = Field(
+    crew_handoff: Literal["raw", "protected", "strict"] = Field(
         default="raw",
         description="How a crew hands one task's output to the next. 'raw' "
         "pastes it into the next prompt unchanged (today's behaviour); "
@@ -220,7 +220,10 @@ class OrchestrationConfig(BaseSettings):
         "rewritten) and wraps it in the untrusted-content envelope, which "
         "marks it as data and says so to the receiving model. That narrows "
         "what an output can do; it does not guarantee a model will not "
-        "follow an instruction inside it. "
+        "follow an instruction inside it. 'strict' is 'protected' plus "
+        "withholding every paragraph the scan flags as an instruction to the "
+        "model, which is the only mode that keeps such text from reaching it "
+        "(a legitimate paragraph that quotes an injection phrase is lost). "
         "A crew can also choose with Crew(..., handoff=...). Durable crews: "
         "changing it while runs are in flight makes the resumed tasks after "
         "the first re-run, because their prompts differ.",
