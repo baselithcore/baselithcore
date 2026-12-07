@@ -73,7 +73,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     apply_deterministic_mode()
 
-    # Audit trail, compliance-profile check and the Art. 72 review sweep — each
+    # Audit trail, compliance-profile check and the consent DSR provider — each
     # individually opt-in (see baselith.core.api.startup_checks). The audit trail comes
     # up first so every later startup step is already covered by it.
     start_regulatory_subsystems(app)

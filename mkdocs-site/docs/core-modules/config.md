@@ -68,6 +68,7 @@ baselith/core/config/
 ├── webhooks.py           # WebhookConfig (WEBHOOKS_ENABLED, WEBHOOK_STORE, WEBHOOK_*)
 ├── workflows.py         # WorkflowsConfig (WORKFLOWS_* : catalog, signed trigger, scheduler, limits)
 ├── knowledge.py          # KnowledgeApiConfig (KNOWLEDGE_* : API switch, exposed collections, size caps)
+├── compliance.py        # ComplianceConfig (COMPLIANCE_* : inventory switch, registry store, Art. 5 blocking; the store paths the profile check reports)
 └── ...                   # cache, swarm, reasoning, world_model, etc.
 ```
 

@@ -6,18 +6,10 @@ import anyio
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from starlette.routing import Match
 
 from baselith.core.api.errors import install_error_handlers
 from baselith.core.auth.types import AuthRole, AuthUser
-from baselith.core.compliance.documents import reset_document_services
-from baselith.core.compliance.post_market import (
-    MonitoringMetric,
-    PostMarketMonitoringPlan,
-)
-from baselith.core.compliance.post_market_service import (
-    get_post_market_service,
-    reset_post_market_service,
-)
 from baselith.core.compliance.registry import (
     get_ai_system_registry,
     reset_ai_system_registry,
@@ -29,12 +21,8 @@ from baselith.plugins.api_routers.compliance import router
 @pytest.fixture(autouse=True)
 def _clean_state():
     reset_ai_system_registry()
-    reset_document_services()
-    reset_post_market_service()
     yield
     reset_ai_system_registry()
-    reset_document_services()
-    reset_post_market_service()
 
 
 def _client(scopes: set[str] | None = None, tenant_id: str = "default") -> TestClient:
@@ -81,10 +69,8 @@ class TestPlatformOnly:
         [
             ("GET", "/compliance/systems"),
             ("POST", "/compliance/systems/x/reclassify"),
-            ("GET", "/compliance/post-market"),
             ("GET", "/compliance/profile"),
             ("GET", "/compliance/audit/verify"),
-            ("GET", "/compliance/risk-management"),
             ("GET", "/compliance/automated-decisions"),
         ],
     )
@@ -233,98 +219,6 @@ async def _add_annex_iii(system_id: str, area: str) -> None:
     system.annex_iii_areas = [AnnexIIIArea(area)]
 
 
-class TestDocuments:
-    def test_draft_documentation_from_a_registered_system(self, client):
-        created = client.post(
-            "/compliance/systems", json={"name": "s", "intended_purpose": "rank"}
-        ).json()
-        resp = client.post(
-            "/compliance/documentation/draft",
-            params={"system_id": created["system"]["id"]},
-        )
-        assert resp.status_code == 201
-        body = resp.json()
-        assert body["is_complete"] is False
-        assert "development_process" in body["missing_sections"]
-
-    def test_draft_for_unknown_system_is_a_404(self, client):
-        resp = client.post(
-            "/compliance/documentation/draft", params={"system_id": "nope"}
-        )
-        assert resp.status_code == 404
-
-    def test_documentation_listing_can_filter_incomplete(self, client):
-        created = client.post("/compliance/systems", json={"name": "s"}).json()
-        client.post(
-            "/compliance/documentation/draft",
-            params={"system_id": created["system"]["id"]},
-        )
-        assert client.get("/compliance/documentation").json()["count"] == 1
-        assert (
-            client.get(
-                "/compliance/documentation", params={"incomplete_only": True}
-            ).json()["count"]
-            == 1
-        )
-
-    def test_fria_and_ropa_listings_are_empty_by_default(self, client):
-        assert client.get("/compliance/fria").json()["count"] == 0
-        assert client.get("/compliance/ropa").json()["count"] == 0
-
-
-class TestPostMarket:
-    def _plan(self) -> PostMarketMonitoringPlan:
-        return PostMarketMonitoringPlan(
-            system_id="sys-1",
-            objectives="drift",
-            metrics=[MonitoringMetric(name="accuracy", threshold=0.9)],
-            data_sources=["logs"],
-            corrective_action_process="freeze",
-            responsible_contacts=["ml-ops@example.test"],
-        )
-
-    def test_observe_flags_a_breach(self, client):
-        plan = self._plan()
-        anyio.run(lambda: get_post_market_service().save(plan))
-        resp = client.post(
-            f"/compliance/post-market/{plan.id}/observe",
-            json={"metric": "accuracy", "value": 0.5},
-        )
-        assert resp.status_code == 200
-        assert resp.json()["is_breach"] is True
-
-    def test_undeclared_metric_is_a_400(self, client):
-        plan = self._plan()
-        anyio.run(lambda: get_post_market_service().save(plan))
-        resp = client.post(
-            f"/compliance/post-market/{plan.id}/observe",
-            json={"metric": "nope", "value": 1.0},
-        )
-        assert resp.status_code == 400
-
-    def test_unknown_plan_is_a_404(self, client):
-        resp = client.post(
-            "/compliance/post-market/nope/observe",
-            json={"metric": "accuracy", "value": 1.0},
-        )
-        assert resp.status_code == 404
-
-    def test_review_resets_the_cadence(self, client):
-        plan = self._plan()
-        anyio.run(lambda: get_post_market_service().save(plan))
-        resp = client.post(f"/compliance/post-market/{plan.id}/review")
-        assert resp.json()["last_reviewed_at"] is not None
-
-    def test_listing_flags_overdue_reviews(self, client):
-        from datetime import UTC, datetime, timedelta
-
-        plan = self._plan()
-        plan.created_at = datetime.now(UTC) - timedelta(days=400)
-        anyio.run(lambda: get_post_market_service().save(plan))
-        body = client.get("/compliance/post-market").json()
-        assert body["plans"][0]["review_overdue"] is True
-
-
 class TestPosture:
     def test_profile_endpoint_reports_without_enabling(self, client, monkeypatch):
         monkeypatch.setenv("BASELITH_COMPLIANCE_PROFILE", "ai-act-high-risk")
@@ -378,81 +272,136 @@ class TestPosture:
         sink.close()
 
 
-#: Route groups (the first segment after ``/compliance``) the governance
-#: artefacts own: they leave core, so each operation is announced as deprecated.
-LEAVING_GROUPS = frozenset(
+# The 11 operations the router serves once the governance artefacts left core.
+KEPT_OPERATIONS = frozenset(
     {
-        "documentation",
-        "fria",
-        "ropa",
-        "post-market",
-        "risk-management",
-        "instructions",
-        "dpia",
+        ("GET", "/compliance/systems"),
+        ("POST", "/compliance/systems"),
+        ("GET", "/compliance/systems/{system_id}"),
+        ("POST", "/compliance/systems/{system_id}/reclassify"),
+        ("POST", "/compliance/systems/{system_id}/lifecycle"),
+        ("GET", "/compliance/summary"),
+        ("GET", "/compliance/pending-registration"),
+        ("GET", "/compliance/profile"),
+        ("GET", "/compliance/audit/verify"),
+        ("GET", "/compliance/automated-decisions"),
+        (
+            "GET",
+            "/compliance/automated-decisions/{activity_id}/subject-information",
+        ),
     }
 )
 
-#: What core keeps: the inventory, the deployment posture, the audit check and
-#: the Art. 22 routes, which serve ``baselith.core.privacy.automated_decisions``.
-KEPT_GROUPS = frozenset(
-    {
-        "systems",
-        "summary",
-        "pending-registration",
-        "automated-decisions",
-        "profile",
-        "audit",
-    }
+#: One request per removed operation (17), by the path it used to answer on.
+REMOVED_REQUESTS = (
+    ("GET", "/compliance/documentation"),
+    ("POST", "/compliance/documentation/draft?system_id=x"),
+    ("GET", "/compliance/fria"),
+    ("GET", "/compliance/ropa"),
+    ("GET", "/compliance/post-market"),
+    ("POST", "/compliance/post-market/p/observe"),
+    ("POST", "/compliance/post-market/p/review"),
+    ("GET", "/compliance/risk-management"),
+    ("GET", "/compliance/risk-management/r"),
+    ("POST", "/compliance/risk-management/r/review"),
+    ("GET", "/compliance/instructions"),
+    ("POST", "/compliance/instructions/draft"),
+    ("GET", "/compliance/instructions/i"),
+    ("POST", "/compliance/instructions/i/issue"),
+    ("GET", "/compliance/dpia"),
+    ("POST", "/compliance/dpia/d/complete"),
+    ("POST", "/compliance/dpia/d/prior-consultation"),
 )
 
 
-class TestLeavingRoutesAreDeprecated:
-    """Release A announces the removal in the OpenAPI document; nothing is removed."""
+@pytest.fixture
+def served_app(monkeypatch: pytest.MonkeyPatch) -> FastAPI:
+    """The app the ``api_routers`` plugin mounts under ``COMPLIANCE_ENABLED=true``."""
+    from baselith.core.config.compliance import reset_compliance_config
+    from baselith.plugins.api_routers.plugin import ApiRoutersPlugin
 
-    @staticmethod
-    def _operations() -> dict[tuple[str, str], dict]:
-        schema = _client().app.openapi()
-        return {
-            (method.upper(), path): operation
-            for path, item in schema["paths"].items()
-            for method, operation in item.items()
-        }
+    monkeypatch.setenv("COMPLIANCE_ENABLED", "true")
+    monkeypatch.delenv("API_V1_ENABLED", raising=False)
+    reset_compliance_config()
+    user = AuthUser(user_id="dpo", roles={AuthRole.USER}, scopes={"compliance:manage"})
+    app = FastAPI()
+    install_error_handlers(app)
+    for router_ in ApiRoutersPlugin().get_routers():
+        app.include_router(router_)
 
-    @staticmethod
-    def _group(path: str) -> str:
-        return path.removeprefix("/compliance/").split("/")[0]
+    @app.middleware("http")
+    async def _attach_user(request, call_next):
+        request.state.user = user
+        return await call_next(request)
 
-    def test_leaving_routes_are_deprecated_in_openapi(self):
-        operations = self._operations()
+    app.dependency_overrides[require_user] = lambda: user
+    yield app
+    reset_compliance_config()
 
-        leaving = {
-            key: op
-            for key, op in operations.items()
-            if self._group(key[1]) in LEAVING_GROUPS
-        }
-        assert len(leaving) == 17
-        assert {self._group(path) for _, path in leaving} == LEAVING_GROUPS
-        for (method, path), operation in leaving.items():
-            assert operation.get("deprecated") is True, f"{method} {path}"
 
-    def test_kept_routes_are_not_deprecated(self):
-        operations = self._operations()
+class TestServedRoutes:
+    def test_prod_router_serves_kept_routes_and_404s_the_rest(self, served_app):
+        client = TestClient(served_app)
 
-        kept = {
-            key: op
-            for key, op in operations.items()
-            if self._group(key[1]) in KEPT_GROUPS
-        }
-        assert len(kept) == 11
-        assert {self._group(path) for _, path in kept} == KEPT_GROUPS
-        for (method, path), operation in kept.items():
-            assert not operation.get("deprecated"), f"{method} {path}"
+        # The documented operations answer ...
+        assert client.get("/compliance/systems").status_code == 200
+        assert client.get("/compliance/summary").status_code == 200
+        assert client.get("/compliance/pending-registration").status_code == 200
+        assert client.get("/compliance/profile").status_code == 200
+        assert client.get("/compliance/audit/verify").status_code == 200
+        assert client.get("/compliance/automated-decisions").status_code == 200
+        created = client.post("/compliance/systems", json={"name": "s"})
+        assert created.status_code == 201
+        system_id = created.json()["system"]["id"]
+        assert client.get(f"/compliance/systems/{system_id}").status_code == 200
+        for action, body in (
+            ("reclassify", None),
+            ("lifecycle", {"stage": "development"}),
+        ):
+            reply = client.post(f"/compliance/systems/{system_id}/{action}", json=body)
+            assert reply.status_code == 200, action
+        # ... and the removed groups are not routes any more, on either prefix.
+        for prefix in ("", "/v1"):
+            for method, path in REMOVED_REQUESTS:
+                resp = client.request(method, prefix + path)
+                assert resp.status_code == 404, (prefix, method, path)
 
-    def test_every_route_is_one_or_the_other(self):
-        groups = {self._group(path) for _, path in self._operations()}
+    def test_no_route_of_the_app_matches_a_removed_request(self, served_app):
+        # A 404 alone cannot tell an unmounted route from a mounted one whose
+        # handler answers "not found" for an unknown id, so ask the router.
+        assert len(REMOVED_REQUESTS) == 17
+        for prefix in ("", "/v1"):
+            for method, target in REMOVED_REQUESTS:
+                scope = {
+                    "type": "http",
+                    "method": method,
+                    "path": prefix + target.partition("?")[0],
+                }
+                matching = [
+                    route
+                    for route in served_app.routes
+                    if route.matches(scope)[0] == Match.FULL
+                ]
+                assert not matching, (prefix, method, target)
 
-        assert groups == LEAVING_GROUPS | KEPT_GROUPS
+    def test_the_openapi_document_lists_exactly_the_kept_operations(self, served_app):
+        paths = served_app.openapi()["paths"]
 
-    def test_a_deprecated_route_still_answers(self, client):
-        assert client.get("/compliance/fria").status_code == 200
-        assert client.get("/compliance/documentation").status_code == 200
+        for prefix in ("", "/v1"):
+            served = {
+                (method.upper(), path.removeprefix(prefix))
+                for path, item in paths.items()
+                if path.removeprefix(prefix).startswith("/compliance")
+                and path.startswith(prefix + "/compliance")
+                for method in item
+            }
+            assert served == KEPT_OPERATIONS, prefix
+
+    def test_no_compliance_operation_is_deprecated_on_the_v1_surface(self, served_app):
+        paths = served_app.openapi()["paths"]
+
+        for path, item in paths.items():
+            if not path.startswith("/v1/compliance"):
+                continue
+            for method, operation in item.items():
+                assert not operation.get("deprecated"), f"{method} {path}"

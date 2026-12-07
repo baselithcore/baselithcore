@@ -2,8 +2,7 @@
 
 The in-memory reference stores survive only for the process lifetime, which is
 the wrong property for records an authority can ask to see years later: the AI
-system registry, Annex IV technical documentation (retained 10 years under
-Art. 18), Art. 27 FRIAs and the Art. 30 ROPA are all long-lived artefacts.
+system registry is a long-lived artefact.
 
 Storage follows the same rationale as :mod:`baselith.core.incidents.persistence` —
 stdlib :mod:`sqlite3`, one JSON blob per record keyed by id, no new
@@ -20,13 +19,9 @@ blocking disk I/O, and issuing it from a coroutine stalls the whole event loop
 decode and domain rehydration — so the round-trip cost is paid once, not once
 per step.
 
-Seven of the stores below belong to artefacts that are leaving
-``baselith.core.compliance`` in 1.7 — ``SQLiteTechnicalDocumentationStore``,
-``SQLiteFriaStore``, ``SQLiteRopaStore``, ``SQLitePostMarketStore``,
-``SQLiteRiskManagementStore``, ``SQLiteInstructionsStore`` and
-``SQLiteDpiaStore``. Importing this module does not warn, because it is not a
-package ``__init__``. ``RecordExistsError``, ``SQLiteJsonStore`` and
-``SQLiteAiSystemStore`` stay.
+:class:`SQLiteJsonStore` is public so that a store of any other record can reuse
+the connection setup; :class:`SQLiteAiSystemStore` is the one store this package
+ships.
 """
 
 from __future__ import annotations
@@ -40,13 +35,6 @@ from pathlib import Path
 from threading import RLock
 from typing import Any
 
-from baselith.core.compliance.annex_iv import TechnicalDocumentation
-from baselith.core.compliance.dpia import DataProtectionImpactAssessment
-from baselith.core.compliance.fria import FundamentalRightsImpactAssessment
-from baselith.core.compliance.instructions import InstructionsForUse
-from baselith.core.compliance.post_market import PostMarketMonitoringPlan
-from baselith.core.compliance.risk_management import RiskManagementSystem
-from baselith.core.compliance.ropa import ProcessingActivity
 from baselith.core.compliance.types import AiSystem
 
 
@@ -57,17 +45,17 @@ class RecordExistsError(ValueError):
 class SQLiteJsonStore:
     """Single-table ``(id TEXT PRIMARY KEY, data TEXT)`` JSON store over SQLite.
 
-    The base of every durable store in this subsystem, public so a subclass can
+    The base of the durable stores in this subsystem, public so a subclass can
     add its own table without copying the connection setup. A subclass sets
     :attr:`_TABLE` and exposes its domain operations as async methods that wrap
     one blocking helper (``_upsert``, ``_insert``, ``_fetch``, ``_fetch_all`` or
     ``_delete``) through the matching ``_save``, ``_add``, ``_load``,
     ``_load_all`` or ``_remove`` coroutine, or call ``_mutate`` through
-    :func:`asyncio.to_thread` directly, as ``SQLitePostMarketStore.update`` does.
-    Each of those runs the whole unit of work on one worker thread, so a subclass
-    never touches ``self._conn`` from the event loop. The subclass serializes its
-    domain object to a JSON-able ``dict`` and rehydrates it from one; the base
-    stores neither.
+    :func:`asyncio.to_thread` directly for a read-modify-write that must not lose
+    a concurrent writer's change. Each of those runs the whole unit of work on
+    one worker thread, so a subclass never touches ``self._conn`` from the event
+    loop. The subclass serializes its domain object to a JSON-able ``dict`` and
+    rehydrates it from one; the base stores neither.
 
     Args:
         path: Database file. The parent directory is created and the file is made
@@ -225,159 +213,8 @@ class SQLiteAiSystemStore(SQLiteJsonStore):
         return await self._remove(system_id)
 
 
-class SQLiteTechnicalDocumentationStore(SQLiteJsonStore):
-    """Durable store for Annex IV technical documentation."""
-
-    _TABLE = "technical_documentation"
-
-    async def save(self, document: TechnicalDocumentation) -> None:
-        await self._save(document.id, document.to_dict())
-
-    async def get(self, document_id: str) -> TechnicalDocumentation | None:
-        return await self._load(document_id, TechnicalDocumentation.from_dict)
-
-    async def list_all(self) -> list[TechnicalDocumentation]:
-        return await self._load_all(TechnicalDocumentation.from_dict)
-
-    async def delete(self, document_id: str) -> bool:
-        return await self._remove(document_id)
-
-
-class SQLiteFriaStore(SQLiteJsonStore):
-    """Durable store for Art. 27 fundamental rights impact assessments."""
-
-    _TABLE = "fria_assessments"
-
-    async def save(self, assessment: FundamentalRightsImpactAssessment) -> None:
-        await self._save(assessment.id, assessment.to_dict())
-
-    async def get(self, assessment_id: str) -> FundamentalRightsImpactAssessment | None:
-        return await self._load(
-            assessment_id, FundamentalRightsImpactAssessment.from_dict
-        )
-
-    async def list_all(self) -> list[FundamentalRightsImpactAssessment]:
-        return await self._load_all(FundamentalRightsImpactAssessment.from_dict)
-
-    async def delete(self, assessment_id: str) -> bool:
-        return await self._remove(assessment_id)
-
-
-class SQLiteRopaStore(SQLiteJsonStore):
-    """Durable store for the GDPR Art. 30 register of processing activities."""
-
-    _TABLE = "processing_activities"
-
-    async def save(self, activity: ProcessingActivity) -> None:
-        await self._save(activity.id, activity.to_dict())
-
-    async def get(self, activity_id: str) -> ProcessingActivity | None:
-        return await self._load(activity_id, ProcessingActivity.from_dict)
-
-    async def list_all(self) -> list[ProcessingActivity]:
-        return await self._load_all(ProcessingActivity.from_dict)
-
-    async def delete(self, activity_id: str) -> bool:
-        return await self._remove(activity_id)
-
-
-class SQLitePostMarketStore(SQLiteJsonStore):
-    """Durable store for Art. 72 post-market monitoring plans.
-
-    Observations travel inside the plan payload, so the collected-data history
-    — the evidence that monitoring was *active* — survives a restart with it.
-    """
-
-    _TABLE = "post_market_plans"
-
-    async def save(self, plan: PostMarketMonitoringPlan) -> None:
-        await self._save(plan.id, plan.to_dict())
-
-    async def get(self, plan_id: str) -> PostMarketMonitoringPlan | None:
-        return await self._load(plan_id, PostMarketMonitoringPlan.from_dict)
-
-    async def list_all(self) -> list[PostMarketMonitoringPlan]:
-        return await self._load_all(PostMarketMonitoringPlan.from_dict)
-
-    async def update[R](
-        self, plan_id: str, change: Callable[[PostMarketMonitoringPlan], R]
-    ) -> tuple[PostMarketMonitoringPlan, R] | None:
-        """Apply ``change`` to the stored plan atomically (see ``_mutate``)."""
-        return await asyncio.to_thread(
-            self._mutate,
-            plan_id,
-            PostMarketMonitoringPlan.from_dict,
-            PostMarketMonitoringPlan.to_dict,
-            change,
-        )
-
-    async def delete(self, plan_id: str) -> bool:
-        return await self._remove(plan_id)
-
-
-class SQLiteRiskManagementStore(SQLiteJsonStore):
-    """Durable store for Art. 9 risk management files."""
-
-    _TABLE = "risk_management"
-
-    async def save(self, file: RiskManagementSystem) -> None:
-        await self._save(file.id, file.to_dict())
-
-    async def get(self, file_id: str) -> RiskManagementSystem | None:
-        return await self._load(file_id, RiskManagementSystem.from_dict)
-
-    async def list_all(self) -> list[RiskManagementSystem]:
-        return await self._load_all(RiskManagementSystem.from_dict)
-
-    async def delete(self, file_id: str) -> bool:
-        return await self._remove(file_id)
-
-
-class SQLiteInstructionsStore(SQLiteJsonStore):
-    """Durable store for Art. 13 instructions for use."""
-
-    _TABLE = "instructions_for_use"
-
-    async def save(self, instructions: InstructionsForUse) -> None:
-        await self._save(instructions.id, instructions.to_dict())
-
-    async def get(self, instructions_id: str) -> InstructionsForUse | None:
-        return await self._load(instructions_id, InstructionsForUse.from_dict)
-
-    async def list_all(self) -> list[InstructionsForUse]:
-        return await self._load_all(InstructionsForUse.from_dict)
-
-    async def delete(self, instructions_id: str) -> bool:
-        return await self._remove(instructions_id)
-
-
-class SQLiteDpiaStore(SQLiteJsonStore):
-    """Durable store for GDPR Art. 35 data protection impact assessments."""
-
-    _TABLE = "dpia_assessments"
-
-    async def save(self, assessment: DataProtectionImpactAssessment) -> None:
-        await self._save(assessment.id, assessment.to_dict())
-
-    async def get(self, assessment_id: str) -> DataProtectionImpactAssessment | None:
-        return await self._load(assessment_id, DataProtectionImpactAssessment.from_dict)
-
-    async def list_all(self) -> list[DataProtectionImpactAssessment]:
-        return await self._load_all(DataProtectionImpactAssessment.from_dict)
-
-    async def delete(self, assessment_id: str) -> bool:
-        return await self._remove(assessment_id)
-
-
 __all__ = [
     "RecordExistsError",
     "SQLiteAiSystemStore",
-    "SQLiteDpiaStore",
-    "SQLiteFriaStore",
-    "SQLiteInstructionsStore",
     "SQLiteJsonStore",
-    "SQLitePostMarketStore",
-    "SQLiteRiskManagementStore",
-    "SQLiteRopaStore",
-    "SQLiteTechnicalDocumentationStore",
 ]

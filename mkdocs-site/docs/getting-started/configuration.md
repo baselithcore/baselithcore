@@ -209,27 +209,21 @@ Declared in `baselith.core.config.chat`.
 | `CHAT_SERVICE_FACTORY` | `str \| None` | *empty* | Import path to a custom chat service factory |
 | `CHAT_STREAMING_ENABLED` | `bool` | `True` | Enable streaming responses |
 
-## AI-governance configuration (EU AI Act, GDPR accountability artefacts)
+## AI-governance configuration (EU AI Act inventory and posture)
 
 Declared in `baselith.core.config.compliance`.
 
 | Variable | Type | Default | Description |
 | --- | --- | --- | --- |
 | `COMPLIANCE_BLOCK_PROHIBITED_PRACTICES` | `bool` | `False` | : Refuse to register a system that declares an Art. 5 prohibited practice, : instead of recording it as PROHIBITED and continuing. Off by default so : an operator can inventory a system *before* deciding to retire it. |
-| `COMPLIANCE_DOCUMENTS_DB_PATH` | `str \| None` | *empty* |  |
-| `COMPLIANCE_DPIA_DB_PATH` | `str \| None` | *empty* |  |
-| `COMPLIANCE_DPO_CONTACT` | `str \| None` | *empty* |  |
+| `COMPLIANCE_DOCUMENTS_DB_PATH` | `str \| None` | *empty* | : Reported by the compliance profile check as a durable-store requirement of : the `ai-act-high-risk` and `full` postures; no module of this package : reads it to open a store. |
+| `COMPLIANCE_DPIA_DB_PATH` | `str \| None` | *empty* | : Reported by the compliance profile check as a requirement of the `gdpr` : and `full` postures; no module of this package reads it to open a store. |
 | `COMPLIANCE_ENABLED` | `bool` | `False` |  |
-| `COMPLIANCE_FRIA_DB_PATH` | `str \| None` | *empty* |  |
-| `COMPLIANCE_INSTRUCTIONS_DB_PATH` | `str \| None` | *empty* |  |
-| `COMPLIANCE_POST_MARKET_DB_PATH` | `str \| None` | *empty* |  |
-| `COMPLIANCE_POST_MARKET_SWEEP_ENABLED` | `bool` | `False` | : Run the daily Art. 72 review sweep, which surfaces plans past their : review cadence. Off by default like every other background loop. |
-| `COMPLIANCE_PROVIDER_CONTACT` | `str \| None` | *empty* |  |
-| `COMPLIANCE_PROVIDER_NAME` | `str \| None` | *empty* | : Identity of the operator, used to pre-fill generated documentation. |
-| `COMPLIANCE_REGISTRY_DB_PATH` | `str \| None` | *empty* | : Durable stores. Unset keeps the non-durable in-memory reference stores, : so behaviour is unchanged unless a path is provided. |
-| `COMPLIANCE_RISK_DB_PATH` | `str \| None` | *empty* |  |
-| `COMPLIANCE_ROPA_DB_PATH` | `str \| None` | *empty* |  |
-| `COMPLIANCE_SOC2_DB_PATH` | `str \| None` | *empty* | : SOC 2 readiness: scopes, controls and evidence, in one file. Evidence : recorded over a Type II period must outlive the process by the length of : the audit, so set it before the first engagement. |
+| `COMPLIANCE_INSTRUCTIONS_DB_PATH` | `str \| None` | *empty* | : Reported by the compliance profile check, like `COMPLIANCE_DOCUMENTS_DB_PATH`. |
+| `COMPLIANCE_POST_MARKET_DB_PATH` | `str \| None` | *empty* | : Reported by the compliance profile check, like `COMPLIANCE_DOCUMENTS_DB_PATH`. |
+| `COMPLIANCE_POST_MARKET_SWEEP_ENABLED` | `bool` | `False` | : Reported by the compliance profile check, which asks whether a recurring : review sweep is switched on. This package runs no sweep: setting it starts : nothing. |
+| `COMPLIANCE_REGISTRY_DB_PATH` | `str \| None` | *empty* | : Durable store of the AI system registry. Unset keeps the non-durable : in-memory reference store, so behaviour is unchanged unless a path is : provided. |
+| `COMPLIANCE_RISK_DB_PATH` | `str \| None` | *empty* | : Reported by the compliance profile check, like `COMPLIANCE_DOCUMENTS_DB_PATH`. |
 
 ## Evaluation configuration (`EVAL_`)
 
@@ -1123,4 +1117,4 @@ baselith config env        # unknown or misspelled variables in the environment
 baselith doctor            # connectivity and configuration diagnostics
 ```
 
-761 settings documented.
+755 settings documented.

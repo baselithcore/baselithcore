@@ -7,9 +7,8 @@ the system fall into**. Without those two, "are we compliant?" has no answer —
 Art. 11 technical documentation, Art. 27 FRIA, Art. 49 registration and Art. 73
 incident reporting all attach to a *specific system in a specific category*.
 
-This module models those facts. :mod:`baselith.core.compliance.registry` stores them,
-:mod:`baselith.core.compliance.classification` derives the category, and the Annex IV /
-FRIA / ROPA modules consume them.
+This module models those facts. :mod:`baselith.core.compliance.registry` stores them
+and :mod:`baselith.core.compliance.classification` derives the category.
 
 Timestamps are timezone-aware UTC.
 """

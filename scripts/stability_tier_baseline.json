@@ -28,7 +28,6 @@
     "baselith.core.cache -> baselith.core.nlp": "lazy",
     "baselith.core.cache -> baselith.core.utils": "eager",
     "baselith.core.cli -> baselith.core.marketplace": "eager",
-    "baselith.core.compliance -> baselith.core.thirdparty": "lazy",
     "baselith.core.config -> baselith.core.transparency": "eager",
     "baselith.core.config -> baselith.core.utils": "eager",
     "baselith.core.connectors -> baselith.core.thirdparty": "lazy",

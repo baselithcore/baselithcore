@@ -1,7 +1,7 @@
 """The coding agent in the AI-system inventory, and its output marked as AI-generated.
 
 Both go through ``core`` seams only (``baselith.core.compliance``, ``baselith.core.transparency``), so the plugin
-works the same where no compliance console is installed. Registration is idempotent across
+works the same whatever else is installed. Registration is idempotent across
 processes (deterministic uuid5 id, facts refreshed in place) and never fails the boot; marking
 never fails a task.
 """

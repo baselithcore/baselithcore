@@ -131,35 +131,15 @@ class TestComplianceBounds:
             with pytest.raises(ValidationError):
                 RegisterSystemRequest(**payload)
 
-    def test_observation_context_is_size_bounded(self) -> None:
-        from baselith.plugins.api_routers.compliance import ObservationRequest
-
-        ObservationRequest(metric="m", value=1.0, context={"k": "v"})
-        with pytest.raises(ValidationError):
-            ObservationRequest(metric="m", value=1.0, context={"k": "v" * 20_000})
-        with pytest.raises(ValidationError):
-            ObservationRequest(
-                metric="m", value=1.0, context={f"k{i}": i for i in range(51)}
-            )
-
     def test_every_list_endpoint_paginates(self) -> None:
         from baselith.plugins.api_routers import compliance
-        from baselith.plugins.api_routers.routes import compliance_artefacts
 
         app = FastAPI()
         app.include_router(compliance.router)
-        app.include_router(compliance_artefacts.router)
         paths = app.openapi()["paths"]
         listing = [
             "/compliance/systems",
             "/compliance/pending-registration",
-            "/compliance/documentation",
-            "/compliance/fria",
-            "/compliance/ropa",
-            "/compliance/post-market",
-            "/compliance/risk-management",
-            "/compliance/instructions",
-            "/compliance/dpia",
             "/compliance/automated-decisions",
         ]
         for path in listing:
