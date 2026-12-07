@@ -489,7 +489,12 @@ await provider.delete_many(["id-1", "id-2", "id-3"])
 ```
 
 `add()` is now a one-item `add_many()`: both funnel into a single
-`VectorStoreService.index()` call, which handles a batch end to end. Symmetrically,
+`VectorStoreService.index()` call, which handles a batch end to end. Before its
+first write a provider creates its collection through
+`VectorStoreService.create_collection()` (idempotent: an existing collection is
+only checked for its width, and a width mismatch still raises). It used to assume
+the collection existed, so on a fresh vector store every memory write failed
+after its retries with "Collection `agent_memory` doesn't exist". Symmetrically,
 `delete_many(item_ids: list[str]) -> None` funnels into
 `VectorStoreService.delete_documents()` — one filtered delete for the whole
 batch instead of one round-trip per ID.
