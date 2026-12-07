@@ -27,8 +27,14 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
+from baselith.core.agent._handoff import (
+    HandoffPolicy,
+    render_untrusted_block,
+    resolve_handoff,
+)
 from baselith.core.agent._safety import DEFAULT, shared_loop_limits
 from baselith.core.observability.logging import get_logger
+from baselith.core.orchestration.tool_output import UNTRUSTED_OUTPUT_SYSTEM_RULE
 
 logger = get_logger(__name__)
 
@@ -89,11 +95,30 @@ class LLMManagerSelector:
     Any failure — LLM error, malformed JSON, unknown name — degrades to
     the round-robin choice with a logged warning: a flaky manager slows
     the conversation down, it never ends it.
+
+    The transcript is other agents' words. ``handoff`` says how they are
+    treated on the way into the moderator's prompt (see
+    :class:`~baselith.core.agent.HandoffPolicy`): ``None`` takes the
+    deployment setting (``ORCHESTRATOR_CREW_HANDOFF``, ``raw`` by default,
+    which pastes them in unchanged); a protecting policy bounds each message,
+    scans it and wraps it in the untrusted-content envelope. Either way the
+    moderator's answer is only ever accepted if it names a participant.
     """
 
-    def __init__(self, llm_service: Any, *, transcript_tail: int = 10) -> None:
+    def __init__(
+        self,
+        llm_service: Any,
+        *,
+        transcript_tail: int = 10,
+        handoff: HandoffPolicy | None = None,
+    ) -> None:
+        if handoff is not None and not isinstance(handoff, HandoffPolicy):
+            raise TypeError(
+                f"handoff must be a HandoffPolicy or None, not {type(handoff).__name__}"
+            )
         self._llm = llm_service
         self._tail = transcript_tail
+        self._handoff = handoff
         self._fallback = RoundRobinSelector()
 
     async def select(
@@ -106,7 +131,15 @@ class LLMManagerSelector:
             f"- {p.name}: {', '.join(p.capabilities) or 'generalist'}"
             for p in participants
         )
-        tail = "\n".join(f"{m.speaker}: {m.content}" for m in transcript[-self._tail :])
+        policy = resolve_handoff(self._handoff)
+        tail = "\n".join(
+            f"{m.speaker}: "
+            + render_untrusted_block(
+                str(m.content), source=f"group_chat:{m.speaker}", policy=policy
+            )
+            for m in transcript[-self._tail :]
+        )
+        rule = f"{UNTRUSTED_OUTPUT_SYSTEM_RULE}\n\n" if policy.envelope else ""
         prompt = f"""You are moderating a working conversation. Pick who should speak next.
 
 TOPIC: {topic}
@@ -114,7 +147,7 @@ TOPIC: {topic}
 PARTICIPANTS:
 {roster}
 
-TRANSCRIPT (most recent last):
+{rule}TRANSCRIPT (most recent last):
 {tail or "(not started)"}
 
 Write your reasoning FIRST, then answer with JSON in this exact key order:

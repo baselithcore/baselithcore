@@ -13,7 +13,7 @@ import time
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from baselith.core.world_model.mandates import (
+from baselith.core.ap2.mandates import (
     CartItem,
     CartMandate,
     InMemoryReplayGuard,

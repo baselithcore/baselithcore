@@ -62,17 +62,84 @@ class ManagedSkillWriter:
         """The managed skills root directory."""
         return self._root
 
-    async def write(self, proposal: SkillProposal) -> Path:
+    async def write(self, proposal: SkillProposal, *, replace: bool = True) -> Path:
         """Persist *proposal* as the next version of its skill.
+
+        Args:
+            proposal: The skill to write.
+            replace: When the skill already exists, archive it and replace it
+                (the default, and what this method always did). ``False``
+                makes the call create-only: an existing skill is left
+                untouched and the call raises, so a caller that means to
+                *create* can never overwrite one that appeared in the
+                meantime.
 
         Returns:
             Path of the written ``SKILL.md``.
 
         Raises:
-            ValueError: On an unsafe name or a body that breaks the
-                frontmatter round-trip (e.g. a body starting with ``---``).
+            ValueError: On an unsafe name, a body that breaks the
+                frontmatter round-trip (e.g. a body starting with ``---``),
+                or ``replace=False`` over an existing skill.
         """
-        return await asyncio.to_thread(self._write_sync, proposal)
+        return await asyncio.to_thread(self._write_sync, proposal, replace)
+
+    async def read_body(self, name: str) -> str | None:
+        """Return the body of the active ``SKILL.md`` of *name*, or ``None``.
+
+        Raises:
+            ValueError: On an unsafe name.
+        """
+        return await asyncio.to_thread(self._read_body_sync, name)
+
+    async def read_description(self, name: str) -> str | None:
+        """Return the description of the active ``SKILL.md`` of *name*, or ``None``.
+
+        Raises:
+            ValueError: On an unsafe name.
+        """
+        return await asyncio.to_thread(self._read_description_sync, name)
+
+    async def revise(
+        self,
+        name: str,
+        body: str,
+        *,
+        source_pattern_ids: list[str] | None = None,
+        expected_body: str | None = None,
+    ) -> Path:
+        """Replace the body of an existing skill, keeping its identity.
+
+        The name and description stay as they were written; the previous
+        version is archived exactly as for any later version, so
+        :meth:`rollback` restores it and the integrity hash follows.
+
+        Args:
+            name: The existing skill.
+            body: The complete new body.
+            source_pattern_ids: Patterns that motivated the revision.
+            expected_body: When given, the revision is written only if the
+                skill's current body is exactly this: the body the revision was
+                made from. A skill that changed in the meantime is left
+                alone and the call raises, so two revisions racing on one
+                skill cannot silently overwrite each other (the displaced
+                version is always archived, so nothing is lost either way).
+
+        Returns:
+            Path of the written ``SKILL.md``.
+
+        Raises:
+            ValueError: Unsafe name, no such skill, a skill that no longer
+                matches ``expected_body``, or a body that breaks the
+                frontmatter round-trip.
+        """
+        return await asyncio.to_thread(
+            self._revise_sync,
+            name,
+            body,
+            list(source_pattern_ids or []),
+            expected_body,
+        )
 
     async def rollback(self, name: str) -> bool:
         """Restore the most recent archived version of skill *name*.
@@ -125,24 +192,71 @@ class ManagedSkillWriter:
     # Blocking internals (run in a worker thread)
     # ------------------------------------------------------------------
 
-    def _write_sync(self, proposal: SkillProposal) -> Path:
+    def _write_sync(self, proposal: SkillProposal, replace: bool = True) -> Path:
         skill_dir = self._skill_dir(proposal.name)
+        if not replace and (skill_dir / "SKILL.md").exists():
+            raise ValueError(
+                f"managed skill {proposal.name!r} already exists; refusing to "
+                "replace it (create-only write)"
+            )
         next_version = self._current_version(skill_dir) + 1
         rendered = _render(proposal, version=next_version)
         _validate_round_trip(proposal, rendered)
 
         skill_dir.mkdir(parents=True, exist_ok=True)
         skill_path = skill_dir / "SKILL.md"
-        if skill_path.exists():
+        if replace and skill_path.exists():
             versions_dir = skill_dir / ".versions"
             versions_dir.mkdir(exist_ok=True)
             _atomic_write(
                 versions_dir / f"{next_version - 1}.md",
                 skill_path.read_text(encoding="utf-8"),
             )
-        _atomic_write(skill_path, rendered)
+        if replace:
+            _atomic_write(skill_path, rendered)
+        else:
+            _atomic_create(skill_path, rendered)
         self._record_hash(skill_dir, rendered)
         return skill_path
+
+    def _read_body_sync(self, name: str) -> str | None:
+        skill_path = self._skill_dir(name) / "SKILL.md"
+        if not skill_path.exists():
+            return None
+        return split_frontmatter(skill_path.read_text(encoding="utf-8"))[1]
+
+    def _read_description_sync(self, name: str) -> str | None:
+        skill_path = self._skill_dir(name) / "SKILL.md"
+        if not skill_path.exists():
+            return None
+        front, _ = split_frontmatter(skill_path.read_text(encoding="utf-8"))
+        return str(front.get("description", "")) or None
+
+    def _revise_sync(
+        self,
+        name: str,
+        body: str,
+        source_pattern_ids: list[str],
+        expected_body: str | None,
+    ) -> Path:
+        skill_path = self._skill_dir(name) / "SKILL.md"
+        if not skill_path.exists():
+            raise ValueError(
+                f"managed skill {name!r} does not exist; nothing to revise"
+            )
+        front, current = split_frontmatter(skill_path.read_text(encoding="utf-8"))
+        if expected_body is not None and current != expected_body:
+            raise ValueError(
+                f"managed skill {name!r} changed since it was read; "
+                "refusing to overwrite the newer version"
+            )
+        proposal = SkillProposal(
+            name=name,
+            description=str(front.get("description", "")),
+            body=body,
+            source_pattern_ids=source_pattern_ids,
+        )
+        return self._write_sync(proposal, True)
 
     def _rollback_sync(self, name: str) -> bool:
         skill_dir = self._skill_dir(name)
@@ -239,6 +353,29 @@ def _atomic_write(path: Path, content: str) -> None:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
         raise
+
+
+def _atomic_create(path: Path, content: str) -> None:
+    """Create *path* with *content*, failing if it already exists.
+
+    The content is written to a temp file and hard-linked into place: the link
+    is atomic and refuses an existing target, so two writers racing to create
+    the same skill cannot both succeed, and a reader never sees a torn file.
+    """
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            raise ValueError(
+                f"managed skill file {path.parent.name!r} already exists; "
+                "refusing to replace it (create-only write)"
+            ) from None
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
 
 
 def _render(proposal: SkillProposal, *, version: int) -> str:

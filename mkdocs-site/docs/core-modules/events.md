@@ -48,8 +48,12 @@ baselith/core/events/
 ├── __init__.py
 ├── _singleton.py     # get_event_bus() / reset_event_bus() global accessor
 ├── bus.py            # EventBus
+├── durable.py        # DurableEventBridge (stream <-> local bus)
 ├── listener.py       # EventListener (aggregated metrics)
 ├── names.py          # EventNames constants
+├── routed.py         # RoutedEventBridge (two processes, one stream per direction)
+├── stream.py         # EventStream protocol, InMemoryEventStream
+├── stream_redis.py   # RedisEventStream
 ├── types.py          # Event, EventStats, handler type aliases
 └── validation.py     # EventSchemaRegistry, DeadLetterQueue
 ```
@@ -446,7 +450,191 @@ run, because a replica has no request context of its own.
     [`baselith.core.orchestration.idempotency`](orchestration.md#cross-process-tool-idempotency-idempotencypy)
     provides. A record that keeps failing is dropped after
     `POISON_DELIVERY_THRESHOLD` (5) deliveries rather than blocking the reclaim
-    path forever.
+    path forever. `RedisEventStream.reclaim()` reads each record's real
+    delivery count with one `XPENDING` per reclaimed batch, so the threshold
+    fires on Redis too (it falls back to `2` if that lookup fails).
+
+An `ack` that fails after the handlers ran is counted in `failed` and does not
+abandon the rest of the batch. The bridge remembers up to 1,024 such record
+ids; when one comes back through `reclaim()`, it is acknowledged without
+running the handlers again and counted in `stats.extra["duplicates_skipped"]`.
+That memory lives in the process, so a restart in between still redelivers.
+
+`DurableEventBridge(..., accept=predicate)` checks every record before it is
+emitted: one the predicate refuses, or one on which it raises, is acknowledged,
+never emitted, and counted in `stats.extra["rejected"]`. The checks run in a
+fixed order, each acknowledging the record without emitting it:
+
+1. **the poison threshold**: a record delivered more than
+   `POISON_DELIVERY_THRESHOLD` times is dropped without being looked at again,
+   so a record that kills the consumer (or one on which the predicate raises)
+   ends in a drop instead of a crash loop;
+2. **a record the stream marked `oversized`** (see below), counted in
+   `rejected`;
+3. **the `accept` predicate**;
+4. **a record already handled here** whose ack failed (`duplicates_skipped`).
+
+`RedisEventStream(client, max_field_bytes=n)` bounds what a reader decodes from
+a stream someone else writes. An entry with a raw field name or value longer
+than `n` bytes (measured on the reply as the client returns it, before any
+decoding), or with more than 32 fields, is never decoded or JSON-parsed: `read`
+and `reclaim` return it as a `StreamRecord` with `oversized=True` and an empty
+event, which the bridge acknowledges and counts in `rejected`. The default,
+`None`, decodes every entry as before; `InMemoryEventStream` never sets the
+flag. The whole reply still reaches the client, so bound the size of one
+argument on the Redis server too (`proto-max-bulk-len`). The rejection log line
+carries the event name truncated to 80 characters and `repr`'d, at warning
+level only on the 1st, 2nd, 4th, 8th... rejection and at debug otherwise, so a
+writer sending forged names cannot flood or forge the log. On success the bridge records
+`stats.extra["last_record_id"]` and `stats.extra["last_consumed_at"]` (epoch
+seconds); a failure sets `stats.extra["last_error"]` to the exception's class
+name.
+
+**A lost consumer group is re-created.** A Redis that restarts without its data
+comes back with no groups, and every `XREADGROUP` and `XAUTOCLAIM` then answers
+`NOGROUP`. `RedisEventStream` raises that reply (and only a reply whose error
+code is `NOGROUP`) as `StreamGroupMissingError` from
+`baselith/core/events/stream.py` (still a redis-py `ResponseError`). The bridge
+answers it by calling `ensure_group()` again, counts each re-creation in
+`stats.extra["group_recreated"]`, and retries on the next iteration; a
+re-creation that fails is retried the same way, and the first failure of an
+outage is logged at warning with its exception class (later ones at debug). The
+loss itself is logged at warning once per outage (until a read succeeds again),
+not once per retry, so an outage logs at most two warnings: the loss, and the
+first failed re-creation. Any other failed iteration is logged the same way, at
+warning on the first iteration of an outage and at debug after that, with
+`failed` and `last_error` still counting every one. After a failed iteration
+the consumer waits `block_ms`, capped at 5 s and never under 0.1 s, so
+`block_ms=0` cannot spin on a dead backend. The group restarts at the end
+of the stream, like any new group, so records appended between the loss and the
+re-creation are not delivered. `bridge.consume_failing` is `True` from a failed
+read, reclaim or ack until the next successful read. `InMemoryEventStream`
+offers `drop_group(group)` to exercise this path without Redis.
+
+Both stream classes also offer `group_info(group)`, a diagnostic outside the
+`EventStream` protocol: `{"length", "pending", "lag", "last_delivered_id"}`
+(`lag` is `None` for an unknown group, or on Redis before 7.0).
+`RedisEventStream.trim()` runs `XTRIM MAXLEN ~ maxlen`. The delivery-count
+lookup in `reclaim()` is scoped to the reclaiming consumer, so entries other
+members still hold in the same id range cannot crowd its own out.
+
+---
+
+## Routed bridge between two processes
+
+`DurableEventBridge` puts every replica of **one** deployment on one shared
+log. Some systems are instead split into two processes that trust each other
+unequally (one exposed, one holding the data), and each must send and receive
+only the events their contract names. Sharing one stream between them would let
+either side write anything the other then handles. `RoutedEventBridge` joins
+the two buses through **two streams, one per direction**:
+
+| Side | `outbound` | `inbound` | `publish_topics` | `accept_topics` |
+|------|------------|-----------|------------------|-----------------|
+| A | stream A→B | stream B→A | what A sends | what A takes from B |
+| B | stream B→A | stream A→B | what B sends | what B takes from A |
+
+Each stream has a single writer, so write access can be granted per direction.
+The two lists on one side must be disjoint, or an event would loop: the
+constructor raises `ValueError`.
+
+```python
+from baselith.core.events import RoutedEventBridge, register_routed_bridge
+from baselith.core.events.stream_redis import RedisEventStream
+
+bridge = RoutedEventBridge(
+    name="worker",
+    outbound=RedisEventStream(redis_client, key="jobs:worker->scheduler"),
+    inbound=RedisEventStream(redis_client, key="jobs:scheduler->worker"),
+    publish_topics={"job.finished"},
+    accept_topics={"job.requested"},
+    group="worker",
+    peer_group="scheduler",
+)
+await bridge.start()
+register_routed_bridge(bridge)        # get_routed_bridge("worker") finds it
+```
+
+`start()` creates this side's group on `inbound` **and** the peer's group on
+`outbound`. Groups start at the end of the log, so without the second one every
+event sent before the peer first started would be skipped. That is the only
+time this side creates the peer's group. Appending never needs a group, so
+forwarding keeps working while the peer's group is missing; if the store loses
+it later, the peer's own consumer re-creates it (see the durable bridge above).
+No periodic re-creation runs on the writing side, so records written while
+the peer's group is missing and the peer is down are skipped when the peer
+re-creates it. A `start()` that
+fails partway unsubscribes its forwarders and ends its writer before re-raising,
+so a retry forwards each event once; a `start()` called while another is still
+starting returns at once.
+
+**The accept list is the trust boundary.** A stream carries no sender
+authentication: whoever can write `inbound` can write any event name. A record
+whose name is not in `accept_topics`, or whose JSON-encoded `data` is larger
+than `max_record_bytes` (64 KiB by default), is acknowledged, never emitted,
+and counted in `rejected`. Keep `accept_topics` to the names the peer has a
+reason to send. The JSON size check re-encodes a record that was already
+decoded, so a reader facing an untrusted writer should also give its inbound
+`RedisEventStream` a `max_field_bytes` (the same value as `max_record_bytes` is
+a sound choice): an oversized entry is then refused before it is decoded.
+
+**The peer does not choose the tenant.** Every record names the tenant it was
+written under, and by default inbound handlers run under that tenant. With
+`RoutedEventBridge(..., inbound_tenant="t")` every inbound record runs under
+`"t"` instead and the record's own tenant is ignored (overridden, not
+rejected), so a peer that can write the stream cannot pick the tenant its events
+run under. Use it when the peer is less trusted than this side; `None` (the
+default) keeps the record's tenant.
+
+**Forwarding never blocks `emit`.** One bus handler per publish topic only
+enqueues the event, with the tenant current at `emit` time, on a bounded queue
+(`queue_size`, 1,000 by default) and returns. A single writer task appends,
+each append bounded by `append_timeout` (2 s). A full queue drops its oldest
+entry and counts it in `dropped`; a failed append keeps the entry at the head,
+records `last_forward_error`, turns `healthy` false and retries after 1 s. A
+failed inbound read, reclaim or ack (a lost group included) also turns `healthy`
+false, until the next read succeeds.
+`stop()` unsubscribes the forwarders but keeps the queue, so entries not yet
+sent go out after the next `start()`. Call `stop()` after `start()` has
+returned: stopping while a `start()` is still in flight is not supported. The
+forwarder carries the event's name, `data` and the tenant; the `source` and
+`correlation_id` given to `emit` are not forwarded, so the peer sees them as
+empty.
+
+Status pages look a bridge up with `get_routed_bridge(name)`. Registering
+before `start()` (the order to prefer) makes a bridge whose start is still in
+progress, or failed, visible as `running: false` / `healthy: false` rather
+than absent; registering after `start()` returns, as in the example above,
+leaves it unregistered until then.
+
+The reading side trims: after every 256 inbound records it calls the inbound
+stream's `trim()` when the stream has one, so the writer never needs the right
+to delete from the stream.
+
+!!! warning "At-least-once, and lossy under pressure"
+    Each direction inherits the durable bridge's at-least-once delivery, so a
+    handler on either side must tolerate a repeat. The outbound queue lives in
+    memory: what it holds is lost if the process dies, and the oldest entries
+    are dropped when it is full. A consumer that needs every event must be able
+    to recover the state from its source, not only from the bridge.
+
+`status()` is synchronous and does no I/O. It returns exactly these keys:
+
+| Key | Meaning |
+|-----|---------|
+| `name`, `running`, `healthy` | Identity; started; started, the last append did not fail, and inbound consumption is not failing (`running and not append_failing and not consume_failing`) |
+| `publish_topics`, `accept_topics` | The two lists, sorted |
+| `forwarded`, `dropped`, `queued` | Appends that succeeded; entries dropped from a full queue; entries waiting |
+| `last_forwarded_id`, `last_forward_error` | Id of the last append; class name of the last append failure (`None` once one succeeds) |
+| `consumed`, `acknowledged`, `failed`, `reclaimed` | Inbound counters of the underlying `DurableEventBridge` |
+| `rejected`, `duplicates_skipped` | Inbound records refused by the accept list, the size check or the stream's `max_field_bytes`; redeliveries skipped after a failed ack |
+| `last_consumed_id`, `last_consumed_at`, `last_consume_error` | Last emitted record, when (epoch seconds or `None`), and the last inbound error's class name (`StreamGroupMissingError`, or `RedisGroupMissingError` on Redis, for a lost group; it stays set after recovery) |
+
+`await bridge.stream_status()` returns `{"outbound": ..., "inbound": ...}`, each
+the stream's `group_info()`: `outbound` for the peer's group, `inbound` for this
+side's. A failure, or a call slower than `append_timeout`, becomes
+`{"error": "<ExceptionName>"}`; a stream without `group_info` reports
+`{"error": "unsupported"}`.
 
 ---
 

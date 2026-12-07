@@ -6,7 +6,9 @@ The `baselith/core/observability/` module provides structured logging, OpenTelem
 
 ```txt
 baselith/core/observability/
-├── logging.py    # Structured logging (structlog / stdlib fallback) + trace↔log correlation
+├── logging/      # Structured logging (structlog / stdlib fallback) + trace↔log correlation
+│                 #   _url_filter.py: masks the URLs httpx / httpcore log
+├── url_masking.py # mask_url, mask_urls_in_text: URLs made safe for a log line or an identity
 ├── tracing.py    # Tracer API (homegrown spans bridged into the OTel SDK)
 ├── span_exporters.py # Where homegrown spans go (console / memory / OTel bridge)
 ├── span_sink.py  # In-process fan-out of completed spans (dashboards, tests)
@@ -22,6 +24,7 @@ baselith/core/observability/
 ├── telemetry.py  # Thread-safe event counters + Prometheus export
 ├── metrics.py    # Prometheus metrics definitions
 ├── audit.py      # AuditLogger — typed audit events to pluggable sinks
+├── self_modify.py  # audit_self_modification — one record shape for self-modifications
 ├── cache.py      # Observability cache helpers
 ├── health.py     # CachedHealthCheck — TTL-cached health aggregation
 ├── sentry.py     # Sentry integration
@@ -614,6 +617,29 @@ await audit.log(
 Convenience helpers `log_auth`, `log_api_request`, and `log_chat` wrap the
 common event types.
 
+The tool path has three members of `AuditEventType`. `TOOL_INVOKE`
+(`tool.invoke`) and `TOOL_BLOCKED` (`tool.blocked`) are written by the
+orchestration enforcement chokepoint, one per gated tool call.
+`TOOL_HOOK_GRANT` (`tool.hook_grant`) is written by the tool-hook registry the
+first time it resolves whether a plugin's hooks may read argument and result
+views, and each time that answer changes: `resource` is the plugin, `action`
+is `tool_hooks.args`, `success` says whether the views are granted and
+`details.reason` names the condition that decided. It is a **system event**:
+the request during which the grant happened to be resolved did not decide
+it, so the registry builds the `AuditEvent` itself with `user_id="system"`
+and no tenant and hands it to `AuditLogger.log_event`, which does not fill
+in the request-bound identity the way `log` does. The full list of events
+and their sources is in
+[Audit Trail › What gets recorded](audit-trail.md#what-gets-recorded).
+
+Changes the system makes to its own behavior (a learned routing override, a
+prompt label moving to another version) are recorded through
+`baselith.core.observability.self_modify.audit_self_modification`, which gives
+every `self_modify.*` event the same `details`: `before`, `after`, `reason` and
+`actor`. It is fire-and-forget and never raises, so recording a decision cannot
+change it. See
+[Audit Trail › Self-modification](audit-trail.md#self-modification-self_modify).
+
 `user_id` and `tenant_id` are optional, in `log` and in `audit_emit()` alike.
 Left out, each defaults to the identity bound to the request context
 (`baselith.core.context`), so a call site several layers below the route still
@@ -795,6 +821,82 @@ everything up to the authority's last `@`, for scheme-relative URLs
 (`//user:pw@host`) as well. Anything that is not a `str` comes back as
 `[REDACTED]`.
 
+## URL masking
+
+A URL can carry a credential in four places: the userinfo (`user:pw@`), the
+query (`?token=`), the fragment, and the path itself, which is how hosted
+services publish a *capability URL* (`https://host/api/s/<SECRET>/mcp`).
+`redact_url_credentials` above handles the first. `mask_url(url)` and
+`mask_urls_in_text(text)` in `baselith.core.observability.url_masking` handle
+all four, for a URL that is about to be written into a log line, an error
+message or an identifier. They are not re-exported from
+`baselith.core.observability`.
+
+```python
+from baselith.core.observability.url_masking import mask_url, mask_urls_in_text
+
+mask_url("https://user:pw@api.example.com:8443/v1/hooks/EXAMPLEtokenValue123/run?token=abc&page=2#frag")
+# 'https://api.example.com:8443/v1/hooks/<h:e8cb833be5436765>/run?token=[REDACTED]&page=2'
+
+mask_urls_in_text('HTTP Request: POST https://api.example.com/s/Zx9qWert7Yu1/mcp "HTTP/1.1 200 OK"')
+# 'HTTP Request: POST https://api.example.com/s/<h:722bd9fb30e3cd85>/mcp "HTTP/1.1 200 OK"'
+```
+
+| Part of the URL | What `mask_url` does |
+| --------------- | -------------------- |
+| Scheme, host, port | Kept. |
+| Userinfo | Removed, with `redact_url_credentials`. |
+| Path | An allowlist, not a list of secret shapes. A `/`-separated segment is kept only when it is empty, a plain word (`^[A-Za-z][A-Za-z_-]{0,14}$`) or a short version or number (`^v?[0-9]{1,3}(\.[0-9]{1,2})?$`). Every other segment becomes `<h:` + the first 16 hex digits of the SHA-256 of the segment as written + `>`. |
+| Query | Each `key=value` pair is judged on its own. The value becomes `[REDACTED]` when the key names a credential (the structured-key rule of [Log masking](#log-masking), so `max_tokens` counts) or the value is not plain by the path rule. A key that is not plain is redacted whole. |
+| Fragment | Dropped. |
+| A URL that cannot be parsed | `[REDACTED]`. |
+
+The path rule is the one the MCP client uses to name a server (see
+[MCP › Server identity](mcp.md#server-identity)), and the helpers it needs
+(`mask_secret_path`, `segment_looks_secret`, `DIGEST_HEX_CHARS`) are
+re-exported from `baselith.core.mcp.server_identity` unchanged. The digest is
+stable, so one URL always reads the same in a log and two URLs that differ only
+in a secret segment stay distinguishable, and a rule that errs towards hiding
+means a harmless segment such as `tenant42` or `2024-11-05` is digested too.
+
+`mask_urls_in_text` runs `mask_url` on every `scheme://...` run of a message.
+A message with no `://` is returned as it is, without running the expression.
+A URL match stops at whitespace, quotes and angle brackets, so a segment that
+is already masked (`<h:...>`) ends it: masking is idempotent, and masking a
+masked message changes nothing.
+
+### The `httpx` and `httpcore` log filter
+
+`httpx` logs every request at INFO as `HTTP Request: POST <full URL> "HTTP/1.1 200 OK"`,
+with the URL passed as a `%s` argument, so a secret in it would reach the log
+whatever the structlog processors do to the fields of an entry.
+`configure_logging()` mounts a `UrlMaskingFilter`
+(`baselith/core/observability/logging/_url_filter.py`) on the loggers `httpx`,
+`httpcore` and five `httpcore` children (`httpcore.connection`,
+`httpcore.http11`, `httpcore.http2`, `httpcore.proxy`, `httpcore.socks`). A
+logger's filter applies only to records created on that very logger, which is
+why the children are named one by one. Loggers outside that list are not
+filtered.
+
+- **Before any handler.** The filter rewrites the formatted message through
+  `mask_urls_in_text`, so every handler receives the masked text.
+- **Installed on every path.** `configure_logging()` is what
+  `ensure_configured()` (the API factory, the migrations environment) and
+  `ensure_logging_configured()` call, and it installs the filter before it
+  checks for `structlog`, so the stdlib fallback is covered too.
+- **Idempotent.** A logger that already carries the filter is left alone, so
+  calling `configure_logging()` again adds no second filter. A record already
+  masked is not rewritten.
+- **Cheap.** The expression runs only when the formatted message contains
+  `://`.
+- **Never drops a record, never raises.** A record whose message cannot be
+  formatted or masked is kept with the text
+  `[log message withheld: its URLs could not be masked]`, not written raw.
+
+The MCP client does not rely on the filter for its own records: it logs
+`server=<identity>` and never the URL (see
+[MCP › Server identity](mcp.md#server-identity)).
+
 ## Redacting third-party text
 
 `baselith.core.observability.redaction.redact_secrets(text, secrets=())` and
@@ -806,6 +908,37 @@ plus OAuth `code` values (a numeric `code`, an HTTP status, is kept).
 `safe_snippet` redacts before it truncates, collapses control characters to a
 single line and bounds the length. `baselith.core.connectors` builds every error message
 with them.
+
+`redact_value(value)` is the same module's pass for a **structured** value
+that is about to be handed to code the caller does not own. It is the pass the
+log pipeline runs on every structured field, as a public function: a `dict`
+entry whose key names a credential is replaced with `[REDACTED]`, and every
+remaining string has its e-mail local parts and inline credentials masked.
+Lists and tuples are walked; a value of any other type is returned as is. The
+input is never mutated: a `dict`, `list`, `tuple` or `str` comes back as a
+redacted copy.
+
+```python
+from baselith.core.observability.redaction import redact_value
+
+redact_value({"to": "john.smith@example.com", "api_key": "sk-live", "n": 3})
+# {"to": "joh***@example.com", "api_key": "[REDACTED]", "n": 3}
+```
+
+Unlike the log processor it does not consult `LOG_MASKING_ENABLED`: it always
+masks.
+
+!!! note "Tool-hook views and approval previews use a stricter pass"
+    What a tool hook is shown of a call's arguments and result, and what a
+    reviewer is shown on an approval request, is **not** masked with this
+    module's log passes. It goes through a dedicated pass in
+    `baselith/core/orchestration/hook_redaction.py`, which adds Unicode
+    normalisation, URL userinfo, cookie headers, credential-named query
+    parameters, credential keys judged by word and prefix-shaped tokens on
+    top of `redact_text`. Log masking is unchanged by it: a key such as
+    `max_tokens` is still masked in a log field (substring rule) and
+    readable in a hook view (word rule). See
+    [Orchestration › What a view masks](orchestration.md#what-a-view-masks-and-what-it-does-not).
 
 The patterns run on text an outside party controls, so they are written to stay
 linear and complete: the keyword is found by a lookahead confined to one word,

@@ -320,6 +320,11 @@ class MCPConfig(AliasedSettings):
     # then fails closed. A repeated cursor is always an error.
     mcp_client_max_pages: int = Field(default=20, alias="MCP_CLIENT_MAX_PAGES", ge=1)
     mcp_client_max_items: int = Field(default=1000, alias="MCP_CLIENT_MAX_ITEMS", ge=1)
+    # Per-reviewer budget of the tool-list reviewers (baselith.core.mcp.tool_review):
+    # a reviewer that takes longer is handled by its own fail_closed.
+    mcp_tool_review_timeout_seconds: float = Field(
+        default=2.0, alias="MCP_TOOL_REVIEW_TIMEOUT_SECONDS", gt=0
+    )
     # Extra environment variable names a stdio server may inherit, on top of
     # the built-in allowlist (PATH, HOME, USER, LOGNAME, LANG, LANGUAGE, LC_*,
     # TMPDIR/TEMP/TMP, TZ, TERM and the Windows system variables). The parent

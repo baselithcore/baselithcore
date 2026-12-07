@@ -30,6 +30,12 @@ baselith/core/orchestration/
 ├── limits.py                # LoopBudget / LoopLimits guardrails
 ├── enforcement.py           # enforce_iteration / enforce_tool_invocation chokepoint
 ├── hooks.py                 # ToolHookRegistry — deterministic pre/post tool hooks
+├── hook_decisions.py        # ToolHookDenied, RequireApproval, RedactArgs (require_match), PreHookOutcome
+├── hook_views.py            # Masked, bounded argument/result views and their completeness
+├── hook_redaction.py        # The masking pass of hook views and approval previews
+├── hook_redact_apply.py     # Applying RedactArgs to the real arguments (fail-closed, obfuscation-aware)
+├── hook_grant_cache.py      # Lifetimes of a registry's view-grant answers
+├── hook_identity.py         # agent_id / run_id / tenant for the hook events; ambient and generated run scope
 ├── rate_limit.py            # ToolRateLimiter — sliding-window burst limit
 ├── contract.py              # AgentContract / ContractValidator
 ├── autonomy.py              # AutonomyPolicy / AutonomyUpgradeGate
@@ -61,6 +67,12 @@ baselith/core/orchestration/
 ├── mixins/                  # intent / handlers / execution mixins
 └── handlers/                # Built-in flow handlers (incl. streaming RAG twin)
 ```
+
+`baselith.core.orchestration.handlers` binds `SwarmHandler` on first access
+rather than at import: it is the one handler that pulls in a whole experimental
+package (`baselith.core.swarm`), and resolving any other built-in handler used
+to load it too. `from baselith.core.orchestration.handlers import SwarmHandler`
+is unchanged, and so is its place in `__all__`.
 
 Public exports (`from baselith.core.orchestration import ...`): `Orchestrator`,
 `IntentClassifier`, `BaseFlowHandler`, `BaseStreamHandler`, the protocols
@@ -116,27 +128,70 @@ chokepoint helpers in `baselith/core/orchestration/enforcement.py`:
 
 - `enforce_iteration(context)` — one `LoopBudget.tick()` per loop step.
 - `await enforce_tool_invocation(context, tool_name, category, cost_usd=...,
-  args=...)` — fail-closed order: contract capability check → autonomy
-  approval → budget tool-call/cost accounting → tool burst rate limit →
-  registered pre-hooks (see [Tool hooks](#tool-hooks-hookspy) and
-  [Tool burst rate limit](#tool-burst-rate-limit-rate_limitpy)).
+  args=..., accepts_rewrite=False)` — one tool call through every configured
+  control, fail-closed, in this order:
+
+    1. **Contract** — `ContractValidator.check_tool_call` refuses a tool
+       outside the agent's `allowed_tools` / `must_not` capabilities.
+    2. **Plugin capability** — `check_tool_permitted` refuses a tool outside
+       the bound plugin's declared `permissions.tools`
+       (under `BASELITH_PLUGIN_PERMISSIONS=enforce`).
+    3. **Pre-hooks** — a hook that raises blocks the call; the obligations
+       hooks return (`RequireApproval`, `RedactArgs`) are collected. See
+       [Tool hooks](#tool-hooks-hookspy).
+    4. **Redaction** — the PII kinds a hook named are masked in a copy of the
+       arguments. Every later step works on that copy. An obligation the
+       core cannot apply refuses the call.
+    5. **Approval** — `enforce_approval` asks a person when the category needs
+       it at the active autonomy level, or when a hook required it. One
+       request either way.
+    6. **Budget** — `LoopBudget.record_tool_call()` and, with `cost_usd`,
+       `LoopBudget.charge()`.
+    7. **Rate limit** — the
+       [tool burst rate limit](#tool-burst-rate-limit-rate_limitpy).
+    8. **Audit** — the `tool.invoke` or `tool.blocked` record.
+
+Pre-hooks sit ahead of the approval gate for two reasons: a policy has to
+decide before a person is asked, and the reviewer has to approve the
+arguments that will run, which are the redacted ones. The approval digest and
+preview, and the audit digest, are computed from the arguments after
+redaction.
+
+`enforce_tool_invocation` returns the arguments to execute with when a
+redaction changed them, and `None` otherwise (run with the original
+arguments). A caller that executes with the returned value says so with
+`accepts_rewrite=True`; without it a hook-requested redaction denies the
+call. See
+[Redaction is an obligation](#redaction-is-an-obligation-the-core-applies).
 
 Each helper is a no-op when its primitive is absent, so they are safe to call
 from any handler. `ParallelToolExecutor` calls `enforce_tool_invocation`
-itself for every call, so the contract, plugin capability, approval, budget,
-rate limit, pre-hooks and audit trail apply to parallel tool calls too; a
-denied call is skipped with a failed `ToolResult`, never raised into the
-gather. Workflow `TOOL` nodes take the same path when the workflow runs
-under an orchestration context (see
+itself for every call, so the contract, plugin capability, pre-hooks,
+redaction, approval, budget, rate limit and audit trail apply to parallel
+tool calls too; a denied call is skipped with a failed `ToolResult`, never
+raised into the gather. Workflow `TOOL` nodes take the same path when the
+workflow runs under an orchestration context (see
 [Workflows](workflows.md#node-types)).
+
+The executors that call `enforce_tool_invocation` are the typed `Agent` loop,
+the ReAct loop, `ParallelToolExecutor`, the swarm handler's sub-tasks, the
+sandboxed code a Tree-of-Thoughts thought runs, and workflow `TOOL` nodes. A
+test pins that set by call site. Other executors do not pass it: some are not
+driven by a model, some run their own loop. They are listed under
+[What is not gated](../architecture/agentic-patterns.md#what-is-not-gated).
 
 Every gated invocation is also recorded on the audit trail — `tool.invoke` on
 success, `tool.blocked` (with the refusal reason) when any gate raises. The
 record carries the tool name as `resource`, the autonomy category as
 `action`, `agent_id`/`tenant_id` from the context, and the arguments only as
 a SHA-256 digest of their canonical JSON (pass the optional `args` parameter
-to include it) — never the raw values. Emission is best-effort and can never
-break the tool path. See
+to include it) — never the raw values. When a pre-hook refused with
+`ToolHookDenied`, `details.reason` is the hook's reason and `details.rule`
+its rule id. When pre-hooks returned obligations, the record says which
+rules asked and what was done (`hook_rules`, `approval_required_by_hook`,
+`redacted_kinds`, `redaction_matches`; see
+[What the audit record says about obligations](#what-the-audit-record-says-about-obligations)).
+Emission is best-effort and can never break the tool path. See
 [Audit Trail › What gets recorded](audit-trail.md#what-gets-recorded).
 
 !!! note "Request-lifecycle concurrency"
@@ -972,7 +1027,7 @@ What each runner records (a step is replayed on resume, never re-executed):
 | `Colony.execute_batch` (ambient checkpoint) | per task: the auction (bids + winner) and the result `execute_fn` returned | no task is re-auctioned; finished tasks replay; an unfinished one runs on its recorded winner (see [Swarm](swarm.md#durable-colony-batches)) |
 | Streamed run (`process_stream`) | whatever its handler records, plus the delivered answer and its chunk boundaries on completion | a completed stream replays its events; an interrupted one replays its steps and regenerates the answer (see [durable streams](#durable-streams-process_stream-with-a-run-id)) |
 | Swarm handler | the LLM decomposition, each sub-task result, the synthesis | a resumed swarm gets the same sub-tasks back and runs only the unfinished ones |
-| Tree-of-Thoughts / MCTS | each generation call (with its sandbox runs) and each evaluation | the search rebuilds the same tree from the record (see [Reasoning](reasoning.md)) |
+| Tree-of-Thoughts / MCTS | each generation call (with its sandbox runs) and each evaluation | the search rebuilds the same tree from the record; the final answer written from its winning path is one unrecorded call that a resumed run makes again (see [Reasoning](reasoning.md)) |
 | Plugin agents | see the [coding / browser agents](agents.md) and [reasoning agent](../plugins/reasoning-agent.md) pages | |
 
 A step records only a **successful** call: a failure raises out of the step
@@ -1493,10 +1548,19 @@ channel exists:
     await record_approval_decision(store, "run-42", True, approver="giovanni")
     ```
 
+    A surface that shows a reviewer a request and takes the answer later should
+    [bind the decision to the request that was shown](#binding-a-decision):
+    the calls above write into whatever the run holds when they run.
+
 3. **Resume** — `process(run_id="run-42", resume=True)` re-enters the loop;
    completed steps replay, the gate consumes the recorded decision and the
    run continues (approved) or aborts with a terminal
-   `ApprovalRequiredError` (denied).
+   `ApprovalRequiredError` (denied). Recording a decision does **not** resume
+   the run: it writes the verdict into the pending request and returns, and
+   the run stays `awaiting_approval` until something resumes it.
+
+To find the runs waiting for step 2, use
+[`list_pending_approvals`](#listing-the-pending-approvals-list_pending_approvals).
 
 !!! warning "`approver` is required — `None` raises"
     An approval is the moment a human takes responsibility for something the
@@ -1538,7 +1602,11 @@ channel exists:
     The pending request carries `scope`, `occurrence` and `args_preview` — the
     call's arguments, credentials and e-mail local parts masked, each long
     string cut to 160 characters and the whole to 1000 — which `GET /approvals`
-    returns, so the reviewer reads what they approve instead of a hash. (A
+    returns, so the reviewer reads what they approve instead of a hash. The
+    preview is masked with the same pass as the tool-hook views (a value
+    under a credential-named key is blanked; see
+    [What a view masks](#what-a-view-masks-and-what-it-does-not)), before the
+    cut, so it is at least as safe as what a hook sees. (A
     `HUMAN` gate shows the value it would pass on.) A pause persisted by an
     earlier release has neither key and matches any visit once.
 
@@ -1604,6 +1672,162 @@ and the `/approvals` API. Set it to `false` to run without checkpointing:
       consumes the recorded decision and the run continues or aborts. The
       run's request inputs are restored like on any resume; **409** when
       another executor holds the run's lease.
+
+#### Binding a decision to the request the reviewer saw {#binding-a-decision}
+
+By default `record_approval_decision` writes into whatever pending request the
+run holds when it runs, and replaces a decision that is already there. Between
+a reviewer reading a request and clicking, the run may have moved on to a
+different pending call (a stale tab), or a second click or a second reviewer
+may overwrite the first answer. Four optional keyword arguments close that:
+
+| Argument | Default | Effect |
+|----------|---------|--------|
+| `expected_tool` | `None` | Records only when the pending request is for this tool. |
+| `expected_digest` | `None` | Likewise for the request's `args_digest`, the SHA-256 of the call's canonical arguments (what `PendingApproval.args_digest` carries). A request bound by name only has no digest and matches no `expected_digest`. |
+| `allow_overwrite` | `True` | `False` refuses a request whose slot already holds a decision, instead of replacing it. |
+| `reason_out` | `None` | A list. When nothing was recorded, one reason is appended to it; on success it is left untouched. |
+
+When nothing is recorded the function returns `False`, and `reason_out`
+says which of three things happened. The reason strings are constants of
+`baselith.core.orchestration.checkpoint_approvals`:
+
+| `reason_out` gets | Constant | Meaning |
+|-------------------|----------|---------|
+| `"no_pending"` | `DECISION_NO_PENDING` | The run is unknown, or it holds no pending approval. |
+| `"mismatch"` | `DECISION_MISMATCH` | The pending request is for another tool than `expected_tool`, or its `args_digest` is not `expected_digest`. |
+| `"already_decided"` | `DECISION_ALREADY_DECIDED` | The request already holds a decision and `allow_overwrite` is `False`. |
+
+The checks run in that order, so a run with no pending request reports
+`no_pending` whatever else was asked. Without `reason_out` the only signal is
+`False`; the argument is the way to tell the cases apart without a second
+read, which would race with the decision it is trying to explain.
+
+```python
+from baselith.core.orchestration.checkpoint_approvals import (
+    DECISION_ALREADY_DECIDED,
+    ApprovalPrincipal,
+    PendingApproval,
+    record_approval_decision,
+)
+
+
+async def decide(store, item: PendingApproval, approved: bool, user_id: str) -> str:
+    """Answer exactly the request ``item`` showed, once."""
+    why: list[str] = []
+    recorded = await record_approval_decision(
+        store,
+        item.run_id,
+        approved,
+        approver=ApprovalPrincipal(id=user_id, auth_method="oidc"),
+        expected_tool=item.tool_name,
+        expected_digest=item.args_digest,   # None for a request bound by name
+        allow_overwrite=False,
+        reason_out=why,
+    )
+    if recorded:
+        return "recorded"
+    # "no_pending": gone. "mismatch": the run asks for something else now.
+    # DECISION_ALREADY_DECIDED: someone answered first.
+    return "already answered" if why == [DECISION_ALREADY_DECIDED] else why[0]
+```
+
+**Check and write are one step.** With a binding, or with
+`allow_overwrite=False`, the decision is a compare-and-set on the
+checkpoint's `version`: every shipped store (in-memory, SQLite, and Postgres
+with `UPDATE ... WHERE version = %s`) refuses a write whose version is no
+longer the stored one, with `CheckpointConflictError`
+(`baselith.core.orchestration.checkpoint_errors`). A bound decision that hits
+that conflict reads the checkpoint again and checks again, up to three
+attempts in all. With `allow_overwrite=False`, of two concurrent decisions on
+the same request exactly one is recorded: the loser re-reads, finds the first
+decision and comes back `False` with `already_decided`. With overwriting left
+on, the loser still checks the binding again before it writes, so a decision
+never lands on a request other than the one it names, but a later answer
+replaces an earlier one. If the store keeps moving for all three attempts,
+`CheckpointConflictError` propagates.
+
+**The defaults change nothing.** With `expected_tool` and `expected_digest`
+`None` and `allow_overwrite=True`, the call behaves as before: any pending
+request is written, an existing decision is replaced, and one conflict raises
+`CheckpointConflictError` at once with no retry. Passing only `reason_out` does
+not bind the call. The audit event, the principal rules and the persisted
+decision shape are the same in every case, and the audit event is written only
+for a decision that was recorded.
+
+The `POST /approvals/{run_id}/decision` route described above does not pass
+these arguments: it records into whatever is pending, as before.
+
+#### Listing the pending approvals (`list_pending_approvals`)
+
+`record_approval_decision` is the write half of a review;
+`list_pending_approvals` is the read half, for any surface that shows a
+reviewer what is waiting (an operator console, a CLI, a notification job). It
+reads the checkpoint store directly, so it needs no HTTP route. It is not
+re-exported from `baselith.core.orchestration`; import it from the module that
+holds it:
+
+```python
+from baselith.core.orchestration.checkpoint_approvals import (
+    PendingApproval,
+    list_pending_approvals,
+)
+
+# One tenant: what a tenant-facing surface should ask for.
+pending: list[PendingApproval] = await list_pending_approvals(
+    store, tenant_id="acme", limit=50
+)
+for item in pending:
+    print(item.run_id, item.tool_name, item.category, item.args_preview)
+```
+
+`list_pending_approvals(store, *, tenant_id=None, limit=100)` returns
+`PendingApproval` entries, newest first. `store` is any checkpoint store,
+including one that implements only the base protocol. A `PendingApproval` is a
+frozen dataclass:
+
+| Field | Content |
+|-------|---------|
+| `run_id` | The paused run: what `record_approval_decision` is called with. |
+| `tenant_id` | The run's tenant, or `None`. |
+| `tool_name`, `category` | The tool waiting for the decision and its autonomy category. |
+| `scope` | The gate's scope within the run (`""` at the top level). |
+| `requested_at` | When the request was made, as the store recorded it (a Unix timestamp). A request that predates the field takes the checkpoint's `updated_at`. |
+| `args_digest` | SHA-256 of the canonical arguments the request is bound to, or `None` for a request bound by name only. |
+| `args_preview` | The argument preview the pause recorded, if any: credentials and e-mail local parts masked, cut at 1000 characters. |
+| `intent` | The run's routed intent, if any. |
+
+What a listing contains and what it leaves out:
+
+- **Bounds.** It reads the `MAX_PENDING_APPROVALS` (`500`) most recent runs
+  paused `awaiting_approval`. `limit` defaults to `100` and is capped at that
+  same `500`; `0` or less returns `[]`. A paused run beyond the 500 most recent
+  is not listed, whatever `limit` says.
+- **Skipped entries.** A run whose request already holds a decision
+  (recorded, not yet consumed by a resume) is not pending for a reviewer and
+  is left out, and it does not count against `limit`. A row that fails to load
+  or holds a malformed request is skipped and logged at debug level: one
+  corrupt checkpoint never hides the others.
+- **Never the person's prompt.** The entry has no field for `Checkpoint.query`.
+  A reviewer of a tool call needs the call (tool, category, redacted
+  `args_preview`), not what the person typed, and a listing is the kind of
+  data that spreads: into a console, a notification, a log. A reviewer who
+  needs more reads the run itself (see
+  [Listing runs for an operator surface](#listing-runs-for-an-operator-surface-list_runs)).
+  The `GET /approvals` route above does not use this function: it has its own
+  cursor pagination and returns each run's `query`.
+- **Tenancy.** With `tenant_id` set, the caller's own tenant binding is kept,
+  so a request-bound caller sees its tenant and nothing more. With
+  `tenant_id=None` the listing is cross-tenant by construction, so the reads
+  run under `system_tenant_scope()` (`baselith.core.db.connection`), the way
+  the crash-recovery sweep does: under `DB_RLS_ENABLED` an unbound or
+  tenant-bound caller would otherwise see nothing, or one tenant. Only a
+  caller entitled to every tenant (an operator surface, a system plugin) may
+  ask for that. A tenant-facing route passes the tenant of the request.
+
+A decision recorded with `record_approval_decision` takes the run off the
+listing and nothing more: the run is still paused until it is resumed, as
+described in step 3 above.
 
 #### Crash recovery (`ORCHESTRATOR_CHECKPOINT_RESUME_ON_STARTUP`)
 
@@ -1964,6 +2188,15 @@ except ApprovalRequiredError as e:
 result = await tool(**args)
 ```
 
+Two keyword arguments let a caller ask for approval that the matrix would not
+require. The chokepoint uses them when a tool hook returned
+`RequireApproval` (see [Tool hooks](#tool-hooks-hookspy)):
+
+| Argument | Default | Effect |
+|----------|---------|--------|
+| `force` | `False` | Ask for approval whatever `policy.requires_approval(category)` says. The rest of the gate is unchanged: a decision already recorded on the checkpoint is consumed, a missing channel pauses the run (with a checkpoint) or refuses it (without). |
+| `reason` | `None` | Why approval is needed, shown to the reviewer. It is made a single line and cut at `MAX_APPROVAL_REASON_CHARS` (`500`) whoever passed it. On a synchronous request it is appended to the description as `Reason: …` and passed as `context["reason"]`; on a durable request it is put in front of the stored argument preview, and the combined preview is cut at `MAX_PREVIEW_CHARS` (`1000`). |
+
 Two core choke points apply the gate automatically:
 
 - **MCP server** — construct with `MCPServer(autonomy_policy=policy)`:
@@ -2002,36 +2235,944 @@ Two core choke points apply the gate automatically:
 ### Tool hooks (`hooks.py`)
 
 Prompts can only *suggest* side-effect policy ("always log writes", "lint
-after editing"); `ToolHookRegistry` enforces it deterministically. Operators
-register async callables matched by tool name (fnmatch glob) in two phases
-with asymmetric semantics — by design:
+after editing"); `ToolHookRegistry` enforces it deterministically. A hook is
+an async callable registered for the tools whose name matches an fnmatch glob
+(`*`, `db_*`), in one of two phases with different powers:
 
-- **`pre`** hooks run inside `enforce_tool_invocation`, after every built-in
-  gate has passed, and **may veto**: an exception raised by a pre-hook
-  propagates and blocks the invocation (fail-closed) — that is how a policy
-  hook says no.
+- **`pre`** hooks run inside `enforce_tool_invocation`, after the contract
+  and plugin-capability checks and before the approval gate, the budget and
+  the rate limit (the full order is under [Orchestrator](#orchestrator)).
+  They **decide**: a pre-hook can refuse the call, require a human approval,
+  or have personal data masked in the arguments.
 - **`post`** hooks are dispatched by the executors after an observation is
-  produced and are **observers**: exceptions are logged and swallowed, so a
-  broken audit/lint hook can never break the agent loop.
+  produced. They are **observers**: return values are ignored and exceptions
+  are logged and swallowed, so a broken audit or lint hook cannot break the
+  agent loop.
+
+| Module | Holds |
+|--------|-------|
+| `hooks.py` | `ToolHookEvent`, `ToolHookRegistry`, `get_tool_hook_registry`, `forget_tool_hook_grant`, `reset_tool_hook_registry`, `dispatch_post_event`. It re-exports the decision types, the view builders and the ambient identity scope (`hook_run_scope`, `current_hook_scope`, `HookScope`). |
+| `hook_decisions.py` | What a pre-hook can answer: `ToolHookDenied`, `RequireApproval`, `RedactArgs` (with its `require_match` flag), and the collected `PreHookOutcome`; `HookArgsGrant`. |
+| `hook_views.py` | `build_args_view_status`, `build_result_view_status` (and the forms without `_status`), and the `MAX_*` budgets. |
+| `hook_redaction.py` | The masking pass of the views and of approval previews: `mask_view_text`, `key_is_sensitive`, `SENSITIVE_KEY_WORDS`, `single_line`. |
+| `hook_redact_apply.py` | Applying `RedactArgs` to the real arguments, including the obfuscated values and `require_match`: `redaction_result`, `apply_redactions`, `parse_redaction_path`. |
+| `hook_grant_cache.py` | How long a registry remembers a grant answer: `GrantCache`, `GRANT_REFUSAL_TTL_SECONDS`, `UNDECIDED_RETRY_SECONDS`. |
+| `hook_identity.py` | One derivation of agent, run and tenant for both phases: `agent_id_of`, `run_id_of`, `ambient_tenant`, the ambient scope a host binds with `hook_run_scope` (`HookScope`, `current_hook_scope`, `resolve_hook_identity`, `MAX_HOOK_SCOPE_CHARS`) and the scope a run binds for itself when nothing names it (`generated_run_scope`, `run_identity_scope`, `identified_stream`). |
+
+#### Registering a hook
 
 ```python
-from baselith.core.orchestration.hooks import ToolHookEvent, get_tool_hook_registry
+from baselith.core.orchestration.hooks import (
+    ToolHookDenied,
+    ToolHookEvent,
+    get_tool_hook_registry,
+)
 
-async def forbid_demo_writes(event: ToolHookEvent) -> None:
-    if event.tenant_id == "prod-demo":
-        raise PermissionError(f"{event.tool_name} is frozen for this tenant")
+
+async def forbid_frozen_tenant(event: ToolHookEvent) -> None:
+    if event.tenant_id == "frozen-tenant":
+        raise ToolHookDenied(
+            f"{event.tool_name} is frozen for this tenant", rule="tenant.frozen"
+        )
+
 
 registry = get_tool_hook_registry()          # process-wide default registry
-registry.register("pre", "db_*", forbid_demo_writes)
+unregister = registry.register("pre", "db_*", forbid_frozen_tenant)
+
+# later, when the code that owns the hook shuts down
+unregister()
 ```
 
-`ToolHookEvent` carries `tool_name`, `category`, `phase`, `tenant_id`,
-`args_digest` (SHA-256 of the canonicalized arguments — never the raw
-values, which may hold secrets or PII) and phase-specific `metadata`. A
-registry placed on the orchestration context under `context["tool_hooks"]`
-overrides the process-wide default per request; with no registry the
-dispatch is a no-op, matching every other primitive the chokepoint consults.
-`reset_tool_hook_registry()` drops the default (tests / reconfiguration).
+`register(phase, matcher, hook, *, wants_args=False, owner=None)` returns a
+callable that removes exactly that registration. Registrations are compared
+by identity, so the same function registered twice is two registrations and
+each call removes one. Calling it a second time does nothing. Keep the
+callable and call it on shutdown: a component that is loaded again then does
+not leave a second copy of its hook behind.
+
+Matching hooks run one at a time, in registration order. A registry placed
+on the orchestration context under `context["tool_hooks"]` replaces the
+process-wide default for that request. The default registry is created on
+first use and starts empty, so with nothing registered the dispatch does
+nothing. `reset_tool_hook_registry()` drops the default registry with every
+registration in it (tests, reconfiguration).
+
+#### The event
+
+A hook receives one `ToolHookEvent`. Every field after `tool_name` has a
+default, and a hook must expect `None` wherever the type allows it.
+
+| Field | Type | Content |
+|-------|------|---------|
+| `tool_name` | `str` | Name of the tool being invoked. |
+| `category` | `str` | Autonomy category: `read_only`, `mutating`, `destructive` or `external_side_effect`. |
+| `phase` | `"pre"` or `"post"` | Which dispatch this is. |
+| `tenant_id` | `str \| None` | Owning tenant, when known. |
+| `args_digest` | `str \| None` | SHA-256 hex digest of the canonical JSON of the arguments. `None` when the call site passed no arguments. |
+| `metadata` | `dict` | Phase-specific extras. The core executors put `ok` and `elapsed_ms` on `post`. |
+| `agent_id` | `str \| None` | The calling agent, when it has an identifier. |
+| `run_id` | `str \| None` | The run the call belongs to, when there is one. |
+| `args_view` | `Mapping[str, Any] \| None` | Masked, bounded, read-only copy of the arguments. Set only for a hook that asked for it and whose owner is granted it. |
+| `result_view` | `str \| None` | `post` only: masked, bounded text of the observation, under the same grant. |
+| `args_view_complete` | `bool \| None` | `False` when anything of the arguments was cut, dropped, blanked or left out. `None` when there is no view. |
+| `result_view_complete` | `bool \| None` | The same for `result_view`. |
+
+The raw arguments and the raw observation are never on the event: they may
+hold credentials and personal data. `args_view` and `result_view` are left
+out of the event's `repr`, so logging an event does not log them.
+
+**Agent, run and tenant are the same on both phases of a call.** They are
+derived in one place (`hook_identity.py`), so a hook can pair the `post`
+event of a call with its `pre` event.
+
+| Field | Resolved as |
+|-------|-------------|
+| `agent_id` | An explicit identifier, else the name of the agent's contract (`AgentContract.name`, read through the `ContractValidator`), else the `agent_id` of the [ambient hook scope](#hook-run-scope), else the agent's `name` when the run [generated its own scope](#generated-run-identity), else `None`. Never an object id or a class name. |
+| `run_id` | The run-level id: the one the caller gave, else the `run_id` of the checkpoint, else the `run_id` of the [ambient hook scope](#hook-run-scope), else a [generated run id](#generated-run-identity) for a typed `Agent` or ReAct run, else `None`. Inside a child checkpoint scope it is still the run's id, never the scope's ledger id. |
+| `tenant_id` | The tenant bound to the request context; `None` outside a request. |
+
+Where the explicit identifier comes from, per call site:
+
+- **ReAct loop.** The `agent_id` attribute of the agent. The orchestrated
+  path (`ReasoningHandler`) sets it from `context["agent_id"]` when the
+  orchestration context has one. `run_id` is the checkpoint's.
+- **Typed `Agent` loop.** An `agent_id` attribute a host set on the agent.
+  `run_id` is the one passed to `agent.run`, else the checkpoint's.
+- **`ParallelToolExecutor`.** `ParallelToolExecutor(agent_id=..., run_id=...)`.
+  `agent_id` defaults to the contract's name when a `contract_validator` is
+  given. The orchestrated path passes `context["agent_id"]` and
+  `context["run_id"]` (else the checkpoint's `run_id`).
+- **A custom caller of `enforce_tool_invocation`.** `context["tenant_id"]`,
+  `context["agent_id"]` and `context["run_id"]`, the last falling back to
+  the `run_id` of `context["checkpoint"]`. Workflow `TOOL` nodes and the
+  Tree-of-Thoughts sandbox run are callers of this kind: they read whatever
+  the context they were given carries.
+
+A run binds its generated values in the slot a host's `hook_run_scope` uses,
+and only when nothing earlier in the table names the run, so they never
+replace an id the call already carries.
+
+A call that no step names still gets `None`. That is a call made outside a
+typed `Agent` or ReAct run (a `ParallelToolExecutor` used on its own, a workflow
+`TOOL` node, a custom caller of the chokepoint) with no enclosing run, no host
+scope and no explicit id, and a typed `Agent` or ReAct run whose agent has no
+`name`, no `agent_id` and no contract: its `agent_id` stays `None`. A hook must
+handle both.
+
+Workflow `TOOL` nodes and the Tree-of-Thoughts sandbox run go through the
+`pre` phase only. They dispatch no `post` event.
+
+#### Naming the calls of a host that owns its tool loop {#hook-run-scope}
+
+A host that drives its own tool loop on top of the typed `Agent` (a chat
+assistant, a service that answers one conversation turn per request) usually
+has no checkpoint and no agent contract, so its calls carry no id the host
+chose: at most the id each `agent.run` [generates for itself](#generated-run-identity),
+which a hook cannot tie to a conversation or a turn. Passing a `run_id` to
+`agent.run` would label the calls, but it also switches on the
+[idempotency ledger](#cross-process-tool-idempotency-idempotencypy)
+for the effectful tools, which is a separate decision. `hook_run_scope` labels
+the calls for the hooks and does nothing else, and it takes precedence over
+the generated ids.
+
+```python
+from baselith.core.agent import Agent, AgentResult
+from baselith.core.orchestration.hooks import (
+    ToolHookEvent,
+    get_tool_hook_registry,
+    hook_run_scope,
+)
+
+
+async def log_call(event: ToolHookEvent) -> None:
+    # Both phases of a call carry the same pair.
+    print(event.phase, event.tool_name, event.agent_id, event.run_id)
+
+
+registry = get_tool_hook_registry()
+registry.register("pre", "*", log_call)
+registry.register("post", "*", log_call)
+
+
+async def answer(
+    agent: Agent, conversation_id: str, turn: int, prompt: str
+) -> AgentResult:
+    # Bind it around the calls, not around the construction of the agent: the
+    # values are read when each event is built.
+    with hook_run_scope(run_id=f"{conversation_id}/{turn}", agent_id="my_assistant"):
+        return await agent.run(prompt)
+```
+
+`hook_run_scope(run_id=None, agent_id=None)` is a context manager that yields
+the effective `HookScope(run_id, agent_id)`. `current_hook_scope()` returns
+the scope in force, an empty `HookScope` outside one. Both are importable from
+`baselith.core.orchestration.hooks` and `baselith.core.orchestration.hook_identity`.
+
+- **Where it applies.** Every event the core builds for a tool call reads it:
+  the `pre` event of the chokepoint and the `post` event of the typed `Agent`
+  loop, the ReAct loop and `ParallelToolExecutor`. It is stored in a
+  `ContextVar`, so it survives `await`, reaches the tasks created inside the
+  block (each keeps the scope it was created with), is not seen by sibling
+  tasks, and is restored on exit even when the body raises.
+- **Resolution order.** One resolver, `resolve_hook_identity(agent_id, run_id)`,
+  serves every event site: the explicit value first (a `run_id` passed to
+  `agent.run`, an `agent_id` attribute on the agent, `context["agent_id"]` or
+  `context["run_id"]` of the gate context, the checkpoint's `run_id`, the
+  contract's name), then the ambient scope, then `None`. An empty string
+  counts as absent. The scope never overrides an id that is already known.
+  The ids a run [generates when nothing names it](#generated-run-identity)
+  are bound in that same ambient slot, and only when neither an explicit id
+  nor an ambient run id exists, so they are the last step before `None`.
+- **Nesting.** Scopes merge. An inner value that is not `None` wins; `None`
+  inherits the outer value.
+- **Bounds.** Each value must be a `str` or `None` (`TypeError` otherwise).
+  Control and format characters (Unicode categories `Cc` and `Cf`) are
+  removed, the text is stripped of surrounding whitespace and cut at
+  `MAX_HOOK_SCOPE_CHARS` (`256`, in `hook_identity.py`). A value that is empty
+  after that counts as `None`, so it inherits the outer value.
+- **Hook events only.** The pair reaches the `ToolHookEvent` and nothing
+  else. It is never part of an idempotency-ledger key, a checkpoint, a durable
+  approval request or the `tool.invoke` / `tool.blocked` audit record, which
+  keep deriving their ids from the gate context and the checkpoint as before.
+  A scope therefore never turns the ledger on, and the ledger key of a call
+  is the same with or without one.
+- **A label, not an identity.** The host chooses the values. They say which
+  conversation and which assistant a call belongs to; they do not prove who is
+  calling. `tenant_id` still comes from the request context, and a scope does
+  not change it.
+
+A call path that already knows its ids needs no scope: the orchestrated
+loops take them from the context and the checkpoint.
+
+#### Runs nobody named {#generated-run-identity}
+
+A typed `Agent` or `ReActAgent` run with no checkpoint, no `run_id` passed to
+`agent.run` and no host scope used to send `run_id=None` on every event. A hook
+that follows where an argument came from across the calls of a run, or that
+stops a run or an agent by id, had nothing to key on. Such a run now names
+itself when it starts: for the tool-hook events of that run, both phases, it
+carries a generated run id and, when nothing else names the agent, the agent's
+`name`.
+
+```python
+from baselith.core.agent import Agent
+from baselith.core.orchestration.hooks import ToolHookEvent, get_tool_hook_registry
+
+
+async def log_call(event: ToolHookEvent) -> None:
+    print(event.phase, event.tool_name, event.agent_id, event.run_id)
+
+
+registry = get_tool_hook_registry()
+registry.register("pre", "*", log_call)
+registry.register("post", "*", log_call)
+
+
+async def two_runs(agent: Agent) -> None:
+    # No checkpoint, no run_id, no hook scope; the host set agent.name.
+    agent.name = "support_bot"
+    await agent.run("first question")   # pre/post: support_bot 3f2a...
+    await agent.run("second question")  # pre/post: support_bot 9c41...
+```
+
+What the run binds, and when:
+
+- **When.** Only when the run has no run id from an explicit source (the
+  `run_id` passed to `agent.run`, the checkpoint's `run_id`) and no ambient
+  scope carries one. A checkpoint id, an explicit `run_id` and a host's
+  `hook_run_scope(run_id=...)` always win: nothing is generated, and the
+  agent's `name` is not bound either.
+- **The run id.** A fresh `uuid.uuid4().hex` (32 hex characters), one per run.
+  Each `agent.run(...)` and each `agent.run_events(...)` stream is its own run;
+  both phases of every call inside it carry the same id, and two runs of the
+  same agent carry two ids.
+- **The agent id.** The agent's `name` attribute, cleaned like any scope value
+  (control and format characters removed, cut at `MAX_HOOK_SCOPE_CHARS`), and
+  only when neither the agent (an `agent_id` attribute, or the name of its
+  contract) nor an ambient scope gives an agent id. A host that binds only
+  `hook_run_scope(agent_id=...)` keeps its agent id and gets the generated run
+  id. Neither `Agent` nor `ReActAgent` defines `name`: it is read from an
+  attribute a host or a subclass sets, and without one the agent id stays
+  `None`.
+- **Crews and group chats.** A crew task, and a group-chat participant that
+  wraps `agent.run`, each call `agent.run`, so each member run is its own run
+  with its own id. A host that wants one id for the whole crew binds
+  `hook_run_scope(run_id=...)` around `crew.run(...)`; every member's calls
+  then carry it, and, because that scope names no agent, no generated
+  `agent_id`. A crew that runs under a checkpoint hands each member an
+  explicit `run_id` and checkpoint scope, so nothing is generated for those
+  runs.
+- **Hook events only.** The generated values are read when a hook event is
+  built and nowhere else. They never reach an idempotency-ledger key (a
+  run with only a generated id has no ledger: a `run_id` passed to `agent.run`
+  is still what turns it on), a checkpoint, the `tool.invoke` / `tool.blocked`
+  audit record or an approval request, and neither `AgentResult` nor
+  `ReActResult` carries them. A hook that needs the id after the run has to
+  record it from the events.
+
+!!! note "A run started inside another run shares its identity"
+    The generated scope is an ordinary ambient scope while the run executes. A
+    tool that starts another `Agent` or `ReActAgent` run in the same task
+    context finds that scope, takes it for a host's, and binds nothing of its
+    own: the inner run's calls carry the outer run's id and the agent id the
+    outer run bound, even when the inner agent has a `name` (an `agent_id`
+    attribute or a contract on the inner agent still wins). To tell the two
+    apart, give the inner run a `run_id` or wrap it in its own
+    `hook_run_scope(run_id=..., agent_id=...)`.
+
+A stream is bound differently from a coroutine. A `ContextVar` set inside an
+async generator stays set in the consumer between two items and cannot be reset
+safely when the stream is closed from somewhere else, so
+`agent.run_events(...)` binds the scope only while the next item is being
+produced. The consumer's own context holds no scope between events, closing the
+stream early (`break`, `aclose`, garbage collection) leaves nothing to reset,
+and a host scope bound around the iteration is honoured, because the decision
+is made when the first item is asked for.
+
+The entry points use three functions of `baselith.core.orchestration.hook_identity`
+(they are not re-exported from `hooks`), which a custom run loop can use to
+behave the same way:
+
+| Function | Use |
+|----------|-----|
+| `generated_run_scope(agent, *, run_id)` | The `HookScope(run_id, agent_id)` the run would bind, or `None` when `run_id` (the run's id from an explicit source, or `None`) or an ambient scope already names the run. |
+| `run_identity_scope(agent, *, run_id)` | A context manager that binds it around a coroutine's body and restores the previous scope on exit, even when the body raises. Binds nothing when the run has an id. |
+| `identified_stream(agent, stream, *, run_id)` | An async generator that yields the items of `stream`, binding the scope per step as above, and closes `stream` with itself. |
+
+```python
+from baselith.core.orchestration.hook_identity import (
+    identified_stream,
+    run_identity_scope,
+)
+
+
+async def run_once(agent, prompt: str) -> str:
+    with run_identity_scope(agent, run_id=None):
+        # Your own loop; every tool call in it passes the chokepoint as usual.
+        return await my_tool_loop(agent, prompt)
+
+
+async def run_streamed(agent, prompt: str):
+    events = my_event_stream(agent, prompt)   # an async generator
+    async for item in identified_stream(agent, events, run_id=None):
+        yield item
+```
+
+`ReActAgent.run` uses `run_identity_scope` (with the checkpoint's `run_id`);
+`Agent.run` and `Agent.run_events` use `identified_stream`.
+
+#### What a pre-hook can decide
+
+| The hook | Effect |
+|----------|--------|
+| returns `None` | Allows the call, as far as this hook is concerned. |
+| raises `ToolHookDenied(reason, rule=None)` | Refuses the call. `ToolHookDenied` is a `PermissionError`; its `reason` and `rule` are written to the `tool.blocked` audit record as `details.reason` and `details.rule`, after the cleaning described under [Text a hook supplies](#text-a-hook-supplies). |
+| raises any other exception | Also refuses the call (fail-closed). The audit record carries `str(exc)` as the reason and no rule. |
+| returns `RequireApproval(reason, rule=None)` | A person must approve the call, whatever the autonomy matrix says. |
+| returns `RedactArgs(kinds, paths=(), reason="", rule=None, *, require_match=False)` | The core masks the named PII kinds in the arguments before the call runs. With `require_match=True` it refuses the call when nothing matched. |
+| returns a `list` or `tuple` of those two | Each obligation is collected. |
+| returns anything else (`True`, a `dict`, a string) | Refuses the call with `ToolHookDenied`, rule `hook.invalid_return`. An answer the core cannot read is a policy it cannot honour. |
+
+A raise stops the dispatch: later hooks do not run. Otherwise every matching
+pre-hook runs and their obligations add up. `dispatch_pre` returns them as a
+`PreHookOutcome(approvals, redactions)`.
+
+A hook that requires approval:
+
+```python
+from baselith.core.orchestration.hooks import (
+    RequireApproval,
+    ToolHookEvent,
+    get_tool_hook_registry,
+)
+
+
+async def review_external_calls(event: ToolHookEvent) -> RequireApproval | None:
+    if event.category == "external_side_effect":
+        return RequireApproval("outbound call to a third party", rule="egress.review")
+    return None
+
+
+get_tool_hook_registry().register("pre", "*", review_external_calls)
+```
+
+The chokepoint then makes **one** approval request, through
+`enforce_approval(..., force=True, reason=...)`, with the reasons of every
+hook that asked (see [Text a hook supplies](#text-a-hook-supplies) for how
+they are shown). The request takes the same paths as an approval the matrix
+required:
+
+- a decision already recorded on the checkpoint is consumed (resume);
+- a synchronous `human_intervention` channel is asked, with the reason in
+  the description and in `context["reason"]`;
+- with a checkpoint and no channel the run pauses durably
+  (`ApprovalPendingError`), and the reason is put in front of the pending
+  request's `args_preview`;
+- with neither, the call is refused with `ApprovalRequiredError`.
+
+A context that carries no `autonomy_policy` still gets the request: the
+default `AutonomyPolicy()` is used only to name the level in the request
+text.
+
+#### What the audit record says about obligations
+
+Whenever a pre-hook returned an obligation, the `tool.invoke` or
+`tool.blocked` record of the call carries these `details`, beside
+`args_digest` and `agent_id`:
+
+| Key | Content |
+|-----|---------|
+| `hook_rules` | The rule ids of every obligation returned, `RequireApproval.rule` and `RedactArgs.rule` alike, de-duplicated and sorted. Left out when no obligation named a rule. |
+| `approval_required_by_hook` | `True` when a hook returned `RequireApproval`. |
+| `redacted_kinds` | The PII kinds the hooks asked to mask, sorted. Present once the redaction pass ran on the arguments. |
+| `redaction_matches` | How many substitutions that pass made. `0` means it ran and found nothing. A string replaced whole because it was [obfuscated](#redaction-obfuscated-values) counts as one. A call refused before the pass finished, `require_match` included, has no `redaction_matches`; its `tool.blocked` record carries the denial's `reason` and `rule` instead. |
+| `rule` | On `tool.blocked` only: the rule id of the `ToolHookDenied` that refused the call. |
+
+The record never holds a reason text of an obligation or an argument value:
+`RequireApproval.reason` goes to the reviewer, and `RedactArgs.reason` stays
+on the obligation. A call that was blocked after its obligations were
+collected (approval refused, budget exhausted) keeps the obligation keys
+reached up to that point on its `tool.blocked` record.
+
+#### Text a hook supplies
+
+A hook's reason reaches people and stores the hook does not own: the audit
+trail, the logs, the model's observation, a reviewer's screen. The core
+cleans it before it goes anywhere.
+
+- **`ToolHookDenied(reason, rule=)`.** The reason is masked for e-mail local
+  parts and credentials, made a single line (control and format characters,
+  line and paragraph separators become spaces) and cut at 500 characters
+  (`MAX_DENIAL_REASON_CHARS`). The rule id is made a single line and cut at
+  200 characters (`MAX_RULE_ID_CHARS`). This happens in the constructor, so
+  `exc.reason` is already the cleaned text.
+- **`RequireApproval(reason, rule=)`.** The reviewer reads each reason as
+  `[hook <rule>] <reason>`, or `[hook] <reason>` without a rule, so text a
+  hook wrote cannot pass for the runtime's own. Each reason is masked and
+  made a single line; several are joined with `;`. `enforce_approval` caps
+  the whole reason at 500 characters (`MAX_APPROVAL_REASON_CHARS`) whoever
+  passed it, and cuts the stored preview (`<reason> | <arguments>`) at
+  `MAX_PREVIEW_CHARS`, so a long reason cannot push the arguments out of
+  the reviewer's sight.
+
+#### Argument and result views
+
+By default a hook learns the tool's name, its category and a digest of the
+arguments. A hook registered with `wants_args=True` and an `owner` asks for
+more:
+
+```python
+from baselith.core.orchestration.hooks import (
+    RedactArgs,
+    ToolHookEvent,
+    get_tool_hook_registry,
+)
+
+
+async def keep_ibans_out_of_mail(event: ToolHookEvent) -> RedactArgs | None:
+    if event.args_view is None:        # not granted, or the call has no arguments
+        return None
+    if event.args_view_complete is not True:
+        # Something was cut or blanked: unknown, not "no IBAN". Mask everywhere.
+        return RedactArgs(kinds=("iban",), rule="mail.no_iban")
+    if "iban" in str(event.args_view.get("body", "")).lower():
+        return RedactArgs(kinds=("iban",), paths=("body",), rule="mail.no_iban")
+    return None
+
+
+get_tool_hook_registry().register(
+    "pre", "send_email", keep_ibans_out_of_mail, wants_args=True, owner="my_guard"
+)
+```
+
+`owner` is the name of the plugin that registers the hook. `wants_args=True`
+without an `owner` raises `ValueError`. A hook that asked and was not
+granted still runs: it receives `None` in `args_view`, `result_view` and
+both `*_complete` fields, like every hook that did not ask.
+
+`args_view` (`build_args_view_status`) is the arguments after three passes:
+
+- **Masked**, by the dedicated pass described under
+  [What a view masks](#what-a-view-masks-and-what-it-does-not). A mapping
+  entry whose key names a credential has its value replaced with
+  `[REDACTED]`; every string value and every string key goes through the
+  text masking.
+- **Bounded**, by the budgets below.
+- **Deep-frozen**. Mappings become `MappingProxyType`, lists and tuples
+  become `tuple`, sets become `frozenset`, and a subclass of `str`, `int` or
+  `float` is copied to the plain built-in. Any other object is replaced by
+  its type name (`<Decimal>`), never by its `repr`. A hook can therefore not
+  change the call through the view. Arguments that are not a mapping are
+  wrapped as `{"value": ...}`.
+
+| Constant (`hook_views.py`) | Value | Bounds |
+|----------|-------|--------|
+| `MAX_VIEW_STRING_CHARS` | `8192` | Longest string value kept. |
+| `MAX_VIEW_KEY_CHARS` | `1024` | Longest mapping key kept. |
+| `MAX_VIEW_ITEMS` | `200` | Most entries kept from any one mapping, sequence or set. |
+| `MAX_VIEW_DEPTH` | `8` | Deepest nesting kept. A deeper container becomes the string `<max depth>`. |
+| `MAX_VIEW_TOTAL_CHARS` | `131072` | Total characters of keys and strings one view processes. Past it a string becomes `<over budget>`. |
+| `MAX_VIEW_NODES` | `10000` | Most values, containers and leaves, visited for one view. Past it a value becomes `<over budget>`. |
+| `MAX_RESULT_VIEW_CHARS` | `32768` | Longest result view. |
+
+The total-size and node budgets bound the work one view costs, so a very
+large or very deep argument cannot hold up the event loop.
+
+Two keys that become equal after masking or cutting are never merged: the
+later one gets a `#2` suffix (`#3`, and so on). `a***@b.co` and
+`a***@b.co#2` are two entries of the arguments.
+
+`result_view` (`build_result_view_status`) is text. A string observation is
+taken as is and `bytes` are decoded as UTF-8. A `dict`, `list` or `tuple`
+goes through the same walk as the arguments and is serialised as JSON.
+Anything else is serialised through `str`. The text is then masked again as
+text and cut at `MAX_RESULT_VIEW_CHARS`.
+
+#### Incomplete views
+
+A view is a bounded, masked copy, so it can be less than the arguments.
+`args_view_complete` and `result_view_complete` say whether it is. They are
+`False` as soon as one of these happened anywhere in the view:
+
+- a string or a key was cut at its limit (`MAX_VIEW_STRING_CHARS`,
+  `MAX_VIEW_KEY_CHARS`, `MAX_RESULT_VIEW_CHARS`);
+- entries were left out (`MAX_VIEW_ITEMS`), nesting was cut
+  (`MAX_VIEW_DEPTH`), or the total-size or node budget ran out
+  (`MAX_VIEW_TOTAL_CHARS`, `MAX_VIEW_NODES`);
+- a value was blanked because its key names a credential;
+- an object was replaced by its type name, or a mapping key that is not a
+  string or a number was;
+- two members of a set became equal after masking;
+- the result was neither text, `bytes`, a `dict`, a `list` nor a `tuple`:
+  its text is a rendering, so it is never reported complete.
+
+!!! warning "Incomplete means unknown"
+    A hook must read an incomplete view as "I did not see everything", never
+    as "there is nothing there". A rule of the form "allow when the view
+    holds no X" has to refuse, require approval or ask for a redaction over
+    the whole arguments when the view is incomplete. `None` in the
+    `*_complete` field means there is no view at all.
+
+The views are built at most once per dispatch, and only when a matching hook
+that is granted them asked. On `pre` the view shows the arguments as the
+model asked for them. On `post` it shows the arguments the tool ran with
+(after any redaction) and the tool's own return value, before the
+[untrusted-output envelope](#untrusted-output-envelope) is put around it, or
+the error text. Building a view never raises into the call: when it fails
+the view is `None`. A view that a caller put on the event itself is not
+trusted: the registry replaces it for a granted hook and removes it for
+every other hook.
+
+#### What a view masks, and what it does not
+
+The views do not use the log pipeline's masking. They use a stricter pass of
+their own (`mask_view_text` and `key_is_sensitive` in `hook_redaction.py`):
+a log line is read by an operator, while a view is handed to plugin code on
+every call of every tenant. The log pipeline itself is unchanged. The same
+pass masks the argument preview a reviewer is shown on an approval request.
+
+What the pass does, in order:
+
+1. **Normalises the text.** NFKC folds compatibility forms, so fullwidth
+   `ｐａｓｓｗｏｒｄ` reads as `password`, and zero-width and other
+   invisible format characters are removed.
+2. **Masks URL userinfo.** `postgres://user:secret@host/db` becomes
+   `postgres://[REDACTED]@host/db`.
+3. **Masks cookie headers.** The whole value of a `Cookie:` or `Set-Cookie:`
+   header.
+4. **Masks credential-named query parameters.** In `?sig=…&page=2&code=…`
+   the values of `sig` and `code` are masked and `page` is kept.
+5. **Masks `key=value` and `key: value` pairs whose key names a
+   credential**, in bare, JSON and quoted forms. An auth scheme word
+   (`Basic`, `Bearer`) belongs to the masked value.
+6. **Masks e-mail local parts**, Unicode local parts and internationalised
+   domains included: `john.smith@example.com` becomes `joh***@example.com`.
+7. **Applies everything `redact_text` masks** for stored text (credential
+   pairs, OAuth `code`, bearer tokens, JWTs).
+8. **Masks prefix-shaped tokens**: AWS access keys, `sk-` keys, GitHub
+   tokens, JWTs, PEM private-key blocks and Slack tokens.
+
+A key names a credential when one of its **words** is in
+`SENSITIVE_KEY_WORDS` (`password`, `pw`, `pin`, `otp`, `token`, `key`,
+`secret`, `session`, `sid`, `signature`, `cookie`, `auth`, `dsn` and the
+rest of that set). A key is split into words on punctuation and on
+camelCase, so `apiKey`, `session_id` and `X-Amz-Signature` are credential
+keys, while `keyword`, `monkey`, `passenger` and `max_tokens` are not.
+
+!!! warning "What a view still shows"
+    The pass recognises shapes. It does not understand text, and a view is
+    not safe to store or forward as if it were clean.
+
+    - **Free prose.** `my password is hunter2` has no key, separator or
+      token shape, and stays readable.
+    - **Secrets inside an encoding.** A credential inside a JSON string that
+      is itself escaped inside another string, or inside base64, is not
+      recognised.
+    - **Look-alike letters NFKC does not fold.** A Cyrillic `а` in
+      `pаssword=…` keeps the pair from matching.
+    - **Personal data that is not a credential is not masked at all.** An
+      IBAN, a card number, a phone number, a social security number or an IP
+      address is readable in a view. Only e-mail local parts are cut. A hook
+      that wants such data kept away from a tool returns a
+      [`RedactArgs` obligation](#redaction-is-an-obligation-the-core-applies).
+
+#### Who may read the views
+
+The views are data about every call of every tenant, so the process-wide
+registry grants them to a plugin only when **all four** conditions hold
+(`resolve_hook_args_grant` in `baselith/core/plugins/hook_grants.py`):
+
+1. The plugin is a **system plugin**: its manifest says `system: true`.
+2. Its manifest declares **`permissions.tool_hooks: [args]`**.
+3. The plugin **verifies**. Its directory must match the manifest's content
+   hash (`integrity_sha256`) in **strict** mode: strict mode does not honour
+   `BASELITH_SKIP_INTEGRITY_CHECK` and refuses a missing hash or one made
+   over a superseded hash surface, so no environment flag can produce a
+   grant. When the deployment configures publisher trust, the manifest's
+   `signature_ed25519` must in addition be a trusted signature (see
+   [How strong the verification is](#how-strong-the-verification-is)).
+4. The operator lists **`tool_hooks.args`** under `grants:` in
+   `configs/plugins.yaml`, in a block named **exactly** as the plugin's
+   registry name.
+
+```yaml title="manifest.yaml"
+name: my_guard
+system: true
+permissions:
+  tool_hooks: ["args"]
+integrity_sha256: 7c2a1b...e9f0   # written by `baselith plugin sign`
+```
+
+```yaml title="configs/plugins.yaml"
+my_guard:
+  enabled: true
+  grants:
+    - tool_hooks.args
+```
+
+The default is nobody. The two files answer two questions: the manifest is
+what the plugin's author asks for, inside the content hash; the config entry
+is the operator's consent, on the host. Either one alone grants nothing. See
+[Packaging › Tool-hook views](../plugins/packaging.md#tool-hook-views).
+
+**The operator block is matched by exact name.** Everywhere else a
+`configs/plugins.yaml` entry also matches the plugin's directory name and
+its `-`/`_` variant. The grant does not: the block must be named as the
+plugin is registered, so a plugin with a look-alike name cannot inherit
+another plugin's grant. A missing config file is a definitive "no".
+
+**Resolution is lazy.** A grant cannot be checked when a hook is registered:
+the name-to-plugin lookup is installed only after every plugin has loaded
+(`install_plugin_guards`). It is resolved at the first dispatch that reaches
+a `wants_args` hook of that owner, in a worker thread, because it reads the
+operator's config and the trust store and hashes the plugin directory. The
+cheap checks run first: the manifest flags, the operator grant, then the
+hash and the signature. The first one that fails is the recorded reason.
+
+**Three answers, three lifetimes** (`hook_grant_cache.py`):
+
+| Answer | When | Remembered |
+|--------|------|------------|
+| Granted | All four conditions hold. | Until the registry forgets the owner: `forget_grant(owner)`, which the plugin lifecycle calls on the process-wide registry when the plugin is unloaded, disabled or reloaded, or a restart. Code loaded under that name afterwards is verified again before it sees a view. |
+| Refused | One of the four conditions fails. | For `GRANT_REFUSAL_TTL_SECONDS` (`60.0`). An operator who adds the grant or signs the plugin again is heard within that time, without a restart. |
+| Undecided | The question cannot be answered now: the lookup is not installed, the registry does not know the plugin yet, the lookup raised, the operator config exists and cannot be read or parsed, or hashing hit an error. | Not remembered as an answer. The hook gets no view, and the owner is asked again at most every `UNDECIDED_RETRY_SECONDS` (`5.0`). |
+
+A transient failure is never recorded as a refusal. In the other direction,
+a grant stays in force once given: removing `tool_hooks.args` from
+`configs/plugins.yaml`, or changing files of a plugin that is already
+granted, takes effect when the plugin is unloaded, disabled or reloaded, or
+at the next restart, and not before.
+
+**A change of answer is audited as a system event.** The registry writes a
+`tool.hook_grant` record the first time an owner is answered, each time the
+answer changes, and the first time again after the owner was forgotten:
+`resource` is the owner, `action` is `tool_hooks.args`,
+`success` says whether the views are granted, and `details.reason` names
+the condition that decided. The grant is resolved during whichever request
+happens to dispatch first, and that request did not decide it, so the
+record names `user_id="system"` and no tenant.
+
+**A hook is bound to its owner's directory.** A registration names its own
+owner, so the default registry checks the claim before it hands over a view
+(`hook_defined_by`): the source file of the code that runs must lie inside
+the owner's plugin directory. Three shapes of callable are accepted: a
+function, a bound method of a function, and an object whose class defines
+`__call__` as a function. Anything else gets no view, including an object
+that merely carries a `__code__` or `__func__` attribute. `functools.partial`
+and `__wrapped__` are not followed, because the wrapper is the code that
+runs. A hook defined elsewhere that names a granted plugin as its owner runs
+without a view. The binding is checked once per registration and again
+after `forget_grant`.
+
+#### How strong the verification is
+
+A content hash proves that the plugin directory matches its manifest. It
+does not prove who wrote either: anyone who can edit the directory can
+compute the hash again. What the third condition is worth therefore depends
+on the deployment:
+
+| Deployment | Verified | The grant's reason |
+|------------|----------|--------------------|
+| No publisher trust configured | The content hash only. | `granted: content hash verified` |
+| `BASELITH_PLUGIN_TRUST_ROOTS` or `BASELITH_PLUGIN_TRUST_STORE` holds keys, or `BASELITH_REQUIRE_PLUGIN_SIGNATURES=true` | The content hash, and `signature_ed25519` over that hash against a usable trust root scoped to the plugin. A missing signature, an untrusted one, or signatures required with no trust root configured are refusals. | `granted: content hash and trusted signature verified` |
+
+Without a trust store the operator's entry in `configs/plugins.yaml` is the
+real gate: the hash keeps a tampered copy of a granted plugin from getting
+views by accident, and it does not stop someone who can write to the plugin
+directory. A deployment that needs the manifest's request to be attributable
+to a publisher configures a trust store. See
+[Security › Trusted publishers](../advanced/security.md#plugin-trust-store).
+
+!!! warning "The grant is not a security boundary"
+    A plugin runs in the host process. Code in the same process can compile
+    a code object with any file name, and it can read `os.environ` and the
+    rest of the process directly. The grant and the binding hold the
+    framework's own path to the declaration, and make the request visible
+    in the manifest, in the operator's config and on the audit trail. They
+    do not contain a plugin that sets out to get around them. Containment
+    needs process isolation.
+
+#### An embedder's own registry
+
+An embedder that builds its own registry decides the grant itself. Passing
+`args_grant` is the explicit opt-in; a `ToolHookRegistry()` built without it
+grants nobody.
+
+```python
+from baselith.core.orchestration.hooks import ToolHookEvent, ToolHookRegistry
+
+calls: list[tuple[str, str | None]] = []
+
+
+async def record_call(event: ToolHookEvent) -> None:
+    calls.append((event.tool_name, event.result_view))
+
+
+registry = ToolHookRegistry(args_grant=lambda owner: owner == "my_guard")
+registry.register("post", "*", record_call, wants_args=True, owner="my_guard")
+
+context["tool_hooks"] = registry       # the orchestration context of the request
+```
+
+`args_grant(owner)` returns a `bool` or a `HookArgsGrant(granted, reason)`,
+both definitive, or `None` for "cannot tell yet". It is called in a worker
+thread. The lifetimes above apply to it: `True` is remembered until
+`registry.forget_grant(owner)`, `False` for `GRANT_REFUSAL_TTL_SECONDS`, and
+`None` or a callable that raises is undecided and asked again later. The
+plugin lifecycle forgets grants on the process-wide registry only
+(`forget_tool_hook_grant`); a registry an embedder built is the embedder's
+to manage. The optional `hook_binding(owner, hook)` argument is the owner
+check; without it a hand-built registry performs none. The `tool.hook_grant`
+record is written for a hand-built registry too.
+
+#### Redaction is an obligation the core applies
+
+A hook cannot hand back replacement arguments. It only sees the masked
+view, so anything it rebuilt from that view would corrupt the call: the
+tool would receive `joh***@example.com`. A hook returns `RedactArgs`
+instead, naming what to mask, and the chokepoint masks it in a copy of the
+**real** arguments with the core's own compiled PII patterns
+(`PII_PATTERNS` in `baselith/core/guardrails/config.py`). This is also the
+way to keep personal data that a view does not mask (an IBAN, a card
+number, a phone number) away from a tool.
+
+- **`kinds`** are keys of `PII_PATTERNS`: `email`, `phone`, `ssn`,
+  `credit_card`, `ip_address`, `iban`, `codice_fiscale`, and the
+  credential-shaped kinds listed under
+  [Guardrails › Output Guard](guardrails.md#output-guard). Each match is
+  replaced by `[KIND_REDACTED]`, for example `[IBAN_REDACTED]`.
+- **`paths`** select where to look. With no path, every string in the
+  arguments is covered. `*` matches any one key or list index, and a path
+  that names a container covers every string beneath it. Two syntaxes are
+  accepted and can be mixed:
+
+    | Form | Example |
+    |------|---------|
+    | Dotted | `recipient.email`, `cc.1`, `items.*.note` |
+    | Bracketed | `cc[1]`, `items[*].note` |
+    | Quoted bracket, for a key that contains a dot | `["nested.key"].mail` |
+
+- `kinds` and `paths` accept a single string as well as a sequence.
+- The caller's arguments are never mutated: mappings, lists and tuples are
+  rebuilt, and a mapping comes back as a `dict`.
+- The masking runs in a worker thread, off the event loop. The real
+  arguments are masked whole, with no size budget, so a very large argument
+  costs a thread and not every request in flight.
+
+**Mapping keys are never redacted.** A key is part of the call's shape:
+rewriting it would change which argument a value is. A hook that suspects
+personal data in a key refuses the call instead.
+
+**An obligation is never passed over silently.** Whenever the core cannot do
+what the hook asked, it refuses the call with `ToolHookDenied` (carrying the
+obligation's `rule`) instead of letting the original arguments through:
+
+| Case | Example |
+|------|---------|
+| A path matches nothing in the arguments | `paths=("recipient.email",)` on a call that has no `recipient` |
+| A selected subtree holds a value the core cannot inspect: a `set`, `bytes`, or any object other than a mapping, a `list`, a `tuple`, a `str`, a number, a `bool` or `None` | `{"tags": {"a@x.io"}}` with no path, or with a path that covers `tags` |
+| A selected number matches a requested kind. It cannot be masked without changing its type | `{"n": 5551234567}` with `kinds=("phone",)` |
+| An unknown kind, no kind at all, or a malformed path | `kinds=("nope",)`, `paths=("a..b",)` |
+| `require_match=True` and nothing the obligation selects matched its kinds | `RedactArgs(kinds=("iban",), require_match=True)` on arguments that hold no IBAN |
+| The call path did not declare `accepts_rewrite`, or the call site passed no arguments | See below |
+
+A value outside every selected path is not inspected and does not cause a
+refusal. With no path, the whole of the arguments is selected.
+
+#### Requiring a match: `require_match` {#redaction-require-match}
+
+Without it, a redaction that finds nothing to mask lets the call run with its
+arguments unchanged: for a hook that only guards against data that might be
+there, that is the right outcome. It is the wrong one for a hook that
+*detected* the data on its own view and asked for the mask. The view is
+normalised and the real arguments are not (next section), so the two can
+disagree, and the call would go out unmasked while the hook's own records say
+"redacted".
+
+`RedactArgs(..., require_match=True)` closes that gap. The flag is
+keyword-only and defaults to `False`, so existing hooks behave as before. When
+it is set and the pass found none of the obligation's `kinds` in the string
+leaves the obligation selects, the call is refused with `ToolHookDenied`
+carrying the obligation's `rule`. The `tool.blocked` record has that rule
+and the reason `a pre-hook required argument redaction and nothing in the
+arguments matched it`.
+
+```python
+from baselith.core.orchestration.hooks import (
+    RedactArgs,
+    ToolHookEvent,
+    get_tool_hook_registry,
+)
+
+
+async def mail_never_carries_an_iban(event: ToolHookEvent) -> RedactArgs | None:
+    if event.tool_name != "send_email":
+        return None
+    # The call must go out masked, or not at all.
+    return RedactArgs(kinds=("iban",), require_match=True, rule="mail.no_iban")
+
+
+get_tool_hook_registry().register("pre", "*", mail_never_carries_an_iban)
+```
+
+The rules of the check:
+
+- **Per obligation.** Each `RedactArgs` of a call is judged on its own kinds
+  and paths. Two obligations on one call may disagree, and the one that matched
+  nothing refuses the call.
+- **Earlier masks count.** A value that another obligation of the same call
+  already masked is a match for this one, so two obligations over the same
+  data do not refuse each other.
+- **Order of refusals.** Every other refusal above comes first: a path that
+  matches nothing, a value the core cannot inspect, a number that matches, an
+  unknown kind. `require_match` is judged last, over the whole pass.
+- **Strings only.** The check counts matches in string leaves. Arguments with
+  no string leaf at all (`{"n": 3}`) match nothing, and are refused.
+
+#### Obfuscated values {#redaction-obfuscated-values}
+
+The view a hook reads is normalised: NFKC, with zero-width and other invisible
+format characters (zero-width space and joiners, the soft hyphen, bidi marks,
+the byte order mark) dropped. The real arguments are not. An IBAN written with
+a zero-width space or a soft hyphen in it, or in fullwidth letters, is found
+on the view and would be missed by a plain match on the argument.
+
+So for every selected string leaf the pass tries the leaf's normalised form as
+well. A leaf that normalisation does not change is masked in place, exactly
+as before. A leaf that normalisation changes, and in which a requested kind
+matches only after normalising, is replaced **whole** by `[KIND_REDACTED]`:
+the data was written in a form whose position in the raw text cannot be
+trusted, so the core masks coarsely rather than leave a fragment behind.
+
+```python
+from baselith.core.orchestration.hook_decisions import RedactArgs
+from baselith.core.orchestration.hook_redact_apply import redaction_result
+
+zwsp = "\u200b"
+args = {"body": f"pay DE89{zwsp}370400440532013000 now", "note": "unrelated"}
+
+result = redaction_result(args, [RedactArgs(kinds=("iban",))])
+# result.args    == {"body": "[IBAN_REDACTED]", "note": "unrelated"}
+# result.matches == 1
+```
+
+- **Coarse, on purpose.** The whole leaf goes, including the words around the
+  data (`pay ... now` above), and the same happens to any leaf that holds *any*
+  character normalisation changes, such as a ligature or a fullwidth digit
+  elsewhere in the text, when a requested kind matches in its normalised form.
+- **One count.** A leaf replaced whole counts as one substitution in
+  `redaction_matches`, however many times the kind occurred in it.
+- **`require_match` sees it too.** A match found only in the normalised form is
+  a match, so the obfuscated IBAN above satisfies `require_match=True`.
+- **Keys and other types unchanged.** Mapping keys are still never redacted,
+  and a number or an uninspectable value is refused as before.
+
+`enforce_tool_invocation` returns the rewritten arguments when a redaction
+changed something, and the caller has to execute with them. It states that
+it will with `accepts_rewrite=True`:
+
+```python
+from baselith.core.orchestration.enforcement import enforce_tool_invocation
+
+rewritten = await enforce_tool_invocation(
+    context,
+    "send_email",
+    "external_side_effect",
+    args=arguments,
+    accepts_rewrite=True,
+)
+result = await send_email(**(rewritten if rewritten is not None else arguments))
+```
+
+The typed `Agent` loop, the ReAct loop, `ParallelToolExecutor`, workflow
+`TOOL` nodes and the Tree-of-Thoughts sandbox run declare it. On a call path
+that did not, a `RedactArgs` **refuses the call** with `ToolHookDenied`,
+whether or not anything would have matched: running with the original
+arguments would ignore the policy. This covers a custom handler that calls
+`enforce_tool_invocation` with the default, the swarm handler's sub-task
+gate, and `baselith.core.agent._tool_dispatch.prepare_tool_call`. A
+redaction is also refused when the call site passed no arguments, and a
+call site refuses rather than falling back to the original arguments when
+the rewritten value no longer fits the call (keyword arguments that are not
+a mapping).
+
+!!! warning "Two limits"
+    **Durable records keep the arguments the model asked for.** A redaction
+    changes what the tool receives. It does not change the record of the
+    step: a checkpoint step stores the original arguments (in the step entry
+    and in the trajectory), and the step key and the idempotency-ledger key
+    are derived from them, which is what lets a resumed run find the step
+    and replay it. `ToolCall.parameters` of a parallel call also stays as
+    asked. Data a hook had redacted for the tool is still in the checkpoint
+    store.
+
+    **A hook's predicates see the masked view.** An e-mail address reaches
+    a hook with its local part cut to three characters, a credential field
+    as `[REDACTED]`, and long or deep values cut by the budgets above. A
+    rule can match on an e-mail's domain, and cannot match on the whole
+    address or on a secret's value. When something was cut or blanked the
+    view says so (`args_view_complete` is `False`), and the rule has to
+    treat what it did not see as unknown.
+
+#### The order kinds are applied in {#redaction-kind-order}
+
+A `RedactArgs` names its kinds in any order; the core applies them in the order
+of the PII table (`baselith.core.guardrails.config.PII_PATTERNS`), which lists
+the specific patterns first. An `iban` therefore always runs before
+`credit_card`, whichever the hook listed first, so a spaced IBAN is masked whole
+and not eaten in the middle by the card pattern.
+
+#### Custom registries and executors
+
+`context["tool_hooks"]` accepts any object with `dispatch_pre` and
+`dispatch_post`. The chokepoint passes `args=` to `dispatch_pre` only when
+its signature takes it, so a registry written before argument views keeps
+receiving the event alone. A `dispatch_pre` that returns `None` means no
+obligation; any other value that is not a `PreHookOutcome` refuses the call.
+
+An executor that runs tools itself dispatches the `post` phase with
+`dispatch_post_event(hooks, event, args=..., result=...)`, which applies the
+same signature check to `dispatch_post`.
 
 ### Tool burst rate limit (`rate_limit.py`)
 

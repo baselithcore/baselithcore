@@ -13,13 +13,43 @@ from typing import TYPE_CHECKING
 from baselith.core.observability.logging import get_logger
 
 from .lifecycle import PluginLifecycleManager, PluginState
-from .version import check_plugin_dependency
+from .version import check_plugin_dependency, is_compat_enforcement_enabled
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from .interface import Plugin
     from .registry import PluginRegistry
 
 logger = get_logger(__name__)
+
+
+def _missing_dependency_waived(
+    name: str, dep_name: str, registry: PluginRegistry
+) -> bool:
+    """Whether a dependency that is not loaded may be skipped, with a warning.
+
+    Only under the operator's explicit ``BASELITH_ENFORCE_PLUGIN_COMPAT=false``
+    downgrade (the same flag the bulk loader's compatibility gate honours), and
+    only for a dependency that is not in the enabled discovery set: one the
+    operator enabled and that did not load is a real failure, never waived.
+
+    Args:
+        name: The plugin being enabled.
+        dep_name: Its declared ``plugin_dependencies`` entry that is not loaded.
+        registry: Registry holding the enabled discovery set.
+
+    Returns:
+        True when the dependency is skipped (a warning has been logged).
+    """
+    if is_compat_enforcement_enabled():
+        return False
+    if registry.get_discovered_plugin(dep_name) is not None:
+        return False
+    logger.warning(
+        f"Plugin {name} declares dependency {dep_name}, which is not enabled; "
+        f"enabling {name} without it because BASELITH_ENFORCE_PLUGIN_COMPAT=false "
+        "downgrades the missing-dependency gate to a warning"
+    )
+    return True
 
 
 def check_dependencies(
@@ -36,13 +66,17 @@ def check_dependencies(
 
     Returns:
         True if every declared dependency is registered, active and (for the
-        versioned system) within its version constraint.
+        versioned system) within its version constraint. A versioned
+        dependency that is not enabled at all passes only under
+        ``BASELITH_ENFORCE_PLUGIN_COMPAT=false``, with a warning.
     """
     name = plugin.metadata.name
     for dep_name, version_constraint in plugin.metadata.plugin_dependencies.items():
         dep_plugin = registry.get(dep_name)
 
         if not dep_plugin:
+            if _missing_dependency_waived(name, dep_name, registry):
+                continue
             logger.error(f"Plugin {name} requires {dep_name} which is not loaded")
             return False
 

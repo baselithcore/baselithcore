@@ -37,7 +37,32 @@ free-form strings.
 - **`SkillProposer`** — selects recurring `candidate` patterns
   (`min_occurrences`) and prompts an injected async `generate` callable
   for a complete `SKILL.md`. Malformed generations are dropped without
-  side effects ("model proposes, code disposes"). Source patterns of a
+  side effects ("model proposes, code disposes"). So is a generation
+  whose body lacks a **clarification**, a **rationalizations** or a
+  **verification** section (`require_sections=True` by default; see
+  [Declarative Skills › What a skill body should contain](skills.md#what-a-skill-body-should-contain)):
+  a skill the model wrote on its own is not worth keeping as a bare list of
+  steps, and the log names the missing sections.
+
+  **A name that already exists is revised, never replaced.** When the
+  generated skill's name is taken, the draft only revealed the collision and is
+  discarded. The existing body goes back to the model with the failures to
+  address, through the same bounded-edit mutator the evolution engine uses
+  ([`ReflectiveMutator`](optimization.md#evolutionary-search-baselithcoreoptimizationevolution)), and the result is accepted
+  only inside limits that code checks: at most `max_changed_lines` changed lines
+  (default 20, verified with a diff), at most `max_sections_changed` sections
+  added, removed or changed (default 2), no required section lost, no line
+  endings rewritten, and some real change. A revision that breaks a limit
+  leaves the skill byte-for-byte as it was, and so does one made from a body
+  that changed while the model was generating (the write is conditional on the
+  body the revision was made from; a skill that cannot be read at all is left
+  alone too). A draft that is dropped or a revision that is rejected does not
+  put its patterns on cooldown, because it cost one generation and nothing was
+  validated: only a rejection by the gate does. One unlucky generation therefore
+  cannot discard what earlier cycles proved; the gate still decides whether the
+  revised version stays. A skill that does not exist yet is written create-only
+  (`write(proposal, replace=False)`, which links the file into place atomically), so
+  a skill that appeared since the check is never overwritten. Source patterns of a
   rejected proposal go on a **rejection cooldown** (`record_rejection`,
   `rejection_cooldown_seconds` default `86_400.0` — one day) and are
   filtered from candidate selection until it expires, so the same broken
@@ -45,7 +70,11 @@ free-form strings.
 - **`ManagedSkillWriter`** — versioned writes under the managed root
   (default `data/skills/managed/`): active `SKILL.md`,
   `.versions/<n>.md` history, `meta.json` (`version`, `best_score`),
-  `rollback()`.
+  `rollback()`. `write(proposal)` archives and replaces an existing skill as it
+  always did; `write(proposal, replace=False)` is create-only. `revise(name,
+  body)` replaces the body of an existing skill and keeps its name and
+  description, archiving the previous version so `rollback()` and the integrity
+  hash follow; `read_body(name)` and `read_description(name)` read them back.
 - **`SkillGate`** — `review(name, validate)` accepts a version only when
   its validation score strictly beats the recorded best; otherwise the
   skill is rolled back. The validator may return a scalar score **or a

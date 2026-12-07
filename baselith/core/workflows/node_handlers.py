@@ -156,7 +156,7 @@ def _accepts_checkpoint(run: Any) -> bool:
 
 async def _enforce_tool_gate(
     node: WorkflowNode, fn: Any, context: ExecutionContext, args: Any
-) -> None:
+) -> Any:
     """Push one TOOL node call through the single enforcement chokepoint.
 
     A no-op without ``context.gate_context``, so a standalone executor behaves
@@ -165,10 +165,14 @@ async def _enforce_tool_gate(
     Agent and ReAct loops take for an undeclared tool, never silently waved
     through. Denials raise and fail the node (an ``ApprovalPendingError``
     keeps its durable-pause meaning in the executor).
+
+    Returns:
+        The arguments to call the tool with: ``args`` itself, or the copy a
+        pre-hook had redacted.
     """
     gate = context.gate_context
     if not gate:
-        return
+        return args
     # Lazy: ``baselith.core.workflows`` must stay importable without orchestration.
     from baselith.core.orchestration.autonomy import ALL_CATEGORIES, DESTRUCTIVE
     from baselith.core.orchestration.enforcement import enforce_tool_invocation
@@ -176,7 +180,10 @@ async def _enforce_tool_gate(
     declared = node.config.get("category", DESTRUCTIVE)
     category = declared if declared in ALL_CATEGORIES else DESTRUCTIVE
     tool_name = node.tool_id or getattr(fn, "__name__", None) or node.id
-    await enforce_tool_invocation(gate, tool_name, category, args=args)
+    rewritten = await enforce_tool_invocation(
+        gate, tool_name, category, args=args, accepts_rewrite=True
+    )
+    return args if rewritten is None else rewritten
 
 
 async def handle_tool(
@@ -198,8 +205,7 @@ async def handle_tool(
     arguments = node.config.get("arguments")
     if arguments is None:
         last_output = context.get_last_output()
-        await _enforce_tool_gate(node, fn, context, last_output)
-        result = fn(last_output)
+        result = fn(await _enforce_tool_gate(node, fn, context, last_output))
     else:
         # Named arguments (templated against the run scope), for tools that
         # take keyword parameters - the shape plugin tools are registered in.
@@ -210,8 +216,13 @@ async def handle_tool(
             raise ValueError(
                 f"Tool node {node.id!r}: config['arguments'] must be a mapping"
             )
-        await _enforce_tool_gate(node, fn, context, kwargs)
-        result = fn(**kwargs)
+        run_kwargs = await _enforce_tool_gate(node, fn, context, kwargs)
+        if not isinstance(run_kwargs, dict):
+            # Never fall back to the unredacted arguments.
+            raise PermissionError(
+                f"Tool node {node.id!r}: redacted arguments are not a mapping"
+            )
+        result = fn(**run_kwargs)
     if asyncio.iscoroutine(result):
         return await result
     return result

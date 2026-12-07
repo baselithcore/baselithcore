@@ -217,8 +217,10 @@ class ReActAgent(ToolExecutionMixin):
     # ------------------------------------------------------------------
 
     async def run(self, query: str) -> ReActResult:
-        """
-        Execute the ReAct loop for *query*.
+        """Execute the ReAct loop for *query*.
+
+        A run nobody named labels its tool-hook events with a generated run
+        id (``hook_identity.run_identity_scope``); nothing durable sees it.
 
         Args:
             query: The user question or task description.
@@ -226,6 +228,16 @@ class ReActAgent(ToolExecutionMixin):
         Returns:
             ReActResult with the final answer and full trace.
         """
+        from baselith.core.orchestration.hook_identity import (
+            run_id_of,
+            run_identity_scope,
+        )
+
+        with run_identity_scope(self, run_id=run_id_of(self._checkpoint)):
+            return await self._run_loop(query)
+
+    async def _run_loop(self, query: str) -> ReActResult:
+        """The loop behind :meth:`run`, under the run's hook identity."""
         # Lazy import: react_native imports names from this module.
         from baselith.core.reasoning.react_native import (
             resolve_native_mode,

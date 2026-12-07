@@ -21,6 +21,7 @@ from collections.abc import Awaitable, Callable
 
 from baselith.core.observability.logging import get_logger
 from baselith.core.plugins.declarative import split_frontmatter
+from baselith.core.plugins.skill_lint import missing_sections, split_sections
 from baselith.core.skill_evolution.store import PatternStore
 from baselith.core.skill_evolution.types import (
     Pattern,
@@ -41,7 +42,14 @@ Write a complete SKILL.md document and output NOTHING else:
   'name' (lowercase kebab-case, max 80 chars) and
   'description' (one sentence, max 200 chars).
 - Then a Markdown body with concrete, actionable instructions that prevent
-  the failure modes and apply the strategies listed below.
+  the failure modes and apply the strategies listed below. Organise it under
+  these three headings, each followed by real content:
+  '## Clarification' — what must be settled before starting, and the instruction
+  to stop and ask when it is not clear rather than infer it;
+  '## Rationalizations' — the shortcuts an agent will be tempted to take here,
+  each with the reason it is refused;
+  '## Verification' — the evidence that proves the work is finished.
+  Put the procedure itself under any further headings you need.
 """
 
 
@@ -58,6 +66,9 @@ class SkillProposer:
         max_patterns: int = 5,
         rejection_cooldown_seconds: float = 86_400.0,
         now: Callable[[], float] = time.time,
+        require_sections: bool = True,
+        max_changed_lines: int = 20,
+        max_sections_changed: int = 2,
     ) -> None:
         """Initialize the proposer.
 
@@ -73,7 +84,24 @@ class SkillProposer:
                 Without a cooldown the same broken synthesis is re-proposed
                 (and re-validated, at real eval cost) forever.
             now: Clock override (tests).
+            require_sections: Drop a generated skill that lacks a clarification,
+                a rationalizations or a verification section (see
+                :mod:`baselith.core.plugins.skill_lint`), before anything is
+                written. A skill without them is a list of suggestions; one a
+                model wrote on its own is not worth keeping in that form. Pass
+                ``False`` to accept any body. A revision of an existing skill
+                may never lose a section it has.
+            max_changed_lines: How many lines a revision of an existing skill
+                may change, verified with a diff. A skill that already exists
+                is never replaced by a freshly generated document: one
+                unlucky generation would discard what earlier cycles proved.
+            max_sections_changed: How many sections (by heading) a revision
+                may add, remove or change.
         """
+        if max_changed_lines < 1:
+            raise ValueError("max_changed_lines must be >= 1")
+        if max_sections_changed < 1:
+            raise ValueError("max_sections_changed must be >= 1")
         self._store = store
         self._writer = writer
         self._generate = generate
@@ -81,6 +109,9 @@ class SkillProposer:
         self._max_patterns = max_patterns
         self._rejection_cooldown = rejection_cooldown_seconds
         self._now = now
+        self._require_sections = require_sections
+        self._max_changed_lines = max_changed_lines
+        self._max_sections_changed = max_sections_changed
         #: pattern id -> rejection timestamp (in-process rejected-edit buffer)
         self._rejected_at: dict[str, float] = {}
 
@@ -118,16 +149,112 @@ class SkillProposer:
             logger.warning("Skill generation failed: %s", exc)
             return None
 
-        proposal = self._parse(generated, candidates)
-        if proposal is None:
+        draft = self._parse(generated, candidates)
+        if draft is None:
             return None
 
         try:
-            await self._writer.write(proposal)
+            existing = await self._writer.read_body(draft.name)
+        except Exception as exc:
+            # An unreadable existing skill (a torn or hand-edited file) is left
+            # alone: replacing what cannot even be read would destroy it.
+            logger.warning(
+                "Existing skill '%s' cannot be read, leaving it as it is: %s",
+                draft.name,
+                exc,
+            )
+            return None
+        if existing is None:
+            return await self._create(draft)
+        return await self._revise(draft, existing, candidates)
+
+    async def _create(self, proposal: SkillProposal) -> SkillProposal | None:
+        """Write a skill that does not exist yet, if it carries the sections."""
+        if self._require_sections:
+            missing = missing_sections(proposal.body)
+            if missing:
+                logger.warning(
+                    "Generated skill '%s' lacks the %s section(s), dropping",
+                    proposal.name,
+                    ", ".join(missing),
+                )
+                return None
+        try:
+            # Create-only: a skill that appeared since the check is never
+            # overwritten by a generated document.
+            await self._writer.write(proposal, replace=False)
         except (ValueError, OSError) as exc:
             logger.warning("Generated skill rejected by writer: %s", exc)
             return None
         return proposal
+
+    async def _revise(
+        self, draft: SkillProposal, existing: str, sources: list[Pattern]
+    ) -> SkillProposal | None:
+        """Turn a colliding generation into a bounded edit of the existing skill.
+
+        The draft only revealed that the name is taken; it is discarded. The
+        existing body goes back to the model with the failures to address and a
+        limit on how much it may change, and the limit is checked by code:
+        lines changed (a diff), sections touched, no section lost, no line
+        endings rewritten. Anything else leaves the skill exactly as it was.
+        """
+        from baselith.core.optimization.evolution.mutation import ReflectiveMutator
+        from baselith.core.optimization.evolution.types import Candidate
+
+        mutator = ReflectiveMutator(
+            self._generate, max_changed_lines=self._max_changed_lines
+        )
+        notes = [f"{p.title}: {p.summary}" for p in sources]
+        try:
+            child = await mutator.mutate(Candidate(content=existing), notes)
+        except Exception as exc:
+            logger.warning("Skill revision generation failed: %s", exc)
+            return None
+        if child is None:
+            return None
+        problem = self._revision_problem(existing, child)
+        if problem is not None:
+            logger.warning("Revision of skill '%s' rejected: %s", draft.name, problem)
+            return None
+        try:
+            # ``expected_body`` makes the write conditional on the skill still
+            # being what the model was shown: a revision accepted while this
+            # one was being generated is never silently overwritten.
+            await self._writer.revise(
+                draft.name,
+                child,
+                source_pattern_ids=draft.source_pattern_ids,
+                expected_body=existing,
+            )
+            description = await self._writer.read_description(draft.name)
+        except Exception as exc:
+            logger.warning("Revised skill rejected by writer: %s", exc)
+            return None
+        return SkillProposal(
+            name=draft.name,
+            description=description or draft.description,
+            body=child,
+            source_pattern_ids=draft.source_pattern_ids,
+        )
+
+    def _revision_problem(self, parent: str, child: str) -> str | None:
+        """Why a revision may not be written, or ``None`` when it may."""
+        if "\r" in child and "\r" not in parent:
+            return "it rewrote the line endings"
+        changed = _changed_sections(parent, child)
+        if changed == 0:
+            return "it changes nothing but whitespace"
+        if changed > self._max_sections_changed:
+            return (
+                f"it touches {changed} sections, at most "
+                f"{self._max_sections_changed} may change"
+            )
+        if self._require_sections:
+            lost = set(missing_sections(child)) - set(missing_sections(parent))
+            if lost:
+                return f"it drops the {', '.join(sorted(lost))} section"
+        return None
 
     async def _select_candidates(self) -> list[Pattern]:
         patterns = await self._store.list_patterns(
@@ -152,7 +279,7 @@ class SkillProposer:
         """Parse and validate a generated SKILL.md; None when malformed."""
         try:
             front, body = split_frontmatter(generated.strip())
-            return SkillProposal(
+            proposal = SkillProposal(
                 name=str(front.get("name", "")),
                 description=str(front.get("description", "")),
                 body=body,
@@ -161,3 +288,24 @@ class SkillProposer:
         except Exception as exc:
             logger.warning("Generated skill is malformed, dropping: %s", exc)
             return None
+        return proposal
+
+
+def _section_texts(body: str) -> dict[str, str]:
+    """The text of each section of a skill body, keyed by heading title."""
+    lines = body.splitlines()
+    texts: dict[str, str] = {}
+    for section in split_sections(body):
+        chunk = "\n".join(lines[section.start : section.end])
+        texts[section.title] = (texts.get(section.title, "") + chunk + "\n").strip()
+    return texts
+
+
+def _changed_sections(parent: str, child: str) -> int:
+    """How many sections were added, removed or changed between two bodies."""
+    before, after = _section_texts(parent), _section_texts(child)
+    return sum(
+        1
+        for title in before.keys() | after.keys()
+        if before.get(title) != after.get(title)
+    )

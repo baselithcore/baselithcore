@@ -15,7 +15,9 @@ import threading
 from collections.abc import Mapping
 from typing import Protocol, runtime_checkable
 
+from baselith.core.observability.audit import AuditEventType
 from baselith.core.observability.logging import get_logger
+from baselith.core.observability.self_modify import audit_self_modification
 from baselith.core.prompts.rendering import render_template
 from baselith.core.prompts.types import (
     PromptNotFoundError,
@@ -117,8 +119,21 @@ class PromptRegistry:
         description: str | None = None,
         variables: list[str] | None = None,
         metadata: Mapping[str, object] | None = None,
+        audit_label_moves: bool = True,
     ) -> PromptVersion:
-        """Register a prompt version (idempotent for identical content)."""
+        """Register a prompt version (idempotent for identical content).
+
+        A version registered *with labels* moves those labels to itself. A label
+        that already pointed at another version is a promotion like any other,
+        and is recorded on the audit trail the way :meth:`promote` records it;
+        a label with no previous target (a catalog loaded at boot) is not a
+        change of decision and records nothing.
+
+        Args:
+            audit_label_moves: ``False`` when the caller records the decision
+                itself, so the same change is not written twice (the automatic
+                prompt tuner does).
+        """
         pv = PromptVersion(
             name=name,
             version=version,
@@ -128,12 +143,57 @@ class PromptRegistry:
             variables=list(variables or []),
             metadata=dict(metadata or {}),
         )
+        moves = self._label_moves(pv) if audit_label_moves else []
         self._store.put(pv)
         logger.info(
             "prompt_registered",
             extra={"prompt": pv.key(), "labels": sorted(pv.labels)},
         )
+        self._audit_label_moves(pv, moves, via="register")
         return pv
+
+    def _label_moves(self, pv: PromptVersion) -> list[tuple[str, str]]:
+        """``(label, previous version)`` for each label ``pv`` would move."""
+        moves: list[tuple[str, str]] = []
+        for label in sorted(pv.labels):
+            previous = self._store.resolve_label(pv.name, label)
+            if previous is not None and previous != pv.version:
+                moves.append((label, previous))
+        return moves
+
+    def _audit_label_moves(
+        self, pv: PromptVersion, moves: list[tuple[str, str]], *, via: str
+    ) -> None:
+        for label, previous in moves:
+            self._audit_label_move(
+                pv.name, label, previous, pv.version, actor=None, reason=None, via=via
+            )
+
+    @staticmethod
+    def _audit_label_move(
+        name: str,
+        label: str,
+        before: str | None,
+        after: str,
+        *,
+        actor: str | None,
+        reason: str | None,
+        via: str,
+    ) -> None:
+        """Record one label move on the audit trail; never raises."""
+        try:
+            audit_self_modification(
+                AuditEventType.SELF_MODIFY_APPLY,
+                resource=f"prompt:{name}",
+                action="prompt.promote",
+                before=before,
+                after=after,
+                reason=reason or f"label {label!r} moved to version {after}",
+                actor=actor,
+                details={"label": label, "via": via},
+            )
+        except Exception:  # silent-ok: audit never blocks a promotion
+            logger.debug("prompt_promotion_audit_failed", exc_info=True)
 
     def get(
         self,
@@ -166,14 +226,52 @@ class PromptRegistry:
             raise PromptNotFoundError(f"No versions registered for {name!r}")
         return versions[-1]
 
-    def promote(self, name: str, version: str, label: str) -> None:
-        """Point ``label`` at ``version`` (e.g. promote to ``production``)."""
+    def promote(
+        self,
+        name: str,
+        version: str,
+        label: str,
+        *,
+        actor: str | None = None,
+        reason: str | None = None,
+    ) -> None:
+        """Point ``label`` at ``version`` (e.g. promote to ``production``).
+
+        Moving a label changes which prompt every caller that resolves it gets,
+        so a promotion that actually changes the label's target is recorded on
+        the audit trail (``self_modify.apply``) with the version it replaced.
+        Promoting the version already in place writes the label again, as it
+        always did, and records nothing: no decision changed.
+
+        Args:
+            name: Prompt name.
+            version: Version the label should point at.
+            label: Label to move (e.g. ``"production"``).
+            actor: Who decided, for the audit record: ``"system:<component>"``
+                for automation. ``None`` takes the user bound to the request.
+            reason: Why, for the audit record.
+
+        Raises:
+            PromptNotFoundError: ``name@version`` is not registered.
+        """
         if self._store.get(name, version) is None:
             raise PromptNotFoundError(f"{name}@{version} not found")
+        previous = self._store.resolve_label(name, label)
         self._store.set_label(name, label, version)
         logger.info(
             "prompt_promoted",
             extra={"prompt": f"{name}@{version}", "label": label},
+        )
+        if previous == version:
+            return
+        self._audit_label_move(
+            name,
+            label,
+            previous,
+            version,
+            actor=actor,
+            reason=reason,
+            via="promote",
         )
 
     def list_versions(self, name: str) -> list[PromptVersion]:

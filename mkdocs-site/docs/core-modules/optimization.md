@@ -148,7 +148,9 @@ artifacts — prompts, skills, configs — scored per evaluation instance.
   `difflib` diff** (a replaced line counts once; insertions and deletions
   count per line). The prompt *requests* the limit; the code *enforces* it.
   Oversized, empty, or identical outputs are rejected (`None`), never
-  trimmed.
+  trimmed. `SkillProposer` uses it for its second consumer: revising a managed
+  skill that already exists (see
+  [Skill Evolution](skill-evolution.md#components)).
 - **`EvolutionEngine`** — the budgeted loop: sample a parent from the
   Pareto frontier with a seeded RNG (`rng_seed` for deterministic tests),
   mutate it with failure notes from its **3 worst-scoring instances**,

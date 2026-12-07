@@ -60,6 +60,15 @@ flowchart LR
 | **Metrics** | Prometheus + Grafana   | Numerical metrics and dashboards    |
 | **Logging** | structlog + Loki       | Structured and searchable JSON logs |
 
+The audit trail is the fourth signal and answers a different question: *who
+changed what, and why*. Besides security events it records every change the
+system makes to its own behavior — a learned model-routing override, a prompt
+label moving to another version, a synthesised skill taking effect — as a
+`self_modify.*` event carrying the value before, the value after, the reason
+and the actor. The record is written when a decision changes, not per request,
+so it stays readable at production volume. See
+[Audit Trail](../core-modules/audit-trail.md#self-modification-self_modify).
+
 ---
 
 ## Distributed Tracing

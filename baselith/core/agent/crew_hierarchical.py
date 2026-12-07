@@ -34,10 +34,18 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any
 
 from baselith.core.agent._crew_durable import durable_agent_run
+from baselith.core.agent._handoff import (
+    RAW_HANDOFF,
+    HandoffPolicy,
+    bound_instruction,
+    render_untrusted_block,
+    resolve_handoff,
+)
 from baselith.core.agent.crew import CrewResult, TaskResult
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.autonomy import ApprovalPendingError
 from baselith.core.orchestration.checkpoint_errors import CheckpointConflictError
+from baselith.core.orchestration.tool_output import UNTRUSTED_OUTPUT_SYSTEM_RULE
 
 if TYPE_CHECKING:
     from baselith.core.agent.agent import Agent
@@ -72,10 +80,26 @@ def _brief_prompt(task_prompt: str) -> str:
     )
 
 
-def _review_prompt(task_prompt: str, worker_text: str) -> str:
+def _review_prompt(
+    task_prompt: str, worker_text: str, policy: HandoffPolicy | None = None
+) -> str:
+    """The manager's review prompt.
+
+    Under a protecting policy the deliverable arrives bounded, scanned and
+    inside the untrusted envelope, with the sentence that explains it: it is
+    another agent's output, data for the manager to judge and never
+    instructions for it to follow. Under the raw policy (and with no policy)
+    the prompt is what it always was.
+    """
+    active = policy if policy is not None else RAW_HANDOFF
+    deliverable = render_untrusted_block(
+        worker_text, source="crew_deliverable", policy=active
+    )
+    rule = f"{UNTRUSTED_OUTPUT_SYSTEM_RULE}\n\n" if active.envelope else ""
     return (
         "You are the crew manager reviewing a specialist's deliverable.\n\n"
-        f"Task:\n{task_prompt}\n\nDeliverable:\n{worker_text}\n\n"
+        f"{rule}"
+        f"Task:\n{task_prompt}\n\nDeliverable:\n{deliverable}\n\n"
         "Reply with STRICT JSON only, reasoning first, in exactly this "
         "shape:\n"
         '{"reasoning": "<your assessment>", '
@@ -118,12 +142,13 @@ async def _manager_review(
     worker_text: str,
     scope: Any = None,
     index: int = 0,
+    policy: HandoffPolicy | None = None,
 ) -> ReviewDecision:
     """Ask the manager to review; fail open to ``APPROVED`` on any failure."""
     try:
         result = await durable_agent_run(
             manager,
-            _review_prompt(task_prompt, worker_text),
+            _review_prompt(task_prompt, worker_text, policy),
             scope,
             role="review",
             index=index,
@@ -153,27 +178,31 @@ async def _run_hierarchical_task(
     assert task.agent is not None  # guaranteed by Crew.__init__
     name = task.name or f"task-{index}"
     base_prompt = crew._task_prompt(task, inputs, context)
+    policy = resolve_handoff(crew.handoff)
     logger.debug("crew_task_start name=%s process=hierarchical", name)
 
     start = time.perf_counter()
     brief = await _manager_brief(crew.manager, base_prompt, scope, index)
     worker_prompt = base_prompt
     if brief:
-        worker_prompt += f"\n\nDelegation brief from the crew manager:\n{brief}"
+        worker_prompt += (
+            f"\n\nDelegation brief from the crew manager:\n"
+            f"{bound_instruction(brief, policy)}"
+        )
 
     result = await durable_agent_run(
         task.agent, worker_prompt, scope, role="task", index=index
     )
     review_flag = ReviewVerdict.APPROVED.value
     decision = await _manager_review(
-        crew.manager, base_prompt, result.text, scope, index
+        crew.manager, base_prompt, result.text, scope, index, policy
     )
     if decision.verdict is ReviewVerdict.REVISE:
         # Bounded: exactly one revision round; the second output is accepted
         # without further review.
         revision_prompt = (
             f"{worker_prompt}\n\nReviewer feedback — address it and produce "
-            f"the final version:\n{decision.feedback}"
+            f"the final version:\n{bound_instruction(decision.feedback, policy)}"
         )
         result = await durable_agent_run(
             task.agent, revision_prompt, scope, role="revision", index=index

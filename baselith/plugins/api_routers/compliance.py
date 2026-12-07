@@ -296,9 +296,14 @@ async def pending_registration(
 
 
 # === Governance artefacts ===================================================
+#
+# Deprecated since 1.6, removed in 1.7: the governance artefacts are leaving
+# core, so every route of the groups below is marked ``deprecated=True``. The
+# inventory (``/systems``, ``/summary``, ``/pending-registration``), ``/profile``,
+# ``/audit/verify`` and ``/automated-decisions`` stay.
 
 
-@router.get("/documentation")
+@router.get("/documentation", deprecated=True)
 async def list_documentation(
     request: Request,
     system_id: str | None = None,
@@ -319,7 +324,9 @@ async def list_documentation(
     return paginated(documents, page, key="documents", serialize=lambda d: d.to_dict())
 
 
-@router.post("/documentation/draft", status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/documentation/draft", status_code=status.HTTP_201_CREATED, deprecated=True
+)
 async def draft_documentation(request: Request, system_id: str) -> dict[str, Any]:
     """Draft an Annex IV document from a registered system's known facts."""
     _enforce(request)
@@ -342,7 +349,7 @@ async def draft_documentation(request: Request, system_id: str) -> dict[str, Any
     return document.to_dict()
 
 
-@router.get("/fria")
+@router.get("/fria", deprecated=True)
 async def list_fria(
     request: Request,
     system_id: str | None = None,
@@ -365,7 +372,7 @@ async def list_fria(
     )
 
 
-@router.get("/ropa")
+@router.get("/ropa", deprecated=True)
 async def list_ropa(
     request: Request,
     incomplete_only: bool = False,
@@ -389,7 +396,7 @@ async def list_ropa(
 # === Post-market monitoring =================================================
 
 
-@router.get("/post-market")
+@router.get("/post-market", deprecated=True)
 async def list_post_market(
     request: Request,
     system_id: str | None = None,
@@ -411,7 +418,7 @@ async def list_post_market(
     )
 
 
-@router.post("/post-market/{plan_id}/observe")
+@router.post("/post-market/{plan_id}/observe", deprecated=True)
 async def record_observation(
     request: Request, plan_id: str, payload: ObservationRequest
 ) -> dict[str, Any]:
@@ -436,7 +443,7 @@ async def record_observation(
     return observation.to_dict()
 
 
-@router.post("/post-market/{plan_id}/review")
+@router.post("/post-market/{plan_id}/review", deprecated=True)
 async def review_plan(request: Request, plan_id: str) -> dict[str, Any]:
     """Record a plan review, resetting the Art. 72(1) cadence."""
     _enforce(request)

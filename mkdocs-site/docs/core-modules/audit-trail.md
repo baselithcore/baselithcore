@@ -69,12 +69,13 @@ original log line *and* emits a structured event:
 | `transparency.mark` | `baselith/core/transparency/service.py` |
 | `incident.open` / `incident.milestone` / `incident.close` | `baselith/core/incidents/service.py` |
 | `tool.invoke` / `tool.blocked` | `baselith/core/orchestration/enforcement.py` — every tool invocation gated by `enforce_tool_invocation` |
+| `tool.hook_grant` | `baselith/core/orchestration/hook_grant_cache.py` — the first time a tool-hook registry resolves whether a plugin's hooks may read argument and result views, and each time the answer changes. A system event: `user_id` is `system`, no tenant (`resource` is the plugin name, `action` is `tool_hooks.args`, `success` is whether the views are granted, `details.reason` names the condition that decided) |
 | `self_modify.propose` | `baselith/core/skill_evolution/service.py` — a skill synthesis proposal enters the gate; `baselith/core/optimization/evolution/evolve.py` — an evolutionary mutation is accepted into the archive |
-| `self_modify.apply` / `self_modify.reject` | `baselith/core/skill_evolution/gating.py` (skill gate decisions), `baselith/core/optimization/tune_gate.py` (auto-tune eval gate) and `baselith/core/optimization/compile.py` (prompt-compilation landing) |
-| `self_modify.rollback` | `baselith/core/skill_evolution/service.py` — a skill passed the eval gate but the `self_modify` autonomy approval was refused; the write is rolled back and audited with `success=False` (`action="skill_evolution.approval_rollback"`, `details.reason`, `details.rolled_back`) |
+| `self_modify.apply` / `self_modify.reject` | `baselith/core/skill_evolution/gating.py` (skill gate decisions), `baselith/core/optimization/tune_gate.py` (auto-tune eval gate), `baselith/core/optimization/compile.py` (prompt-compilation landing), `baselith/core/models/routing_stats.py` (`apply` with `action="routing.override"`: the scoreboard started overriding the static model pick, or moved to another challenger) and `baselith/core/prompts/registry.py` (`apply` with `action="prompt.promote"`: a prompt label now points at another version) |
+| `self_modify.rollback` | `baselith/core/skill_evolution/service.py` — a skill passed the eval gate but the `self_modify` autonomy approval was refused; the write is rolled back and audited with `success=False` (`action="skill_evolution.approval_rollback"`, `details.reason`, `details.rolled_back`); and `baselith/core/models/routing_stats.py` — the scoreboard handed a category back to the static policy (`action="routing.override_revert"`) |
 | `compliance.register` | `baselith/core/compliance/registry.py` — `action="register"` when an AI system enters the register (`success=False` for an Art. 5 prohibited category), `action="lifecycle"` on `advance_lifecycle` |
 | `compliance.assessment` | `baselith/core/compliance/prohibited.py` (`art5_screening`, `success=False` when prohibited), `baselith/core/compliance/registry.py` (`reclassify`), `baselith/core/compliance/artefact_services.py` (`risk_management`, `instructions_for_use`, `dpia`), `baselith/core/compliance/documents.py` (`annex_iv_documentation`, `fria`, `ropa_entry`), `baselith/core/compliance/post_market_service.py` (`post_market_plan`, `post_market_observation`), `baselith/core/compliance/review_sweep.py` (`compliance_review_sweep`) |
-| `payment.executed` / `payment.failed` | `baselith/core/world_model/payments.py` — every `execute_payment` outcome: `executed` for a captured charge, `failed` for a decline or an executor error (`resource` is the merchant id, `action` the intent id; `details` carry `transaction_id`, `amount_cents`, `status`, `psp`). See [World Model — AP2 Payment Execution](world-model.md#ap2-payment-execution-execute_payment) |
+| `payment.executed` / `payment.failed` | `baselith/core/ap2/payments.py` — every `execute_payment` outcome: `executed` for a captured charge, `failed` for a decline or an executor error (`resource` is the merchant id, `action` the intent id; `details` carry `transaction_id`, `amount_cents`, `status`, `psp`). See [AP2 — Payment Execution](ap2.md#ap2-payment-execution-execute_payment) |
 
 Successful per-request authentication is deliberately **not** emitted as an
 audit record — it is a per-request hot path, and the volume would drown the
@@ -88,14 +89,60 @@ refusal reason in `details.reason`, `success=False`) when any gate raised.
 `resource` is the tool name, `action` the autonomy category, and
 `agent_id`/`tenant_id` ride along when the context carries them. Arguments
 appear only as `details.args_digest` — a SHA-256 over their canonical JSON,
-never the raw values, which may hold secrets or PII. Emission is best-effort:
-an audit failure can never break the tool path.
+never the raw values, which may hold secrets or PII. When a tool pre-hook had
+personal data masked in the arguments, the digest is of the arguments the
+tool ran with, after the masking. Emission is best-effort: an audit failure
+can never break the tool path.
+
+A call that a tool pre-hook refused with `ToolHookDenied` is a `tool.blocked`
+whose `details.reason` is the hook's reason and whose `details.rule` is the
+rule id the hook gave, when it gave one. The reason is hook-authored text, so
+it is stored masked for e-mail local parts and credentials, as a single line,
+cut at 500 characters; the rule id is a single line cut at 200. The same
+holds for the refusals the hook machinery raises itself: a hook that returned
+a value the core cannot read (`details.rule` is `hook.invalid_return`), and a
+redaction that could not be applied.
+
+When tool pre-hooks returned obligations for a call, its `tool.invoke` or
+`tool.blocked` record also says what was asked and what was done. The keys
+are ids, kinds and counts only: never a reason text, never an argument
+value.
+
+| `details` key | Content |
+| ------------- | ------- |
+| `hook_rules` | Rule ids of every obligation the hooks returned (approval and redaction alike), de-duplicated and sorted. Absent when no obligation named a rule. |
+| `approval_required_by_hook` | `True` when a hook required human approval for the call, whatever the autonomy matrix said. |
+| `redacted_kinds` | The PII kinds the hooks asked to mask, sorted. Present once the masking pass ran on the arguments. |
+| `redaction_matches` | Number of substitutions the pass made. `0` means it ran and matched nothing. A string replaced whole because its normalised form held the data (see [Obfuscated values](orchestration.md#redaction-obfuscated-values)) counts as one. Absent when the pass refused the call. |
+| `rule` | `tool.blocked` only: the rule id of the `ToolHookDenied` that refused the call. |
+
+### Tool-hook view grants (`tool.hook_grant`)
+
+A tool hook that asks for a masked copy of the arguments and of the result
+receives it only when its plugin is granted it. The registry records the
+**first definitive answer** for each plugin, granted or refused, and every
+later **change of answer** (a refusal that became a grant, or the first
+answer after the plugin was unloaded, disabled or reloaded). An answer that
+repeats writes nothing, and a check that could not be made (undecided) is not
+an answer.
+
+| Field | Value |
+| ----- | ----- |
+| `user_id` | `system`. The grant is resolved during whichever request dispatches first; that request did not decide it, so its user is not recorded. |
+| `tenant_id` | Empty, for the same reason. |
+| `resource` | The plugin name the hooks registered under. |
+| `action` | `tool_hooks.args` |
+| `success` | `True` for a grant, `False` for a refusal. |
+| `details.reason` | The condition that decided. For a grant, what was verified (`granted: content hash verified`, or `granted: content hash and trusted signature verified`). For a refusal, the first condition that failed (for example `the plugin is not a system plugin`). |
+
+See
+[Orchestration › Who may read the views](orchestration.md#who-may-read-the-views).
 
 ### Self-modification (`self_modify.*`)
 
 Any change the system makes to its **own future behavior** — skill
-synthesis, automated prompt tuning — is audited under the `self_modify.*`
-family: `propose` when a candidate enters review, `apply` when it is
+synthesis, automated prompt tuning, a learned routing override, a prompt label
+moving to another version — is audited under the `self_modify.*` family: `propose` when a candidate enters review, `apply` when it is
 accepted, `reject` when it is refused (a rejection that rolled the change
 back carries `details.rolled_back`). `self_modify.rollback` records a
 standalone rollback: emitted when an eval-accepted skill is rolled back
@@ -103,7 +150,22 @@ because the `self_modify` human-approval gate denied it (or no approval
 channel was available). Skill-gate records include the
 validation score, previous best, and (for multi-objective validators) the
 fitness breakdown; tune-gate records include the score and the registered
-candidate prompt version. See
+candidate prompt version.
+
+The routing and prompt-label records are written when the **decision changes**,
+never once per sample or per call: a router that keeps choosing the same
+challenger writes one `apply`, and recording an outcome writes nothing. Every
+record built by `baselith.core.observability.self_modify.audit_self_modification`
+carries the same four answers in `details`: `before` (the value in force until
+now, `null` when there was none), `after`, `reason` and `actor`
+(`system:<component>` for a component acting on its own — it is also the
+record's `user_id`, so the change is not attributed to whichever user's request
+happened to trigger it, and, since such a component acts on process-wide state,
+without the tenant of that request — or `user:<id>` for a person, as when an
+administrator promotes a prompt label, which keeps the request's tenant). Routing records add the category, both models'
+sample counts and success rates, the margin and the sample floor; prompt-label
+records add the label. Each worker process keeps its own scoreboard, so each
+audits its own decisions. See
 [Skill Evolution](skill-evolution.md#governed-self-modification) and
 [Optimization](optimization.md#eval-gate-on-auto-tune-baselith_optimizer_eval_gate).
 

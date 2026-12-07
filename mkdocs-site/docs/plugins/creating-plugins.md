@@ -255,6 +255,15 @@ in [Packaging › Vendor extensions](packaging.md#vendor-extensions).
     manifest is corrected. See
     [Packaging › Dependencies](packaging.md#dependencies).
 
+!!! tip "Shipping a skill"
+    A plugin can ship declarative skills under `skills/<name>/SKILL.md`. Write the
+    body with a **Clarification** section (what to settle before starting, and
+    to stop and ask when it is unclear), a **Rationalizations** section (the
+    shortcuts to refuse, and why) and a **Verification** section (the evidence
+    that the work is finished). The loader logs a warning for a skill that lacks
+    one; it still loads. See
+    [Declarative Skills](../core-modules/skills.md#what-a-skill-body-should-contain).
+
 ---
 
 ## 3. Implement the Agent
@@ -469,6 +478,14 @@ The file is a **flat mapping keyed by plugin name**: there is no `plugins:` wrap
 and no `config:` sub-key (a nested layout is never matched, and the plugin runs as if
 it had no entry). The whole entry — `enabled` included — is passed to
 `initialize(config)`.
+
+One key of the entry is read by the core and is not a plugin setting:
+`grants:`, the list of capabilities the operator grants to the plugin on this
+host (today only `tool_hooks.args`). Do not use the name for a setting of your
+own. Unlike the rest of the entry, `grants:` is honoured only in a block named
+exactly as the plugin's manifest `name`, with no directory-name or `-`/`_`
+alias. See
+[Plugin System › Operator grants](../core-modules/plugins.md#operator-grants).
 
 Which plugins run follows one rule (`baselith.core.plugins.config_file.plugin_enabled`),
 shared by discovery, startup auto-activation and `baselith plugin sync`: with no

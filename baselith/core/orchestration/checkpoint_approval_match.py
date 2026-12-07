@@ -80,15 +80,29 @@ class GateVisits:
 
 
 def _shorten(value: Any, depth: int = 0) -> Any:
-    """``value`` with every long string cut, so each field stays visible."""
+    """``value`` masked, with every long string cut, so each field stays visible.
+
+    Masked with the hook-view pass before the cut (a credential or address cut
+    first may no longer look like one), and a credential-like key blanks its
+    value: what the reviewer reads is at least as safe as what a hook sees.
+    """
+    from baselith.core.orchestration.hook_redaction import (
+        key_is_sensitive,
+        mask_view_text,
+    )
+
     if isinstance(value, str):
+        value = mask_view_text(value[: _MAX_VALUE_CHARS * 4])
         return (
             value if len(value) <= _MAX_VALUE_CHARS else value[:_MAX_VALUE_CHARS] + "…"
         )
     if depth >= 6:
         return "…"
     if isinstance(value, dict):
-        return {k: _shorten(v, depth + 1) for k, v in value.items()}
+        return {
+            k: "[REDACTED]" if key_is_sensitive(k) else _shorten(v, depth + 1)
+            for k, v in value.items()
+        }
     if isinstance(value, (list, tuple)):
         return [_shorten(v, depth + 1) for v in value[:50]]
     return value
@@ -104,10 +118,10 @@ def args_preview(args: Any) -> str | None:
     """
     if args is None:
         return None
-    from baselith.core.observability.redaction import redact_text
     from baselith.core.orchestration.call_keys import canonical_arguments
+    from baselith.core.orchestration.hook_redaction import mask_view_text
 
-    text = redact_text(canonical_arguments(_shorten(args)))
+    text = mask_view_text(canonical_arguments(_shorten(args)))
     if len(text) > MAX_PREVIEW_CHARS:
         text = text[:MAX_PREVIEW_CHARS] + "…"
     return text

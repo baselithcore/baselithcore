@@ -9,6 +9,12 @@ from typing import Any
 
 import pytest
 
+from baselith.core.compliance import evidence as evidence_module
+from baselith.core.compliance.evidence import (
+    EvidenceDraft,
+    EvidenceOutcome,
+    register_evidence_collector,
+)
 from baselith.core.compliance.persistence import (
     RecordExistsError,
     SQLiteAiSystemStore,
@@ -21,25 +27,21 @@ from baselith.core.compliance.post_market import (
 from baselith.core.compliance.post_market_service import PostMarketService
 from baselith.core.compliance.prohibited import ProhibitedPractice
 from baselith.core.compliance.registry import AiSystemRegistry
-from baselith.core.compliance.soc2 import (
-    AttestationType,
-    EvidenceDraft,
-    EvidenceKind,
-    EvidenceOutcome,
+from baselith.core.compliance.soc2 import package as package_module
+from baselith.core.compliance.soc2.package import build_package, render_markdown
+from baselith.core.compliance.soc2.persistence import (
     InMemorySoc2Store,
+    SQLiteSoc2Store,
+)
+from baselith.core.compliance.soc2.readiness import assess_control
+from baselith.core.compliance.soc2.service import Soc2Service, Soc2ValidationError
+from baselith.core.compliance.soc2.types import (
+    AttestationType,
+    EvidenceKind,
     Soc2Control,
     Soc2Evidence,
-    Soc2Service,
-    Soc2ValidationError,
-    SQLiteSoc2Store,
-    assess_control,
-    build_package,
-    register_evidence_collector,
-    render_markdown,
+    Soc2Scope,
 )
-from baselith.core.compliance.soc2 import collectors as collectors_module
-from baselith.core.compliance.soc2 import package as package_module
-from baselith.core.compliance.soc2.types import Soc2Scope
 from baselith.core.compliance.types import AiSystem, LifecycleStage, RiskCategory
 
 NOW = datetime(2027, 6, 30, 12, 0, tzinfo=UTC)
@@ -302,7 +304,7 @@ async def test_the_assessment_runs_off_the_event_loop_and_reads_each_table_once(
 
 
 def test_each_control_is_judged_on_its_own_evidence_only():
-    from baselith.core.compliance.soc2 import assess_scope
+    from baselith.core.compliance.soc2.readiness import assess_scope
 
     quiet = Soc2Control(title="quiet", criteria=["CC6.1"])
     broken = Soc2Control(title="broken", criteria=["CC7.2"])
@@ -350,7 +352,7 @@ async def test_a_naive_collection_time_is_refused():
 
 
 async def _collected(monkeypatch) -> tuple[Soc2Service, str, Soc2Evidence]:
-    monkeypatch.setattr(collectors_module, "_REGISTRY", {})
+    monkeypatch.setattr(evidence_module, "_REGISTRY", {})
 
     async def fine() -> EvidenceDraft:
         return EvidenceDraft("fine", "ok", details={2: "b", 10: "a", "at": NOW})

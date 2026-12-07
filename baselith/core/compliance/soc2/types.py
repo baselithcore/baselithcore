@@ -23,6 +23,8 @@ from enum import Enum
 from typing import Any
 from uuid import uuid4
 
+from baselith.core.compliance.evidence import EvidenceOutcome
+
 
 def _utcnow() -> datetime:
     return datetime.now(UTC)
@@ -85,17 +87,6 @@ FREQUENCY_DAYS: dict[ControlFrequency, int | None] = {
 class EvidenceKind(str, Enum):
     AUTOMATIC = "automatic"
     MANUAL = "manual"
-
-
-class EvidenceOutcome(str, Enum):
-    """What the evidence shows about the control."""
-
-    #: The control operated as described.
-    OPERATED = "operated"
-    #: A deviation: the control did not operate, or a check failed.
-    EXCEPTION = "exception"
-    #: Context an auditor wants to see, not a verdict.
-    INFORMATIONAL = "informational"
 
 
 @dataclass

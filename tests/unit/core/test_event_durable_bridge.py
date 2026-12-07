@@ -233,3 +233,169 @@ class TestConsumerLifecycle:
 
         assert calls["n"] >= 2
         assert bridge.stats.failed >= 1
+
+
+class _AckFailsOnce(InMemoryEventStream):
+    """An ack that raises the first time, as a dropped connection would."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.ack_calls = 0
+
+    async def ack(self, group, *record_ids):
+        self.ack_calls += 1
+        if self.ack_calls == 1:
+            raise ConnectionError("redis went away")
+        return await super().ack(group, *record_ids)
+
+
+class TestAckFailures:
+    async def test_a_record_handled_but_not_acknowledged_is_not_handled_twice(self):
+        stream = _AckFailsOnce()
+        bus = EventBus()
+        seen = []
+        bus.subscribe("order.paid", lambda data: seen.append(data))
+        bridge = _bridge(stream, bus)
+        await stream.ensure_group("test")
+        await stream.append(Event(name="order.paid", data={"n": 1}))
+        [record] = await stream.read("test", "c1", block_ms=0)
+
+        await bridge._dispatch(record)
+        assert seen == [{"n": 1}]
+        assert stream.pending_count("test") == 1
+        assert bridge.stats.failed == 1
+        assert bridge.stats.extra["last_error"] == "ConnectionError"
+
+        [again] = await stream.reclaim("test", "c1", min_idle_ms=0)
+        await bridge._dispatch(again)
+
+        assert seen == [{"n": 1}]
+        assert bridge.stats.extra["duplicates_skipped"] == 1
+        assert stream.pending_count("test") == 0
+
+    async def test_an_ack_failure_does_not_abandon_the_rest_of_the_batch(self):
+        stream = _AckFailsOnce()
+        bus = EventBus()
+        seen: list[int] = []
+        all_three = asyncio.Event()
+
+        def handle(data):
+            seen.append(data["n"])
+            if len(seen) == 3:
+                all_three.set()
+
+        bus.subscribe("order.paid", handle)
+        bridge = _bridge(stream, bus, block_ms=20, reclaim_idle_ms=10_000)
+        await stream.ensure_group("test")
+        for n in range(3):
+            await stream.append(Event(name="order.paid", data={"n": n}))
+
+        await bridge.start()
+        try:
+            await asyncio.wait_for(all_three.wait(), timeout=2)
+        finally:
+            await bridge.stop(timeout=2)
+
+        assert sorted(seen) == [0, 1, 2]
+        assert bridge.stats.consumed == 3
+        # The two whose ack worked are gone; the first stays pending.
+        assert stream.pending_count("test") == 1
+
+    async def test_dispatch_records_the_last_record_id_and_time(self):
+        import time
+
+        bridge = _bridge()
+        before = time.time()
+        await bridge._dispatch(
+            StreamRecord(id="1-7", event=Event(name="order.paid", data={}))
+        )
+        assert bridge.stats.extra["last_record_id"] == "1-7"
+        assert isinstance(bridge.stats.extra["last_consumed_at"], float)
+        assert bridge.stats.extra["last_consumed_at"] >= before
+
+
+class TestAcceptPredicate:
+    async def test_a_rejected_record_is_acknowledged_and_never_emitted(self):
+        stream = InMemoryEventStream()
+        bus = EventBus()
+        seen = []
+        bus.subscribe("order.paid", lambda data: seen.append(data))
+        bridge = _bridge(
+            stream, bus, accept=lambda record: record.event.name != "order.paid"
+        )
+        await stream.ensure_group("test")
+        await stream.append(Event(name="order.paid", data={}))
+        [record] = await stream.read("test", "c1", block_ms=0)
+
+        await bridge._dispatch(record)
+
+        assert seen == []
+        assert stream.pending_count("test") == 0
+        assert bridge.stats.extra["rejected"] == 1
+        assert bridge.stats.consumed == 0
+
+    async def test_an_accepted_record_is_emitted(self):
+        bus = EventBus()
+        seen = []
+        bus.subscribe("order.paid", lambda data: seen.append(data))
+        bridge = _bridge(bus=bus, accept=lambda record: True)
+        await bridge._dispatch(
+            StreamRecord(id="1-1", event=Event(name="order.paid", data={"n": 1}))
+        )
+        assert seen == [{"n": 1}]
+        assert "rejected" not in bridge.stats.extra
+
+
+class TestRejectionLogging:
+    async def test_forged_names_cannot_flood_or_forge_the_log(self, caplog):
+        import logging
+
+        stream = InMemoryEventStream()
+        bridge = _bridge(stream, accept=lambda record: False)
+        await stream.ensure_group("test")
+        await stream.append(Event(name="x" * 1_000_000 + "\nFAKE log line", data={}))
+        for _ in range(99):
+            await stream.append(Event(name="auth.user.created", data={}))
+        records = await stream.read("test", "c1", count=100, block_ms=0)
+        assert len(records) == 100
+
+        with caplog.at_level(logging.DEBUG, logger="baselith.core.events.durable"):
+            for record in records:
+                await bridge._dispatch(record)
+
+        warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert 0 < len(warnings) < 10
+        # structlog may hand the whole event dict to the stdlib record as its
+        # message (depending on what an earlier test configured): measure the
+        # event text, not the rendering.
+        lines = [
+            str(r.msg["event"])
+            if isinstance(r.msg, dict) and "event" in r.msg
+            else r.getMessage()
+            for r in caplog.records
+        ]
+        assert all(len(line) < 200 for line in lines)
+        assert all("\n" not in line for line in lines)
+        assert bridge.stats.extra["rejected"] == 100
+        assert stream.pending_count("test") == 0
+
+    async def test_an_accept_that_raises_rejects_the_record(self):
+        def explode(record):
+            raise RuntimeError("bad predicate")
+
+        stream = InMemoryEventStream()
+        bus = EventBus()
+        seen = []
+        bus.subscribe("order.paid", lambda data: seen.append(data))
+        bridge = _bridge(stream, bus, accept=explode)
+        await stream.ensure_group("test")
+        for _ in range(2):
+            await stream.append(Event(name="order.paid", data={}))
+        records = await stream.read("test", "c1", block_ms=0)
+
+        for record in records:
+            await bridge._dispatch(record)
+
+        assert seen == []
+        assert bridge.stats.extra["rejected"] == 2
+        assert stream.pending_count("test") == 0

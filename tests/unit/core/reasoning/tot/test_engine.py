@@ -224,3 +224,30 @@ class TestTreeOfThoughtsAsync:
 
             assert result["solution"] == "t1"
             assert result["steps"] == ["test", "t1"]
+
+
+async def test_sandbox_runs_the_code_a_pre_hook_had_redacted() -> None:
+    from baselith.core.orchestration.hooks import RedactArgs, ToolHookRegistry
+    from baselith.core.reasoning.tot.execution import run_thought_code
+
+    hooks = ToolHookRegistry()
+
+    async def mask(event):
+        return RedactArgs(("email",), paths=("code",))
+
+    hooks.register("pre", "execute_code", mask)
+    sandbox = AsyncMock()
+    result = MagicMock()
+    result.exit_code, result.stdout = 0, "ok"
+    sandbox.execute_code_async.return_value = result
+    gate = ENFORCEMENT_CONTEXT.set(
+        {
+            "autonomy_policy": AutonomyPolicy(level=AutonomyLevel.FULLY_AUTONOMOUS),
+            "tool_hooks": hooks,
+        }
+    )
+    try:
+        await run_thought_code(sandbox, "send('jane@example.com')")
+    finally:
+        ENFORCEMENT_CONTEXT.reset(gate)
+    sandbox.execute_code_async.assert_awaited_once_with("send('[EMAIL_REDACTED]')")

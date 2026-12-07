@@ -25,6 +25,13 @@ SKILL_FILENAME: Final[str] = "SKILL.md"
 MAX_DESCRIPTION_CHARS: Final[int] = 200
 MAX_NAME_CHARS: Final[int] = 80
 
+#: ``(path, missing sections)`` pairs already warned about in this process. The
+#: skills service builds a fresh loader on every catalog refresh, so a
+#: per-loader memory would repeat the warning each time; keyed on what is
+#: missing, a skill that is edited into a different state warns again.
+_WARNED_SKILLS: set[tuple[str, tuple[str, ...]]] = set()
+_MAX_WARNED_SKILLS: Final[int] = 4096
+
 
 def _logger() -> Any:  # lazy: keep this module import-light
     from baselith.core.observability.logging import get_logger
@@ -134,10 +141,47 @@ def _validate_card_dict(data: dict[str, object], path: Path) -> SkillCard:
     )
 
 
-class DeclarativeSkillLoader:
-    """Discover and load ``SKILL.md`` files under a set of trusted roots."""
+def _warn_about_missing_sections(path: Path, body: str) -> None:
+    """Log, once per skill and per gap, that a skill lacks the production sections.
 
-    def __init__(self, roots: Iterable[Path]) -> None:
+    A warning and nothing more: the skill still loads and behaves as before.
+    Never raises — a lint must not be able to take the catalog down.
+    """
+    try:
+        from baselith.core.plugins.skill_lint import missing_sections
+
+        missing = missing_sections(body)
+        if not missing:
+            return
+        key = (str(path), missing)
+        if key in _WARNED_SKILLS:
+            return
+        if len(_WARNED_SKILLS) >= _MAX_WARNED_SKILLS:
+            _WARNED_SKILLS.clear()
+        _WARNED_SKILLS.add(key)
+        _logger().warning(
+            "Skill %s has no %s section(s). Skills written with a clarification "
+            "gate, a rationalizations list and a verification step are followed "
+            "more reliably than a bare list of steps.",
+            path,
+            ", ".join(missing),
+        )
+    except Exception:  # silent-ok: a lint never breaks skill discovery
+        _logger().debug("skill_section_lint_failed", exc_info=True)
+
+
+class DeclarativeSkillLoader:
+    """Discover and load ``SKILL.md`` files under a set of trusted roots.
+
+    Args:
+        roots: Trusted directories; at least one must exist.
+        lint_sections: Warn (once per skill) when a discovered skill's body lacks
+            a clarification, rationalizations or verification section. The skill
+            is loaded either way; pass ``False`` to silence the warning.
+    """
+
+    def __init__(self, roots: Iterable[Path], *, lint_sections: bool = True) -> None:
+        self._lint_sections = lint_sections
         resolved: list[Path] = []
         for r in roots:
             if not r.exists():
@@ -191,8 +235,11 @@ class DeclarativeSkillLoader:
             text = path.read_text(encoding="utf-8")
         except OSError as exc:
             raise SkillLoadError(f"cannot read {path}: {exc}") from exc
-        front, _body = split_frontmatter(text)
-        return _validate_card_dict(front, path)
+        front, body = split_frontmatter(text)
+        card = _validate_card_dict(front, path)
+        if self._lint_sections:
+            _warn_about_missing_sections(path, body)
+        return card
 
     def activate(self, path: Path) -> LoadedSkill:
         """Read both frontmatter and body. Validates the sandbox again.

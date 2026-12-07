@@ -121,11 +121,19 @@ PII_PATTERNS = {
     ),
     "phone": r"\b\d{3}[-.]?\d{3}[-.]?\d{4}\b",
     "ssn": r"\b\d{3}-\d{2}-\d{4}\b",
+    # EU coverage. IBAN: country code + 2 check digits + 11-30 BBAN chars, in the
+    # compact form or in the printed groups of four (``DE89 3704 0044 ...``).
+    # The lookahead keeps the 11-character floor that leaves short uppercase
+    # tokens (ISO27001, ``AB12 CD34``) unmatched. Listed before ``credit_card``:
+    # applied in this order, the specific pattern masks a spaced IBAN whole
+    # instead of the card pattern eating its middle. Every repetition is bounded
+    # (at most 7 groups plus a tail of 3), so the cost stays linear.
+    "iban": (
+        r"\b[A-Z]{2}\d{2}(?=(?:[ ]?[A-Z0-9]){11})"
+        r"(?:[ ]?[A-Z0-9]{4}){2,7}(?:[ ]?[A-Z0-9]{1,3})?\b"
+    ),
     "credit_card": r"\b\d{4}[-\s]?\d{4}[-\s]?\d{4}[-\s]?\d{4}\b",
     "ip_address": r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b",
-    # EU coverage. IBAN: country code + 2 check digits + 11-30 BBAN chars —
-    # the length floor keeps short uppercase tokens (ISO27001) unmatched.
-    "iban": r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b",
     # Italian codice fiscale: 6 letters, 2 digits, letter, 2 digits, letter,
     # 3 digits, letter.
     "codice_fiscale": r"\b[A-Z]{6}\d{2}[A-Z]\d{2}[A-Z]\d{3}[A-Z]\b",

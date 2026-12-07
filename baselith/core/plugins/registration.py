@@ -201,6 +201,12 @@ class RegistrationMixin:
 
     def _cleanup_plugin_components(self, plugin_name: str) -> None:
         """Clean up all components registered by a plugin."""
+        # Unload, disable and reload all pass here: whatever code registers
+        # under this name next is re-verified before a tool hook of it sees an
+        # argument view again.
+        from baselith.core.orchestration.hooks import forget_tool_hook_grant
+
+        forget_tool_hook_grant(plugin_name)
         # Remove agents from this plugin
         agents_to_remove = [
             name

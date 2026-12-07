@@ -12,6 +12,7 @@ from baselith.core.orchestration.checkpoint_errors import CheckpointConflictErro
 from baselith.core.orchestration.checkpoint_inputs import UNRESOLVED_TOOLS_KEY
 from baselith.core.orchestration.enforcement import enforce_iteration
 from baselith.core.orchestration.handlers import BaseFlowHandler
+from baselith.core.reasoning.tot.answer import compose_answer
 from baselith.core.reasoning.tot.engine import TreeOfThoughtsAsync
 from baselith.core.services.llm import get_llm_service
 
@@ -171,13 +172,25 @@ class ReasoningHandler(BaseFlowHandler):
             checkpoint=context.get("checkpoint"),
         )
 
-        solution = result.get("solution", "No solution found.")
+        # The search ends on a thought (one step of plan), not on an answer:
+        # write the answer the person reads from the path that led to it.
+        best_thought = result.get("solution", "No solution found.")
         steps = result.get("steps", [])
-        metadata: dict[str, Any] = {"reasoning_steps": len(steps), "strategy": strategy}
+        answer, source = (
+            await compose_answer(self.llm_service, query, result)
+            if tot_config.answer_synthesis
+            else ("", "none")
+        )
+        metadata: dict[str, Any] = {
+            "reasoning_steps": len(steps),
+            "strategy": strategy,
+            "answer": source if answer else "thought",
+        }
         if requested is not None and requested != strategy:
             metadata["requested_strategy"] = requested
         return {
-            "response": solution,
+            "response": answer or best_thought,
+            "best_thought": best_thought,
             "steps": steps,
             "tree_data": result.get("tree_data"),
             "metadata": metadata,
@@ -229,6 +242,10 @@ class ReasoningHandler(BaseFlowHandler):
                 "max_consecutive_tool_failures", 3
             ),
         )
+        context_agent_id = context.get("agent_id")
+        if isinstance(context_agent_id, str) and context_agent_id:
+            # An agent_id on the orchestration context wins for the hook events.
+            agent.agent_id = context_agent_id
         result = await agent.run(query)
         response: dict[str, Any] = {
             "response": result.final_answer,
@@ -289,13 +306,25 @@ class ReasoningHandler(BaseFlowHandler):
         service on the context adds ``activate_skill`` unless the caller
         already registered a tool with that name.
         """
+        from baselith.core.orchestration.hook_identity import run_id_of
         from baselith.core.orchestration.parallel import ParallelToolExecutor
 
+        # The hook events' ids: an agent_id already on the orchestration
+        # context wins (the executor falls back to the contract's name), and
+        # the run is the request's run, never a scope's ledger id.
+        agent_id = context.get("agent_id")
+        run_id = context.get("run_id")
         executor = ParallelToolExecutor(
             autonomy_policy=context.get("autonomy_policy"),
             human_intervention=context.get("human_intervention"),
             loop_budget=context.get("loop_budget"),
             contract_validator=context.get("contract_validator"),
+            agent_id=agent_id if isinstance(agent_id, str) and agent_id else None,
+            run_id=(
+                run_id
+                if isinstance(run_id, str) and run_id
+                else run_id_of(context.get("checkpoint"))
+            ),
         )
         registry_map = dict(context.get("tool_registry") or {})
         skill_service = context.get("skill_service")

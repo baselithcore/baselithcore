@@ -28,6 +28,31 @@ from baselith.core.middleware.api_deprecation import APIDeprecationMiddleware
 
 _REPO_ROOT = str(pathlib.Path(__file__).resolve().parents[4])
 
+#: ``/compliance`` route groups announced for removal in 1.7 (the governance
+#: artefacts leave core). Their ``/v1`` operations are deprecated on their own
+#: account; every other ``/v1`` operation is the stable contract and is not.
+_ANNOUNCED_FOR_REMOVAL = frozenset(
+    {
+        "documentation",
+        "fria",
+        "ropa",
+        "post-market",
+        "risk-management",
+        "instructions",
+        "dpia",
+    }
+)
+
+
+def _announced_for_removal(path: str) -> bool:
+    """Whether an unprefixed *path* belongs to a route group leaving core."""
+    parts = path.split("/")
+    return (
+        len(parts) > 2
+        and parts[1] == "compliance"
+        and parts[2] in _ANNOUNCED_FOR_REMOVAL
+    )
+
 
 def _demo_app() -> FastAPI:
     router = APIRouter(prefix="/things")
@@ -140,7 +165,9 @@ class TestApiRoutersPlugin:
                 for op in paths[path].values():
                     assert op.get("deprecated") is True, path
                 for op in paths[f"/v1{path}"].values():
-                    assert not op.get("deprecated"), path
+                    assert bool(op.get("deprecated")) is _announced_for_removal(path), (
+                        path
+                    )
 
 
 _CHILD = r"""

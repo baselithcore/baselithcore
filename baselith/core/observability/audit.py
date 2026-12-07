@@ -50,6 +50,9 @@ class AuditEventType(str, Enum):
     # Tool invocations (emitted from the orchestration enforcement chokepoint)
     TOOL_INVOKE = "tool.invoke"
     TOOL_BLOCKED = "tool.blocked"
+    # First resolution of whether a plugin's tool hooks may read argument and
+    # result views (baselith.core.orchestration.hooks); success = granted.
+    TOOL_HOOK_GRANT = "tool.hook_grant"
 
     # Human-in-the-loop: a reviewer approved or denied a paused run. Emitted by
     # baselith.core.orchestration.checkpoint_approvals with the deciding principal.
@@ -427,6 +430,11 @@ def audit_emit(
         ip_address=ip_address,
         tenant_id=tenant_id,
     )
+    dispatch_event(audit_logger, event)
+
+
+def dispatch_event(audit_logger: AuditLogger, event: AuditEvent) -> None:
+    """Hand a built event to the sinks without blocking (see :func:`audit_emit`)."""
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:

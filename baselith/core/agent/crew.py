@@ -40,6 +40,11 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, cast
 
+from baselith.core.agent._handoff import (
+    HandoffPolicy,
+    render_handoff_context,
+    resolve_handoff,
+)
 from baselith.core.agent.agent import Agent, AgentResult
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.budget_context import DEFAULT_LIMITS, standalone_budget
@@ -218,6 +223,16 @@ class Crew:
             standalone run) always wins. An agent's own explicit
             ``loop_limits`` still apply to its task, as a child budget that
             also charges the crew's.
+        handoff: How one task's output is treated on its way into the next
+            task's prompt (and, in ``hierarchical`` mode, into the manager's
+            review): see :class:`~baselith.core.agent.HandoffPolicy`.
+            ``None`` takes the deployment setting
+            (``ORCHESTRATOR_CREW_HANDOFF``), which defaults to ``raw`` — the
+            output is pasted in unchanged, as it always was.
+            ``PROTECTED_HANDOFF`` bounds it, scans it and wraps it in the
+            untrusted-content envelope, which marks it as data and tells the
+            receiving model so. That is a defence in depth, not a guarantee:
+            a model can still follow an instruction written inside it.
 
     Raises:
         ValueError: Empty task list, unknown ``process``, hierarchical
@@ -235,7 +250,12 @@ class Crew:
         cost_fn: CostFn | None = None,
         max_parallel: int | None = None,
         loop_limits: LoopLimits | None = DEFAULT_LIMITS,
+        handoff: HandoffPolicy | None = None,
     ) -> None:
+        if handoff is not None and not isinstance(handoff, HandoffPolicy):
+            raise TypeError(
+                f"handoff must be a HandoffPolicy or None, not {type(handoff).__name__}"
+            )
         if not tasks:
             raise ValueError("Crew needs at least one task.")
         if process not in _PROCESSES:
@@ -254,6 +274,7 @@ class Crew:
         self.cost_fn = cost_fn
         self.max_parallel = max_parallel
         self.loop_limits = loop_limits
+        self.handoff = handoff
         for index, task in enumerate(self.tasks):
             if task.agent is None:
                 if len(self.agents) == 1:
@@ -273,12 +294,7 @@ class Crew:
         prompt = task.description.format_map(_SafeFormatDict(inputs))
         if task.expected_output:
             prompt += f"\n\nExpected output: {task.expected_output}"
-        if context:
-            rendered = "\n\n".join(
-                f"[{name}]\n{text}" for name, text in context if text
-            )
-            prompt += f"\n\nContext from previous tasks:\n{rendered}"
-        return prompt
+        return prompt + render_handoff_context(context, resolve_handoff(self.handoff))
 
     def _agent_index(self, agent: Agent) -> int:
         for index, member in enumerate(self.agents):

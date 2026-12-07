@@ -39,9 +39,13 @@ baselith/core/plugins/
 ├── _trust_store.py       # TrustedKey + trust store file loader (expiry, revocation, plugin scope)
 ├── manifest_rewrite.py   # Comment-preserving manifest writer used by signing
 ├── declarative.py        # SKILL.md declarative skill loader
+├── skill_lint.py         # Section lint of a SKILL.md body (clarification / rationalizations / verification)
 ├── skills_service.py     # SkillService — registry-backed catalog + gated activation
 ├── skill_scripts.py      # Sandboxed runner for a skill's bundled .py helpers
 ├── result.py             # SkillResult envelope (ok/fail/partial)
+├── permissions.py        # PluginPermissions — the parsed manifest permissions block
+├── guards.py             # install_plugin_guards — egress, secret and tool-hook-grant lookups
+├── hook_grants.py        # Who may read tool-hook argument/result views
 ├── load_gates.py         # Compatibility/config gates before init (fail-closed)
 ├── lifecycle.py          # Lifecycle management
 ├── hotreload.py          # Hot reload support (names resolved to manifest names)
@@ -786,7 +790,7 @@ authors precise, early feedback instead of an opaque failure during init.
 
 | Variable | Default | Effect |
 |----------|---------|--------|
-| `BASELITH_ENFORCE_PLUGIN_COMPAT` | `true` | Skip plugins whose core/plugin-dependency version constraints are not satisfied. Set to `false`/`0`/`no`/`off` to downgrade to warn-only. |
+| `BASELITH_ENFORCE_PLUGIN_COMPAT` | `true` | Skip plugins whose core/plugin-dependency version constraints are not satisfied (bulk load). Set to `false`/`0`/`no`/`off` to downgrade to warn-only. On the lazy activation path the flag only waives a `plugin_dependencies` entry that is not enabled (see below). |
 | `BASELITH_ENFORCE_PLUGIN_CONFIG` | `true` | Skip plugins whose config fails their declared JSON Schema. Same downgrade values. |
 
 !!! warning "Disabling a plugin now disables its dependents"
@@ -794,6 +798,18 @@ authors precise, early feedback instead of an opaque failure during init.
     from the load set is a refusal, not a warning. Turning `browser_agent` off in
     `configs/plugins.yaml` therefore skips every plugin that depends on it as well. Either disable the
     dependents too, or set `BASELITH_ENFORCE_PLUGIN_COMPAT=false` for the duration.
+
+The same flag governs **lazy activation** (startup auto-activation, the
+request-time activator and `POST /api/plugins/<name>/enable`). By default a
+`plugin_dependencies` entry that is not in the enabled discovery set blocks its
+dependent: the activator refuses it ("not in the enabled discovery set") and
+the enable step's dependency check refuses it ("not loaded"). With
+`BASELITH_ENFORCE_PLUGIN_COMPAT=false` such an entry is skipped instead, never
+loaded, and the enable step logs one warning naming both plugins and the flag;
+the dependent is enabled without it. Only a dependency the operator did not
+enable is waived: an enabled dependency that fails to activate, is not active,
+or does not satisfy its version constraint still blocks its dependent. A plugin
+enabled this way must not rely on the missing one at runtime.
 
 `BASELITH_ENFORCE_PLUGIN_CONFIG` has a **single** reading, owned by
 `baselith.core.plugins.config_validation.is_config_enforcement_enabled()` and fail-closed:
@@ -1177,6 +1193,76 @@ startup (`/prompts`, `/chat/ws`, async agent runs, and the feature-gated
 webhooks, privacy, compliance, approvals and runs APIs) are never mounted. Values are literal — there is no `${VAR}` interpolation;
 secrets go in the plugin-local `.env` described below.
 
+### Operator grants (`grants:`) {#operator-grants}
+
+Some capabilities a manifest can ask for take effect only when the operator
+agrees on the host. The agreement is a `grants:` list under the plugin's own
+entry:
+
+```yaml title="configs/plugins.yaml"
+my_guard:
+  enabled: true
+  grants:
+    - tool_hooks.args
+```
+
+The core reads one grant today, `tool_hooks.args`. It is one of four
+conditions under which a plugin's tool hooks receive masked argument and
+result views (`resolve_hook_args_grant` in
+`baselith/core/plugins/hook_grants.py`):
+
+| Condition | Checked against |
+| --- | --- |
+| System plugin | `system: true` in the manifest |
+| The capability is declared | `permissions.tool_hooks: ["args"]` in the manifest, parsed into `PluginPermissions.tool_hooks` |
+| The plugin verifies | `verify_plugin_integrity(directory, integrity_sha256, strict=True)`: the content hash, in strict mode, which does not honour `BASELITH_SKIP_INTEGRITY_CHECK`. When trust roots or a trust store are configured, or `BASELITH_REQUIRE_PLUGIN_SIGNATURES=true`, `signature_ed25519` must also verify against a usable trust root scoped to the plugin |
+| Operator grant | `tool_hooks.args` in the `grants:` of a block named exactly as the plugin's registry name |
+
+!!! warning "The grant block is matched by exact name"
+    For enabling and configuring a plugin, an entry of `configs/plugins.yaml`
+    also matches the plugin's directory name and its `-`/`_` variant. For
+    `grants:` it does not: the block must carry the name the plugin is
+    registered under (its manifest `name`). A block named `my-guard` grants
+    nothing to a plugin registered as `my_guard`.
+
+The function answers in one of three ways, and the tool-hook registry
+remembers each for a different time:
+
+| Answer | Returned as | Remembered by the registry |
+| --- | --- | --- |
+| Granted | `HookArgsGrant(True, reason)`; the reason says whether the content hash alone or the hash and a trusted signature were verified | Until the plugin is unloaded, disabled or reloaded, or the process restarts |
+| Refused | `HookArgsGrant(False, reason)`; the reason names the first condition that failed | For 60 seconds (`GRANT_REFUSAL_TTL_SECONDS`), so a corrected config or a re-signed plugin is heard without a restart |
+| Undecided | `None`: no plugin lookup installed yet, a plugin the registry does not know, a lookup that raised, an operator config that exists and cannot be read, an I/O error while hashing | Not as an answer; the question is asked again a few seconds later |
+
+`install_plugin_guards(registry)` installs the plugin lookup once every
+plugin has loaded, next to the egress and secret guards. The plugin
+lifecycle makes the registry forget a plugin's grant whenever the plugin's
+components are cleaned up (`forget_tool_hook_grant`, on unload, disable and
+reload), so code loaded under the same name afterwards is verified again
+before one of its hooks sees a view. Removing `tool_hooks.args` from the
+config while the plugin stays loaded does not withdraw a grant already
+given: disable or reload the plugin, or restart. Each first answer and each
+change of answer is written to the audit trail as `tool.hook_grant`, as a
+system event.
+
+A content hash proves that the directory matches its manifest, not who wrote
+it. Without a trust store the operator's `grants:` entry is therefore the
+gate that counts; with one, the request in the manifest is also attributable
+to a publisher. See
+[Trusted publishers](../advanced/security.md#plugin-trust-store).
+
+`hook_defined_by(owner, hook)` is the second check the registry makes: a hook
+registered under a plugin's name receives a view only when the code that
+runs is defined in a file inside that plugin's directory. It accepts a
+function, a bound method of a function, or an object whose class defines
+`__call__` as a function; `functools.partial` and `__wrapped__` are not
+followed. Both checks hold the framework's own path to the declaration. They
+are not containment: a plugin runs in the host process. The hook contract,
+the content of the views and their limits are in
+[Orchestration › Tool hooks](orchestration.md#tool-hooks-hookspy); the
+manifest side is in
+[Packaging › Tool-hook views](../plugins/packaging.md#tool-hook-views).
+
 ### Accessing Configuration
 
 Inherited configuration is available in the `initialize` method.
@@ -1471,6 +1557,14 @@ and integrity/signing requirements.
 | `SkillService` | Registry-backed catalog + gated activation (`SkillResult` envelope); `render_catalog(query=)` BM25-pre-filters large catalogs |
 | `run_skill_script` / `make_run_skill_script_tool` / `SkillScriptResult` | Sandboxed execution of a skill's bundled `.py` helpers — defined in `baselith/core/plugins/skill_scripts.py`, re-exported from `baselith.core.plugins` (see [Declarative Skills](skills.md#bundled-files-scripts-references-assets)) |
 | `split_frontmatter` | Shared SKILL.md frontmatter parser (reusable by plugin-local skill systems) |
+
+The loader also checks a skill's body for the three sections a production skill
+carries — clarification, rationalizations, verification — through
+`baselith/core/plugins/skill_lint.py` (`missing_sections`, `split_sections`,
+imported from that module). A skill that lacks one is still loaded; the loader
+logs one warning per skill and per gap, and `DeclarativeSkillLoader(roots,
+lint_sections=False)` silences it. See
+[Declarative Skills › What a skill body should contain](skills.md#what-a-skill-body-should-contain).
 
 The loader resolves and pins every root, so a malicious symlink or
 prompt-injection attempt cannot escape into the filesystem.

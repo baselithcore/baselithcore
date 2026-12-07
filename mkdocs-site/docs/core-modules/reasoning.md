@@ -131,6 +131,25 @@ The `ReActAgent` implements the **Thought/Action/Observation** loop. It allows t
     honoured. Both engines are reachable through the orchestrator, not only
     standalone.
 
+    A Tree-of-Thoughts search ends on a *thought* (one step of plan), not on an
+    answer, so the handler writes the answer from the question and the thoughts
+    along the winning path with one model call
+    ([`compose_answer`](#tree-of-thoughts-answer), `baselith/core/reasoning/tot/answer.py`).
+    `response` is that answer; the winning thought stays in `best_thought`.
+    `metadata["answer"]` says where the text came from: `"synthesized"` (the
+    model's answer), `"path"` (the model call failed or answered nothing, so the
+    numbered path is returned) or `"thought"` (the search found no path, or
+    `TOT_ANSWER_SYNTHESIS=false`). A resumed run replays the search from its
+    checkpoint and writes the answer again: one call, no side effect.
+
+### Tree-of-Thoughts answer
+
+The prompt is the packaged catalog entry `tot_answer`
+(`baselith/core/prompts/catalog/tot_answer.md`), so a deployment catalog can
+override it. The call is bounded (60 s, 1,500 output tokens), the question and
+each thought are cut to a fixed length, and the run's own budget is never
+swallowed: a `BudgetExceededError` propagates to the orchestrator.
+
 !!! warning "LLM failures are errors, not answers"
     When no LLM service can be resolved (the failure is logged) or an LLM call
     raises, the loop stops and `ReActResult.error` is set to
@@ -303,6 +322,19 @@ runtime gates as the parallel executor before it runs:
   ([`ContractValidator`](orchestration.md)), a tool absent from
   `allowed_tools` or listed in `must_not` is rejected; the denial is returned
   to the model as an error observation so the loop can adapt.
+- **Tool pre-hooks** — the [tool hooks](orchestration.md#tool-hooks-hookspy)
+  registered for the tool run next, before anyone is asked to approve. A hook
+  that refuses the call becomes an error observation. A hook that requires
+  approval sends the call through the autonomy gate below whatever its
+  category. A hook that has personal data masked in the arguments changes
+  what the tool receives: the tool runs with the masked copy, while the
+  checkpoint step and the idempotency-ledger key keep the arguments the model
+  asked for, so a resumed run still finds the step and replays it. If the
+  core cannot apply what the hook asked (a path that matches nothing, a value
+  it cannot inspect), or the masked value no longer fits the call, the call
+  is refused rather than run with the original arguments. The hooks come
+  from the process-wide registry, or from a `ToolHookRegistry` set on the
+  agent as `_tool_hooks`.
 - **Autonomy gate** — always active: an agent constructed without an
   `autonomy_policy` defaults to `AutonomyPolicy()` (`SUPERVISED`). Tools whose
   `ToolDefinition.category` (`read_only` | `mutating` | `destructive` |
@@ -330,6 +362,36 @@ these automatically from the request context (`autonomy_policy`,
 `human_intervention`, `contract_validator`, `loop_budget`, `checkpoint`), so
 ReAct runs get the same gating and caps as `parallel_tools`. Standalone
 agents constructed without gates behave as before.
+
+After each call the loop dispatches the `post` phase of the tool hooks. The
+event carries the digest of the arguments the tool ran with and `ok` /
+`elapsed_ms` in `metadata`, and names the same agent, run and tenant as the
+`pre` event of the call:
+
+- `agent_id` is the agent's `agent_id` attribute, else the name of its
+  contract (`AgentContract.name`), else the `agent_id` of the ambient
+  [`hook_run_scope`](orchestration.md#hook-run-scope), else the agent's `name`
+  attribute when the run generated its own scope (below), else `None`. The
+  orchestrated path sets the attribute from `context["agent_id"]` when the
+  orchestration context has one.
+- `run_id` is the checkpoint's `run_id`, else the `run_id` of the ambient
+  `hook_run_scope`, else the generated run id of the run (below).
+- `tenant_id` is the tenant bound to the request context.
+
+The generated scope is the last step of both lookups. A `ReActAgent.run` with
+no checkpoint and no host `hook_run_scope` that names a run binds, around the
+whole loop, a fresh run id (32 hex characters, one per `run` call, the same on
+the `pre` and `post` event of every call in it) and, when the agent carries a
+non-empty string `name` attribute (the class does not define one) and nothing
+else names the agent, that name as the agent id. A checkpoint's `run_id` and a
+host scope always win, and nothing is generated for them. The generated id is
+for hook events only: it never reaches a ledger, a checkpoint, an audit record
+or an approval request, and `ReActResult` does not carry it. See
+[Orchestration › Runs nobody named](orchestration.md#generated-run-identity).
+
+A hook that is granted views reads the tool's own return value, before the
+untrusted-output envelope is put around it. Post hooks are observers: a
+failing one is logged and never changes the observation.
 
 **Observation hygiene** — every tool observation is deterministically
 truncated (head + tail kept, `BASELITH_TOOL_OUTPUT_MAX_CHARS`, default
@@ -692,7 +754,12 @@ without starting from zero. The granularity is **one LLM call**:
 `[EXECUTE]…[/EXECUTE]` in a thought runs model-written code in the sandbox, so
 each run passes through the enforcement chokepoint
 (`enforce_tool_invocation(..., "execute_code", "mutating", args={"code": …})`):
-contract, autonomy approval, budget and audit apply as for any other tool. The
+contract, tool pre-hooks, autonomy approval, budget and audit apply as for any
+other tool, in the chokepoint's order. When a pre-hook had personal data masked
+in the arguments, the sandbox runs the masked `code`, never the original. The
+hook event takes its `agent_id` and `run_id` from the enforcement context (then
+from the ambient [`hook_run_scope`](orchestration.md#hook-run-scope), when one
+is bound); no `post` event is dispatched for a sandbox run. The
 orchestration context is passed as `solve(..., enforcement_context=…)` (the
 `reasoning_agent` plugin does); with none, the default `SUPERVISED` policy
 applies and, with no approval channel, the execution is refused and the thought
@@ -922,6 +989,7 @@ context carrying `k`, `max_steps` or `strategy` still overrides them:
 | `TOT_BRANCHING_FACTOR` | `3` | `k` |
 | `TOT_MAX_DEPTH` | `3` | `max_steps` |
 | `TOT_STRATEGY` | `bfs` | `strategy` (`bfs` or `mcts`; the never-implemented `dfs` is read as `bfs` with a warning; per request, `"dfs"` also runs `bfs`) |
+| `TOT_ANSWER_SYNTHESIS` | `true` | write the answer from the winning path with one model call; `false` returns the winning thought as `response` |
 
 `TOT_BEAM_WIDTH` is deprecated and ignored: the engine has no beam search.
 Calling `TreeOfThoughts.solve()` directly still takes depth, branching and

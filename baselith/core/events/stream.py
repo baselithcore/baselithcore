@@ -44,6 +44,7 @@ __all__ = [
     "DEFAULT_STREAM_MAXLEN",
     "EventStream",
     "InMemoryEventStream",
+    "StreamGroupMissingError",
     "StreamRecord",
     "StreamStats",
     "decode_event_fields",
@@ -56,6 +57,16 @@ __all__ = [
 DEFAULT_STREAM_MAXLEN = 10_000
 
 
+class StreamGroupMissingError(LookupError):
+    """The consumer group a read or reclaim names does not exist (any more).
+
+    What a stream raises when its store lost the group under a running
+    consumer, as Redis does after a restart without its data (its ``NOGROUP``
+    reply). The message keeps the backend's own wording. A consumer recovers
+    by calling ``ensure_group`` again; nothing else re-creates the group.
+    """
+
+
 @dataclass(frozen=True)
 class StreamRecord:
     """One appended event, with the id used to acknowledge it."""
@@ -66,6 +77,10 @@ class StreamRecord:
     #: How many times this record has been delivered. A record that keeps
     #: coming back is poisonous, and the consumer needs the count to say so.
     delivery_count: int = 1
+    #: ``True`` when the stream refused to decode the entry because a raw
+    #: field exceeded its size cap. ``event`` is then an empty placeholder and
+    #: a consumer acknowledges the record without handling it.
+    oversized: bool = False
 
 
 def encode_event_fields(event: Event, tenant_id: str) -> dict[str, str]:
@@ -113,7 +128,11 @@ def decode_event_fields(fields: dict[str, str]) -> tuple[Event, str]:
 
 
 class EventStream(Protocol):
-    """An ordered, replayable log of events with consumer-group delivery."""
+    """An ordered, replayable log of events with consumer-group delivery.
+
+    ``read`` and ``reclaim`` (and ``ack``, where the backend reports it) raise
+    :class:`StreamGroupMissingError` for a group the store no longer holds.
+    """
 
     async def append(self, event: Event, *, tenant_id: str = "default") -> str:
         """Write ``event`` to the log and return its record id."""
@@ -173,7 +192,11 @@ class InMemoryEventStream:
     def __init__(self, maxlen: int = DEFAULT_STREAM_MAXLEN) -> None:
         self._records: deque[StreamRecord] = deque(maxlen=max(1, maxlen))
         self._cursors: dict[str, int] = {}
+        self._last_delivered: dict[str, str] = {}
         self._pending: dict[str, OrderedDict[str, _Pending]] = {}
+        # Groups removed by drop_group(): read and reclaim fail on them until
+        # ensure_group() runs, instead of silently re-creating them.
+        self._dropped: set[str] = set()
         self._sequence = 0
         self._lock = asyncio.Lock()
         self._arrival: asyncio.Event = asyncio.Event()
@@ -199,8 +222,33 @@ class InMemoryEventStream:
         ever emitted.
         """
         async with self._lock:
+            self._dropped.discard(group)
             self._cursors.setdefault(group, self._sequence)
             self._pending.setdefault(group, OrderedDict())
+
+    async def drop_group(self, group: str) -> None:
+        """Forget ``group``, as a Redis that restarted without its data does.
+
+        The way to exercise a consumer's recovery without Redis: until
+        :meth:`ensure_group` runs again, :meth:`read` and :meth:`reclaim` raise
+        :class:`StreamGroupMissingError` for it, :meth:`ack` acknowledges
+        nothing (Redis answers ``XACK`` on a missing group with ``0``) and
+        :meth:`group_info` reports ``lag`` as ``None``. Records already
+        appended stay; a group never created is still created by ``read``.
+
+        Args:
+            group: Consumer group to remove.
+        """
+        async with self._lock:
+            self._cursors.pop(group, None)
+            self._pending.pop(group, None)
+            self._last_delivered.pop(group, None)
+            self._dropped.add(group)
+
+    def _require_group(self, group: str) -> None:
+        """Raise for a dropped group; call with the lock held."""
+        if group in self._dropped:
+            raise StreamGroupMissingError(f"NOGROUP No such consumer group '{group}'")
 
     async def read(
         self,
@@ -211,6 +259,7 @@ class InMemoryEventStream:
         block_ms: int = 1000,
     ) -> list[StreamRecord]:
         """Claim up to ``count`` undelivered records for ``consumer``."""
+        self._require_group(group)
         await self.ensure_group(group)
         claimed = await self._claim_new(group, consumer, count)
         if claimed or block_ms <= 0:
@@ -226,6 +275,7 @@ class InMemoryEventStream:
         self, group: str, consumer: str, count: int
     ) -> list[StreamRecord]:
         async with self._lock:
+            self._require_group(group)
             cursor = self._cursors.get(group, 0)
             fresh = [
                 record for record in self._records if self._seq_of(record.id) > cursor
@@ -233,6 +283,7 @@ class InMemoryEventStream:
             if not fresh:
                 return []
             self._cursors[group] = self._seq_of(fresh[-1].id)
+            self._last_delivered[group] = fresh[-1].id
             pending = self._pending.setdefault(group, OrderedDict())
             now = time.time()
             for record in fresh:
@@ -262,6 +313,7 @@ class InMemoryEventStream:
         """Take over records another consumer claimed and never acknowledged."""
         cutoff = time.time() - min_idle_ms / 1000
         async with self._lock:
+            self._require_group(group)
             pending = self._pending.get(group)
             if not pending:
                 return []
@@ -285,6 +337,39 @@ class InMemoryEventStream:
     def pending_count(self, group: str) -> int:
         """How many records this group has claimed and not acknowledged."""
         return len(self._pending.get(group, ()))
+
+    async def group_info(self, group: str) -> dict[str, Any]:
+        """Describe how far ``group`` has got through the log.
+
+        Not part of the :class:`EventStream` protocol: it is a diagnostic both
+        bundled backends offer, read by status pages through ``getattr``.
+
+        Args:
+            group: Consumer group.
+
+        Returns:
+            ``length`` (records retained), ``pending`` (claimed and not
+            acknowledged), ``lag`` (retained records no member has been handed
+            yet; ``None`` for a group that does not exist) and
+            ``last_delivered_id`` (``None`` before the first delivery).
+        """
+        async with self._lock:
+            length = len(self._records)
+            if group not in self._cursors:
+                return {
+                    "length": length,
+                    "pending": 0,
+                    "lag": None,
+                    "last_delivered_id": None,
+                }
+            cursor = self._cursors[group]
+            lag = sum(1 for r in self._records if self._seq_of(r.id) > cursor)
+            return {
+                "length": length,
+                "pending": len(self._pending.get(group, ())),
+                "lag": lag,
+                "last_delivered_id": self._last_delivered.get(group),
+            }
 
 
 @dataclass

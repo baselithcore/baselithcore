@@ -76,6 +76,10 @@ class AutonomyPolicy:
         return category in _APPROVAL_MATRIX[self.level]
 
 
+#: Longest approval reason shown to a reviewer (characters).
+MAX_APPROVAL_REASON_CHARS: Final[int] = 500
+
+
 class ApprovalRequiredError(PermissionError):
     """Raised when a tool needs human approval and none was granted.
 
@@ -135,6 +139,8 @@ async def enforce_approval(
     checkpoint: Any | None = None,
     args_digest: str | None = None,
     args_preview: str | None = None,
+    force: bool = False,
+    reason: str | None = None,
 ) -> None:
     """Gate a tool invocation behind the autonomy approval matrix.
 
@@ -165,14 +171,36 @@ async def enforce_approval(
             tool and category as before.
         args_preview: Redacted, bounded text of the arguments the reviewer is
             shown on the durable request (the digest alone is unreadable).
+        force: Ask for approval even when the matrix would not (a tool hook
+            required it). The rest of the gate is unchanged: a recorded
+            decision is consumed, a missing channel pauses or refuses.
+        reason: Why approval is needed, shown to the reviewer: in the
+            synchronous request's description and context, and prefixed to
+            the durable request's preview.
 
     Raises:
         ApprovalPendingError: Run durably paused awaiting an async decision.
         ApprovalRequiredError: Approval needed but unavailable or denied.
         ValueError: Unknown category (propagated from the policy).
     """
-    if not policy.requires_approval(category):
+    if not force and not policy.requires_approval(category):
         return
+
+    if reason:
+        # Whoever passed it, the reason is one bounded line, and the combined
+        # preview is cut after prefixing, so neither can push the arguments
+        # out of view or fake a second line of what the reviewer reads.
+        from baselith.core.orchestration.checkpoint_approval_match import (
+            MAX_PREVIEW_CHARS,
+        )
+        from baselith.core.orchestration.hook_redaction import single_line
+
+        reason = single_line(reason, MAX_APPROVAL_REASON_CHARS) or None
+    if reason:
+        combined = f"{reason} | {args_preview}" if args_preview else reason
+        if len(combined) > MAX_PREVIEW_CHARS:
+            combined = combined[:MAX_PREVIEW_CHARS] + "…"
+        args_preview = combined
 
     # Passed positionally and only when known, so a duck-typed checkpoint that
     # predates the digest keeps working for callers that supply none.
@@ -201,11 +229,18 @@ async def enforce_approval(
             category,
             "no human-approval channel is available on this transport",
         )
-    approved = await human_intervention.request_approval(
+    description = (
         f"Tool '{tool_name}' (category={category}) requires approval at "
-        f"autonomy level {policy.level.name}.",
+        f"autonomy level {policy.level.name}."
+    )
+    request_context: dict[str, Any] = {"tool": tool_name, "category": category}
+    if reason:
+        description = f"{description} Reason: {reason}"
+        request_context["reason"] = reason
+    approved = await human_intervention.request_approval(
+        description,
         timeout=timeout,
-        context={"tool": tool_name, "category": category},
+        context=request_context,
     )
     if not approved:
         raise ApprovalRequiredError(tool_name, category, "denied by human reviewer")

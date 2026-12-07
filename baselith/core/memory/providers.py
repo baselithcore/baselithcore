@@ -13,6 +13,10 @@ from uuid import UUID
 from baselith.core.context import get_current_tenant_id
 from baselith.core.models.domain import Document
 from baselith.core.observability.logging import get_logger
+from baselith.core.services.vectorstore.exceptions import (
+    EmbeddingDimensionMismatchError,
+    VectorStoreError,
+)
 from baselith.core.services.vectorstore.service import get_vectorstore_service
 
 from ._in_memory_provider import InMemoryProvider
@@ -136,10 +140,31 @@ class VectorMemoryProvider(MemoryProvider):
         self.vector_service = get_vectorstore_service()
         self.collection_name = collection_name
         self.embedder = embedder
+        # Created on the first write (async), see _ensure_collection.
+        self._collection_ready = False
 
-        # Collection creation is now handled asynchronously or assumed to exist.
-        # Removing sync call from __init__.
-        pass
+    async def _ensure_collection(self) -> None:
+        """Create the collection before the first write, once per provider.
+
+        It used to be assumed to exist, so on a fresh vector store (a new
+        deployment) every memory write failed after its retries. Creation is
+        idempotent: an existing collection is only checked for its width, and a
+        width mismatch still raises. Any other failure (a concurrent first write
+        creating it, the store being down) is logged and left to the write.
+        """
+        if self._collection_ready:
+            return
+        try:
+            await self.vector_service.create_collection(
+                collection_name=self.collection_name
+            )
+            self._collection_ready = True
+        except EmbeddingDimensionMismatchError:
+            raise
+        except VectorStoreError as e:
+            logger.warning(
+                f"Could not ensure memory collection '{self.collection_name}': {e}"
+            )
 
     @staticmethod
     def _to_document(item: MemoryItem) -> Document:
@@ -173,6 +198,7 @@ class VectorMemoryProvider(MemoryProvider):
         # required" error, and refusing here would turn a loud, specific
         # failure into a silent dropped write.
         embedder = await self._resolve_embedder()
+        await self._ensure_collection()
         try:
             await self.vector_service.index(
                 documents=[self._to_document(item) for item in items],

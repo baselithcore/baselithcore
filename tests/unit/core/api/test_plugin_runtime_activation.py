@@ -20,6 +20,13 @@ from baselith.core.api._plugin_runtime import PluginRuntimeHooks
 from baselith.core.plugins import PluginState
 
 
+@pytest.fixture(autouse=True)
+def _compat_gate_enforced(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The fail-closed tests below pin the default; a developer's environment
+    # must not downgrade it under them.
+    monkeypatch.delenv("BASELITH_ENFORCE_PLUGIN_COMPAT", raising=False)
+
+
 class _Lifecycle:
     """Tracks per-plugin state; starts everything dormant (DISCOVERED)."""
 
@@ -105,6 +112,32 @@ async def test_dependency_cycle_does_not_recurse_forever() -> None:
     # Must terminate (cycle guard) rather than hang / RecursionError.
     assert await hooks.activate_plugin_for_runtime("a") is True
     assert set(hot.enabled) == {"a", "b"}
+
+
+@pytest.mark.asyncio
+async def test_dependency_cycle_is_unchanged_under_the_compat_downgrade(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("BASELITH_ENFORCE_PLUGIN_COMPAT", "false")
+    graph = {"a": {"b": "*"}, "b": {"a": "*"}}
+    hooks, hot = _hooks(graph)
+
+    assert await hooks.activate_plugin_for_runtime("a") is True
+    assert set(hot.enabled) == {"a", "b"}
+
+
+@pytest.mark.asyncio
+async def test_compat_downgrade_skips_a_disabled_dependency_without_enabling_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The full chain (and its warning) is in
+    # test_plugin_runtime_missing_dependency.py; here only the lazy step.
+    monkeypatch.setenv("BASELITH_ENFORCE_PLUGIN_COMPAT", "false")
+    graph = {"menu-service": {"secret-plugin": ">=1.0.0"}}  # secret-plugin absent
+    hooks, hot = _hooks(graph)
+
+    assert await hooks.activate_plugin_for_runtime("menu-service") is True
+    assert hot.enabled == ["menu-service"]  # the disabled one is never enabled
 
 
 @pytest.mark.asyncio

@@ -218,3 +218,209 @@ async def test_rate_limiter_enforced_from_context(audit_sink) -> None:
     await enforce_tool_invocation(ctx, "send_email", "external_side_effect")
     with pytest.raises(ToolRateLimitExceededError):
         await enforce_tool_invocation(ctx, "send_email", "external_side_effect")
+
+
+# --- pre-hook decisions at the chokepoint -----------------------------------
+
+from baselith.core.orchestration.autonomy import ApprovalPendingError  # noqa: E402
+from baselith.core.orchestration.hook_views import args_digest  # noqa: E402
+from baselith.core.orchestration.hooks import (  # noqa: E402
+    RedactArgs,
+    RequireApproval,
+    ToolHookDenied,
+    ToolHookEvent,
+    ToolHookRegistry,
+)
+
+
+class _Human:
+    def __init__(self, answer: bool = True) -> None:
+        self.answer = answer
+        self.requests: list[tuple[str, dict]] = []
+
+    async def request_approval(self, description, timeout=None, context=None):
+        self.requests.append((description, dict(context or {})))
+        return self.answer
+
+
+class _Checkpoint:
+    run_id = "run-42"
+
+    def __init__(self) -> None:
+        self.awaited: list[tuple] = []
+
+    def approval_decision(self, tool_name, category, *bound):
+        return None
+
+    async def await_approval(self, tool_name, category, *bound, preview=None):
+        self.awaited.append((tool_name, category, bound, preview))
+
+
+def _hooks(*decisions) -> ToolHookRegistry:
+    registry = ToolHookRegistry()
+    for decision in decisions:
+
+        async def hook(event, _d=decision):
+            if isinstance(_d, BaseException):
+                raise _d
+            return _d
+
+        registry.register("pre", "*", hook)
+    return registry
+
+
+_FULL = AutonomyPolicy(level=AutonomyLevel.FULLY_AUTONOMOUS)
+
+
+async def test_require_approval_forces_one_request(audit_sink) -> None:
+    human = _Human()
+    ctx = {
+        "tool_hooks": _hooks(
+            RequireApproval("wire", rule="r1"), RequireApproval("pii")
+        ),
+        "autonomy_policy": _FULL,  # the matrix alone would not ask
+        "human_intervention": human,
+    }
+    assert await enforce_tool_invocation(ctx, "pay", "mutating", args={"a": 1}) is None
+    assert len(human.requests) == 1
+    description, context = human.requests[0]
+    assert "[hook r1] wire; [hook] pii" in description
+    assert context["reason"] == "[hook r1] wire; [hook] pii"
+
+
+async def test_require_approval_is_refused_without_a_channel(audit_sink) -> None:
+    ctx = {"tool_hooks": _hooks(RequireApproval("check"))}  # no policy either
+    with pytest.raises(ApprovalRequiredError):
+        await enforce_tool_invocation(ctx, "pay", "read_only", args={"a": 1})
+
+
+async def test_require_approval_pauses_durably_with_a_checkpoint(audit_sink) -> None:
+    checkpoint = _Checkpoint()
+    ctx = {"tool_hooks": _hooks(RequireApproval("check")), "checkpoint": checkpoint}
+    with pytest.raises(ApprovalPendingError):
+        await enforce_tool_invocation(ctx, "pay", "read_only", args={"a": 1})
+    (tool, category, bound, preview) = checkpoint.awaited[0]
+    assert (tool, category) == ("pay", "read_only")
+    assert bound == (args_digest({"a": 1}),)
+    assert preview.startswith("[hook] check | ")
+
+
+async def test_hook_deny_happens_before_any_approval_request(audit_sink) -> None:
+    human = _Human()
+    ctx = {
+        "tool_hooks": _hooks(ToolHookDenied("blocked by policy", rule="deny-1")),
+        "autonomy_policy": AutonomyPolicy(level=AutonomyLevel.SUPERVISED),
+        "human_intervention": human,
+    }
+    with pytest.raises(ToolHookDenied):
+        await enforce_tool_invocation(ctx, "wipe", "destructive", args={})
+    assert human.requests == []
+    from baselith.core.observability.audit import AuditEventType
+
+    blocked = [
+        e for e in audit_sink.events if e.event_type == AuditEventType.TOOL_BLOCKED
+    ]
+    assert blocked[0].details["reason"] == "blocked by policy"
+    assert blocked[0].details["rule"] == "deny-1"
+
+
+async def test_redaction_without_accepts_rewrite_denies(audit_sink) -> None:
+    ctx = {"tool_hooks": _hooks(RedactArgs(("email",), rule="mask-1"))}
+    with pytest.raises(ToolHookDenied) as caught:
+        await enforce_tool_invocation(ctx, "send", args={"to": "a@example.com"})
+    assert caught.value.rule == "mask-1"
+
+
+async def test_redaction_without_arguments_denies(audit_sink) -> None:
+    ctx = {"tool_hooks": _hooks(RedactArgs(("email",)))}
+    with pytest.raises(ToolHookDenied):
+        await enforce_tool_invocation(ctx, "send", accepts_rewrite=True)
+
+
+async def test_redaction_unknown_kind_denies(audit_sink) -> None:
+    ctx = {"tool_hooks": _hooks(RedactArgs(("shoe_size",)))}
+    with pytest.raises(ToolHookDenied):
+        await enforce_tool_invocation(
+            ctx, "send", args={"to": "x"}, accepts_rewrite=True
+        )
+
+
+async def test_redaction_returns_masked_args_and_reviewer_sees_them(
+    audit_sink,
+) -> None:
+    checkpoint = _Checkpoint()
+    original = {"to": "jane@example.com", "body": "hi"}
+    ctx = {
+        "tool_hooks": _hooks(
+            RedactArgs(("email",), paths=("to",)), RequireApproval("pii out")
+        ),
+        "checkpoint": checkpoint,
+    }
+    with pytest.raises(ApprovalPendingError):
+        await enforce_tool_invocation(
+            ctx, "send", "external_side_effect", args=original, accepts_rewrite=True
+        )
+    masked = {"to": "[EMAIL_REDACTED]", "body": "hi"}
+    (_, _, bound, preview) = checkpoint.awaited[0]
+    assert bound == (args_digest(masked),)
+    assert "jane" not in preview and "[EMAIL_REDACTED]" in preview
+    assert original == {"to": "jane@example.com", "body": "hi"}
+
+    ctx = {"tool_hooks": _hooks(RedactArgs(("email",), paths=("to",)))}
+    rewritten = await enforce_tool_invocation(
+        ctx, "send", args=original, accepts_rewrite=True
+    )
+    assert rewritten == masked
+    assert original["to"] == "jane@example.com"
+    from baselith.core.observability.audit import AuditEventType
+
+    invoked = [
+        e for e in audit_sink.events if e.event_type == AuditEventType.TOOL_INVOKE
+    ]
+    assert invoked[-1].details["args_digest"] == args_digest(masked)
+
+
+async def test_redaction_that_matches_nothing_returns_none(audit_sink) -> None:
+    ctx = {"tool_hooks": _hooks(RedactArgs(("email",)))}
+    result = await enforce_tool_invocation(
+        ctx, "send", args={"to": "nobody"}, accepts_rewrite=True
+    )
+    assert result is None
+
+
+async def test_pre_event_carries_agent_and_run_ids(audit_sink) -> None:
+    registry = ToolHookRegistry()
+    seen: list[ToolHookEvent] = []
+
+    async def observe(event):
+        seen.append(event)
+
+    registry.register("pre", "*", observe)
+    await enforce_tool_invocation(
+        {"tool_hooks": registry, "agent_id": "atlas", "run_id": "r1"}, "search"
+    )
+    await enforce_tool_invocation(
+        {"tool_hooks": registry, "checkpoint": _Checkpoint()}, "search"
+    )
+    assert (seen[0].agent_id, seen[0].run_id) == ("atlas", "r1")
+    assert seen[1].run_id == "run-42"
+
+
+async def test_legacy_duck_typed_registry_still_works(audit_sink) -> None:
+    seen: list[str] = []
+
+    class _Legacy:
+        async def dispatch_pre(self, event):
+            seen.append(event.tool_name)
+
+    await enforce_tool_invocation({"tool_hooks": _Legacy()}, "search", args={"q": 1})
+    assert seen == ["search"]
+
+
+async def test_registry_returning_garbage_blocks(audit_sink) -> None:
+    class _Odd:
+        async def dispatch_pre(self, event, *, args=None):
+            return "yes"
+
+    with pytest.raises(ToolHookDenied):
+        await enforce_tool_invocation({"tool_hooks": _Odd()}, "search")

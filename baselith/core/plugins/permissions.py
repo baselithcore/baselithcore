@@ -15,6 +15,7 @@ A ``permissions:`` block answers the second question::
       tools: ["search_knowledge_base", "scrape_url"]
       secrets: ["GITHUB_TOKEN"]
       filesystem: ["./data/plugins/my-plugin"]
+      tool_hooks: ["args"]
 
 **The rollout is staged, so an upgrade breaks nothing**
 (``BASELITH_PLUGIN_PERMISSIONS``):
@@ -41,6 +42,11 @@ marketplace and reported by the CLI, but **not** refused: file access is
 ``open()``, with no comparable choke point, and a guard there would imply a
 guarantee that does not exist. The plugins documentation says so plainly rather
 than implying otherwise.
+
+``tool_hooks`` is not a rollout-staged block: ``args`` there is one of the
+conditions under which the plugin's tool hooks may read redacted argument and
+result views (:mod:`baselith.core.plugins.hook_grants`). Declaring it grants
+nothing on its own; the operator's ``configs/plugins.yaml`` must grant it too.
 
 None of this is containment. A plugin runs in-process and can read
 ``os.environ`` directly; what the declaration buys is that the framework's own
@@ -141,6 +147,8 @@ class PluginPermissions:
     tools: tuple[str, ...] = field(default_factory=tuple)
     secrets: tuple[str, ...] = field(default_factory=tuple)
     filesystem: tuple[str, ...] = field(default_factory=tuple)
+    #: Tool-hook capabilities asked for (``args``: read argument/result views).
+    tool_hooks: tuple[str, ...] = field(default_factory=tuple)
 
     def allows_host(self, host: str) -> bool:
         """Whether ``host`` is inside the declared egress set."""
@@ -175,6 +183,7 @@ class PluginPermissions:
             "tools": list(self.tools),
             "secrets": list(self.secrets),
             "filesystem": list(self.filesystem),
+            "tool_hooks": list(self.tool_hooks),
         }
 
 
@@ -208,4 +217,5 @@ def parse_permissions(raw: Any) -> PluginPermissions:
         tools=_string_tuple(raw.get("tools")),
         secrets=_string_tuple(raw.get("secrets")),
         filesystem=_string_tuple(raw.get("filesystem")),
+        tool_hooks=_string_tuple(raw.get("tool_hooks")),
     )

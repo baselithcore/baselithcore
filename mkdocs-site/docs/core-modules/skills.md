@@ -54,12 +54,56 @@ Frontmatter contract (validated by
 | `requires_approval` | no | boolean; `true` gates activation through human-in-the-loop |
 | `tools` | no | list of tool names the skill's instructions rely on |
 
+### What a skill body should contain
+
+The body is what the model follows, and a bare list of steps is followed only
+until following it gets inconvenient. A skill written for production carries
+three sections around its procedure:
+
+| Section | What it holds |
+|---|---|
+| **Clarification** | What must be settled *before* starting (which environment, is there a backup), and the instruction to stop and ask when it is not clear instead of inferring it from context |
+| **Rationalizations** | The shortcuts the agent will be tempted to take, each with the reason it is refused ("it is only a small change" — small changes break things too) |
+| **Verification** | The evidence that proves the work is finished: what to query or run, and the statement that "the command succeeded" is not enough |
+
+```markdown
+## Clarification
+
+Before proceeding, confirm the target environment and that a recent backup exists.
+If either is unclear, stop and ask.
+
+## Process
+
+1. Run the dry run first and read what it would change.
+2. …
+
+## Rationalizations
+
+- **Excuse:** "It is a simple column add, I can skip the dry run."
+  **Rebuttal:** Schema locks happen on simple additions too. Run it.
+
+## Verification
+
+Query the schema and confirm the new column exists with the right type.
+```
+
+`DeclarativeSkillLoader` checks for them: a heading of level 1 to 3 (outside a
+code fence) whose title begins with *clarification*, *rationalizations* or
+*verification*, with something under it. A skill that lacks any of the three is
+**still loaded and unchanged**; the loader logs one warning per skill, naming
+what is missing, and does not repeat it while the skill stays as it is. Pass
+`DeclarativeSkillLoader(roots, lint_sections=False)` to silence it. The check is
+structural, so it tells you the section is there, not that it is any good.
+Skills that `skill_evolution` generates are held to it: a generated skill
+without the three sections is dropped before anything is written (see
+[Skill Evolution](skill-evolution.md)).
+
 A malformed `SKILL.md` disables that plugin's skills (with a warning) —
 never the whole catalog. On duplicate names the first provider (plugins
 sorted by name) wins and the duplicate is logged.
 
 See [baselith/plugins/example-plugin/skills/structured-summary/SKILL.md](https://github.com/baselithcore/baselithcore/blob/main/baselith/plugins/example-plugin/skills/structured-summary/SKILL.md)
-for the reference skill.
+for the reference skill; it carries the three sections above.
 
 ## Runtime flow
 

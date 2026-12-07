@@ -2,6 +2,7 @@
 title: AI Governance & Compliance
 description: AI system registry, Art. 5/6 classification, Annex IV documentation, FRIA, ROPA, post-market monitoring
 ---
+<!-- markdownlint-disable MD046 -->
 
 The incident and transparency subsystems cover *events* and *disclosures*.
 `baselith/core/compliance/` covers the thing they attach to: **which AI systems do we
@@ -15,6 +16,38 @@ cannot enumerate its systems cannot state which duties it owes, let alone show
 it met them.
 
 Opt-in via `COMPLIANCE_ENABLED` (default off); Sacred Core, domain-agnostic.
+
+!!! warning "Moves out of baselith-core in 1.7"
+    The governance artefacts on this page — Annex IV technical documentation
+    (`annex_iv.py`), the Art. 9 risk file (`risk_management.py`), Art. 13
+    instructions for use (`instructions.py`), the FRIA (`fria.py`), the ROPA
+    (`ropa.py`), the DPIA (`dpia.py`), post-market monitoring (`post_market.py`,
+    `post_market_service.py`) and the review sweep (`review_sweep.py`), with the
+    services built for them (`documents.py`, `artefact_services.py`) and their
+    seven SQLite stores in `persistence.py` (`SQLiteTechnicalDocumentationStore`,
+    `SQLiteFriaStore`, `SQLiteRopaStore`, `SQLitePostMarketStore`,
+    `SQLiteRiskManagementStore`, `SQLiteInstructionsStore` and
+    `SQLiteDpiaStore`) — **move out of `baselith-core` in 1.7. No replacement is
+    shipped in this package.** The [SOC 2 engine](soc2.md) goes with them.
+
+    Since 1.6, reading any of these names from `baselith.core.compliance`
+    (or from `baselith.core.compliance.soc2`) emits a `DeprecationWarning` that
+    names 1.7, and the matching `/compliance/...` admin routes are marked
+    `deprecated` in the OpenAPI document: `documentation`, `fria`, `ropa`,
+    `post-market`, `risk-management`, `instructions` and `dpia`. Until 1.7 every
+    one keeps working and returns the same object as before. Importing from a
+    defining submodule (`baselith.core.compliance.documents`, say) does not warn,
+    but those modules leave in 1.7 as well. Importing `persistence` does not warn
+    either, because it is not a package `__init__`: the seven stores above are
+    announced here instead.
+
+    What stays: the AI-system inventory (the types, Art. 5 screening, Art. 6
+    classification, the registry and its SQLite store), the deployment-posture
+    check (`profile`), the SOC 2 evidence-collector seam in
+    `baselith.core.compliance.evidence` and, in `persistence.py`,
+    `RecordExistsError`, `SQLiteJsonStore` and `SQLiteAiSystemStore`. The
+    `COMPLIANCE_*` environment variables are unchanged. See the
+    [upgrade notes](../advanced/upgrade-notes.md#the-compliance-governance-artefacts-move-out-of-baselith-core-in-17).
 
 ## Layout
 
@@ -34,7 +67,9 @@ Opt-in via `COMPLIANCE_ENABLED` (default off); Sacred Core, domain-agnostic.
 | `post_market_service.py` | Plan storage, observations, and the review sweep |
 | `review_sweep.py` | Daily sweep over the recurring reviews (Art. 9/72, GDPR 35) |
 | `profile.py` | Deployment posture check across every subsystem |
-| `documents.py` / `artefact_services.py` / `persistence.py` | Services and durable SQLite stores |
+| `documents.py` / `artefact_services.py` | Services for the governance artefacts (leave in 1.7) |
+| `persistence.py` | Durable SQLite stores. `SQLiteJsonStore` is the public base class of the durable stores; subclass it rather than copying the connection setup. It stays, with `RecordExistsError` and `SQLiteAiSystemStore`; the seven other stores leave in 1.7 |
+| `evidence.py` | The SOC 2 evidence-collector seam: `EvidenceDraft`, `EvidenceOutcome`, `CollectorSpec`, `register_evidence_collector` and `registered_collectors`. It imports nothing from `soc2`, so it keeps working when the engine leaves |
 
 ## Registering a system
 
@@ -480,6 +515,11 @@ another tenant gets `403` whatever it holds, `compliance:manage` and the
 | `POST /compliance/post-market/{id}/review` | Record a plan review |
 | `GET /compliance/profile` | Report the deployment posture against the profile |
 | `GET /compliance/audit/verify` | Verify the audit trail's hash chain (re-hashed on a worker thread, so other requests keep being served) |
+
+The documentation, risk-management, instructions, dpia, fria, ropa and
+post-market routes are `deprecated` since 1.6 and are removed in 1.7; the
+systems, summary, pending-registration, automated-decisions, profile and audit
+routes stay.
 
 Every `GET` that lists records is [cursor-paginated](../api/rest.md#pagination)
 (`limit` 1–200, default 50, plus `cursor`; the answer adds `next_cursor` and

@@ -27,8 +27,8 @@ The current split:
 | Tier | Packages |
 | --- | --- |
 | `stable` | `baselith`, `baselith.core.agent`, `baselith.core.api`, `baselith.core.auth`, `baselith.core.cache`, `baselith.core.config`, `baselith.core.db`, `baselith.core.events`, `baselith.core.guardrails`, `baselith.core.lifecycle`, `baselith.core.middleware`, `baselith.core.models`, `baselith.core.observability`, `baselith.core.plugins`, `baselith.core.resilience`, `baselith.core.security` |
-| `beta` | 29 packages — the production infrastructure: `baselith.core.memory`, `baselith.core.orchestration`, `baselith.core.mcp`, `baselith.core.task_queue`, `baselith.core.services`, … |
-| `experimental` | 19 packages — the cognitive and research surface: `baselith.core.swarm`, `baselith.core.meta`, `baselith.core.planning`, `baselith.core.skill_evolution`, … |
+| `beta` | 35 packages — the production infrastructure: `baselith.core.memory`, `baselith.core.orchestration`, `baselith.core.mcp`, `baselith.core.task_queue`, `baselith.core.services`, … |
+| `experimental` | 14 packages — the cognitive and research surface: `baselith.core.swarm`, `baselith.core.meta`, `baselith.core.planning`, `baselith.core.skill_evolution`, … |
 | `deprecated` | `baselith.core.doc_sources`, `baselith.core.routers`, `baselith.core.scraper` — the domain shims frozen by the Sacred Core rule |
 
 `python scripts/check_public_api.py --list` prints every package with its tier
@@ -105,6 +105,30 @@ received before anyone waited was lost, a one-shot `sources` iterable skipped
 the feedback graph counters, and `LLMServiceProtocol.generate_response_stream`
 was declared as a coroutine instead of an async generator).
 
+`human`, `realtime` and `transparency` were promoted from `experimental` to `beta` on
+the same evidence: none removed an exported name in the previous six months, each has
+its own reference page, each is covered by the strict-typing gate, and each is a
+dependency the framework already leans on. `human` is the approval channel that the
+orchestrator, the plugin skills service, the planner and the loops type their
+signatures with; `realtime` backs the run-event bridge and the indexing jobs;
+`transparency` is what `config` and fifteen plugins use to meet the AI-disclosure
+obligations. Promoting them did not move any code; it removed three package-level
+inversions from the tier ratchet and put a deprecation cycle between their callers and
+a removal.
+
+`nlp` and `connectors` followed, after a review of what each would promise. `nlp`'s
+embedder, reranker and query-side helpers were already imported by `baselith.core.nlp.<module>`
+paths by the services, the chat pipeline, the memory layer and several plugins, so the
+package now exports them (`aencode_query`, `score_pairs`, `cache_key`, `model_prompt`,
+`DOCUMENT`, `QUERY` and the spaCy helpers) instead of leaving the promise to cover an
+`__all__` nobody imports from; `get_pipeline`, a thin wrapper nothing uses, and the private
+`_remote` stand-ins are not part of it. `connectors` keeps its whole contract (the
+protocols, the registry and the credential resolvers are what a plugin author builds on,
+whether or not a plugin in this tree implements each of them yet) and shortens it by one
+name, the test-only `reset_connector_registry`, which stays importable. A surface test now
+fails for any exported name of either package that is not documented on its page, so a
+promise can never cover something nobody described.
+
 Still `beta`: the packages 1.0 work is reshaping (`orchestration` and
 `task_queue` around durable execution, `mcp` with its specification);
 `interfaces`, whose protocols are fully covered but have no reference page of
@@ -112,6 +136,33 @@ their own; and `chat`, now at 97% branch coverage but with a known defect in
 the RAG workflow handler's result shape still open. The stable tier is also
 kept to at most a quarter of all packages (a test enforces it), so the next
 promotion has to be worth one of the remaining slots.
+
+## A package may not lean on a less stable one
+
+A tier is a promise about what it costs to change a package, and that promise
+is only as strong as what the package depends on: a `stable` package that
+imports an `experimental` one breaks the day the experiment is reshaped, under
+a removal policy that never applied to it. `scripts/check_stability_tiers.py`
+measures every pair of packages in `baselith/core/` where the importer sits on
+a more stable tier than the imported package, together with the strongest kind
+of import between them:
+
+| Kind | Meaning |
+|---|---|
+| `eager` | A module-level import: loading the importer loads the other package |
+| `lazy` | An import inside a function: the other package loads only when that code runs |
+| `typing` | An import under `if TYPE_CHECKING`: no runtime dependency at all |
+
+The pairs that exist today are frozen in `scripts/stability_tier_baseline.json`.
+The gate fails on a pair that is not recorded, on a recorded pair whose import
+got stronger (a `typing` import that became `lazy`, a `lazy` one that became
+`eager`), and on a recorded pair that has gone or weakened until the baseline is
+refreshed with `--update-baseline`, which records reductions only. A new
+inversion is fixed by inverting the dependency — a protocol in the more stable
+package, or a lazy import behind the call that needs it — or by promoting the
+imported package, which is a separate decision recorded in `stability.py` and
+checked by the ratchet above. `python scripts/check_stability_tiers.py --list`
+prints every inversion.
 
 ## Announcing a deprecation
 

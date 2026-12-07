@@ -19,6 +19,14 @@ blocking disk I/O, and issuing it from a coroutine stalls the whole event loop
 ``to_thread`` hop covers a complete unit of work — lock, statement, fetch, JSON
 decode and domain rehydration — so the round-trip cost is paid once, not once
 per step.
+
+Seven of the stores below belong to artefacts that are leaving
+``baselith.core.compliance`` in 1.7 — ``SQLiteTechnicalDocumentationStore``,
+``SQLiteFriaStore``, ``SQLiteRopaStore``, ``SQLitePostMarketStore``,
+``SQLiteRiskManagementStore``, ``SQLiteInstructionsStore`` and
+``SQLiteDpiaStore``. Importing this module does not warn, because it is not a
+package ``__init__``. ``RecordExistsError``, ``SQLiteJsonStore`` and
+``SQLiteAiSystemStore`` stay.
 """
 
 from __future__ import annotations
@@ -46,8 +54,25 @@ class RecordExistsError(ValueError):
     """An insert-only record already exists under that id."""
 
 
-class _SQLiteJsonStore:
-    """Single-table ``(id TEXT PRIMARY KEY, data TEXT)`` JSON store over SQLite."""
+class SQLiteJsonStore:
+    """Single-table ``(id TEXT PRIMARY KEY, data TEXT)`` JSON store over SQLite.
+
+    The base of every durable store in this subsystem, public so a subclass can
+    add its own table without copying the connection setup. A subclass sets
+    :attr:`_TABLE` and exposes its domain operations as async methods that wrap
+    one blocking helper (``_upsert``, ``_insert``, ``_fetch``, ``_fetch_all`` or
+    ``_delete``) through the matching ``_save``, ``_add``, ``_load``,
+    ``_load_all`` or ``_remove`` coroutine, or call ``_mutate`` through
+    :func:`asyncio.to_thread` directly, as ``SQLitePostMarketStore.update`` does.
+    Each of those runs the whole unit of work on one worker thread, so a subclass
+    never touches ``self._conn`` from the event loop. The subclass serializes its
+    domain object to a JSON-able ``dict`` and rehydrates it from one; the base
+    stores neither.
+
+    Args:
+        path: Database file. The parent directory is created and the file is made
+            owner-only (``0o600``) before WAL mode adds its side files.
+    """
 
     _TABLE = "records"
 
@@ -182,7 +207,7 @@ class _SQLiteJsonStore:
                 pass
 
 
-class SQLiteAiSystemStore(_SQLiteJsonStore):
+class SQLiteAiSystemStore(SQLiteJsonStore):
     """Durable implementation of the ``AiSystemStore`` protocol."""
 
     _TABLE = "ai_systems"
@@ -200,7 +225,7 @@ class SQLiteAiSystemStore(_SQLiteJsonStore):
         return await self._remove(system_id)
 
 
-class SQLiteTechnicalDocumentationStore(_SQLiteJsonStore):
+class SQLiteTechnicalDocumentationStore(SQLiteJsonStore):
     """Durable store for Annex IV technical documentation."""
 
     _TABLE = "technical_documentation"
@@ -218,7 +243,7 @@ class SQLiteTechnicalDocumentationStore(_SQLiteJsonStore):
         return await self._remove(document_id)
 
 
-class SQLiteFriaStore(_SQLiteJsonStore):
+class SQLiteFriaStore(SQLiteJsonStore):
     """Durable store for Art. 27 fundamental rights impact assessments."""
 
     _TABLE = "fria_assessments"
@@ -238,7 +263,7 @@ class SQLiteFriaStore(_SQLiteJsonStore):
         return await self._remove(assessment_id)
 
 
-class SQLiteRopaStore(_SQLiteJsonStore):
+class SQLiteRopaStore(SQLiteJsonStore):
     """Durable store for the GDPR Art. 30 register of processing activities."""
 
     _TABLE = "processing_activities"
@@ -256,7 +281,7 @@ class SQLiteRopaStore(_SQLiteJsonStore):
         return await self._remove(activity_id)
 
 
-class SQLitePostMarketStore(_SQLiteJsonStore):
+class SQLitePostMarketStore(SQLiteJsonStore):
     """Durable store for Art. 72 post-market monitoring plans.
 
     Observations travel inside the plan payload, so the collected-data history
@@ -290,7 +315,7 @@ class SQLitePostMarketStore(_SQLiteJsonStore):
         return await self._remove(plan_id)
 
 
-class SQLiteRiskManagementStore(_SQLiteJsonStore):
+class SQLiteRiskManagementStore(SQLiteJsonStore):
     """Durable store for Art. 9 risk management files."""
 
     _TABLE = "risk_management"
@@ -308,7 +333,7 @@ class SQLiteRiskManagementStore(_SQLiteJsonStore):
         return await self._remove(file_id)
 
 
-class SQLiteInstructionsStore(_SQLiteJsonStore):
+class SQLiteInstructionsStore(SQLiteJsonStore):
     """Durable store for Art. 13 instructions for use."""
 
     _TABLE = "instructions_for_use"
@@ -326,7 +351,7 @@ class SQLiteInstructionsStore(_SQLiteJsonStore):
         return await self._remove(instructions_id)
 
 
-class SQLiteDpiaStore(_SQLiteJsonStore):
+class SQLiteDpiaStore(SQLiteJsonStore):
     """Durable store for GDPR Art. 35 data protection impact assessments."""
 
     _TABLE = "dpia_assessments"
@@ -348,10 +373,11 @@ __all__ = [
     "RecordExistsError",
     "SQLiteAiSystemStore",
     "SQLiteDpiaStore",
-    "SQLiteInstructionsStore",
-    "SQLiteRiskManagementStore",
     "SQLiteFriaStore",
+    "SQLiteInstructionsStore",
+    "SQLiteJsonStore",
     "SQLitePostMarketStore",
+    "SQLiteRiskManagementStore",
     "SQLiteRopaStore",
     "SQLiteTechnicalDocumentationStore",
 ]

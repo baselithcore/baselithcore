@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import inspect
 import uuid
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from baselith.core.observability.logging import get_logger
@@ -47,6 +48,7 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 __all__ = [
+    "ArgumentRewrite",
     "ToolArgumentError",
     "build_gate_context",
     "claim_ledger_entry",
@@ -63,6 +65,17 @@ __all__ = [
 
 class ToolArgumentError(ValueError):
     """The model's arguments do not satisfy the tool's declared schema."""
+
+
+@dataclass(frozen=True)
+class ArgumentRewrite:
+    """The gate allowed the call, with arguments a pre-hook had redacted.
+
+    Attributes:
+        args: What the tool must run with instead of the model's arguments.
+    """
+
+    args: Any
 
 
 def _ambient_tenant() -> str | None:
@@ -103,6 +116,16 @@ def build_gate_context(agent: Any) -> dict[str, Any]:
     hooks = getattr(agent, "_tool_hooks", None)
     if hooks is not None:
         context["tool_hooks"] = hooks
+    # Who and which run, for the hook events; dispatch_post_hook derives the
+    # same two values, so a call's pre and post events always agree.
+    from baselith.core.orchestration.hook_identity import agent_id_of, run_id_of
+
+    agent_id = agent_id_of(agent)
+    if agent_id is not None:
+        context["agent_id"] = agent_id
+    run_id = run_id_of(agent._checkpoint)
+    if run_id is not None:
+        context["run_id"] = run_id
     return context
 
 
@@ -311,7 +334,15 @@ def _wrap(tool_name: str, text: str) -> str:
 
 
 async def dispatch_post_hook(
-    agent: Any, tool: ToolDefinition, *, ok: bool, elapsed_ms: float
+    agent: Any,
+    tool: ToolDefinition,
+    *,
+    ok: bool,
+    elapsed_ms: float,
+    args: Any | None = None,
+    result: Any | None = None,
+    run_id: str | None = None,
+    agent_id: str | None = None,
 ) -> None:
     """Fire ``post`` hooks for a finished call.
 
@@ -319,18 +350,58 @@ async def dispatch_post_hook(
     could register "lint after editing" or "audit every write" and watch them
     never fire. Post hooks are observers by contract — the registry swallows
     their failures — so this can never change a tool's outcome.
+
+    Args:
+        agent: The calling agent (its ``_tool_hooks`` and checkpoint).
+        tool: The tool that ran.
+        ok: Whether the call counts as a success.
+        elapsed_ms: Wall-clock duration of the call.
+        args: The arguments the tool ran with: digested onto the event, and
+            the source of a granted hook's view.
+        result: What the tool produced, before the untrusted envelope (or the
+            runtime's error text): the source of a granted hook's view.
+        run_id: The run-level id the pre event carried; the checkpoint's
+            when omitted, then the ambient
+            :func:`~baselith.core.orchestration.hook_identity.hook_run_scope`.
+            Never a per-scope ledger id.
+        agent_id: The agent the pre event named; derived from ``agent`` the
+            way :func:`build_gate_context` derives it when omitted, then the
+            ambient hook scope.
     """
-    from baselith.core.orchestration.hooks import ToolHookEvent, get_tool_hook_registry
+    from baselith.core.orchestration.hook_identity import (
+        agent_id_of,
+        resolve_hook_identity,
+        run_id_of,
+    )
+    from baselith.core.orchestration.hook_views import args_digest
+    from baselith.core.orchestration.hooks import (
+        ToolHookEvent,
+        dispatch_post_event,
+        get_tool_hook_registry,
+    )
 
     hooks = getattr(agent, "_tool_hooks", None) or get_tool_hook_registry()
+    # Explicit ids first, then the ambient hook scope: the same resolution
+    # the chokepoint applies to the pre event.
+    agent_id, run_id = resolve_hook_identity(
+        agent_id or agent_id_of(agent),
+        run_id or run_id_of(getattr(agent, "_checkpoint", None)),
+    )
     try:
-        await hooks.dispatch_post(
+        await dispatch_post_event(
+            hooks,
             ToolHookEvent(
                 tool_name=tool.name,
                 category=tool.normalized_category(),
                 phase="post",
+                tenant_id=_ambient_tenant(),
+                args_digest=args_digest(args) if args is not None else None,
                 metadata={"ok": ok, "elapsed_ms": round(elapsed_ms, 3)},
-            )
+                agent_id=agent_id,
+                run_id=run_id,
+            ),
+            args=args,
+            result=result,
         )
     except Exception:  # pragma: no cover - observers never break a tool
         logger.debug("tool_post_hook_dispatch_failed", exc_info=True)
