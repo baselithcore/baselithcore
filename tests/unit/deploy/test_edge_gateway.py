@@ -314,3 +314,34 @@ def test_release_signs_recursively_and_checks_the_index_it_built() -> None:
     assert "Manifest.Manifests}}{{.Digest}}" not in text, (
         "comparing leg digests with the flattened index can never pass"
     )
+
+
+# --- the client address the app sees -----------------------------------------
+
+
+def _proxied_locations(code: str) -> dict[str, str]:
+    server = _block(code, "\n    server {")
+    found: dict[str, str] = {}
+    for match in re.finditer(r"^\s*location\s+([^{]+?)\s*\{", server, flags=re.M):
+        body = _block(server[match.start() :], "location")
+        if "proxy_pass" in body:
+            found[match.group(1)] = body
+    return found
+
+
+def test_every_proxied_location_rewrites_the_client_address() -> None:
+    """The app keys its per-IP limits and lockout on X-Forwarded-For.
+
+    A location that sets any ``proxy_set_header`` inherits none from its
+    parent, and nginx forwards the caller's own headers, so a location that
+    forgets these lets anyone choose the address the app records. ``/health``
+    did exactly that.
+    """
+    locations = _proxied_locations(_code(_conf()))
+    assert "/health" in locations and len(locations) >= 6
+    for header, body in locations.items():
+        for directive in (
+            "proxy_set_header X-Forwarded-For $remote_addr;",
+            "proxy_set_header X-Real-IP $remote_addr;",
+        ):
+            assert directive in body, f"location {header} lacks {directive}"
