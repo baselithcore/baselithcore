@@ -12,12 +12,14 @@ import ast
 import hashlib
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 
 from baselith.core.mcp.client import MCPClient, MCPServerInfo
 from baselith.core.mcp.oauth_http import OAuthHTTP
 from baselith.core.mcp.oauth_types import MCPOAuthError
+from baselith.core.mcp.tool_review import http_server_identity
 
 pytestmark = [pytest.mark.unit]
 
@@ -100,10 +102,15 @@ async def test_the_stdio_connecting_log_masks_a_url_argument(
 
 def test_the_oauth_https_error_names_the_identity() -> None:
     http = OAuthHTTP()
+    url = f"http://auth.example.com/s/{SECRET}/token?code={QUERY}"
     with pytest.raises(MCPOAuthError) as caught:
-        http.require_https(f"http://auth.example.com/s/{SECRET}/token?code={QUERY}")
+        http.require_https(url)
     message = str(caught.value)
-    assert "auth.example.com" in message
+    identity = http_server_identity(url)
+    # The message is exactly the guard's sentence plus the identity, and the
+    # identity's host is parsed rather than looked for inside the message.
+    assert message == f"OAuth endpoint must use https: {identity}"
+    assert urlsplit(identity.removeprefix("url:")).hostname == "auth.example.com"
     assert SECRET not in message and QUERY not in message
 
 
