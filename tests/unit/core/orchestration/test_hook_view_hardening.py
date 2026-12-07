@@ -223,7 +223,11 @@ def test_hostile_keys_do_not_block_the_loop(args: dict) -> None:
     view, complete = build_args_view_status(args)
     elapsed = time.perf_counter() - started
     assert view is not None and complete is False
-    assert elapsed < 0.15, f"view took {elapsed * 1000:.0f} ms"
+    # The bound is there to catch a scan that is not linear in the input, which
+    # takes seconds on this much text. It is not a benchmark: the same call takes
+    # about 30 ms on a laptop and about 150 ms on a shared CI runner, and a
+    # bound of 150 ms failed one run in two.
+    assert elapsed < 1.0, f"view took {elapsed * 1000:.0f} ms"
 
 
 def test_event_carries_completeness() -> None:
