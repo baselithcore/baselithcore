@@ -135,6 +135,7 @@ Detection runs three complementary strategies in order, merging results:
 | **Human-in-the-Loop** | `baselith.core.human` | `baselith.ai/pattern-human-in-the-loop` |
 | **MCP** | `baselith.core.mcp` | `baselith.ai/pattern-mcp` |
 | **World Model** | `baselith.core.world_model` | `baselith.ai/pattern-world-model` |
+| **Agent Payments (AP2)** | `baselith.core.ap2` | `baselith.ai/pattern-agent-payments` |
 | **Exploration** | `baselith.core.exploration` | `baselith.ai/pattern-exploration` |
 | **Adversarial** | `baselith.core.adversarial` | `baselith.ai/pattern-adversarial` |
 | **Personas** | `baselith.core.personas` | `baselith.ai/pattern-personas` |

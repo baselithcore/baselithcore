@@ -3,7 +3,7 @@
 Nothing in the runtime promises a tool runs once. The task queue redelivers, the
 agent loop resumes from a checkpoint, an operator replays a dead-lettered job —
 each of those can re-enter the same call. For a read the cost is a wasted round
-trip. For a payment (``baselith.core.world_model.mandates``), an outbound webhook or an
+trip. For a payment (``baselith.core.ap2.mandates``), an outbound webhook or an
 email-sending skill, it is a defect the end user sees.
 
 The fix is the standard one, and it is a *ledger*, not a lock: record the

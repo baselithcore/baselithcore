@@ -105,6 +105,7 @@ nav = [
       { "Learning Loop"        = "core-modules/learning.md" },
       { "Auto Fine-Tuning"     = "core-modules/finetuning.md" },
       { "World Model"          = "core-modules/world-model.md" },
+      { "AP2 Payments"         = "core-modules/ap2.md" },
       { "Exploration"          = "core-modules/exploration.md" },
       { "Adversarial Testing"  = "core-modules/adversarial.md" },
       { "Agentic Modules"      = "core-modules/agents.md" },

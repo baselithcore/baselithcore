@@ -67,7 +67,10 @@ class PromptSynchronizer:
     async def push_version(self, version: PromptVersion) -> None:
         """Persist a prompt version and register it locally."""
         await self._backend.upsert_version(version)
+        moves = self._registry._label_moves(version)
         self._registry.store.put(version)
+        # A version pushed with labels moves them; that is a promotion.
+        self._registry._audit_label_moves(version, moves, via="push_version")
 
     async def push_label(self, name: str, label: str, version: str) -> None:
         """Persist a label promotion and apply it locally.
@@ -78,7 +81,11 @@ class PromptSynchronizer:
         if self._registry.store.get(name, version) is None:
             raise PromptNotFoundError(f"{name}@{version} not found")
         await self._backend.set_label(name, label, version)
-        self._registry.store.set_label(name, label, version)
+        # Through the registry, so the promotion is audited: this is the path
+        # the admin route takes. ``refresh`` below stays on the store directly,
+        # because a label imported from another replica was already audited by
+        # the replica that decided it.
+        self._registry.promote(name, version, label)
 
     async def refresh(self) -> None:
         """Import the backend's versions and labels into the local registry.

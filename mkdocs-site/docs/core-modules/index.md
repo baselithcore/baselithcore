@@ -98,6 +98,7 @@ These capabilities are part of the framework ecosystem, but their canonical impl
 | Module          | Description                                            | Path                                  |
 | --------------- | ------------------------------------------------------ | ------------------------------------- |
 | **World Model** | Internal representation and prediction of world state  | [`baselith/core/world_model/`](world-model.md) |
+| **AP2 Payments** | Signed payment mandates, payment execution, delegated purchasing, replay protection | [`baselith/core/ap2/`](ap2.md) |
 | **Exploration** | Autonomous information exploration and discovery       | [`baselith/core/exploration/`](exploration.md) |
 | **Adversarial** | Adversarial scenario simulation and robustness testing | [`baselith/core/adversarial/`](adversarial.md) |
 

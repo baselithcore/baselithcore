@@ -9,8 +9,9 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Generator
-from typing import Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
+from baselith.core._lazy import lazy_exports
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.protocols import FlowHandler, StreamHandler
 
@@ -172,5 +173,17 @@ class BaseStreamHandler(ABC):
 
 from .multimodal_reasoning import MultiModalReasoningHandler  # noqa: E402
 from .reasoning import ReasoningHandler  # noqa: E402
-from .swarm_handler import SwarmHandler  # noqa: E402
 from .vision import VisionHandler  # noqa: E402
+
+if TYPE_CHECKING:
+    from .swarm_handler import SwarmHandler
+
+# ``SwarmHandler`` is the one handler that pulls in a whole experimental package
+# (``baselith.core.swarm``), and resolving *any* handler used to load it. It is
+# resolved on first access instead: ``from baselith.core.orchestration.handlers
+# import SwarmHandler`` is unchanged, and so is its place in ``__all__``.
+__getattr__ = lazy_exports(__name__, {"SwarmHandler": "swarm_handler"})
+
+
+def __dir__() -> list[str]:
+    return sorted({*globals(), "SwarmHandler"})

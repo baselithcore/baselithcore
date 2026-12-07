@@ -24,6 +24,7 @@ baselith/core/observability/
 ├── telemetry.py  # Thread-safe event counters + Prometheus export
 ├── metrics.py    # Prometheus metrics definitions
 ├── audit.py      # AuditLogger — typed audit events to pluggable sinks
+├── self_modify.py  # audit_self_modification — one record shape for self-modifications
 ├── cache.py      # Observability cache helpers
 ├── health.py     # CachedHealthCheck — TTL-cached health aggregation
 ├── sentry.py     # Sentry integration
@@ -630,6 +631,14 @@ and no tenant and hands it to `AuditLogger.log_event`, which does not fill
 in the request-bound identity the way `log` does. The full list of events
 and their sources is in
 [Audit Trail › What gets recorded](audit-trail.md#what-gets-recorded).
+
+Changes the system makes to its own behavior (a learned routing override, a
+prompt label moving to another version) are recorded through
+`baselith.core.observability.self_modify.audit_self_modification`, which gives
+every `self_modify.*` event the same `details`: `before`, `after`, `reason` and
+`actor`. It is fire-and-forget and never raises, so recording a decision cannot
+change it. See
+[Audit Trail › Self-modification](audit-trail.md#self-modification-self_modify).
 
 `user_id` and `tenant_id` are optional, in `log` and in `audit_emit()` alike.
 Left out, each defaults to the identity bound to the request context

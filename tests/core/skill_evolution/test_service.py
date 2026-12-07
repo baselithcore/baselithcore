@@ -24,6 +24,18 @@ description: Never assume UTF-8 when parsing uploads
 ---
 
 Check encoding before parsing.
+
+## Clarification
+
+Ask which encodings uploads may use.
+
+## Rationalizations
+
+- Excuse: "It is always UTF-8." Rebuttal: uploads come from anywhere.
+
+## Verification
+
+Parse a Latin-1 sample and confirm it round-trips.
 """
 
 FAILURE_EVENT = {

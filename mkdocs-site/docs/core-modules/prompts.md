@@ -39,6 +39,22 @@ reg.get("greet", label="production")  # by label → v1
 reg.promote("greet", "2", "production")  # move the label to v2
 ```
 
+A promotion that changes which version a label points at is recorded on the
+[audit trail](audit-trail.md#self-modification-self_modify) as
+`self_modify.apply` (`action="prompt.promote"`) with the version it replaced
+(`before`), the new one (`after`) and the actor: the user bound to the request,
+or the `actor=` you pass (`"system:<component>"` for automation), with an
+optional `reason=`. Promoting the version already in place writes nothing new.
+A version registered with labels also moves them: `register(..., labels=...)`
+and `PromptSynchronizer.push_version` record the same event (`details.via` says
+which path) when a label that already pointed at another version is moved, and
+record nothing for a label with no previous target, such as a catalog loaded at
+boot. `register(..., audit_label_moves=False)` is for a caller that audits the
+decision itself, as the automatic prompt tuner does. The durable promotion path
+(`PromptSynchronizer.push_label`, used by the admin route) goes through the same
+method; a label imported by the refresh loop from
+another replica is not audited again, because that replica audited it.
+
 ## Rendering
 
 Templates use `{{ variable }}` placeholders. Substitution is a **literal string

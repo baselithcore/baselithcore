@@ -10,6 +10,12 @@ Key Concepts:
 - Action: Possible action an agent can take
 - Transition: State -> Action -> Next State
 - Simulation: Monte Carlo exploration of action paths
+
+The AP2 payment authorisation chain (signed mandates, payment execution,
+delegated purchasing, replay protection) used to live here and is now
+:mod:`baselith.core.ap2`. The payment names below, and the modules
+``mandates``, ``mandate_conditions``, ``payments``, ``delegated`` and
+``replay_guard``, still import from this package and are the same objects.
 """
 
 from .delegated import DelegatedPurchaseAgent, DelegationRegistryFullError

@@ -71,6 +71,7 @@ STRICT_CORE_PACKAGES: tuple[str, ...] = (
     "baselith.core.a2a",
     "baselith.core.adversarial",
     "baselith.core.agent",
+    "baselith.core.ap2",
     "baselith.core.api",
     "baselith.core.auth",
     "baselith.core.bootstrap",

@@ -434,6 +434,17 @@ browser does, so `sanitize()` removes everything after it and `scan()` can
 flag a directive hidden there. See
 [Guardrails › Linear-time scans](../core-modules/guardrails.md#linear-time-scans).
 
+Agent output is external content too once it crosses to another agent. A crew
+pastes each task's output into the next task's prompt, and a group-chat
+moderator reads the transcript. By default that text goes in unchanged, as it
+always did. Set `ORCHESTRATOR_CREW_HANDOFF=protected` (or pass
+`handoff=PROTECTED_HANDOFF` to a crew or a `LLMManagerSelector`) and every output
+is bounded to the tool-output budget, scanned, and wrapped in the same
+untrusted-content envelope tool results get, with the sentence that tells the
+model what the envelope means. This is a layer, not a guarantee: small models were
+measured to follow an instruction written inside an enveloped output. See
+[Agent › Handing output from one task to the next](../core-modules/agent.md#handing-output-from-one-task-to-the-next).
+
 ### Log Injection (Untrusted Values in Log Lines)
 
 Anything that reaches a log line from outside the process — plugin manifest
@@ -481,7 +492,7 @@ realpath-and-prefix check against `PLUGIN_PUBLISH_WORKSPACE_ROOT` and pass the
 
 ### Agent-Initiated Commerce Replay Protection
 
-Signed mandate chains (`baselith/core/world_model/mandates.py`) authorize autonomous
+Signed mandate chains (`baselith/core/ap2/mandates.py`) authorize autonomous
 purchases. **Replay protection is on by default**: `verify_chain(...)` consumes
 each intent exactly once, so a valid signed chain cannot be re-submitted within
 its expiry window. Passing `replay_guard=None` is the explicit opt-in to
@@ -498,7 +509,7 @@ ledger raises `ReplayLedgerUnavailableError` instead of reporting the intent as
 unused, since for a payment authorization *unknown* must read as *refused*.
 Mandate signatures are decoded inside the verification boundary too — a non-hex
 `signature_hex` from a peer raises `MandateSignatureError`, not a `500`.
-See [World Model](../core-modules/world-model.md#replay-protection).
+See [AP2](../core-modules/ap2.md#replay-protection).
 
 ---
 

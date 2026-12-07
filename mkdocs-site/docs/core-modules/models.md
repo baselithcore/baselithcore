@@ -257,6 +257,19 @@ Every override is reported as `rule="learned_override"`: an audit can always
 tell a policy decision from a learned one. Without a scoreboard,
 `LearnedModelRouter` behaves exactly like `ModelRouter`.
 
+The router also writes the change to the
+[audit trail](audit-trail.md#self-modification-self_modify) when its decision
+for a situation (category, static pick, cost guard) changes: a new override or
+a switch to another challenger is `self_modify.apply`
+(`action="routing.override"`), the scoreboard giving a category back to the
+static policy is `self_modify.rollback` (`action="routing.override_revert"`).
+The record carries the model before and after, both models' evidence and the
+actor `system:routing_scoreboard`. Repeating the decision in force and
+recording an outcome write nothing, and an audit failure never changes the
+routing decision. The router remembers the last decision of its most recent 512
+situations to tell a change from a repeat; a situation forgotten after 512 others
+may write its `apply` again.
+
 !!! warning
     The scoreboard trusts whatever `success` flag it is handed. A lenient
     verifier produces a lenient routing table — define the acceptance
