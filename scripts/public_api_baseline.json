@@ -574,7 +574,6 @@
       "get_connector_registry",
       "get_credential_resolver",
       "invoke_action",
-      "reset_connector_registry",
       "set_credential_resolver",
       "vendor_provider_id"
     ],
@@ -923,13 +922,20 @@
     ],
     "baselith.core.nlp": [
       "CachedEmbedder",
+      "DOCUMENT",
       "LazyEmbedder",
       "LazyReranker",
+      "QUERY",
+      "aencode_query",
       "aget_embedder",
       "aget_reranker",
+      "cache_key",
+      "extract_spacy_metadata",
       "get_embedder",
-      "get_pipeline",
-      "get_reranker"
+      "get_reranker",
+      "is_spacy_available",
+      "model_prompt",
+      "score_pairs"
     ],
     "baselith.core.observability": [
       "AuditEvent",
@@ -1838,7 +1844,7 @@
     "baselith.core.cli": "beta",
     "baselith.core.compliance": "beta",
     "baselith.core.config": "stable",
-    "baselith.core.connectors": "experimental",
+    "baselith.core.connectors": "beta",
     "baselith.core.db": "stable",
     "baselith.core.di": "beta",
     "baselith.core.doc_sources": "deprecated",
@@ -1861,7 +1867,7 @@
     "baselith.core.meta": "experimental",
     "baselith.core.middleware": "stable",
     "baselith.core.models": "stable",
-    "baselith.core.nlp": "experimental",
+    "baselith.core.nlp": "beta",
     "baselith.core.observability": "stable",
     "baselith.core.optimization": "experimental",
     "baselith.core.orchestration": "beta",

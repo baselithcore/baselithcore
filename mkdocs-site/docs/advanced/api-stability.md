@@ -27,8 +27,8 @@ The current split:
 | Tier | Packages |
 | --- | --- |
 | `stable` | `baselith`, `baselith.core.agent`, `baselith.core.api`, `baselith.core.auth`, `baselith.core.cache`, `baselith.core.config`, `baselith.core.db`, `baselith.core.events`, `baselith.core.guardrails`, `baselith.core.lifecycle`, `baselith.core.middleware`, `baselith.core.models`, `baselith.core.observability`, `baselith.core.plugins`, `baselith.core.resilience`, `baselith.core.security` |
-| `beta` | 33 packages — the production infrastructure: `baselith.core.memory`, `baselith.core.orchestration`, `baselith.core.mcp`, `baselith.core.task_queue`, `baselith.core.services`, … |
-| `experimental` | 16 packages — the cognitive and research surface: `baselith.core.swarm`, `baselith.core.meta`, `baselith.core.planning`, `baselith.core.skill_evolution`, … |
+| `beta` | 35 packages — the production infrastructure: `baselith.core.memory`, `baselith.core.orchestration`, `baselith.core.mcp`, `baselith.core.task_queue`, `baselith.core.services`, … |
+| `experimental` | 14 packages — the cognitive and research surface: `baselith.core.swarm`, `baselith.core.meta`, `baselith.core.planning`, `baselith.core.skill_evolution`, … |
 | `deprecated` | `baselith.core.doc_sources`, `baselith.core.routers`, `baselith.core.scraper` — the domain shims frozen by the Sacred Core rule |
 
 `python scripts/check_public_api.py --list` prints every package with its tier
@@ -115,6 +115,19 @@ signatures with; `realtime` backs the run-event bridge and the indexing jobs;
 obligations. Promoting them did not move any code; it removed three package-level
 inversions from the tier ratchet and put a deprecation cycle between their callers and
 a removal.
+
+`nlp` and `connectors` followed, after a review of what each would promise. `nlp`'s
+embedder, reranker and query-side helpers were already imported by `baselith.core.nlp.<module>`
+paths by the services, the chat pipeline, the memory layer and several plugins, so the
+package now exports them (`aencode_query`, `score_pairs`, `cache_key`, `model_prompt`,
+`DOCUMENT`, `QUERY` and the spaCy helpers) instead of leaving the promise to cover an
+`__all__` nobody imports from; `get_pipeline`, a thin wrapper nothing uses, and the private
+`_remote` stand-ins are not part of it. `connectors` keeps its whole contract (the
+protocols, the registry and the credential resolvers are what a plugin author builds on,
+whether or not a plugin in this tree implements each of them yet) and shortens it by one
+name, the test-only `reset_connector_registry`, which stays importable. A surface test now
+fails for any exported name of either package that is not documented on its page, so a
+promise can never cover something nobody described.
 
 Still `beta`: the packages 1.0 work is reshaping (`orchestration` and
 `task_queue` around durable execution, `mcp` with its specification);

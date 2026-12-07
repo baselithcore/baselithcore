@@ -9,6 +9,10 @@ contribute to, an audited bridge that turns actions into agent and MCP
 tools, and declaration of vendors into the DORA register.
 
 Concrete connectors live in plugins; only the contract lives here.
+
+``__all__`` is the package's promise. :func:`reset_connector_registry` is a test
+helper: it stays importable from here (and from ``registry``) but is not part of
+that promise.
 """
 
 from baselith.core.connectors.base import BaseConnector
@@ -112,7 +116,6 @@ __all__ = [
     "ConnectorRegistry",
     "create_connector",
     "get_connector_registry",
-    "reset_connector_registry",
     # Tools
     "connector_mcp_tools",
     "connector_tool_definitions",

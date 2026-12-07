@@ -241,12 +241,23 @@ the lookup goes through the secrets provider, `*_FILE` files, a secrets
 directory and a registered Vault backend all work, and the plugin secret guard
 still applies.
 
-A persistent store registers itself with `set_credential_resolver(...)`.
+`get_credential_resolver()` returns the process-wide resolver (the secrets-backed one
+until a store replaces it). A persistent store registers itself with
+`set_credential_resolver(...)`; passing `None` restores the default.
 `StaticCredentialResolver` is for tests. `credential_status(spec, creds)`
 returns a snapshot that is safe to show in a UI (`configured`, `missing`,
 `set` per field) and never contains a value.
 
 ## Registry and construction
+
+`get_connector_registry()` returns the process-wide `ConnectorRegistry`, a name-keyed
+registry of `ConnectorEntry` objects. An entry holds the connector's `ConnectorSpec`,
+the `ConnectorFactory` that builds it (any callable returning a `Connector`; a
+`BaseConnector` subclass is its own factory) and the plugin that contributed it.
+`registry.specs()` lists every spec, `registry.with_capability(...)` filters entries by
+capability, and `registry.remove_owned_by(plugin)` withdraws a plugin's connectors.
+`reset_connector_registry()` drops the registry and exists for tests: it is importable
+from the package but is not part of its promised surface.
 
 ```python
 from baselith.core.connectors import create_connector, get_connector_registry
@@ -270,6 +281,13 @@ class TicketsPlugin(Plugin):
     def get_connectors(self) -> list:
         return [TicketsConnector]
 ```
+
+## Health
+
+`await connector.health()` returns a `ConnectorHealth`: a `HealthState`, a `detail`
+and the probe's `latency_ms`. The states are `OK`, `DEGRADED`, `DOWN` and
+`UNCONFIGURED` (a required credential is missing, reported before any request is
+made). `health.ok` is true only for `OK`.
 
 ## Actions as agent and MCP tools
 

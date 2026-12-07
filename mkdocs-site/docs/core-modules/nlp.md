@@ -165,6 +165,13 @@ window. See
 
 ### Query and document sides
 
+The two sides are named by two role constants, `QUERY` (`"query"`) and `DOCUMENT`
+(`"document"`). `model_prompt(model, role)` returns the text a model prepends for a
+role (`""` when it has none), and `cache_key(text, model_id, role, prompt)` is the
+single rule both embedding caches build their keys with. All of them, with
+`aencode_query`, `score_pairs` and the spaCy helpers, are importable straight from
+`baselith.core.nlp`.
+
 Asymmetric retrieval models embed the search side differently from the
 indexed side. The core follows sentence-transformers' spelling: `encode` (and
 `encode_document`) for documents, `encode_query` for queries. `CachedEmbedder`,
