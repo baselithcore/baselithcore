@@ -47,6 +47,14 @@ class ReasoningConfig(BaseSettings):
         "value, never implemented, is read as 'bfs'.",
     )
 
+    answer_synthesis: bool = Field(
+        default=True,
+        description="Write the answer of a ToT search from its winning path with "
+        "one model call. The search ends on a thought (one step of plan), not on "
+        "an answer; turn this off to return that thought as the response, as "
+        "releases before this setting did.",
+    )
+
     @field_validator("strategy", mode="before")
     @classmethod
     def _retire_dfs(cls, value: object) -> object:

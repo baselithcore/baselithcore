@@ -7,31 +7,35 @@ from typing import Any
 
 import pytest
 
-from baselith.core.compliance.soc2 import (
-    CRITERIA,
-    AttestationType,
-    ControlFrequency,
+from baselith.core.compliance import evidence as evidence_module
+from baselith.core.compliance.evidence import (
     EvidenceDraft,
-    EvidenceKind,
     EvidenceOutcome,
+    register_evidence_collector,
+)
+from baselith.core.compliance.soc2.catalogue import CRITERIA, criteria_for
+from baselith.core.compliance.soc2.package import build_package, render_markdown
+from baselith.core.compliance.soc2.persistence import (
     InMemorySoc2Store,
-    Soc2Control,
-    Soc2Evidence,
+    SQLiteSoc2Store,
+)
+from baselith.core.compliance.soc2.readiness import assess_control
+from baselith.core.compliance.soc2.service import (
     Soc2NotFoundError,
     Soc2Service,
     Soc2ValidationError,
-    SQLiteSoc2Store,
-    TrustCategory,
-    assess_control,
-    build_package,
     canonical_sha256,
-    criteria_for,
-    register_evidence_collector,
-    render_markdown,
-    starter_controls,
 )
-from baselith.core.compliance.soc2 import collectors as collectors_module
-from baselith.core.compliance.soc2.types import Soc2Scope
+from baselith.core.compliance.soc2.starter import starter_controls
+from baselith.core.compliance.soc2.types import (
+    AttestationType,
+    ControlFrequency,
+    EvidenceKind,
+    Soc2Control,
+    Soc2Evidence,
+    Soc2Scope,
+    TrustCategory,
+)
 
 NOW = datetime(2027, 6, 30, 12, 0, tzinfo=UTC)
 
@@ -294,7 +298,7 @@ async def test_starter_controls_are_added_once():
 
 @pytest.fixture()
 def fake_collectors(monkeypatch):
-    monkeypatch.setattr(collectors_module, "_REGISTRY", {})
+    monkeypatch.setattr(evidence_module, "_REGISTRY", {})
 
     async def fine() -> EvidenceDraft:
         return EvidenceDraft("fine", "all good", details={"n": 1})
@@ -348,7 +352,7 @@ async def test_a_collector_that_cannot_run_is_an_exception_not_a_silence(
 
 
 async def test_the_builtin_collectors_report_what_they_find(monkeypatch):
-    from baselith.core.compliance.soc2 import registered_collectors as registry
+    from baselith.core.compliance.evidence import registered_collectors as registry
 
     monkeypatch.setattr(
         "baselith.core.observability.audit_setup.get_durable_audit_sink", lambda: None

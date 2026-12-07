@@ -14,14 +14,16 @@ approved it, and were they really who they claimed. Hence
 
 Split from ``checkpoint.py`` for the module size cap;
 :func:`record_approval_decision` is re-exported there, which remains the
-public import path.
+public import path. :func:`list_pending_approvals` is the read half: the runs
+a reviewer still has to decide, for any surface that lists them.
 """
 
 from __future__ import annotations
 
+import asyncio
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 from baselith.core.observability.logging import get_logger
 
@@ -30,7 +32,17 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-__all__ = ["PROGRAMMATIC", "ApprovalPrincipal", "record_approval_decision"]
+__all__ = [
+    "DECISION_ALREADY_DECIDED",
+    "DECISION_MISMATCH",
+    "DECISION_NO_PENDING",
+    "MAX_PENDING_APPROVALS",
+    "PROGRAMMATIC",
+    "ApprovalPrincipal",
+    "PendingApproval",
+    "list_pending_approvals",
+    "record_approval_decision",
+]
 
 #: Auth method recorded when a programmatic caller supplied only a name (a
 #: workflow engine, a test, a CLI running as the operator). It is not a claim
@@ -39,6 +51,16 @@ __all__ = ["PROGRAMMATIC", "ApprovalPrincipal", "record_approval_decision"]
 #: distinguish from a verified identity. An HTTP surface must never use it:
 #: there, the identity comes from the authenticated request.
 PROGRAMMATIC = "programmatic"
+
+#: Why :func:`record_approval_decision` recorded nothing, as appended to its
+#: ``reason_out``: the run is unknown or has no pending request...
+DECISION_NO_PENDING: Final = "no_pending"
+#: ...the pending request is not the one the caller bound the decision to...
+DECISION_MISMATCH: Final = "mismatch"
+#: ...or it is already decided and the caller refused to overwrite it.
+DECISION_ALREADY_DECIDED: Final = "already_decided"
+#: Compare-and-set attempts of a bound decision before a conflict propagates.
+_DECISION_ATTEMPTS: Final = 3
 
 
 @dataclass(frozen=True)
@@ -145,6 +167,26 @@ async def _emit_decision_audit(
         logger.warning("approval_decision_audit_failed run=%s", run_id, exc_info=True)
 
 
+def _refusal(
+    pending: Any,
+    *,
+    expected_tool: str | None,
+    expected_digest: str | None,
+    allow_overwrite: bool,
+) -> str | None:
+    """Why a decision may not be written on ``pending``, or None when it may."""
+    if not isinstance(pending, dict) or not pending:
+        return DECISION_NO_PENDING
+    if expected_tool is not None and pending.get("tool_name") != expected_tool:
+        return DECISION_MISMATCH
+    # A request bound by name only carries no digest: it matches no digest.
+    if expected_digest is not None and pending.get("args_digest") != expected_digest:
+        return DECISION_MISMATCH
+    if not allow_overwrite and pending.get("decision") is not None:
+        return DECISION_ALREADY_DECIDED
+    return None
+
+
 async def record_approval_decision(
     store: CheckpointStore,
     run_id: str,
@@ -153,6 +195,10 @@ async def record_approval_decision(
     approver: ApprovalPrincipal | str | None = None,
     reason: str | None = None,
     approver_label: str | None = None,
+    expected_tool: str | None = None,
+    expected_digest: str | None = None,
+    allow_overwrite: bool = True,
+    reason_out: list[str] | None = None,
 ) -> bool:
     """Record a reviewer's decision on a run paused ``awaiting_approval``.
 
@@ -174,21 +220,81 @@ async def record_approval_decision(
         approver_label: Optional display name the requester supplied. Recorded
             beside the principal, never as it — a client-chosen string is not
             an identity.
+        expected_tool: Bind the decision to the request the reviewer saw:
+            nothing is recorded unless the pending request is for this tool.
+        expected_digest: Likewise for the request's ``args_digest``. A request
+            bound by name only (no digest) never matches a digest.
+        allow_overwrite: ``False`` refuses a slot that already holds a
+            decision (a double click, a second reviewer), instead of
+            replacing it.
+        reason_out: When given, a list that receives one of
+            :data:`DECISION_NO_PENDING`, :data:`DECISION_MISMATCH` or
+            :data:`DECISION_ALREADY_DECIDED` when nothing was recorded (it is
+            left untouched on success): the way to tell the cases apart
+            without a second, racy read.
+
+    The defaults keep the historical behaviour (any pending request, an
+    existing decision replaced). With a binding or ``allow_overwrite=False``
+    the check and the write are one compare-and-set: ``store.save`` refuses a
+    write whose ``version`` is no longer the stored one (every shipped store:
+    in-memory, SQLite, Postgres's ``UPDATE ... WHERE version = %s``), and a
+    refused write is re-read and re-checked, so of two concurrent decisions on
+    the same request exactly one is recorded.
 
     Returns:
-        True when the decision was recorded; False when the run is unknown or
-        has no pending approval.
+        True when the decision was recorded; False when the run is unknown,
+        has no pending approval, the pending request does not match the
+        binding, or a decision exists and ``allow_overwrite`` is False.
 
     Raises:
         ValueError: ``approver`` names no reviewer (see
             :meth:`ApprovalPrincipal.from_value`).
+        CheckpointConflictError: The store kept moving under the write (only
+            after repeated attempts of a bound decision; at once, as before,
+            for an unbound one).
     """
+    from baselith.core.orchestration.checkpoint_errors import CheckpointConflictError
+
     # Resolve the principal BEFORE touching the store: an unattributable
     # decision must fail loudly, not half-write.
     principal = ApprovalPrincipal.from_value(approver)
-    checkpoint = await store.load(run_id)
-    if checkpoint is None or not checkpoint.pending_approval:
-        return False
+    bound = (
+        expected_tool is not None or expected_digest is not None or not allow_overwrite
+    )
+    for attempt in range(_DECISION_ATTEMPTS if bound else 1):
+        checkpoint = await store.load(run_id)
+        refusal = _refusal(
+            checkpoint.pending_approval if checkpoint is not None else None,
+            expected_tool=expected_tool,
+            expected_digest=expected_digest,
+            allow_overwrite=allow_overwrite,
+        )
+        if refusal is not None or checkpoint is None:
+            if reason_out is not None:
+                reason_out.append(refusal or DECISION_NO_PENDING)
+            return False
+        try:
+            await _write_decision(
+                store, checkpoint, approved, principal, reason, approver_label
+            )
+        except CheckpointConflictError:
+            if not bound or attempt + 1 >= _DECISION_ATTEMPTS:
+                raise
+            continue
+        return True
+    return False  # pragma: no cover - the loop returns or raises
+
+
+async def _write_decision(
+    store: CheckpointStore,
+    checkpoint: Any,
+    approved: bool,
+    principal: ApprovalPrincipal,
+    reason: str | None,
+    approver_label: str | None,
+) -> None:
+    """Persist the decision on ``checkpoint`` (CAS on its version), then audit."""
+    run_id = checkpoint.run_id
     checkpoint.pending_approval["decision"] = {
         "approved": approved,
         # ``approver`` stays the plain id: the persisted shape predates the
@@ -209,4 +315,164 @@ async def record_approval_decision(
         reason,
         approver_label,
     )
-    return True
+
+
+#: Most pending approvals one :func:`list_pending_approvals` call returns, and
+#: the window of most recent paused runs it reads them from.
+MAX_PENDING_APPROVALS: Final = 500
+#: Checkpoints loaded concurrently while filling a listing.
+_LOAD_BATCH: Final = 50
+
+
+@dataclass(frozen=True)
+class PendingApproval:
+    """One durable approval request nobody has decided yet.
+
+    Deliberately carries no ``query``: that is the person's prompt, which a
+    reviewer of a tool call does not need and a listing must not spread. The
+    reviewer reads the call (tool, category, redacted ``args_preview``) and,
+    when they need more, the run itself through the run explorer.
+
+    Attributes:
+        run_id: The paused run (what a decision is recorded against).
+        tenant_id: The run's tenant.
+        tool_name: The tool waiting for the decision.
+        category: Its autonomy category.
+        scope: The gate's scope within the run (``""`` at the top level).
+        requested_at: When the request was made, as the store recorded it
+            (a Unix timestamp; the checkpoint's ``updated_at`` for a request
+            that predates the field).
+        args_digest: SHA-256 of the canonical arguments the request is bound
+            to, or None for a request bound by name only.
+        args_preview: The redacted, bounded argument preview, if recorded.
+        intent: The run's routed intent, if any.
+    """
+
+    run_id: str
+    tenant_id: str | None
+    tool_name: str
+    category: str
+    scope: str
+    requested_at: float | str
+    args_digest: str | None
+    args_preview: str | None
+    intent: str | None
+
+
+def _optional_text(value: Any) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _pending_from(run_id: str, checkpoint: Any) -> PendingApproval | None:
+    """The undecided request on ``checkpoint``, or None (skipped)."""
+    from baselith.core.orchestration.checkpoint import STATUS_AWAITING_APPROVAL
+
+    if checkpoint is None or checkpoint.status != STATUS_AWAITING_APPROVAL:
+        return None
+    pending = checkpoint.pending_approval
+    if not isinstance(pending, dict) or pending.get("decision") is not None:
+        return None
+    tool_name, category = pending.get("tool_name"), pending.get("category")
+    if not isinstance(tool_name, str) or not tool_name:
+        return None
+    if not isinstance(category, str):
+        return None
+    requested_at = pending.get("requested_at")
+    if not isinstance(requested_at, int | float | str) or isinstance(
+        requested_at, bool
+    ):
+        requested_at = checkpoint.updated_at
+    scope = pending.get("scope")
+    return PendingApproval(
+        run_id=run_id,
+        tenant_id=_optional_text(checkpoint.tenant_id),
+        tool_name=tool_name,
+        category=category,
+        scope=scope if isinstance(scope, str) else "",
+        requested_at=requested_at,
+        args_digest=_optional_text(pending.get("args_digest")),
+        args_preview=_optional_text(pending.get("args_preview")),
+        intent=_optional_text(checkpoint.intent),
+    )
+
+
+async def _load_pending(store: Any, run_id: str) -> PendingApproval | None:
+    """Load and shape one run; a corrupt row is skipped, never raised."""
+    try:
+        return _pending_from(run_id, await store.load(run_id))
+    except Exception:  # silent-ok: one corrupt row must not hide the others
+        logger.debug("pending_approval_row_skipped run=%s", run_id, exc_info=True)
+        return None
+
+
+async def _collect_pending(
+    store: CheckpointStore, tenant_id: str | None, limit: int
+) -> list[PendingApproval]:
+    from baselith.core.orchestration.checkpoint import STATUS_AWAITING_APPROVAL
+    from baselith.core.orchestration.checkpoint_history import list_runs
+
+    rows = await list_runs(
+        store,
+        tenant_id=tenant_id,
+        status=STATUS_AWAITING_APPROVAL,
+        limit=MAX_PENDING_APPROVALS,
+    )
+    run_ids = [
+        run_id
+        for row in rows
+        if isinstance(row, dict) and isinstance(run_id := row.get("run_id"), str)
+        if run_id
+    ]
+    found: list[PendingApproval] = []
+    for start in range(0, len(run_ids), _LOAD_BATCH):
+        batch = run_ids[start : start + _LOAD_BATCH]
+        loaded = await asyncio.gather(*(_load_pending(store, r) for r in batch))
+        found.extend(entry for entry in loaded if entry is not None)
+        if len(found) >= limit:
+            break
+    return found[:limit]
+
+
+async def list_pending_approvals(
+    store: CheckpointStore, *, tenant_id: str | None = None, limit: int = 100
+) -> list[PendingApproval]:
+    """The durable approval requests still waiting for a reviewer.
+
+    Newest first (the order of the store's run listing), read from the
+    :data:`MAX_PENDING_APPROVALS` most recent runs paused
+    ``awaiting_approval``. A run whose slot already holds a decision (recorded
+    but not yet consumed by a resume) is skipped, and so is a row that fails to
+    load or holds a malformed request (debug-logged): one corrupt checkpoint
+    never hides the others.
+
+    The person's prompt (``Checkpoint.query``) is never part of an entry; see
+    :class:`PendingApproval`.
+
+    Tenancy: with ``tenant_id=None`` the listing is cross-tenant by
+    construction, so the reads run under
+    :func:`~baselith.core.db.connection.system_tenant_scope` (the precedent is
+    the crash-recovery sweep): under ``DB_RLS_ENABLED`` an unbound or
+    tenant-bound caller would otherwise see nothing or one tenant. Only a
+    caller entitled to every tenant (an operator surface, a system plugin)
+    may ask for that. With a ``tenant_id`` the caller's own binding is kept,
+    so a request-bound caller sees its tenant and nothing more.
+
+    Args:
+        store: Any checkpoint store (in-memory, SQLite, Postgres or one that
+            implements only the base protocol).
+        tenant_id: Restrict to one tenant; ``None`` lists every tenant.
+        limit: Most entries returned, capped at :data:`MAX_PENDING_APPROVALS`;
+            ``0`` or less returns nothing.
+
+    Returns:
+        The pending requests, at most ``limit`` of them.
+    """
+    bounded = min(int(limit), MAX_PENDING_APPROVALS)
+    if bounded <= 0:
+        return []
+    if tenant_id is not None:
+        return await _collect_pending(store, tenant_id, bounded)
+    from baselith.core.db.connection import system_tenant_scope
+
+    with system_tenant_scope():
+        return await _collect_pending(store, None, bounded)

@@ -40,7 +40,9 @@ from baselith.core.mcp.stdio_client_transport import (
     validate_command,
     write_message,
 )
+from baselith.core.mcp.tool_review import http_server_identity, stdio_server_identity
 from baselith.core.observability.logging import get_logger
+from baselith.core.observability.url_masking import mask_urls_in_text
 
 if TYPE_CHECKING:
     import httpx
@@ -97,6 +99,7 @@ class MCPClient(HandshakeMixin, OperationsMixin):
         allowed_hosts: Iterable[str] | None = None,
         max_response_bytes: int | None = None,
         httpx_transport: httpx.AsyncBaseTransport | None = None,
+        server_name: str | None = None,
     ) -> None:
         """
         Initialize MCP client.
@@ -124,11 +127,18 @@ class MCPClient(HandshakeMixin, OperationsMixin):
             max_response_bytes: Cap on one HTTP response body (default
                 ``MCP_CLIENT_MAX_RESPONSE_BYTES``).
             httpx_transport: httpx transport override for in-process testing.
+            server_name: The pool or configuration name of the server, handed
+                to the tool-list reviewers (:mod:`baselith.core.mcp.tool_review`).
+                :class:`~baselith.core.mcp.pool.MCPConnectionPool` sets it to
+                the name it registers the client under when left ``None``.
 
         Server-initiated requests (sampling, elicitation, roots) are denied
         with a JSON-RPC error unless *input_provider* is set and the matching
         capability is declared.
         """
+        self.server_name = server_name
+        # (identity, transport) of the connected server, for the reviewers.
+        self._review_target: tuple[str, str] | None = None
         self.server_script = server_script
         self.command = command
         self.url = url
@@ -197,8 +207,13 @@ class MCPClient(HandshakeMixin, OperationsMixin):
         cmd = resolve_command(
             server_script or self.server_script, command or self.command
         )
+        # The argv only: the environment is where a server's secrets live.
+        self._review_target = (stdio_server_identity(cmd), "stdio")
 
-        logger.info("mcp_client_connecting", command=cmd)
+        # An argument may be a capability URL (a remote-proxy launcher).
+        logger.info(
+            "mcp_client_connecting", command=[mask_urls_in_text(arg) for arg in cmd]
+        )
 
         self._process = await spawn(cmd, env)
 
@@ -214,6 +229,7 @@ class MCPClient(HandshakeMixin, OperationsMixin):
         """Connect over the Streamable HTTP transport."""
         from baselith.core.mcp.http_client_transport import HTTPClientTransport
 
+        self._review_target = (http_server_identity(url), "http")
         transport = HTTPClientTransport(
             url,
             headers=self.http_headers,
@@ -236,7 +252,8 @@ class MCPClient(HandshakeMixin, OperationsMixin):
         logger.info(
             "mcp_client_connected",
             transport="http",
-            url=url,
+            # The identity, never the URL: its path may be the credential.
+            server=self._review_target[0],
             era="modern" if self.is_modern else "legacy",
             server_name=info.name,
         )

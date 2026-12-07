@@ -7,10 +7,13 @@ third-party register. An operator links a control to a collector by name; each
 collection then attaches a dated, hashed piece of evidence to every active
 control that lists it.
 
-The registry is a seam, not a closed list. Core ships collectors only for what
-``baselith/core/`` itself owns; a plugin that owns other evidence (an access
-review, a change log) registers its own with :func:`register_evidence_collector`
-at ``initialize`` — core never imports a plugin.
+The registry is a seam, not a closed list, and it lives in
+:mod:`baselith.core.compliance.evidence`; the names defined there are
+re-exported here so the old import path keeps resolving to the same objects.
+Core ships collectors only for what ``baselith/core/`` itself owns; a plugin
+that owns other evidence (an access review, a change log) registers its own with
+:func:`register_evidence_collector` at ``initialize`` — core never imports a
+plugin.
 
 **A collector reports what it found, not what would look good.** A broken audit
 chain, an overdue incident milestone or a gap in the declared posture comes
@@ -23,60 +26,19 @@ than skipping the control.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
 from typing import Any
 
-from baselith.core.compliance.soc2.types import EvidenceOutcome
+from baselith.core.compliance.evidence import (
+    Collector,
+    CollectorSpec,
+    EvidenceDraft,
+    EvidenceOutcome,
+    register_evidence_collector,
+    registered_collectors,
+)
 from baselith.core.observability.logging import get_logger
 
 logger = get_logger(__name__)
-
-
-@dataclass
-class EvidenceDraft:
-    """What a collector found, before the service stamps and stores it."""
-
-    title: str
-    summary: str
-    outcome: EvidenceOutcome = EvidenceOutcome.OPERATED
-    details: dict[str, Any] = field(default_factory=dict)
-
-
-Collector = Callable[[], Awaitable[EvidenceDraft]]
-
-
-@dataclass(frozen=True)
-class CollectorSpec:
-    """A registered collector and what it can speak to."""
-
-    name: str
-    description: str
-    #: The criteria the evidence is relevant to (a hint for mapping controls).
-    criteria: tuple[str, ...]
-    run: Collector
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "name": self.name,
-            "description": self.description,
-            "criteria": list(self.criteria),
-        }
-
-
-_REGISTRY: dict[str, CollectorSpec] = {}
-
-
-def register_evidence_collector(
-    name: str, run: Collector, *, description: str, criteria: tuple[str, ...] = ()
-) -> None:
-    """Register (or replace) a collector. Safe to call at every start."""
-    _REGISTRY[name] = CollectorSpec(name, description, criteria, run)
-
-
-def registered_collectors() -> dict[str, CollectorSpec]:
-    """Every registered collector, by name."""
-    return dict(_REGISTRY)
 
 
 # -- built-in collectors ----------------------------------------------------

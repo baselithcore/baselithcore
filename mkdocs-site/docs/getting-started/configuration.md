@@ -439,6 +439,7 @@ Declared in `baselith.core.config.mcp`.
 | `MCP_TASK_STORE_BACKEND` | `Literal['auto', 'memory', 'postgres']` | `auto` | Where task handles are persisted. 'memory' keeps them in the process (a restart answers "Unknown task"); 'postgres' writes every status transition to the mcp_tasks table (migration 015), so tasks/get after a restart — or on another replica — returns the stored status and result, and a task whose process died is failed as orphaned. 'auto' = postgres when POSTGRES_ENABLED, else memory. |
 | `MCP_TASK_TTL_MS` | `int` | `3600000` | How long a task handle stays resolvable, and how often the client should poll it. Both are hints carried in the CreateTaskResult. |
 | `MCP_TOOL_CALL_TIMEOUT_SECONDS` | `float` | `60.0` | Server-side deadline on one `tools/call` handler. Without it a hung tool holds the request (and, on HTTP, the connection) indefinitely. 0 disables the deadline. |
+| `MCP_TOOL_REVIEW_TIMEOUT_SECONDS` | `float` | `2.0` | Per-reviewer budget of the tool-list reviewers (baselith.core.mcp.tool_review): a reviewer that takes longer is handled by its own fail_closed. |
 
 ## Memory configuration
 
@@ -700,6 +701,7 @@ Declared in `baselith.core.config.reasoning`.
 
 | Variable | Type | Default | Description |
 | --- | --- | --- | --- |
+| `TOT_ANSWER_SYNTHESIS` | `bool` | `True` | Write the answer of a ToT search from its winning path with one model call. The search ends on a thought (one step of plan), not on an answer; turn this off to return that thought as the response, as releases before this setting did. |
 | `TOT_BEAM_WIDTH` | `int` | `3` | Deprecated and ignored: the ToT engine has no beam search |
 | `TOT_BRANCHING_FACTOR` | `int` | `3` | Default ToT branching factor (k) for the reasoning handler |
 | `TOT_MAX_DEPTH` | `int` | `3` | Default ToT depth (max_steps) for the reasoning handler |
@@ -1120,4 +1122,4 @@ baselith config env        # unknown or misspelled variables in the environment
 baselith doctor            # connectivity and configuration diagnostics
 ```
 
-758 settings documented.
+760 settings documented.

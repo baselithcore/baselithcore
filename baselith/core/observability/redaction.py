@@ -211,6 +211,26 @@ def _redact_value(value: Any) -> Any:
     return value
 
 
+def redact_value(value: Any) -> Any:
+    """Mask secrets in a structured value, by key and by value.
+
+    The pass the log pipeline runs on every structured field, for callers that
+    hand a value to a log-like sink they do not own:
+    a ``dict`` entry whose key names a credential (``token``, ``password``,
+    ``authorization``…) is replaced wholesale, and every remaining string has
+    its e-mail local parts and inline credentials masked. Lists and tuples are
+    walked; any other value is returned as is.
+
+    Args:
+        value: The value to redact. Never mutated.
+
+    Returns:
+        A redacted copy of ``dict``/``list``/``tuple``/``str`` input, or
+        ``value`` itself for any other type.
+    """
+    return _redact_value(value)
+
+
 def redact_url_credentials(url: str) -> str:
     """Return ``url`` with any embedded ``user:password@`` userinfo removed.
 
@@ -377,5 +397,6 @@ __all__ = [
     "redact_sensitive",
     "redact_text",
     "redact_url_credentials",
+    "redact_value",
     "safe_snippet",
 ]

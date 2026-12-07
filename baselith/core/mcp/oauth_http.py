@@ -17,8 +17,9 @@ import httpx
 
 from baselith.core.config import get_mcp_config
 from baselith.core.mcp.bounded_http import IDENTITY_ENCODING, read_capped
-from baselith.core.mcp.client_errors import MCPBlockedError, MCPTransportError, bounded
+from baselith.core.mcp.client_errors import MCPBlockedError, MCPTransportError
 from baselith.core.mcp.oauth_types import MCPOAuthError
+from baselith.core.mcp.tool_review import http_server_identity
 from baselith.core.security.http import create_hardened_async_client
 from baselith.core.security.ssrf import (
     SsrfError,
@@ -67,7 +68,9 @@ class OAuthHTTP:
             and hostname_is_blocked_literal(parsed.hostname)
         )
         if not loopback_dev:
-            raise MCPOAuthError(f"OAuth endpoint must use https: {bounded(url, 120)}")
+            raise MCPOAuthError(
+                f"OAuth endpoint must use https: {http_server_identity(url)}"
+            )
 
     async def request(
         self,

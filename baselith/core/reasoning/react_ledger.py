@@ -151,7 +151,13 @@ class ToolLedgerMixin:
         return run_id, step
 
     async def _invoke_tool(
-        self, tool: ToolDefinition, args: tuple[Any, ...], kwargs: dict[str, Any]
+        self,
+        tool: ToolDefinition,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        *,
+        run_args: tuple[Any, ...] | None = None,
+        run_kwargs: dict[str, Any] | None = None,
     ) -> str:
         """Run an already-gated tool, durably when a checkpoint is attached.
 
@@ -163,6 +169,12 @@ class ToolLedgerMixin:
         the step draws on the same occurrence, so the two layers cannot
         disagree about which call this is. Without a checkpoint, behavior is
         unchanged.
+
+        ``run_args`` / ``run_kwargs`` are what the tool runs with when a
+        pre-hook had its arguments redacted. The step and ledger keys keep
+        using ``args`` / ``kwargs`` — the arguments the model asked for — so a
+        resumed run, which asks for the same call again, still lands on the
+        same keys and replays instead of repeating the effect.
         """
         if self._checkpoint is not None:
             payload = {"args": list(args), "kwargs": kwargs}
@@ -176,12 +188,19 @@ class ToolLedgerMixin:
                 tool.name,
                 payload,
                 lambda: self._invoke_tool_ledgered(
-                    tool, args, kwargs, occurrence=occurrence
+                    tool,
+                    args,
+                    kwargs,
+                    occurrence=occurrence,
+                    run_args=run_args,
+                    run_kwargs=run_kwargs,
                 ),
                 **step_options,
             )
             return str(result)
-        return await self._invoke_tool_ledgered(tool, args, kwargs)
+        return await self._invoke_tool_ledgered(
+            tool, args, kwargs, run_args=run_args, run_kwargs=run_kwargs
+        )
 
     async def _invoke_tool_ledgered(
         self,
@@ -190,6 +209,8 @@ class ToolLedgerMixin:
         kwargs: dict[str, Any],
         *,
         occurrence: int | None = None,
+        run_args: tuple[Any, ...] | None = None,
+        run_kwargs: dict[str, Any] | None = None,
     ) -> str:
         """Wrap an effectful invocation in an idempotency-ledger claim.
 
@@ -198,9 +219,14 @@ class ToolLedgerMixin:
         category, which is treated as effectful) records its intent before the
         call and its outcome after, so a replay returns the recorded result
         instead of sending the payment / email / webhook twice.
+
+        The ledger key is derived from ``args`` / ``kwargs`` (what the model
+        asked for); the tool runs with ``run_args`` / ``run_kwargs`` when given.
         """
+        exec_args = args if run_args is None else run_args
+        exec_kwargs = kwargs if run_kwargs is None else run_kwargs
         if tool.is_read_only:
-            return await self._invoke_tool_uncheckpointed(tool, args, kwargs)
+            return await self._invoke_tool_uncheckpointed(tool, exec_args, exec_kwargs)
         ledger_args = dict(kwargs) if kwargs else {"__args__": list(args)}
         run_id, step = self._ledger_identity()
         if occurrence is None:
@@ -216,7 +242,9 @@ class ToolLedgerMixin:
         )
         if replayed is not None:
             return replayed
-        observation = await self._invoke_tool_uncheckpointed(tool, args, kwargs)
+        observation = await self._invoke_tool_uncheckpointed(
+            tool, exec_args, exec_kwargs
+        )
         if key is not None:
             try:
                 if observation_is_error(observation):

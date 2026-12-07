@@ -35,7 +35,7 @@ import asyncio
 import inspect
 from typing import TYPE_CHECKING, Any
 
-from baselith.core.agent._tool_dispatch import prepare_tool_call, run_prepared_call
+from baselith.core.agent._tool_dispatch import gate_tool_call, run_prepared_call
 from baselith.core.orchestration.call_keys import CallOccurrences
 from baselith.core.reasoning.react_tools import MAX_PARALLEL_TOOL_CALLS
 
@@ -156,20 +156,25 @@ async def execute_tool_calls(
         return []
 
     outcomes: list[tuple[str, bool] | None] = [None] * len(calls)
-    runnable: list[tuple[int, ToolDefinition, ToolCall]] = []
+    # (position, tool, the call as asked, the arguments to run with or None):
+    # the call as asked keys the ledger and the checkpoint step, so a resumed
+    # run that asks for it again replays it; a pre-hook's redaction only
+    # changes what the tool receives.
+    runnable: list[tuple[int, ToolDefinition, ToolCall, dict[str, Any] | None]] = []
 
     # Gate phase: strictly in order, nothing running yet.
     for position, call in enumerate(calls):
-        definition, early = await prepare_tool_call(agent, call, context)
+        definition, early, run_call = await gate_tool_call(agent, call, context)
         if definition is None:
             assert early is not None
             outcomes[position] = early
             continue
-        runnable.append((position, definition, call))
+        run_arguments = run_call.arguments if run_call is not call else None
+        runnable.append((position, definition, call, run_arguments))
 
     if runnable and checkpoint is not None:
         tenant_id = _checkpoint_tenant(checkpoint)
-        for position, definition, call in runnable:
+        for position, definition, call, run_arguments in runnable:
             outcomes[position] = await _run_checkpointed(
                 agent,
                 checkpoint,
@@ -178,13 +183,19 @@ async def execute_tool_calls(
                 run_id=run_id,
                 step=step_offset + position,
                 tenant_id=tenant_id,
+                run_arguments=run_arguments,
+                hook_context=context,
             )
     elif runnable:
         counter = occurrences if occurrences is not None else CallOccurrences()
         gate = asyncio.Semaphore(MAX_PARALLEL_TOOL_CALLS)
 
         async def _one(
-            definition: ToolDefinition, call: ToolCall, step: int, occurrence: int
+            definition: ToolDefinition,
+            call: ToolCall,
+            run_arguments: dict[str, Any] | None,
+            step: int,
+            occurrence: int,
         ) -> tuple[str, bool]:
             async with gate:
                 return await run_prepared_call(
@@ -194,6 +205,8 @@ async def execute_tool_calls(
                     run_id=run_id,
                     step=step,
                     occurrence=occurrence,
+                    run_arguments=run_arguments,
+                    hook_context=context,
                 )
 
         # Occurrences are drawn here, in emission order, before any call runs.
@@ -202,13 +215,14 @@ async def execute_tool_calls(
                 _one(
                     definition,
                     call,
+                    run_arguments,
                     step_offset + position,
                     counter.next(call.name, call.arguments),
                 )
-                for position, definition, call in runnable
+                for position, definition, call, run_arguments in runnable
             )
         )
-        for (position, _, _), outcome in zip(runnable, results, strict=True):
+        for (position, *_), outcome in zip(runnable, results, strict=True):
             outcomes[position] = outcome
 
     return [outcome if outcome is not None else ("", True) for outcome in outcomes]
@@ -234,6 +248,8 @@ async def _run_checkpointed(
     run_id: str | None,
     step: int,
     tenant_id: str | None,
+    run_arguments: dict[str, Any] | None = None,
+    hook_context: dict[str, Any] | None = None,
 ) -> tuple[str, bool]:
     """Run one approved call as a checkpoint step, or replay its record.
 
@@ -253,6 +269,8 @@ async def _run_checkpointed(
             step=step,
             occurrence=occurrence,
             tenant_id=tenant_id,
+            run_arguments=run_arguments,
+            hook_context=hook_context,
         )
         return {"observation": observation, "is_error": is_error}
 

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from baselith.core.compliance.persistence import RecordExistsError, _SQLiteJsonStore
+from baselith.core.compliance.persistence import RecordExistsError, SQLiteJsonStore
 from baselith.core.compliance.soc2.types import Soc2Control, Soc2Evidence, Soc2Scope
 
 
@@ -83,7 +83,7 @@ class InMemorySoc2Store:
         return sorted(rows, key=lambda e: e.collected_at)
 
 
-class _Table(_SQLiteJsonStore):
+class _Table(SQLiteJsonStore):
     """One table of a shared file; each kind gets its own connection."""
 
 

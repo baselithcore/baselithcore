@@ -69,6 +69,7 @@ original log line *and* emits a structured event:
 | `transparency.mark` | `baselith/core/transparency/service.py` |
 | `incident.open` / `incident.milestone` / `incident.close` | `baselith/core/incidents/service.py` |
 | `tool.invoke` / `tool.blocked` | `baselith/core/orchestration/enforcement.py` — every tool invocation gated by `enforce_tool_invocation` |
+| `tool.hook_grant` | `baselith/core/orchestration/hook_grant_cache.py` — the first time a tool-hook registry resolves whether a plugin's hooks may read argument and result views, and each time the answer changes. A system event: `user_id` is `system`, no tenant (`resource` is the plugin name, `action` is `tool_hooks.args`, `success` is whether the views are granted, `details.reason` names the condition that decided) |
 | `self_modify.propose` | `baselith/core/skill_evolution/service.py` — a skill synthesis proposal enters the gate; `baselith/core/optimization/evolution/evolve.py` — an evolutionary mutation is accepted into the archive |
 | `self_modify.apply` / `self_modify.reject` | `baselith/core/skill_evolution/gating.py` (skill gate decisions), `baselith/core/optimization/tune_gate.py` (auto-tune eval gate) and `baselith/core/optimization/compile.py` (prompt-compilation landing) |
 | `self_modify.rollback` | `baselith/core/skill_evolution/service.py` — a skill passed the eval gate but the `self_modify` autonomy approval was refused; the write is rolled back and audited with `success=False` (`action="skill_evolution.approval_rollback"`, `details.reason`, `details.rolled_back`) |
@@ -88,8 +89,54 @@ refusal reason in `details.reason`, `success=False`) when any gate raised.
 `resource` is the tool name, `action` the autonomy category, and
 `agent_id`/`tenant_id` ride along when the context carries them. Arguments
 appear only as `details.args_digest` — a SHA-256 over their canonical JSON,
-never the raw values, which may hold secrets or PII. Emission is best-effort:
-an audit failure can never break the tool path.
+never the raw values, which may hold secrets or PII. When a tool pre-hook had
+personal data masked in the arguments, the digest is of the arguments the
+tool ran with, after the masking. Emission is best-effort: an audit failure
+can never break the tool path.
+
+A call that a tool pre-hook refused with `ToolHookDenied` is a `tool.blocked`
+whose `details.reason` is the hook's reason and whose `details.rule` is the
+rule id the hook gave, when it gave one. The reason is hook-authored text, so
+it is stored masked for e-mail local parts and credentials, as a single line,
+cut at 500 characters; the rule id is a single line cut at 200. The same
+holds for the refusals the hook machinery raises itself: a hook that returned
+a value the core cannot read (`details.rule` is `hook.invalid_return`), and a
+redaction that could not be applied.
+
+When tool pre-hooks returned obligations for a call, its `tool.invoke` or
+`tool.blocked` record also says what was asked and what was done. The keys
+are ids, kinds and counts only: never a reason text, never an argument
+value.
+
+| `details` key | Content |
+| ------------- | ------- |
+| `hook_rules` | Rule ids of every obligation the hooks returned (approval and redaction alike), de-duplicated and sorted. Absent when no obligation named a rule. |
+| `approval_required_by_hook` | `True` when a hook required human approval for the call, whatever the autonomy matrix said. |
+| `redacted_kinds` | The PII kinds the hooks asked to mask, sorted. Present once the masking pass ran on the arguments. |
+| `redaction_matches` | Number of substitutions the pass made. `0` means it ran and matched nothing. A string replaced whole because its normalised form held the data (see [Obfuscated values](orchestration.md#redaction-obfuscated-values)) counts as one. Absent when the pass refused the call. |
+| `rule` | `tool.blocked` only: the rule id of the `ToolHookDenied` that refused the call. |
+
+### Tool-hook view grants (`tool.hook_grant`)
+
+A tool hook that asks for a masked copy of the arguments and of the result
+receives it only when its plugin is granted it. The registry records the
+**first definitive answer** for each plugin, granted or refused, and every
+later **change of answer** (a refusal that became a grant, or the first
+answer after the plugin was unloaded, disabled or reloaded). An answer that
+repeats writes nothing, and a check that could not be made (undecided) is not
+an answer.
+
+| Field | Value |
+| ----- | ----- |
+| `user_id` | `system`. The grant is resolved during whichever request dispatches first; that request did not decide it, so its user is not recorded. |
+| `tenant_id` | Empty, for the same reason. |
+| `resource` | The plugin name the hooks registered under. |
+| `action` | `tool_hooks.args` |
+| `success` | `True` for a grant, `False` for a refusal. |
+| `details.reason` | The condition that decided. For a grant, what was verified (`granted: content hash verified`, or `granted: content hash and trusted signature verified`). For a refusal, the first condition that failed (for example `the plugin is not a system plugin`). |
+
+See
+[Orchestration › Who may read the views](orchestration.md#who-may-read-the-views).
 
 ### Self-modification (`self_modify.*`)
 

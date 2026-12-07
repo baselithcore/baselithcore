@@ -29,6 +29,10 @@ from baselith.core.plugins.egress import (
     set_permissions_resolver,
     uninstall_egress_guard,
 )
+from baselith.core.plugins.hook_grants import (
+    registry_hook_lookup,
+    set_hook_plugin_lookup,
+)
 from baselith.core.plugins.permissions import PluginPermissions
 
 logger = get_logger(__name__)
@@ -37,7 +41,11 @@ __all__ = ["install_plugin_guards", "uninstall_plugin_guards"]
 
 
 def install_plugin_guards(registry: Any) -> None:
-    """Point the egress and secret guards at ``registry``.
+    """Point the egress and secret guards, and the tool-hook grant, at ``registry``.
+
+    The tool-hook grant (:mod:`baselith.core.plugins.hook_grants`) needs the same
+    name-to-plugin lookup, and needs it only once every plugin has loaded,
+    which is exactly when this runs.
 
     Args:
         registry: The loaded plugin registry; anything with a ``get(name)``
@@ -50,6 +58,7 @@ def install_plugin_guards(registry: Any) -> None:
         return plugin.metadata.permissions if plugin is not None else None
 
     set_permissions_resolver(_permissions)
+    set_hook_plugin_lookup(registry_hook_lookup(registry))
     install_egress_guard()
     install_secret_guard()
     logger.info("🔐 Plugin permission guards installed (egress, secrets, tools)")
@@ -60,3 +69,4 @@ def uninstall_plugin_guards() -> None:
     uninstall_egress_guard()
     uninstall_secret_guard()
     set_permissions_resolver(None)
+    set_hook_plugin_lookup(None)

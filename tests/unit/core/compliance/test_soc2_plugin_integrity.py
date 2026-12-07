@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from baselith.core.compliance.soc2 import EvidenceOutcome
+from baselith.core.compliance.evidence import EvidenceOutcome
 
 
 def _plugin(tmp_path, name: str, *, declared: str | None, body: str = "x = 1\n"):

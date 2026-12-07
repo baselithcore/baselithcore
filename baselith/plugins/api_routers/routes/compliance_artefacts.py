@@ -22,6 +22,9 @@ from baselith.core.observability.logging import get_logger
 
 logger = get_logger(__name__)
 
+# Every route here is deprecated since 1.6 and removed in 1.7, bar the two
+# automated-decisions routes below: these artefacts are leaving core (see
+# ``compliance.py``), so each is marked ``deprecated=True``.
 router = APIRouter(tags=["compliance"])
 
 
@@ -54,7 +57,7 @@ class DraftInstructionsRequest(BaseModel):
 # === Art. 9 risk management =================================================
 
 
-@router.get("/risk-management")
+@router.get("/risk-management", deprecated=True)
 async def list_risk_files(
     request: Request,
     system_id: str | None = None,
@@ -81,7 +84,7 @@ async def list_risk_files(
     )
 
 
-@router.get("/risk-management/{file_id}")
+@router.get("/risk-management/{file_id}", deprecated=True)
 async def get_risk_file(request: Request, file_id: str) -> dict[str, Any]:
     """Fetch one Art. 9 risk file, rendered as Annex IV section 5."""
     _enforce(request)
@@ -94,7 +97,7 @@ async def get_risk_file(request: Request, file_id: str) -> dict[str, Any]:
     return {**file.to_dict(), "markdown": file.to_markdown()}
 
 
-@router.post("/risk-management/{file_id}/review")
+@router.post("/risk-management/{file_id}/review", deprecated=True)
 async def review_risk_file(request: Request, file_id: str) -> dict[str, Any]:
     """Record an Art. 9(1) systematic review.
 
@@ -116,7 +119,7 @@ async def review_risk_file(request: Request, file_id: str) -> dict[str, Any]:
 # === Art. 13 instructions for use ===========================================
 
 
-@router.get("/instructions")
+@router.get("/instructions", deprecated=True)
 async def list_instructions(
     request: Request,
     system_id: str | None = None,
@@ -137,7 +140,7 @@ async def list_instructions(
     return paginated(records, page, key="instructions", serialize=lambda i: i.to_dict())
 
 
-@router.get("/instructions/{instructions_id}")
+@router.get("/instructions/{instructions_id}", deprecated=True)
 async def get_instructions(request: Request, instructions_id: str) -> dict[str, Any]:
     """Fetch one set of instructions, rendered for the deployer."""
     _enforce(request)
@@ -150,7 +153,9 @@ async def get_instructions(request: Request, instructions_id: str) -> dict[str, 
     return {**record.to_dict(), "markdown": record.to_markdown()}
 
 
-@router.post("/instructions/draft", status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/instructions/draft", status_code=status.HTTP_201_CREATED, deprecated=True
+)
 async def draft_instructions_endpoint(
     request: Request, payload: DraftInstructionsRequest
 ) -> dict[str, Any]:
@@ -199,7 +204,7 @@ async def draft_instructions_endpoint(
     return record.to_dict()
 
 
-@router.post("/instructions/{instructions_id}/issue")
+@router.post("/instructions/{instructions_id}/issue", deprecated=True)
 async def issue_instructions(request: Request, instructions_id: str) -> dict[str, Any]:
     """Mark instructions as issued to deployers.
 
@@ -222,7 +227,7 @@ async def issue_instructions(request: Request, instructions_id: str) -> dict[str
 # === GDPR Art. 35/36 DPIA ===================================================
 
 
-@router.get("/dpia")
+@router.get("/dpia", deprecated=True)
 async def list_dpia(
     request: Request,
     incomplete_only: bool = False,
@@ -245,7 +250,7 @@ async def list_dpia(
     )
 
 
-@router.post("/dpia/{assessment_id}/complete")
+@router.post("/dpia/{assessment_id}/complete", deprecated=True)
 async def complete_dpia(request: Request, assessment_id: str) -> dict[str, Any]:
     """Mark a DPIA complete, refusing while Art. 35(7) elements are missing.
 
@@ -265,7 +270,7 @@ async def complete_dpia(request: Request, assessment_id: str) -> dict[str, Any]:
     return assessment.to_dict()
 
 
-@router.post("/dpia/{assessment_id}/prior-consultation")
+@router.post("/dpia/{assessment_id}/prior-consultation", deprecated=True)
 async def record_prior_consultation(
     request: Request, assessment_id: str
 ) -> dict[str, Any]:
@@ -281,6 +286,9 @@ async def record_prior_consultation(
 
 
 # === GDPR Art. 22 automated decisions =======================================
+#
+# Not deprecated: these two routes serve ``baselith.core.privacy.automated_decisions``,
+# which stays in core, and are its only HTTP exposure.
 
 
 @router.get("/automated-decisions")

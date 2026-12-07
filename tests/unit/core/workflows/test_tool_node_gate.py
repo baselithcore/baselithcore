@@ -216,3 +216,40 @@ async def test_iteration_inherits_the_gate() -> None:
 
     assert result.status == ExecutionStatus.FAILED
     assert calls == []
+
+
+async def test_tool_node_runs_with_redacted_arguments() -> None:
+    from baselith.core.orchestration.hooks import RedactArgs, ToolHookRegistry
+
+    hooks = ToolHookRegistry()
+
+    async def mask(event):
+        return RedactArgs(("email",))
+
+    hooks.register("pre", "*", mask)
+    received: list[Any] = []
+
+    def send(to: str) -> str:
+        received.append(to)
+        return "ok"
+
+    def echo(value: Any) -> str:
+        received.append(value)
+        return "ok"
+
+    executor = WorkflowExecutor(tools={"send": send, "echo": echo})
+    gate = {"tool_hooks": hooks}
+    result = await executor.execute(
+        _chain(
+            _tool("t", "send", category="read_only", arguments={"to": "a@example.com"})
+        ),
+        gate_context=gate,
+    )
+    assert result.status == ExecutionStatus.COMPLETED
+    positional = await executor.execute(
+        _chain(_tool("e", "echo", category="read_only"), wf_id="pos"),
+        initial_input="b@example.com",
+        gate_context=gate,
+    )
+    assert positional.status == ExecutionStatus.COMPLETED
+    assert received == ["[EMAIL_REDACTED]", "[EMAIL_REDACTED]"]

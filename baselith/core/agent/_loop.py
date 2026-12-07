@@ -161,6 +161,39 @@ def _turn_call(
     return _durable
 
 
+def drive_run(
+    agent: Agent[Any],
+    prompt: str,
+    *,
+    history: Sequence[Message] | None,
+    run_id: str | None,
+    checkpoint: CheckpointManager | None,
+    stream_text: bool = False,
+) -> AsyncGenerator[AgentEvent, None]:
+    """:func:`drive` under the run's hook identity: what ``Agent`` runs.
+
+    A run with no ``run_id`` and no checkpoint, outside a host's
+    :func:`~baselith.core.orchestration.hook_identity.hook_run_scope`, gets a
+    generated run id (and the agent's ``name`` as agent id when nothing else
+    names it) for its tool-hook events only, bound per step by
+    :func:`~baselith.core.orchestration.hook_identity.identified_stream` so
+    it never leaks into the consumer. The ledger and the checkpoint still see
+    only ``run_id`` / ``checkpoint``.
+    """
+    from baselith.core.orchestration.hook_identity import identified_stream
+
+    events = drive(
+        agent,
+        prompt,
+        history=history,
+        run_id=run_id,
+        checkpoint=checkpoint,
+        stream_text=stream_text,
+    )
+    hook_run_id = run_id or getattr(checkpoint, "run_id", None)
+    return identified_stream(agent, events, run_id=hook_run_id)
+
+
 async def drive(
     agent: Agent[Any],
     prompt: str,
@@ -188,6 +221,11 @@ async def drive(
     response_format = agent._response_format()
     system = system_prompt_for(agent.system_prompt, bool(agent._tools))
     context = gate_context(agent)
+    # The run the calls belong to, for the tool hooks' events: the caller's
+    # id, else the durable run's (never the per-scope ledger id below).
+    hook_run_id = run_id or getattr(checkpoint, "run_id", None)
+    if hook_run_id:
+        context["run_id"] = hook_run_id
 
     if checkpoint is not None and not run_id:
         # A child scope (a crew task, a workflow node) has its own ledger id:

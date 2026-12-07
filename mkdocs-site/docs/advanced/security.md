@@ -418,10 +418,21 @@ from baselith.core.guardrails import scan_external_content
 text = scan_external_content(tool_output, source=f"mcp_tool:{name}")
 ```
 
-Sanitizing is **on by default**: invisibles and instruction-bearing HTML
-comments are stripped from flagged content before it reaches the model. Set
+Sanitizing is **on by default**: invisibles and HTML comments are stripped from
+flagged content before it reaches the model. Set
 `BASELITH_SANITIZE_EXTERNAL_CONTENT=false` for legacy detection-only mode. See
 [Guardrails](../core-modules/guardrails.md#indirect-injection-scanning).
+
+The scanner reads text an attacker wrote, so its patterns must not give that
+attacker a way to stall the process. The scans for HTML comments and for
+exfiltrating markdown links use `str.find` instead of backtracking regular
+expressions, and the code reviewer's secret-assignment pattern is possessive:
+a 64 KB text made of one unclosed construct repeated takes milliseconds where
+the expressions took seconds to more than twenty seconds on the event loop. A
+`<!--` that is never closed is read as a comment to the end of the text, as a
+browser does, so `sanitize()` removes everything after it and `scan()` can
+flag a directive hidden there. See
+[Guardrails › Linear-time scans](../core-modules/guardrails.md#linear-time-scans).
 
 ### Log Injection (Untrusted Values in Log Lines)
 
@@ -1385,7 +1396,10 @@ audit_emit(AuditEventType.CONFIG_CHANGE, user_id=admin.user_id, action="rotate_k
 `log_api_request(method, path, ...)` and `log_chat(query, ...)` are the other
 convenience wrappers; the framework itself already emits `AUTH_FAILED` when a
 protected route is reached without a valid identity (`enforce_auth`),
-`TOOL_INVOKE`/`TOOL_BLOCKED` from the orchestration enforcement chokepoint, and
+`TOOL_INVOKE`/`TOOL_BLOCKED` from the orchestration enforcement chokepoint,
+`TOOL_HOOK_GRANT` (a system event, `user_id="system"` and no tenant) when a
+tool-hook registry resolves whether a plugin's hooks may read argument and
+result views and when that answer changes, and
 the `PRIVACY_*` and `INCIDENT_*` families from their subsystems. A sink that
 raises never breaks the request path — the error is logged and the remaining
 sinks still receive the event.
@@ -1485,14 +1499,126 @@ handlers call around each loop step and tool invocation:
 
 - `enforce_iteration(context)` — advances the per-request `LoopBudget` (iteration
   cap) and raises `BudgetExceededError` at the limit.
-- `enforce_tool_invocation(context, tool, category, cost_usd=...)` — fail-closed
-  order: **contract** (`ContractValidator.check_tool_call`) → **autonomy**
-  (`enforce_approval`) → **budget** (tool-call + USD cap).
+- `enforce_tool_invocation(context, tool, category, cost_usd=..., args=...,
+  accepts_rewrite=False)` — fail-closed order: **contract**
+  (`ContractValidator.check_tool_call`) → **plugin capability**
+  (`permissions.tools`) → **pre-hooks** (a tool hook can refuse the call,
+  require approval or have PII masked in the arguments) → **redaction** of the
+  arguments → **approval** (`enforce_approval`, when the autonomy matrix or a
+  hook requires it) → **budget** (tool-call + USD cap) → **rate limit** →
+  **audit**.
 
-`ParallelToolExecutor` accepts `loop_budget` and `contract_validator` and
-enforces all three (it already gated on `autonomy_policy`). Each helper is a
-no-op when its primitive is absent, so custom handlers can call them
-unconditionally. Defaults: 25 iterations, 50 tool calls, $0.50 per request.
+Pre-hooks run before the approval gate, so a policy decides before a person
+is asked and the reviewer approves the arguments that will run. An obligation
+the core cannot apply (a redaction path that matches nothing, a value it
+cannot inspect) refuses the call; it is never passed over.
+
+Two properties of the redaction pass matter when the data is hidden on
+purpose. The view a hook reads is normalised (NFKC, invisible characters
+dropped) and the real arguments are not, so an IBAN written with a zero-width
+space or in fullwidth letters is found on the view. The pass therefore matches
+the normalised form of each selected string as well, and when a requested kind
+matches only there it replaces the **whole** string with `[KIND_REDACTED]`,
+losing the surrounding text rather than leaving a fragment. And a hook that
+detected the data on its view can return `RedactArgs(..., require_match=True)`:
+if the pass then masks nothing of that obligation's kinds in the real
+arguments, the call is refused instead of running unmasked while the hook's
+records say "redacted". See
+[Orchestration › Redaction is an obligation the core applies](../core-modules/orchestration.md#redaction-is-an-obligation-the-core-applies).
+
+A tool hook sees the arguments only as a masked, bounded view, and only when
+its plugin is a system plugin that declares `permissions.tool_hooks: [args]`,
+verifies against its content hash in strict mode, and was granted
+`tool_hooks.args` by the operator in `configs/plugins.yaml`. Three things an
+operator should know about that view:
+
+- **It is masked for credentials, not for personal data.** An IBAN, a card
+  number or a phone number in an argument is readable by a granted hook;
+  only e-mail local parts are cut. The masking recognises shapes, so a
+  secret in free prose or inside base64 is not caught either.
+- **A content hash is not a publisher identity.** Anyone who can edit the
+  plugin directory can compute the hash again. With no
+  [trust store](#plugin-trust-store) configured, the operator's `grants:`
+  entry is the real gate. With trust roots, a trust store or
+  `BASELITH_REQUIRE_PLUGIN_SIGNATURES=true`, the manifest must also carry a
+  trusted Ed25519 signature.
+- **The grant is not containment.** A plugin runs in the host process, and
+  no in-process check contains it. The grant holds the framework's own path
+  to the declaration and leaves an audit record.
+
+See
+[Orchestration › Tool hooks](../core-modules/orchestration.md#tool-hooks-hookspy).
+
+`ParallelToolExecutor` calls `enforce_tool_invocation` for every call, so the
+whole order applies to parallel tool calls too. Each helper is a no-op when
+its primitive is absent, so custom handlers can call them unconditionally.
+Defaults: 25 iterations, 50 tool calls, $0.50 per request.
+
+**What the chokepoint covers.** The core's model-driven executors call it: the
+typed `Agent`, the ReAct loop, `ParallelToolExecutor`, the swarm handler's
+sub-tasks, the sandboxed code a Tree-of-Thoughts thought runs, and workflow
+`TOOL` nodes. A test pins that set by call site. Four kinds of executor do
+not pass it, and none of the controls above apply to them: a vision or
+computer-use loop with its own tool filter, a copilot loop that calls the
+model with its own tool list, workflow `HTTP` and `CODE` nodes (a workflow
+author chose them, not a model), and the platform's own inbound MCP server
+(which refuses a tool whose category needs approval, since MCP has no human
+channel). Treat a loop of those kinds as outside the controls described here;
+see [What is not gated](../architecture/agentic-patterns.md#what-is-not-gated).
+
+**Naming the calls of a host's own loop.** A host that drives its own tool
+loop without a checkpoint can label its calls for the tool hooks with
+`hook_run_scope(run_id=..., agent_id=...)`. The values reach the hook events
+and nothing else: not an idempotency-ledger key, a checkpoint, an approval
+request or an audit record, and an id the call already carries wins over them.
+They are labels the host chose, not an authenticated identity. A typed `Agent`
+or ReAct run that nothing names (no checkpoint, no `run_id`, no host scope)
+labels its own hook events with a generated run id, one per run, and the
+agent's `name` as agent id when nothing else names it; that label has the same
+limits, and a host's scope or a checkpoint id always wins over it. See
+[Orchestration › Naming the calls of a host that owns its tool loop](../core-modules/orchestration.md#hook-run-scope).
+
+**Tool lists of external MCP servers.** A tool's description is text the server
+wrote and the model reads as an instruction, so a tool a policy has
+quarantined has to be withheld before it is registered, not refused at call
+time. `register_tool_list_reviewer` adds a process-wide reviewer that runs on
+every `MCPClient.list_tools()`. The core ships no reviewer. A reviewer that
+raises, answers with the wrong type or runs past
+`MCP_TOOL_REVIEW_TIMEOUT_SECONDS` (default `2.0`) withholds the server's whole
+listing, unless it was registered with `fail_closed=False`. With a reviewer
+registered, a tool name listed more than once is withheld, every copy, before
+any reviewer runs: a reviewer allows by name, so an approved tool listed next
+to a different tool of the same name would otherwise pass as one. Names compare
+case-sensitively. The server a reviewer sees is named by an identity that
+carries no credential: no user info, query or fragment, and a path in which a
+segment survives only when it is empty, a plain word (a letter, then up to 14
+letters, `_` or `-`) or a short version or number (`v1`, `2`, `1.0`). Every
+other segment, which is where a capability URL keeps its secret, becomes a
+digest (`<h:`, the first 16 hex digits of its SHA-256 and `>`): the rule lists
+what is safe rather than what a secret looks like, because a list of secret
+shapes always misses one. The MCP client logs that identity (`server=`) and
+never the URL. The review applies to listings: it does not recall a tool
+already registered, and `call_tool()` does not consult it. See
+[MCP › Reviewing a server's tool list](../core-modules/mcp.md#tool-list-review).
+
+**Listing approvals.** `list_pending_approvals` returns the runs waiting for a
+reviewer without the person's prompt. Called without a tenant it reads across
+tenants as the system tenant, so only a surface entitled to every tenant may
+call it that way. See
+[Orchestration › Listing the pending approvals](../core-modules/orchestration.md#listing-the-pending-approvals-list_pending_approvals).
+
+**Recording a decision against the request that was shown.** By default
+`record_approval_decision` writes into whatever the run has pending and replaces
+an earlier decision, so a stale tab or a second click can approve a later,
+different call. Passing `expected_tool` and `expected_digest` (what
+`PendingApproval` carries) makes the decision apply only to that request, and
+`allow_overwrite=False` refuses a request that already holds an answer.
+`reason_out` collects why nothing was recorded (`no_pending`, `mismatch` or
+`already_decided`). The check and the write are one compare-and-set on the
+checkpoint version, retried on a conflict, so two concurrent decisions cannot
+both be recorded when overwriting is off. The defaults keep the earlier
+behaviour. See
+[Orchestration › Binding a decision to the request the reviewer saw](../core-modules/orchestration.md#binding-a-decision).
 
 ### SSRF: connection pinning
 
@@ -1614,6 +1740,19 @@ scrubbed with `redact_url_credentials()` before logging. It fails closed: a
 URL it cannot parse (a bad port, a broken IPv6 host) still has its userinfo
 stripped, and if redaction itself fails the serialised config shows
 `[REDACTED]` instead of the connection string.
+
+A secret can also sit in the rest of a URL: the query, or the path of a
+capability URL (`https://host/api/s/<SECRET>/mcp`), and `httpx` logs every
+request URL it sends at INFO as a message argument, out of reach of the
+key-based pass. `configure_logging()` therefore mounts a filter on the `httpx`
+and `httpcore` loggers that rewrites every URL in the formatted message with
+`mask_urls_in_text`: userinfo removed, each path segment kept only when it is
+a plain word or a short number and digested otherwise, credential-like query
+values replaced by `[REDACTED]`, the fragment dropped. It is idempotent and
+fails closed, so a record it cannot mask is written as a withheld notice,
+never raw. The MCP client applies the same rule to the server it names in its
+own records. See
+[Observability › URL masking](../core-modules/observability-module.md#url-masking).
 
 ### Transport (production)
 

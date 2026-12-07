@@ -104,6 +104,13 @@ handshake has no response a client reliably reads `Deprecation`/`Link`
 headers from, so the deprecation is announced here only. Move WebSocket
 clients to `/v1/chat/ws`.
 
+One announced exception to the `/v1` contract: 17 `/v1/compliance/...`
+operations (the documentation, FRIA, ROPA, post-market, risk-management,
+instructions and DPIA groups) are announced for removal in 1.7. They carry the
+OpenAPI `deprecated` flag only; no runtime `Deprecation` header is sent for them.
+The [upgrade notes](../advanced/upgrade-notes.md#the-compliance-governance-artefacts-move-out-of-baselith-core-in-17)
+list them.
+
 Set `API_V1_ENABLED=false` to disable the `/v1` copies; the unprefixed paths
 are then the only ones and are not marked deprecated.
 
@@ -948,6 +955,14 @@ mounted under the `/api/plugins` prefix. The whole router requires admin
     `configs/plugins.yaml`, so restarting alone does not finish it: set
     `enabled: true` for the plugin in the plugin config, then restart. See
     [Plugins › App-Level Middleware](../core-modules/plugins.md#app-level-middleware).
+
+!!! note "Enabling a plugin whose dependency is not enabled"
+    The enable step checks the plugin's `plugin_dependencies`: one that is not
+    loaded refuses the enable. Under `BASELITH_ENFORCE_PLUGIN_COMPAT=false` a
+    dependency the operator did not enable at all is skipped with a warning
+    instead (never loaded); an enabled one that is not loaded or not active
+    still refuses it. See
+    [Lazy loading › Plugin activation at startup](../advanced/lazy-loading.md#plugin-activation-at-startup).
 
 ### Plugin update checks (`/api/plugins/updates`)
 

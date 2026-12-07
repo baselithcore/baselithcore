@@ -39,7 +39,7 @@ class MCPConnectionPool:
             if name in self._clients:
                 raise ValueError(f"Server '{name}' already exists")
 
-            client = MCPClient(server_script)
+            client = MCPClient(server_script, server_name=name)
             info = await client.connect()
             self._clients[name] = client
 
@@ -61,6 +61,9 @@ class MCPConnectionPool:
                 via its constructor arguments).
             env: Extra environment variables for a stdio server process.
 
+        A client built without a ``server_name`` takes ``name``, so the MCP
+        tool-list reviewers see the server under its pool name.
+
         Returns:
             Server information after the handshake.
 
@@ -71,6 +74,9 @@ class MCPConnectionPool:
             if name in self._clients:
                 raise ValueError(f"Server '{name}' already exists")
 
+            if getattr(client, "server_name", None) is None:
+                # The tool-list reviewers see the server under this name.
+                client.server_name = name
             info = await client.connect(env=env)
             self._clients[name] = client
 
