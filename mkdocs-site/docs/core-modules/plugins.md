@@ -789,7 +789,7 @@ authors precise, early feedback instead of an opaque failure during init.
 
 | Variable | Default | Effect |
 |----------|---------|--------|
-| `BASELITH_ENFORCE_PLUGIN_COMPAT` | `true` | Skip plugins whose core/plugin-dependency version constraints are not satisfied. Set to `false`/`0`/`no`/`off` to downgrade to warn-only. |
+| `BASELITH_ENFORCE_PLUGIN_COMPAT` | `true` | Skip plugins whose core/plugin-dependency version constraints are not satisfied (bulk load). Set to `false`/`0`/`no`/`off` to downgrade to warn-only. On the lazy activation path the flag only waives a `plugin_dependencies` entry that is not enabled (see below). |
 | `BASELITH_ENFORCE_PLUGIN_CONFIG` | `true` | Skip plugins whose config fails their declared JSON Schema. Same downgrade values. |
 
 !!! warning "Disabling a plugin now disables its dependents"
@@ -797,6 +797,18 @@ authors precise, early feedback instead of an opaque failure during init.
     from the load set is a refusal, not a warning. Turning `browser_agent` off in
     `configs/plugins.yaml` therefore skips every plugin that depends on it as well. Either disable the
     dependents too, or set `BASELITH_ENFORCE_PLUGIN_COMPAT=false` for the duration.
+
+The same flag governs **lazy activation** (startup auto-activation, the
+request-time activator and `POST /api/plugins/<name>/enable`). By default a
+`plugin_dependencies` entry that is not in the enabled discovery set blocks its
+dependent: the activator refuses it ("not in the enabled discovery set") and
+the enable step's dependency check refuses it ("not loaded"). With
+`BASELITH_ENFORCE_PLUGIN_COMPAT=false` such an entry is skipped instead, never
+loaded, and the enable step logs one warning naming both plugins and the flag;
+the dependent is enabled without it. Only a dependency the operator did not
+enable is waived: an enabled dependency that fails to activate, is not active,
+or does not satisfy its version constraint still blocks its dependent. A plugin
+enabled this way must not rely on the missing one at runtime.
 
 `BASELITH_ENFORCE_PLUGIN_CONFIG` has a **single** reading, owned by
 `baselith.core.plugins.config_validation.is_config_enforcement_enabled()` and fail-closed:

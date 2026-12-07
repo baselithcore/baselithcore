@@ -956,6 +956,14 @@ mounted under the `/api/plugins` prefix. The whole router requires admin
     `enabled: true` for the plugin in the plugin config, then restart. See
     [Plugins › App-Level Middleware](../core-modules/plugins.md#app-level-middleware).
 
+!!! note "Enabling a plugin whose dependency is not enabled"
+    The enable step checks the plugin's `plugin_dependencies`: one that is not
+    loaded refuses the enable. Under `BASELITH_ENFORCE_PLUGIN_COMPAT=false` a
+    dependency the operator did not enable at all is skipped with a warning
+    instead (never loaded); an enabled one that is not loaded or not active
+    still refuses it. See
+    [Lazy loading › Plugin activation at startup](../advanced/lazy-loading.md#plugin-activation-at-startup).
+
 ### Plugin update checks (`/api/plugins/updates`)
 
 Served by `baselith/core/plugin_updates/api.py`, admin-only, and registered before the

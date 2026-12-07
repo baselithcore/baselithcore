@@ -24,6 +24,7 @@ from baselith.core.plugins import PluginState, apply_late_app_hook
 from baselith.core.plugins._activation_backoff import ActivationBackoff
 from baselith.core.plugins.config_file import plugin_enabled
 from baselith.core.plugins.discovery import is_bundled_install_dir
+from baselith.core.plugins.version import is_compat_enforcement_enabled
 
 logger = get_logger(__name__)
 
@@ -237,6 +238,11 @@ class PluginRuntimeHooks:
         The lock is a non-reentrant ``asyncio.Lock``, so recursion stays
         lock-free and re-uses the single acquisition from the public entry
         point; ``_in_progress`` guards against dependency cycles.
+
+        A dependency that is not in the enabled discovery set blocks the
+        plugin (fail-closed), unless ``BASELITH_ENFORCE_PLUGIN_COMPAT=false``
+        downgrades that to a warning: the dependency is then skipped, never
+        activated. An enabled dependency that fails to activate always blocks.
         """
         if self._lifecycle.get_state(plugin_name) == PluginState.ACTIVE:
             return True
@@ -256,6 +262,8 @@ class PluginRuntimeHooks:
             # through to ``enable_plugin`` (whose ``_do_enable`` accepts a
             # ``None`` lifecycle state and would load it anyway). Fails closed;
             # this path is reachable pre-auth via ``PluginActivationMiddleware``.
+            # The compat downgrade below never reaches here for a dependency:
+            # it skips one that is not enabled instead of loading it.
             logger.warning(
                 "Refusing to auto-activate plugin %s: not in the enabled "
                 "discovery set (disabled or absent from config)",
@@ -265,6 +273,15 @@ class PluginRuntimeHooks:
 
         for dep_name in discovery.metadata.plugin_dependencies.keys():
             if self._lifecycle.get_state(dep_name) == PluginState.ACTIVE:
+                continue
+            if (
+                not is_compat_enforcement_enabled()
+                and self._registry.get_discovered_plugin(dep_name) is None
+            ):
+                # BASELITH_ENFORCE_PLUGIN_COMPAT=false: a dependency the
+                # operator did not enable is skipped, never loaded. The enable
+                # step's dependency check waives it too and logs the warning,
+                # once, on this path and on the operator's enable route alike.
                 continue
             if not await self._activate_locked(dep_name, _in_progress):
                 logger.error(

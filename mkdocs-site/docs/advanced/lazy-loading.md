@@ -172,11 +172,30 @@ plugins — even transitively as another plugin's dependency — logging
 in the config, or use the admin endpoint
 `POST /api/plugins/{plugin_name}/enable` (`baselith/core/plugins/api.py`).
 
+A dependency the operator did not enable blocks its dependent the same way by
+default: `Refusing to auto-activate plugin <dependency>`, then `Failed to
+auto-activate dependency <dependency> for <plugin>`. With
+`BASELITH_ENFORCE_PLUGIN_COMPAT=false` (the compat gate's warn-only downgrade)
+that dependency is skipped instead, never activated, and the enable step logs
+one warning naming both plugins and the flag; the dependent is activated without
+it. A dependency that *is* enabled and fails still blocks its dependent. See
+[Plugins › Version compatibility](../core-modules/plugins.md).
+
 A plugin's declared `plugin_dependencies` are activated first, transitively. Because the
 loader keys lifecycle state by the **canonical plugin name** (the manifest `name`, which
 must equal the directory name — see
 [Creating Plugins](../plugins/creating-plugins.md#metadata-fields)), a dependency key that
-doesn't match its target's name fails activation with `instance not found` / `KeyError`.
+doesn't match its target's name resolves no instance. Which message you see depends on
+the path:
+
+- **Lazy activation** (startup auto-activation, the enable route): the key is *not
+  enabled* as far as the enabled discovery set is concerned, so the dependency is refused
+  like a disabled one (`Refusing to auto-activate plugin <key>`, then `Failed to
+  auto-activate dependency <key> for <plugin>`) and waived like one under
+  `BASELITH_ENFORCE_PLUGIN_COMPAT=false`.
+- **Enabling the dependency by that key directly** through the hot-reload manager:
+  activation fails with `instance not found` (a `KeyError` on older cores). The flag does
+  not waive this; fix the key.
 
 ---
 
