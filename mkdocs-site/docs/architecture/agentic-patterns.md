@@ -306,6 +306,13 @@ print(result["solution"])
 | `tot/mcts.py`   | `uct_select`, `backpropagate`, `mcts_search[_async]`     |
 | `tot/engine.py` | `TreeOfThoughts` / `TreeOfThoughtsAsync` solve loop      |
 | `tot/cache.py`  | `ThoughtCache` (LRU + TTL)                              |
+| `tot/answer.py` | `compose_answer`: the final answer, written from the winning path |
+
+`solve()` returns the best *thought* (one step of plan) as `solution`, not an
+answer. Behind the orchestrator's `complex_reasoning` intent the handler adds one
+model call that writes the answer from the question and the path
+(`TOT_ANSWER_SYNTHESIS`, on by default); see
+[Reasoning](../core-modules/reasoning.md).
 
 !!! warning "ToT is the most expensive pattern in the loop"
     One async MCTS iteration is a batched generation call plus

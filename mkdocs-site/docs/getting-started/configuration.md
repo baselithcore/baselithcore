@@ -701,6 +701,7 @@ Declared in `baselith.core.config.reasoning`.
 
 | Variable | Type | Default | Description |
 | --- | --- | --- | --- |
+| `TOT_ANSWER_SYNTHESIS` | `bool` | `True` | Write the answer of a ToT search from its winning path with one model call. The search ends on a thought (one step of plan), not on an answer; turn this off to return that thought as the response, as releases before this setting did. |
 | `TOT_BEAM_WIDTH` | `int` | `3` | Deprecated and ignored: the ToT engine has no beam search |
 | `TOT_BRANCHING_FACTOR` | `int` | `3` | Default ToT branching factor (k) for the reasoning handler |
 | `TOT_MAX_DEPTH` | `int` | `3` | Default ToT depth (max_steps) for the reasoning handler |
@@ -1121,4 +1122,4 @@ baselith config env        # unknown or misspelled variables in the environment
 baselith doctor            # connectivity and configuration diagnostics
 ```
 
-759 settings documented.
+760 settings documented.

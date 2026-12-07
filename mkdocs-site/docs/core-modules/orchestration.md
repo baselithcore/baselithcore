@@ -1021,7 +1021,7 @@ What each runner records (a step is replayed on resume, never re-executed):
 | `Colony.execute_batch` (ambient checkpoint) | per task: the auction (bids + winner) and the result `execute_fn` returned | no task is re-auctioned; finished tasks replay; an unfinished one runs on its recorded winner (see [Swarm](swarm.md#durable-colony-batches)) |
 | Streamed run (`process_stream`) | whatever its handler records, plus the delivered answer and its chunk boundaries on completion | a completed stream replays its events; an interrupted one replays its steps and regenerates the answer (see [durable streams](#durable-streams-process_stream-with-a-run-id)) |
 | Swarm handler | the LLM decomposition, each sub-task result, the synthesis | a resumed swarm gets the same sub-tasks back and runs only the unfinished ones |
-| Tree-of-Thoughts / MCTS | each generation call (with its sandbox runs) and each evaluation | the search rebuilds the same tree from the record (see [Reasoning](reasoning.md)) |
+| Tree-of-Thoughts / MCTS | each generation call (with its sandbox runs) and each evaluation | the search rebuilds the same tree from the record; the final answer written from its winning path is one unrecorded call that a resumed run makes again (see [Reasoning](reasoning.md)) |
 | Plugin agents | see the [coding / browser agents](agents.md) and [reasoning agent](../plugins/reasoning-agent.md) pages | |
 
 A step records only a **successful** call: a failure raises out of the step

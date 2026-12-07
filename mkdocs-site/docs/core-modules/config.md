@@ -696,6 +696,18 @@ ORCHESTRATOR_TOOL_RATE_LIMIT_WINDOW_SECONDS=60
 
 ---
 
+### Reasoning Config
+
+`ReasoningConfig` (`baselith/core/config/reasoning.py`, `TOT_` prefix) holds the
+defaults of the orchestrator's Tree-of-Thoughts run: `TOT_MAX_DEPTH`,
+`TOT_BRANCHING_FACTOR`, `TOT_STRATEGY` and `TOT_ANSWER_SYNTHESIS` (on by
+default: one model call writes the answer from the winning path instead of
+returning the winning thought as the response). Every field and its default is
+in the [configuration reference](../getting-started/configuration.md); how the
+handler uses them is in [Reasoning](reasoning.md).
+
+---
+
 ### Storage Config
 
 `StorageConfig` covers PostgreSQL, GraphDB (RedisGraph), and the cache/queue

@@ -12,6 +12,7 @@ from baselith.core.orchestration.checkpoint_errors import CheckpointConflictErro
 from baselith.core.orchestration.checkpoint_inputs import UNRESOLVED_TOOLS_KEY
 from baselith.core.orchestration.enforcement import enforce_iteration
 from baselith.core.orchestration.handlers import BaseFlowHandler
+from baselith.core.reasoning.tot.answer import compose_answer
 from baselith.core.reasoning.tot.engine import TreeOfThoughtsAsync
 from baselith.core.services.llm import get_llm_service
 
@@ -171,13 +172,25 @@ class ReasoningHandler(BaseFlowHandler):
             checkpoint=context.get("checkpoint"),
         )
 
-        solution = result.get("solution", "No solution found.")
+        # The search ends on a thought (one step of plan), not on an answer:
+        # write the answer the person reads from the path that led to it.
+        best_thought = result.get("solution", "No solution found.")
         steps = result.get("steps", [])
-        metadata: dict[str, Any] = {"reasoning_steps": len(steps), "strategy": strategy}
+        answer, source = (
+            await compose_answer(self.llm_service, query, result)
+            if tot_config.answer_synthesis
+            else ("", "none")
+        )
+        metadata: dict[str, Any] = {
+            "reasoning_steps": len(steps),
+            "strategy": strategy,
+            "answer": source if answer else "thought",
+        }
         if requested is not None and requested != strategy:
             metadata["requested_strategy"] = requested
         return {
-            "response": solution,
+            "response": answer or best_thought,
+            "best_thought": best_thought,
             "steps": steps,
             "tree_data": result.get("tree_data"),
             "metadata": metadata,

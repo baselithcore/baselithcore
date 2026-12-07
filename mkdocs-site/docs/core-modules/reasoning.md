@@ -131,6 +131,25 @@ The `ReActAgent` implements the **Thought/Action/Observation** loop. It allows t
     honoured. Both engines are reachable through the orchestrator, not only
     standalone.
 
+    A Tree-of-Thoughts search ends on a *thought* (one step of plan), not on an
+    answer, so the handler writes the answer from the question and the thoughts
+    along the winning path with one model call
+    ([`compose_answer`](#tree-of-thoughts-answer), `baselith/core/reasoning/tot/answer.py`).
+    `response` is that answer; the winning thought stays in `best_thought`.
+    `metadata["answer"]` says where the text came from: `"synthesized"` (the
+    model's answer), `"path"` (the model call failed or answered nothing, so the
+    numbered path is returned) or `"thought"` (the search found no path, or
+    `TOT_ANSWER_SYNTHESIS=false`). A resumed run replays the search from its
+    checkpoint and writes the answer again: one call, no side effect.
+
+### Tree-of-Thoughts answer
+
+The prompt is the packaged catalog entry `tot_answer`
+(`baselith/core/prompts/catalog/tot_answer.md`), so a deployment catalog can
+override it. The call is bounded (60 s, 1,500 output tokens), the question and
+each thought are cut to a fixed length, and the run's own budget is never
+swallowed: a `BudgetExceededError` propagates to the orchestrator.
+
 !!! warning "LLM failures are errors, not answers"
     When no LLM service can be resolved (the failure is logged) or an LLM call
     raises, the loop stops and `ReActResult.error` is set to
@@ -970,6 +989,7 @@ context carrying `k`, `max_steps` or `strategy` still overrides them:
 | `TOT_BRANCHING_FACTOR` | `3` | `k` |
 | `TOT_MAX_DEPTH` | `3` | `max_steps` |
 | `TOT_STRATEGY` | `bfs` | `strategy` (`bfs` or `mcts`; the never-implemented `dfs` is read as `bfs` with a warning; per request, `"dfs"` also runs `bfs`) |
+| `TOT_ANSWER_SYNTHESIS` | `true` | write the answer from the winning path with one model call; `false` returns the winning thought as `response` |
 
 `TOT_BEAM_WIDTH` is deprecated and ignored: the engine has no beam search.
 Calling `TreeOfThoughts.solve()` directly still takes depth, branching and
