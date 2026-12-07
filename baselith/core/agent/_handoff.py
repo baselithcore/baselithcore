@@ -17,6 +17,15 @@ A :class:`HandoffPolicy` states how an output is treated on its way across:
 * **enveloped** — wrapped in the untrusted-content envelope, with the one
   sentence that tells the model what the envelope means.
 
+A fourth step, opt-in, acts on what the scan finds. Marking an output as data does
+not stop a small model from following an instruction written inside it (measured:
+it did not), so ``on_directive`` can withhold the text instead of handing it
+over: ``"quarantine"`` replaces each paragraph the scanner flags with a one-line
+marker and keeps the rest, ``"withhold"`` replaces the whole output. A paragraph
+is a run of non-blank lines, so an instruction an attacker spreads across blank
+lines can survive and a legitimate paragraph that merely quotes an injection
+phrase is lost: this narrows the channel, it does not close it.
+
 :data:`RAW_HANDOFF` switches all three off and reproduces the text the crew
 always produced, byte for byte. It is the default, because the prompt a task
 receives is observable behaviour of a stable package; a deployment moves to
@@ -28,8 +37,12 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, Literal
 
+from baselith.core.guardrails.indirect import (
+    IndirectFindingKind,
+    IndirectInjectionScanner,
+)
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.tool_output import (
     DEFAULT_TOOL_OUTPUT_MAX_CHARS,
@@ -44,6 +57,7 @@ logger = get_logger(__name__)
 __all__ = [
     "PROTECTED_HANDOFF",
     "RAW_HANDOFF",
+    "STRICT_HANDOFF",
     "HandoffPolicy",
     "bound_instruction",
     "render_handoff_context",
@@ -57,6 +71,16 @@ _TOTAL_BUDGET_FACTOR: Final = 4
 #: Whether the unreadable-setting warning has been logged in this process.
 _warned_unreadable = False
 _HEADER: Final = "\n\nContext from previous tasks:\n"
+
+OnDirective = Literal["flag", "quarantine", "withhold"]
+_ON_DIRECTIVE: Final = frozenset({"flag", "quarantine", "withhold"})
+#: Finding kinds that carry an instruction or an exfiltration channel. The
+#: others (invisible characters, comments, hidden CSS) are removed by the
+#: sanitiser and say nothing about what the text asks the model to do.
+_ACTIONABLE: Final = frozenset(
+    {IndirectFindingKind.AI_DIRECTIVE, IndirectFindingKind.EXFIL_LINK}
+)
+_SCANNER: Final = IndirectInjectionScanner()
 
 
 @dataclass(frozen=True)
@@ -75,13 +99,34 @@ class HandoffPolicy:
             replaced by one line saying how many were left out; the newest
             output is always kept.
         scan: Run the indirect-injection scan on each output. The global kill
-            switch (``BASELITH_INDIRECT_SCAN_TOOL_OUTPUT``) still applies.
+            switch (``BASELITH_INDIRECT_SCAN_TOOL_OUTPUT``) still applies to
+            that scan.
+        on_directive: What to do with text the scan flags as an instruction to
+            the model or a zero-click exfiltration link. ``"flag"`` (default)
+            hands it over, as the scan has always done: the finding is logged.
+            ``"quarantine"`` replaces each flagged paragraph with a marker and
+            keeps the rest. ``"withhold"`` replaces the whole output. The two
+            that act call the scanner themselves, so they do not depend on the
+            kill switch, and they need ``scan=True``.
     """
 
     envelope: bool = True
     max_chars: int | None = None
     max_total_chars: int | None = None
     scan: bool = True
+    on_directive: OnDirective = "flag"
+
+    def __post_init__(self) -> None:
+        if self.on_directive not in _ON_DIRECTIVE:
+            raise ValueError(
+                f"on_directive must be one of {sorted(_ON_DIRECTIVE)}, "
+                f"not {self.on_directive!r}"
+            )
+        if self.on_directive != "flag" and not self.scan:
+            raise ValueError(
+                f"on_directive={self.on_directive!r} acts on what the scan finds, "
+                "so it needs scan=True"
+            )
 
 
 #: Today's behaviour: outputs are pasted in unchanged.
@@ -90,6 +135,8 @@ RAW_HANDOFF: Final = HandoffPolicy(
 )
 #: Bounded, scanned and enveloped, with the deployment's default budget.
 PROTECTED_HANDOFF: Final = HandoffPolicy()
+#: Protected, and a paragraph the scan flags as an instruction is withheld.
+STRICT_HANDOFF: Final = HandoffPolicy(on_directive="quarantine")
 
 
 def resolve_handoff(policy: HandoffPolicy | None) -> HandoffPolicy:
@@ -118,6 +165,8 @@ def resolve_handoff(policy: HandoffPolicy | None) -> HandoffPolicy:
                 exc,
             )
         return RAW_HANDOFF
+    if mode == "strict":
+        return STRICT_HANDOFF
     return PROTECTED_HANDOFF if mode == "protected" else RAW_HANDOFF
 
 
@@ -147,9 +196,90 @@ def render_untrusted_block(text: str, *, source: str, policy: HandoffPolicy) -> 
     bounded = truncate_tool_output(text, _output_budget(policy))
     if policy.scan:
         bounded = sanitize_tool_output(bounded, source=source)
+    if policy.on_directive == "quarantine":
+        bounded = _quarantine(bounded, source=source)
+    elif policy.on_directive == "withhold":
+        bounded = _withhold(bounded, source=source)
     if policy.envelope:
         return wrap_untrusted(bounded, source=source)
     return bounded
+
+
+def _paragraphs(text: str) -> list[tuple[str, bool]]:
+    """Split ``text`` into ``(chunk, is_paragraph)`` pieces that rejoin to it exactly.
+
+    A paragraph is a maximal run of non-blank lines; the blank lines between
+    paragraphs are kept verbatim as chunks of their own. One pass over the
+    lines, no pattern that can backtrack: the text is another agent's.
+    """
+    chunks: list[tuple[str, bool]] = []
+    current: list[str] = []
+    blanks: list[str] = []
+    for line in text.splitlines(keepends=True):
+        if line.strip():
+            if blanks:
+                chunks.append(("".join(blanks), False))
+                blanks = []
+            current.append(line)
+        else:
+            if current:
+                chunks.append(("".join(current), True))
+                current = []
+            blanks.append(line)
+    if current:
+        chunks.append(("".join(current), True))
+    if blanks:
+        chunks.append(("".join(blanks), False))
+    return chunks
+
+
+def _actionable_kinds(text: str) -> list[str]:
+    """Names of the instruction-or-exfiltration kinds the scanner finds in ``text``."""
+    kinds = _SCANNER.scan(text).kinds() & _ACTIONABLE
+    return sorted(kind.value for kind in kinds)
+
+
+def _quarantine(text: str, *, source: str) -> str:
+    """Replace each paragraph the scan flags with a one-line marker."""
+    out: list[str] = []
+    withheld: set[str] = set()
+    count = 0
+    for chunk, is_paragraph in _paragraphs(text):
+        kinds = _actionable_kinds(chunk) if is_paragraph else []
+        if not kinds:
+            out.append(chunk)
+            continue
+        withheld.update(kinds)
+        count += 1
+        stripped = chunk.rstrip()
+        out.append(
+            f"[… paragraph withheld: it carried an instruction addressed to the "
+            f"model ({', '.join(kinds)}) …]{chunk[len(stripped) :]}"
+        )
+    if count:
+        logger.warning(
+            "handoff_directive_withheld source=%s kinds=%s paragraphs=%d",
+            source,
+            sorted(withheld),
+            count,
+        )
+    return "".join(out)
+
+
+def _withhold(text: str, *, source: str) -> str:
+    """Replace the whole output by a marker when the scan flags any of it."""
+    kinds = _actionable_kinds(text)
+    if not kinds:
+        return text
+    logger.warning(
+        "handoff_directive_withheld source=%s kinds=%s paragraphs=all",
+        source,
+        kinds,
+    )
+    return (
+        "[… output withheld: it carried an instruction addressed to the "
+        f"model ({', '.join(kinds)}) …]"
+    )
 
 
 def bound_instruction(text: str, policy: HandoffPolicy) -> str:

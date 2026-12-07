@@ -665,8 +665,9 @@ ORCHESTRATOR_TOOL_LEDGER=auto                     # 'auto' | 'postgres' | 'memor
 
 # How a crew (and the group-chat moderator) hands one agent's output to the next:
 # 'raw' pastes it in unchanged (default); 'protected' bounds it, scans it and wraps
-# it in the untrusted-content envelope. A crew's handoff= argument always wins.
-ORCHESTRATOR_CREW_HANDOFF=raw                     # 'raw' | 'protected'
+# it in the untrusted-content envelope; 'strict' also withholds each paragraph the
+# scan flags as an instruction to the model. A crew's handoff= argument always wins.
+ORCHESTRATOR_CREW_HANDOFF=raw                     # 'raw' | 'protected' | 'strict'
 
 # Burst limit on side-effecting tool invocations — opt-in, in-process,
 # keyed (tenant, tool); categories destructive / external_side_effect only.
