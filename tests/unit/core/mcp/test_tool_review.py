@@ -351,8 +351,8 @@ async def test_an_http_client_reports_its_redacted_url(
         return ToolListReview(allowed=frozenset({"b"}))
 
     register_tool_list_reviewer(capture, owner="guard")
-    secret = "tok" + "en-" + "abcdef"
-    client = MCPClient(url=f"https://u:{secret}@mcp.example.com/mcp?k={secret}")
+    userinfo = "tok" + "en-" + "abcdef"
+    client = MCPClient(url=f"https://u:{userinfo}@mcp.example.com/mcp?k={userinfo}")
     await client.connect()
     assert _names(await client.list_tools()) == ["b"]
     assert refs == [
