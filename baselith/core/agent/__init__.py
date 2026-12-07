@@ -1,5 +1,6 @@
 """Typed developer-facing Agent API (see :mod:`baselith.core.agent.agent`)."""
 
+from baselith.core.agent._handoff import PROTECTED_HANDOFF, RAW_HANDOFF, HandoffPolicy
 from baselith.core.agent._repeat_guard import (
     AgentIterationLimitError,
     AgentLoopError,
@@ -51,8 +52,11 @@ __all__ = [
     "Failed",
     "GroupChat",
     "GroupChatResult",
+    "HandoffPolicy",
     "LLMManagerSelector",
+    "PROTECTED_HANDOFF",
     "Participant",
+    "RAW_HANDOFF",
     "RepeatedToolCallError",
     "ReviewDecision",
     "ReviewVerdict",

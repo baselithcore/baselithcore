@@ -1,4 +1,4 @@
-"""Unit tests for ``baselith.core.world_model.payments`` — the AP2 execution seam."""
+"""Unit tests for ``baselith.core.ap2.payments`` — the AP2 execution seam."""
 
 from __future__ import annotations
 
@@ -11,9 +11,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PublicKey,
 )
 
-from baselith.core.observability import audit as audit_module
-from baselith.core.observability.audit import AuditEventType
-from baselith.core.world_model.mandates import (
+from baselith.core.ap2.mandates import (
     CartItem,
     CartMandate,
     InMemoryReplayGuard,
@@ -27,13 +25,15 @@ from baselith.core.world_model.mandates import (
     sign_cart,
     sign_intent,
 )
-from baselith.core.world_model.payments import (
+from baselith.core.ap2.payments import (
     InMemoryReceiptStore,
     PaymentExecutionError,
     PaymentExecutor,
     PaymentReceipt,
     execute_payment,
 )
+from baselith.core.observability import audit as audit_module
+from baselith.core.observability.audit import AuditEventType
 
 pytestmark = [pytest.mark.unit]
 

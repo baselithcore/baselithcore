@@ -12,7 +12,9 @@ BaselithCore implements **20+ agentic design patterns** organized into 7 categor
 !!! info "Importing a primitive is cheap"
     `baselith.core.orchestration` resolves its exports on first access, so reaching one
     primitive — `AutonomyPolicy`, `LoopBudget`, a checkpoint store — no longer
-    imports the whole handler graph and the LLM service behind it. The map
+    imports the whole handler graph and the LLM service behind it. Likewise
+    `SwarmHandler` is bound on first access from the handlers package, so
+    resolving a built-in handler no longer loads the swarm package. The map
     below still describes what each module does; it no longer describes what
     importing one of them costs. See
     [import-time laziness](../advanced/lazy-loading.md#import-time-laziness).
@@ -1062,8 +1064,8 @@ live under `baselith/core/` and stay out of the way of plugin code.
 | LLM failover posture (what a chain does and does not absorb; startup validation) | `baselith/core/services/llm/_fallback_support.py`, `preflight.py` | `fatal_exception_types`, `record_fallback_served`, `run_llm_preflight` | [Services](../core-modules/services.md) |
 | Central per-plugin LLM policy | `baselith/core/services/llm/policy.py`, `runtime.py`, `baselith/core/middleware/plugin_context.py` | `PluginLLMPolicy`, `set_plugin_llm_policy_resolver`, `get_llm_service` | [Services](../core-modules/services.md) |
 | A2UI blueprint schema | `baselith/core/a2a/a2ui.py` | `A2UIBlueprint`, `validate_blueprint`, component models | [A2A Protocol](../core-modules/a2a.md) |
-| Signed mandate chain (money math in integer cents; signed conditions enforced, unknown keys fail closed) | `baselith/core/world_model/mandates.py`, `baselith/core/world_model/mandate_conditions.py`, `baselith/core/world_model/replay_guard.py` | `IntentMandate`, `CartMandate.total_cents`, `verify_chain` (`expected_merchant_id`, `max_cart_age_seconds`), `evaluate_intent_conditions`, `InMemoryReplayGuard`, `RedisReplayGuard` | [World Model](../core-modules/world-model.md#signed-intent-conditions) |
-| AP2 payment execution + delegated commerce (verify → PSP → receipt → audit chokepoint; human-not-present buyer, conditions unconditional) | `baselith/core/world_model/payments.py`, `baselith/core/world_model/delegated.py`, `baselith/plugins/payments/` | `execute_payment`, `PaymentExecutor`, `PaymentReceipt`, `ReceiptStore`, `DelegatedPurchaseAgent`, `MockPSPAdapter` | [World Model](../core-modules/world-model.md#ap2-payment-execution-execute_payment) |
+| Signed mandate chain (money math in integer cents; signed conditions enforced, unknown keys fail closed) | `baselith/core/ap2/mandates.py`, `baselith/core/ap2/mandate_conditions.py`, `baselith/core/ap2/replay_guard.py` | `IntentMandate`, `CartMandate.total_cents`, `verify_chain` (`expected_merchant_id`, `max_cart_age_seconds`), `evaluate_intent_conditions`, `InMemoryReplayGuard`, `RedisReplayGuard` | [World Model](../core-modules/ap2.md#signed-intent-conditions) |
+| AP2 payment execution + delegated commerce (verify → PSP → receipt → audit chokepoint; human-not-present buyer, conditions unconditional) | `baselith/core/ap2/payments.py`, `baselith/core/ap2/delegated.py`, `baselith/plugins/payments/` | `execute_payment`, `PaymentExecutor`, `PaymentReceipt`, `ReceiptStore`, `DelegatedPurchaseAgent`, `MockPSPAdapter` | [AP2](../core-modules/ap2.md#ap2-payment-execution-execute_payment) |
 | Loop instrumentation on `AgentState` | `baselith/core/chat/agent_state.py` | `iteration_count`, `cost_usd`, `trajectory`, `record_tool_call()` | [Chat & RAG](../core-modules/chat.md) |
 | OpenInference enrichment of LLM spans (opt-in, content capture separate) | `baselith/core/observability/openinference.py` | `openinference_llm_attributes`, `openinference_enabled`, `MAX_CONTENT_CHARS` | [Observability](../core-modules/observability-module.md#openinference-enrichment-openinferencepy) |
 

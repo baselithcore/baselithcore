@@ -22,7 +22,9 @@ candidates the policy already considers legitimate for that category.
 from __future__ import annotations
 
 import threading
+from collections import OrderedDict
 from dataclasses import dataclass, field
+from typing import Final
 
 from baselith.core.models.routing import (
     Complexity,
@@ -32,9 +34,19 @@ from baselith.core.models.routing import (
     TaskCategory,
     cost_per_1k_usd,
 )
+from baselith.core.observability.audit import AuditEventType
 from baselith.core.observability.logging import get_logger
+from baselith.core.observability.self_modify import audit_self_modification
 
 logger = get_logger(__name__)
+
+#: How many routing situations a router remembers the effective model of. A
+#: situation is a (category, static pick, cost guard) triple; the bound only
+#: matters for a caller that varies the cost guard continuously.
+_MAX_REMEMBERED_DECISIONS: Final = 512
+_AUDIT_ACTOR: Final = "system:routing_scoreboard"
+
+_DecisionKey = tuple[TaskCategory, str, float | None]
 
 __all__ = ["LearnedModelRouter", "RouteStats", "RoutingScoreboard"]
 
@@ -202,6 +214,16 @@ class RoutingScoreboard:
             }
 
 
+def _stats_summary(stats: RouteStats | None) -> dict[str, float | int] | None:
+    """The evidence behind a model in an audit record (``None`` if unrecorded)."""
+    if stats is None:
+        return None
+    return {
+        "attempts": stats.attempts,
+        "success_rate": round(stats.success_rate, 4),
+    }
+
+
 class LearnedModelRouter(ModelRouter):
     """A :class:`ModelRouter` whose picks a scoreboard may override.
 
@@ -211,6 +233,13 @@ class LearnedModelRouter(ModelRouter):
     configured margin. Every override is reported through
     ``RoutingDecision.rule == "learned_override"``, so an audit can tell a
     policy decision from a learned one.
+
+    A change of that decision is recorded on the audit trail as a
+    ``self_modify.*`` event with the model before and after, the evidence and
+    the actor: a new override and a switch to another challenger are
+    ``self_modify.apply``, the scoreboard handing a category back to the static
+    policy is ``self_modify.rollback``. A call that repeats the decision in
+    force records nothing, and neither does recording a sample.
 
     Args:
         policy: Static routing policy.
@@ -225,6 +254,11 @@ class LearnedModelRouter(ModelRouter):
     ) -> None:
         super().__init__(policy)
         self._scoreboard = scoreboard
+        # What this router last decided per situation, to tell a change of
+        # decision from a repeat of it. Process-local by design: each worker
+        # holds its own scoreboard and audits its own decisions.
+        self._effective: OrderedDict[_DecisionKey, str] = OrderedDict()
+        self._effective_lock = threading.Lock()
 
     @property
     def scoreboard(self) -> RoutingScoreboard | None:
@@ -281,6 +315,14 @@ class LearnedModelRouter(ModelRouter):
             decision.model_id,
             allowed=self._allowed_models(max_cost_per_1k_usd),
         )
+        self._audit_if_changed(
+            category,
+            complexity,
+            decision.model_id,
+            challenger,
+            max_cost_per_1k_usd,
+            self._scoreboard,
+        )
         if challenger is None:
             return decision
 
@@ -296,3 +338,70 @@ class LearnedModelRouter(ModelRouter):
             category=category,
             complexity=complexity,
         )
+
+    def _remember(self, key: _DecisionKey, effective: str) -> str | None:
+        """Store the effective model for ``key``; return the previous one."""
+        with self._effective_lock:
+            previous = self._effective.get(key)
+            self._effective[key] = effective
+            self._effective.move_to_end(key)
+            while len(self._effective) > _MAX_REMEMBERED_DECISIONS:
+                self._effective.popitem(last=False)
+        return previous
+
+    def _audit_if_changed(
+        self,
+        category: TaskCategory,
+        complexity: Complexity,
+        incumbent: str,
+        challenger: str | None,
+        max_cost_per_1k_usd: float | None,
+        scoreboard: RoutingScoreboard,
+    ) -> None:
+        """Record the decision on the audit trail when it differs from the last.
+
+        Never raises and never alters the decision: the caller has already
+        chosen, and the record is written afterwards.
+        """
+        try:
+            effective = challenger or incumbent
+            key: _DecisionKey = (category, incumbent, max_cost_per_1k_usd)
+            previous = self._remember(key, effective)
+            # No history means the static pick was in force.
+            before = previous if previous is not None else incumbent
+            if effective == before:
+                return
+            reverted = effective == incumbent
+            audit_self_modification(
+                AuditEventType.SELF_MODIFY_ROLLBACK
+                if reverted
+                else AuditEventType.SELF_MODIFY_APPLY,
+                resource=f"routing:{category.value}",
+                action="routing.override_revert" if reverted else "routing.override",
+                before=before,
+                after=effective,
+                reason=(
+                    "the challenger no longer clears the margin over the static "
+                    "pick; the static policy decides again"
+                    if reverted
+                    else "the challenger cleared the sample floor and beat the "
+                    "incumbent by the configured margin"
+                ),
+                actor=_AUDIT_ACTOR,
+                details={
+                    "category": category.value,
+                    "complexity": complexity.value,
+                    "incumbent": incumbent,
+                    "max_cost_per_1k_usd": max_cost_per_1k_usd,
+                    "margin": scoreboard.margin,
+                    "min_samples": scoreboard.min_samples,
+                    "incumbent_stats": _stats_summary(
+                        scoreboard.stats_for(category, incumbent)
+                    ),
+                    "challenger_stats": _stats_summary(
+                        scoreboard.stats_for(category, challenger or before)
+                    ),
+                },
+            )
+        except Exception:  # silent-ok: audit never changes a decision
+            logger.debug("routing_override_audit_failed", exc_info=True)

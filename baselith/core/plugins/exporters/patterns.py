@@ -22,6 +22,7 @@ PATTERN_MAP: dict[str, str] = {
     "baselith.core.human": "baselith.ai/pattern-human-in-the-loop",
     "baselith.core.mcp": "baselith.ai/pattern-mcp",
     "baselith.core.world_model": "baselith.ai/pattern-world-model",
+    "baselith.core.ap2": "baselith.ai/pattern-agent-payments",
     "baselith.core.exploration": "baselith.ai/pattern-exploration",
     "baselith.core.adversarial": "baselith.ai/pattern-adversarial",
     "baselith.core.personas": "baselith.ai/pattern-personas",

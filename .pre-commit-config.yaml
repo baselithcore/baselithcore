@@ -232,6 +232,14 @@ repos:
         language: system
         pass_filenames: false
         files: ^baselith/core/.*__init__\.py$
+      # A package may not lean on a less stable one: every inversion that exists
+      # is frozen, and a new or stronger one fails. See the script's docstring.
+      - id: stability-tier-imports
+        name: stability-tier-imports
+        entry: python scripts/check_stability_tiers.py
+        language: system
+        pass_filenames: false
+        files: ^(baselith/core/.*\.py|scripts/(check_stability_tiers\.py|stability_tier_baseline\.json))$
       # DROP TABLE/COLUMN inside a migration's upgrade() destroys data the
       # moment it runs, and downgrade() recreates the structure, not the rows.
       # Deliberate ones carry `# migration-guard: allow-drop` plus a reason.

@@ -68,6 +68,12 @@ baselith/core/orchestration/
 └── handlers/                # Built-in flow handlers (incl. streaming RAG twin)
 ```
 
+`baselith.core.orchestration.handlers` binds `SwarmHandler` on first access
+rather than at import: it is the one handler that pulls in a whole experimental
+package (`baselith.core.swarm`), and resolving any other built-in handler used
+to load it too. `from baselith.core.orchestration.handlers import SwarmHandler`
+is unchanged, and so is its place in `__all__`.
+
 Public exports (`from baselith.core.orchestration import ...`): `Orchestrator`,
 `IntentClassifier`, `BaseFlowHandler`, `BaseStreamHandler`, the protocols
 (`AgentProtocol`, `FlowHandler`, `StreamHandler`, `IntentClassifierProtocol`,

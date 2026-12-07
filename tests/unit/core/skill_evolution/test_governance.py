@@ -34,6 +34,15 @@ def writer(tmp_path):
     return ManagedSkillWriter(tmp_path)
 
 
+#: A generated document with the three sections the proposer requires.
+_GEN_SKILL = (
+    "---\nname: gen-skill\ndescription: g\n---\n"
+    "## Clarification\n\nAsk which environment.\n\n"
+    "## Rationalizations\n\n- Excuse: small change. Rebuttal: still verify.\n\n"
+    "## Verification\n\nCheck the output.\n"
+)
+
+
 async def _write_skill(writer: ManagedSkillWriter, name: str = "test-skill"):
     from baselith.core.skill_evolution.types import SkillProposal
 
@@ -120,7 +129,7 @@ class TestRejectionCooldown:
         pattern = await store.upsert(self._pattern("fp-1"))
 
         async def generate(prompt: str) -> str:
-            return "---\nname: gen-skill\ndescription: g\n---\nbody"
+            return _GEN_SKILL
 
         clock = [0.0]
         proposer = SkillProposer(
@@ -167,7 +176,7 @@ class TestHumanGate:
         )
 
         async def generate(prompt: str) -> str:
-            return "---\nname: gen-skill\ndescription: g\n---\nbody"
+            return _GEN_SKILL
 
         async def validate(name: str) -> float:
             return 0.95

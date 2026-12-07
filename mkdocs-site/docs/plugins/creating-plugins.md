@@ -255,6 +255,15 @@ in [Packaging › Vendor extensions](packaging.md#vendor-extensions).
     manifest is corrected. See
     [Packaging › Dependencies](packaging.md#dependencies).
 
+!!! tip "Shipping a skill"
+    A plugin can ship declarative skills under `skills/<name>/SKILL.md`. Write the
+    body with a **Clarification** section (what to settle before starting, and
+    to stop and ask when it is unclear), a **Rationalizations** section (the
+    shortcuts to refuse, and why) and a **Verification** section (the evidence
+    that the work is finished). The loader logs a warning for a skill that lacks
+    one; it still loads. See
+    [Declarative Skills](../core-modules/skills.md#what-a-skill-body-should-contain).
+
 ---
 
 ## 3. Implement the Agent

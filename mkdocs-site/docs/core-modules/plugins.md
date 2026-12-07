@@ -39,6 +39,7 @@ baselith/core/plugins/
 ├── _trust_store.py       # TrustedKey + trust store file loader (expiry, revocation, plugin scope)
 ├── manifest_rewrite.py   # Comment-preserving manifest writer used by signing
 ├── declarative.py        # SKILL.md declarative skill loader
+├── skill_lint.py         # Section lint of a SKILL.md body (clarification / rationalizations / verification)
 ├── skills_service.py     # SkillService — registry-backed catalog + gated activation
 ├── skill_scripts.py      # Sandboxed runner for a skill's bundled .py helpers
 ├── result.py             # SkillResult envelope (ok/fail/partial)
@@ -1556,6 +1557,14 @@ and integrity/signing requirements.
 | `SkillService` | Registry-backed catalog + gated activation (`SkillResult` envelope); `render_catalog(query=)` BM25-pre-filters large catalogs |
 | `run_skill_script` / `make_run_skill_script_tool` / `SkillScriptResult` | Sandboxed execution of a skill's bundled `.py` helpers — defined in `baselith/core/plugins/skill_scripts.py`, re-exported from `baselith.core.plugins` (see [Declarative Skills](skills.md#bundled-files-scripts-references-assets)) |
 | `split_frontmatter` | Shared SKILL.md frontmatter parser (reusable by plugin-local skill systems) |
+
+The loader also checks a skill's body for the three sections a production skill
+carries — clarification, rationalizations, verification — through
+`baselith/core/plugins/skill_lint.py` (`missing_sections`, `split_sections`,
+imported from that module). A skill that lacks one is still loaded; the loader
+logs one warning per skill and per gap, and `DeclarativeSkillLoader(roots,
+lint_sections=False)` silences it. See
+[Declarative Skills › What a skill body should contain](skills.md#what-a-skill-body-should-contain).
 
 The loader resolves and pins every root, so a malicious symlink or
 prompt-injection attempt cannot escape into the filesystem.

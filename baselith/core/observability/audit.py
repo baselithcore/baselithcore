@@ -430,6 +430,11 @@ def audit_emit(
         ip_address=ip_address,
         tenant_id=tenant_id,
     )
+    dispatch_event(audit_logger, event)
+
+
+def dispatch_event(audit_logger: AuditLogger, event: AuditEvent) -> None:
+    """Hand a built event to the sinks without blocking (see :func:`audit_emit`)."""
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:

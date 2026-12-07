@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings
 
 from baselith.core.config.overrides import overridable
@@ -211,6 +211,30 @@ class OrchestrationConfig(BaseSettings):
         "fan-out over a caller-supplied task list would open that many "
         "simultaneous provider calls (429 storm + unmetered cost spike).",
     )
+    crew_handoff: Literal["raw", "protected"] = Field(
+        default="raw",
+        description="How a crew hands one task's output to the next. 'raw' "
+        "pastes it into the next prompt unchanged (today's behaviour); "
+        "'protected' bounds it to the tool-output budget, runs the "
+        "indirect-injection scan (a finding is logged, the text is not "
+        "rewritten) and wraps it in the untrusted-content envelope, which "
+        "marks it as data and says so to the receiving model. That narrows "
+        "what an output can do; it does not guarantee a model will not "
+        "follow an instruction inside it. "
+        "A crew can also choose with Crew(..., handoff=...). Durable crews: "
+        "changing it while runs are in flight makes the resumed tasks after "
+        "the first re-run, because their prompts differ.",
+    )
+
+    @field_validator("crew_handoff", mode="before")
+    @classmethod
+    def _normalise_crew_handoff(cls, value: object) -> object:
+        """Accept ``Protected`` or `` protected `` as ``protected``.
+
+        A security option should not silently stay off because of a capital
+        letter in an environment file.
+        """
+        return value.strip().lower() if isinstance(value, str) else value
 
     # == LLM-summarised history compaction (native agent loop) ==
     compaction_summarize: bool = Field(

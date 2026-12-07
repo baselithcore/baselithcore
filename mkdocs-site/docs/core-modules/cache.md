@@ -364,7 +364,7 @@ value = await sf.do(
 !!! warning "Fail-open, not fail-closed"
     If Redis is unreachable, coalescing degrades to the in-process behaviour and
     the request still succeeds. This is the opposite of the AP2 replay guard in
-    `baselith/core/world_model/replay_guard.py`, which is deliberately fail-closed: there,
+    `baselith/core/ap2/replay_guard.py`, which is deliberately fail-closed: there,
     a missing guard risks a double payment. Here the cost of a coordination
     failure is one extra LLM call, while the cost of failing closed would be an
     outage.

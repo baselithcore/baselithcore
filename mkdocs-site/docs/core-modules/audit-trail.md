@@ -71,11 +71,11 @@ original log line *and* emits a structured event:
 | `tool.invoke` / `tool.blocked` | `baselith/core/orchestration/enforcement.py` — every tool invocation gated by `enforce_tool_invocation` |
 | `tool.hook_grant` | `baselith/core/orchestration/hook_grant_cache.py` — the first time a tool-hook registry resolves whether a plugin's hooks may read argument and result views, and each time the answer changes. A system event: `user_id` is `system`, no tenant (`resource` is the plugin name, `action` is `tool_hooks.args`, `success` is whether the views are granted, `details.reason` names the condition that decided) |
 | `self_modify.propose` | `baselith/core/skill_evolution/service.py` — a skill synthesis proposal enters the gate; `baselith/core/optimization/evolution/evolve.py` — an evolutionary mutation is accepted into the archive |
-| `self_modify.apply` / `self_modify.reject` | `baselith/core/skill_evolution/gating.py` (skill gate decisions), `baselith/core/optimization/tune_gate.py` (auto-tune eval gate) and `baselith/core/optimization/compile.py` (prompt-compilation landing) |
-| `self_modify.rollback` | `baselith/core/skill_evolution/service.py` — a skill passed the eval gate but the `self_modify` autonomy approval was refused; the write is rolled back and audited with `success=False` (`action="skill_evolution.approval_rollback"`, `details.reason`, `details.rolled_back`) |
+| `self_modify.apply` / `self_modify.reject` | `baselith/core/skill_evolution/gating.py` (skill gate decisions), `baselith/core/optimization/tune_gate.py` (auto-tune eval gate), `baselith/core/optimization/compile.py` (prompt-compilation landing), `baselith/core/models/routing_stats.py` (`apply` with `action="routing.override"`: the scoreboard started overriding the static model pick, or moved to another challenger) and `baselith/core/prompts/registry.py` (`apply` with `action="prompt.promote"`: a prompt label now points at another version) |
+| `self_modify.rollback` | `baselith/core/skill_evolution/service.py` — a skill passed the eval gate but the `self_modify` autonomy approval was refused; the write is rolled back and audited with `success=False` (`action="skill_evolution.approval_rollback"`, `details.reason`, `details.rolled_back`); and `baselith/core/models/routing_stats.py` — the scoreboard handed a category back to the static policy (`action="routing.override_revert"`) |
 | `compliance.register` | `baselith/core/compliance/registry.py` — `action="register"` when an AI system enters the register (`success=False` for an Art. 5 prohibited category), `action="lifecycle"` on `advance_lifecycle` |
 | `compliance.assessment` | `baselith/core/compliance/prohibited.py` (`art5_screening`, `success=False` when prohibited), `baselith/core/compliance/registry.py` (`reclassify`), `baselith/core/compliance/artefact_services.py` (`risk_management`, `instructions_for_use`, `dpia`), `baselith/core/compliance/documents.py` (`annex_iv_documentation`, `fria`, `ropa_entry`), `baselith/core/compliance/post_market_service.py` (`post_market_plan`, `post_market_observation`), `baselith/core/compliance/review_sweep.py` (`compliance_review_sweep`) |
-| `payment.executed` / `payment.failed` | `baselith/core/world_model/payments.py` — every `execute_payment` outcome: `executed` for a captured charge, `failed` for a decline or an executor error (`resource` is the merchant id, `action` the intent id; `details` carry `transaction_id`, `amount_cents`, `status`, `psp`). See [World Model — AP2 Payment Execution](world-model.md#ap2-payment-execution-execute_payment) |
+| `payment.executed` / `payment.failed` | `baselith/core/ap2/payments.py` — every `execute_payment` outcome: `executed` for a captured charge, `failed` for a decline or an executor error (`resource` is the merchant id, `action` the intent id; `details` carry `transaction_id`, `amount_cents`, `status`, `psp`). See [AP2 — Payment Execution](ap2.md#ap2-payment-execution-execute_payment) |
 
 Successful per-request authentication is deliberately **not** emitted as an
 audit record — it is a per-request hot path, and the volume would drown the
@@ -141,8 +141,8 @@ See
 ### Self-modification (`self_modify.*`)
 
 Any change the system makes to its **own future behavior** — skill
-synthesis, automated prompt tuning — is audited under the `self_modify.*`
-family: `propose` when a candidate enters review, `apply` when it is
+synthesis, automated prompt tuning, a learned routing override, a prompt label
+moving to another version — is audited under the `self_modify.*` family: `propose` when a candidate enters review, `apply` when it is
 accepted, `reject` when it is refused (a rejection that rolled the change
 back carries `details.rolled_back`). `self_modify.rollback` records a
 standalone rollback: emitted when an eval-accepted skill is rolled back
@@ -150,7 +150,22 @@ because the `self_modify` human-approval gate denied it (or no approval
 channel was available). Skill-gate records include the
 validation score, previous best, and (for multi-objective validators) the
 fitness breakdown; tune-gate records include the score and the registered
-candidate prompt version. See
+candidate prompt version.
+
+The routing and prompt-label records are written when the **decision changes**,
+never once per sample or per call: a router that keeps choosing the same
+challenger writes one `apply`, and recording an outcome writes nothing. Every
+record built by `baselith.core.observability.self_modify.audit_self_modification`
+carries the same four answers in `details`: `before` (the value in force until
+now, `null` when there was none), `after`, `reason` and `actor`
+(`system:<component>` for a component acting on its own — it is also the
+record's `user_id`, so the change is not attributed to whichever user's request
+happened to trigger it, and, since such a component acts on process-wide state,
+without the tenant of that request — or `user:<id>` for a person, as when an
+administrator promotes a prompt label, which keeps the request's tenant). Routing records add the category, both models'
+sample counts and success rates, the margin and the sample floor; prompt-label
+records add the label. Each worker process keeps its own scoreboard, so each
+audits its own decisions. See
 [Skill Evolution](skill-evolution.md#governed-self-modification) and
 [Optimization](optimization.md#eval-gate-on-auto-tune-baselith_optimizer_eval_gate).
 

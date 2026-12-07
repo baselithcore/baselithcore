@@ -114,7 +114,15 @@ def _register_candidate(name: str, template: str) -> str | None:
 
         registry = get_prompt_registry()
         version = str(len(registry.list_versions(name)) + 1)
-        registry.register(name, template, version=version, labels={CANDIDATE_LABEL})
+        # The gate audits this landing itself (``prompt_tune.gate``), so the
+        # candidate label moving is not recorded a second time.
+        registry.register(
+            name,
+            template,
+            version=version,
+            labels={CANDIDATE_LABEL},
+            audit_label_moves=False,
+        )
         return version
     except Exception as exc:
         logger.warning("tune_candidate_registration_failed name=%s error=%s", name, exc)
