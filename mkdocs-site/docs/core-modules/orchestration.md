@@ -998,7 +998,14 @@ what it is and how many identical units preceded it under the same parent —
 never on what its siblings did. `scope.ledger_run_id` (`<run_id>/<path>`) is
 what an agent running inside the scope uses for its idempotency-ledger keys,
 for the same reason. Approvals and resume still address the run
-(`scope.run_id` is the run's id).
+(`scope.run_id` is the run's id). `scope.has_recorded_steps(tool_name=None)` says
+whether the run's checkpoint already holds a step recorded under the scope (a step
+of a child scope counts; with a `tool_name`, only the scope's own step of that name):
+a resumed pass that must decide whether a unit of work is new asks it *before*
+recording anything, because recording a step changes what a later pass finds. A
+durable crew uses it to tell a run that already recorded its hand-off mode from one
+that began before the mode was recorded (see the
+[Agent API](agent.md#handing-output-from-one-task-to-the-next)).
 
 **The ambient checkpoint.** While a flow handler runs, the orchestrator binds
 the run's manager as the ambient checkpoint (`current_checkpoint()` /

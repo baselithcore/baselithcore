@@ -41,7 +41,11 @@ from collections.abc import Awaitable, Callable, Iterator
 from contextvars import ContextVar
 from typing import Any
 
-from baselith.core.orchestration.call_keys import CallOccurrences, canonical_arguments
+from baselith.core.orchestration.call_keys import (
+    KEY_SCHEME_VERSION,
+    CallOccurrences,
+    canonical_arguments,
+)
 
 __all__ = [
     "CheckpointScope",
@@ -207,6 +211,26 @@ class CheckpointScope(_ScopeFactory):
     @property
     def resumed(self) -> bool:
         return bool(self.root.resumed)
+
+    def has_recorded_steps(self, tool_name: str | None = None) -> bool:
+        """Whether the run's checkpoint already holds a step recorded under this scope.
+
+        A resumed pass asks this *before* deciding whether a unit of work is new,
+        because recording a step is itself a change to what a later pass finds.
+        Steps of child scopes count: they live under this scope's path.
+
+        Args:
+            tool_name: Only a step recorded by this scope under this name (a
+                step of a child scope never matches). ``None`` takes any step
+                under the scope.
+
+        Returns:
+            ``True`` when such a step is recorded.
+        """
+        prefix = f"{KEY_SCHEME_VERSION}:{self.path}/"
+        if tool_name is not None:
+            prefix += f"{tool_name}:"
+        return any(key.startswith(prefix) for key in self.root.checkpoint.steps)
 
     def next_occurrence(self, tool_name: str, args: Any) -> int:
         """Occurrence of the next ``(tool_name, args)`` step in this scope."""

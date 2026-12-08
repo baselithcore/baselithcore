@@ -168,6 +168,7 @@ async def _run_hierarchical_task(
     inputs: dict[str, Any],
     context: list[tuple[str, str]],
     scope: Any = None,
+    policy: HandoffPolicy | None = None,
 ) -> TaskResult:
     """Run one delegate → execute → review (→ one revision) cycle.
 
@@ -177,8 +178,8 @@ async def _run_hierarchical_task(
     assert crew.manager is not None  # guaranteed by Crew.__init__
     assert task.agent is not None  # guaranteed by Crew.__init__
     name = task.name or f"task-{index}"
-    base_prompt = crew._task_prompt(task, inputs, context)
-    policy = resolve_handoff(crew.handoff)
+    policy = resolve_handoff(policy if policy is not None else crew.handoff)
+    base_prompt = crew._task_prompt(task, inputs, context, policy)
     logger.debug("crew_task_start name=%s process=hierarchical", name)
 
     start = time.perf_counter()
@@ -222,7 +223,10 @@ async def _run_hierarchical_task(
 
 
 async def run_hierarchical(
-    crew: Crew, inputs: dict[str, Any], scope: Any = None
+    crew: Crew,
+    inputs: dict[str, Any],
+    scope: Any = None,
+    policy: HandoffPolicy | None = None,
 ) -> CrewResult:
     """Execute a crew's task list under the hierarchical process.
 
@@ -235,6 +239,8 @@ async def run_hierarchical(
             ``Crew.__init__``).
         inputs: Template inputs for task descriptions.
         scope: The crew's checkpoint scope (``None``: not durable).
+        policy: The hand-off the run uses; ``None`` resolves it per task from
+            the crew and the deployment setting.
 
     Returns:
         The :class:`~baselith.core.agent.crew.CrewResult` with per-task results in
@@ -244,7 +250,7 @@ async def run_hierarchical(
     task_results: list[TaskResult] = []
     for index, task in enumerate(crew.tasks):
         task_result = await _run_hierarchical_task(
-            crew, index, task, inputs, context, scope
+            crew, index, task, inputs, context, scope, policy
         )
         task_results.append(task_result)
         context.append((task_result.name, task_result.text))

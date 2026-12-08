@@ -510,15 +510,28 @@ crew = Crew(agents=[researcher, writer], tasks=[...], handoff=PROTECTED_HANDOFF)
 ```
 
 `RAW_HANDOFF` switches all of it off and reproduces the text a crew has always
-produced, byte for byte. **`raw` is the default**: the prompt a task receives is
-observable behaviour of a stable package, a cut is lossy, and whether a
-downstream task still follows its own description when the previous output is
-marked as data is a property of the model, to be checked on yours (see the measurements below). A deployment
-chooses once with `ORCHESTRATOR_CREW_HANDOFF=protected` or `strict` (the value is read
-case-insensitively); `Crew(handoff=...)` always wins over the setting, and a
-`handoff` that is not a `HandoffPolicy` is refused with a `TypeError` at
-construction. If the setting cannot be read the crew keeps handing outputs over
-raw and logs one warning, so a misconfiguration is visible rather than silent. In the hierarchical process the manager's
+produced, byte for byte. **`raw` is the default today and `protected` becomes the
+default in 2.0** (see [Upgrade Notes](../advanced/upgrade-notes.md)): the prompt a
+task receives is observable behaviour of a stable package, a cut is lossy, and whether
+a downstream task still follows its own description when the previous output is
+marked as data is a property of the model, to be checked on yours (see the
+measurements below). A deployment chooses once with `ORCHESTRATOR_CREW_HANDOFF=raw`,
+`protected` or `strict` (the value is read case-insensitively); a process that never
+chose logs one warning and raises one `DeprecationWarning` saying so. `Crew(handoff=...)`
+always wins over the setting, and a `handoff` that is not a `HandoffPolicy` is refused
+with a `TypeError` at construction. If the setting cannot be read the crew keeps
+handing outputs over raw and logs one warning, so a misconfiguration is visible rather
+than silent. An output that is cut to its budget is logged
+(`handoff_output_truncated`, with the source and the sizes).
+
+**A durable run keeps its hand-off.** A durable step is keyed by a hash of its prompt,
+and every prompt after the first embeds the hand-off, so a run that resumed under a
+different mode would run its later tasks again. `Crew.run(checkpoint=...)` records the
+mode it starts under as a step of its own (category `crew_handoff`) and every later
+pass reads it back; a run recorded before that existed keeps the setting if an
+operator set one and `raw` otherwise; a crew given `handoff=` records nothing. The
+decision is `pinned_handoff` in `baselith.core.agent._crew_durable`, and
+`CheckpointScope.has_recorded_steps` is what tells a new run from a recorded one. In the hierarchical process the manager's
 delegation brief and its review feedback are the manager's own instructions to
 the worker, so they are cut to the per-output budget but neither scanned nor
 enveloped (the manager's brief and feedback can still relay what it read, which

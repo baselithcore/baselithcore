@@ -17,9 +17,11 @@ from baselith.core.agent._handoff import (
     resolve_handoff,
 )
 from baselith.core.orchestration.tool_output import (
+    DEFAULT_TOOL_OUTPUT_MAX_CHARS,
     UNTRUSTED_CLOSE_TAG,
     UNTRUSTED_OPEN_PREFIX,
     UNTRUSTED_OUTPUT_SYSTEM_RULE,
+    truncate_tool_output,
 )
 
 pytestmark = [pytest.mark.unit]
@@ -281,6 +283,132 @@ class TestTheSettingThroughTheRealConfig:
         ]
         assert len(messages) == 1
         assert "raw" in messages[0]
+
+
+class TestTheDefaultAnnouncesItsChange:
+    """The hand-off default is going to change; a deployment relying on it is told once."""
+
+    @pytest.fixture(autouse=True)
+    def _fresh(self, monkeypatch):
+        from baselith.core.config import orchestration as cfg
+
+        monkeypatch.setattr(cfg, "_orchestration_config", None)
+        monkeypatch.setattr(_handoff, "_announced_default", False)
+        monkeypatch.delenv("ORCHESTRATOR_CREW_HANDOFF", raising=False)
+
+    @staticmethod
+    def _announcements(caplog):
+        return [
+            r.getMessage()
+            for r in caplog.records
+            if "ORCHESTRATOR_CREW_HANDOFF" in r.getMessage()
+        ]
+
+    def test_a_default_in_force_says_once_what_will_change_and_how_to_choose(
+        self, caplog
+    ):
+        import logging
+
+        with caplog.at_level(logging.WARNING):
+            with pytest.warns(DeprecationWarning, match="protected"):
+                resolve_handoff(None)
+            resolve_handoff(None)
+
+        (message,) = self._announcements(caplog)
+        assert "2.0" in message
+        assert "ORCHESTRATOR_CREW_HANDOFF=raw" in message
+        assert "ORCHESTRATOR_CREW_HANDOFF=protected" in message
+
+    @pytest.mark.parametrize("mode", ["raw", "protected", "strict"])
+    def test_a_deployment_that_chose_a_mode_is_not_told(
+        self, monkeypatch, caplog, mode
+    ):
+        import logging
+        import warnings
+
+        monkeypatch.setenv("ORCHESTRATOR_CREW_HANDOFF", mode)
+
+        with caplog.at_level(logging.WARNING), warnings.catch_warnings():
+            warnings.simplefilter("error")
+            resolve_handoff(None)
+
+        assert self._announcements(caplog) == []
+
+    def test_a_crew_that_names_its_policy_is_not_told(self, caplog):
+        import logging
+        import warnings
+
+        with caplog.at_level(logging.WARNING), warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert resolve_handoff(RAW_HANDOFF) is RAW_HANDOFF
+
+        assert self._announcements(caplog) == []
+
+    def test_a_process_that_turns_warnings_into_errors_still_runs_its_crew(
+        self, caplog
+    ):
+        import logging
+        import warnings
+
+        with caplog.at_level(logging.WARNING), warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert resolve_handoff(None) is RAW_HANDOFF
+
+        assert len(self._announcements(caplog)) == 1  # the log line still says it
+
+    def test_the_announcement_changes_nothing_about_the_policy(self):
+        with pytest.warns(DeprecationWarning):
+            assert resolve_handoff(None) is RAW_HANDOFF
+
+
+class TestACutIsVisible:
+    """An output cut to its budget is told to the operator, with its size."""
+
+    def test_a_cut_output_is_logged_with_its_source_and_size(self, caplog):
+        import logging
+
+        with caplog.at_level(logging.INFO):
+            render_untrusted_block(
+                "x" * 9000, source="crew_task:a", policy=PROTECTED_HANDOFF
+            )
+
+        lines = [
+            r.getMessage() for r in caplog.records if "truncated" in r.getMessage()
+        ]
+        assert len(lines) == 1
+        assert (
+            "handoff_output_truncated source=crew_task:a chars=9000 budget=" in lines[0]
+        )
+
+    def test_an_output_within_the_budget_logs_nothing(self, caplog):
+        import logging
+
+        with caplog.at_level(logging.INFO):
+            render_untrusted_block(
+                "short", source="crew_task:a", policy=PROTECTED_HANDOFF
+            )
+
+        assert not [r for r in caplog.records if "truncated" in r.getMessage()]
+
+    def test_the_raw_policy_never_cuts_so_never_logs(self, caplog):
+        import logging
+
+        with caplog.at_level(logging.INFO):
+            out = render_untrusted_block(
+                "x" * 90_000, source="crew_task:a", policy=RAW_HANDOFF
+            )
+
+        assert out == "x" * 90_000
+        assert not [r for r in caplog.records if "truncated" in r.getMessage()]
+
+    def test_a_cut_leaves_the_rendered_text_exactly_as_before(self):
+        text = "head-" + "x" * 9000 + "-tail"
+
+        rendered = render_untrusted_block(
+            text, source="crew_task:a", policy=HandoffPolicy(envelope=False, scan=False)
+        )
+
+        assert rendered == truncate_tool_output(text, DEFAULT_TOOL_OUTPUT_MAX_CHARS)
 
 
 class TestProperties:

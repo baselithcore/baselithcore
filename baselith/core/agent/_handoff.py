@@ -35,6 +35,7 @@ per crew with ``Crew(..., handoff=PROTECTED_HANDOFF)``.
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Final, Literal
@@ -55,21 +56,29 @@ from baselith.core.orchestration.tool_output import (
 logger = get_logger(__name__)
 
 __all__ = [
+    "FALLBACK_MODE",
     "PROTECTED_HANDOFF",
     "RAW_HANDOFF",
     "STRICT_HANDOFF",
     "HandoffPolicy",
     "bound_instruction",
+    "configured_handoff_mode",
+    "handoff_for_mode",
     "render_handoff_context",
     "render_untrusted_block",
     "resolve_handoff",
 ]
 
+#: The mode crews use when the setting cannot be read: the one the package
+#: ships as its default.
+FALLBACK_MODE: Final = "raw"
 #: A whole hand-off block may hold this many per-output budgets before the
 #: oldest outputs are dropped.
 _TOTAL_BUDGET_FACTOR: Final = 4
 #: Whether the unreadable-setting warning has been logged in this process.
 _warned_unreadable = False
+#: Whether the announcement of the coming default has been made in this process.
+_announced_default = False
 _HEADER: Final = "\n\nContext from previous tasks:\n"
 
 OnDirective = Literal["flag", "quarantine", "withhold"]
@@ -139,35 +148,90 @@ PROTECTED_HANDOFF: Final = HandoffPolicy()
 STRICT_HANDOFF: Final = HandoffPolicy(on_directive="quarantine")
 
 
-def resolve_handoff(policy: HandoffPolicy | None) -> HandoffPolicy:
-    """The policy in force: an explicit one, else the deployment's setting.
+def handoff_for_mode(mode: str) -> HandoffPolicy:
+    """The policy a mode name stands for.
+
+    ``raw`` and ``strict`` are themselves; anything else, a name this release
+    does not know included, is the protected policy: a name that cannot be read
+    must not switch the protection off.
+    """
+    if mode == "raw":
+        return RAW_HANDOFF
+    if mode == "strict":
+        return STRICT_HANDOFF
+    return PROTECTED_HANDOFF
+
+
+def configured_handoff_mode() -> tuple[str, bool]:
+    """The deployment's hand-off mode, and whether an operator set it.
 
     The setting is ``OrchestrationConfig.crew_handoff``
-    (``ORCHESTRATOR_CREW_HANDOFF``), read at call time. Any failure to read it
-    leaves the raw behaviour in place: configuration trouble must not change
-    what a crew sends.
+    (``ORCHESTRATOR_CREW_HANDOFF``), read at call time. A setting that cannot be
+    read gives :data:`FALLBACK_MODE`, once with a warning, and is never
+    reported as set: configuration trouble must not change what a crew sends,
+    and an operator who believes the hand-off is protected must be able to find
+    out that it is not.
+
+    Returns:
+        ``(mode, explicit)``. ``explicit`` is ``False`` when the value is the
+        package's own default.
     """
-    if policy is not None:
-        return policy
     global _warned_unreadable
     try:
         from baselith.core.config.orchestration import get_orchestration_config
 
-        mode = get_orchestration_config().crew_handoff
+        config = get_orchestration_config()
+        mode = str(config.crew_handoff)
     except Exception as exc:
-        # Today's behaviour stays in force, but never silently: an operator who
-        # believes the hand-off is protected must be able to find out it is not.
         if not _warned_unreadable:
             _warned_unreadable = True
             logger.warning(
-                "ORCHESTRATOR_CREW_HANDOFF could not be read (%s); crews keep "
-                "handing outputs over raw",
+                "ORCHESTRATOR_CREW_HANDOFF could not be read (%s); crews hand "
+                "outputs over as %r",
                 exc,
+                FALLBACK_MODE,
             )
-        return RAW_HANDOFF
-    if mode == "strict":
-        return STRICT_HANDOFF
-    return PROTECTED_HANDOFF if mode == "protected" else RAW_HANDOFF
+        return FALLBACK_MODE, False
+    explicit = "crew_handoff" in getattr(config, "model_fields_set", ())
+    if not explicit:
+        _announce_default(mode)
+    return mode, explicit
+
+
+def _announce_default(mode: str) -> None:
+    """Tell a deployment that relies on the default that the default will change.
+
+    Once per process, and only for a deployment that never chose: a setting, or
+    a policy given to a crew, is a choice and is left alone. Nothing about what
+    a crew sends changes here; the announcement is the first step of changing
+    the default, which the versioning policy stages like a removal.
+    """
+    global _announced_default
+    if _announced_default:
+        return
+    _announced_default = True
+    message = (
+        f"ORCHESTRATOR_CREW_HANDOFF is not set, so crews hand one task's output "
+        f"to the next as {mode!r}. From 2.0 the default is 'protected': the "
+        f"output is bounded, scanned and marked as data. Choose now: "
+        f"ORCHESTRATOR_CREW_HANDOFF=raw keeps this behaviour, "
+        f"ORCHESTRATOR_CREW_HANDOFF=protected adopts the new one."
+    )
+    logger.warning(message)
+    try:
+        warnings.warn(message, DeprecationWarning, stacklevel=4)
+    except DeprecationWarning:
+        # A process that turns warnings into errors asked for the failure of
+        # code that deprecates something, not for a crew that cannot run: the
+        # log line above has already said it.
+        pass
+
+
+def resolve_handoff(policy: HandoffPolicy | None) -> HandoffPolicy:
+    """The policy in force: an explicit one, else the deployment's setting."""
+    if policy is not None:
+        return policy
+    return handoff_for_mode(configured_handoff_mode()[0])
 
 
 def _output_budget(policy: HandoffPolicy) -> int:
@@ -193,7 +257,17 @@ def render_untrusted_block(text: str, *, source: str, policy: HandoffPolicy) -> 
             finding (``"crew_task:<name>"``).
         policy: How to treat it.
     """
-    bounded = truncate_tool_output(text, _output_budget(policy))
+    budget = _output_budget(policy)
+    bounded = truncate_tool_output(text, budget)
+    if bounded != text:
+        # The next task gets head and tail only. Say so where an operator
+        # looks, with the sizes, instead of leaving a marker in a prompt.
+        logger.info(
+            "handoff_output_truncated source=%s chars=%d budget=%d",
+            source,
+            len(text),
+            budget,
+        )
     if policy.scan:
         bounded = sanitize_tool_output(bounded, source=source)
     if policy.on_directive == "quarantine":

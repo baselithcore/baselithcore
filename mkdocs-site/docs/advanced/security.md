@@ -437,7 +437,7 @@ flag a directive hidden there. See
 Agent output is external content too once it crosses to another agent. A crew
 pastes each task's output into the next task's prompt, and a group-chat
 moderator reads the transcript. By default that text goes in unchanged, as it
-always did. Set `ORCHESTRATOR_CREW_HANDOFF=protected` (or pass
+always did, until 2.0, when `protected` becomes the default. Set `ORCHESTRATOR_CREW_HANDOFF=protected` (or pass
 `handoff=PROTECTED_HANDOFF` to a crew or a `LLMManagerSelector`) and every output
 is bounded to the tool-output budget, scanned, and wrapped in the same
 untrusted-content envelope tool results get, with the sentence that tells the

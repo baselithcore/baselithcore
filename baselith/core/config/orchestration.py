@@ -214,7 +214,9 @@ class OrchestrationConfig(BaseSettings):
     crew_handoff: Literal["raw", "protected", "strict"] = Field(
         default="raw",
         description="How a crew hands one task's output to the next. 'raw' "
-        "pastes it into the next prompt unchanged (today's behaviour); "
+        "pastes it into the next prompt unchanged (the default until 2.0, "
+        "when 'protected' becomes the default; leaving it unset logs a "
+        "warning that says so); "
         "'protected' bounds it to the tool-output budget, runs the "
         "indirect-injection scan (a finding is logged, the text is not "
         "rewritten) and wraps it in the untrusted-content envelope, which "
@@ -224,9 +226,9 @@ class OrchestrationConfig(BaseSettings):
         "withholding every paragraph the scan flags as an instruction to the "
         "model, which is the only mode that keeps such text from reaching it "
         "(a legitimate paragraph that quotes an injection phrase is lost). "
-        "A crew can also choose with Crew(..., handoff=...). Durable crews: "
-        "changing it while runs are in flight makes the resumed tasks after "
-        "the first re-run, because their prompts differ.",
+        "A crew can also choose with Crew(..., handoff=...). A durable crew "
+        "records the mode it starts under and resumes under it, so changing "
+        "this setting never changes a run in flight.",
     )
 
     @field_validator("crew_handoff", mode="before")
