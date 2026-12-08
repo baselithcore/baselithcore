@@ -1,13 +1,13 @@
 ---
 title: AI Governance & Compliance
-description: AI system registry, Art. 5/6 classification, Annex IV documentation, FRIA, ROPA, post-market monitoring
+description: AI system registry, Art. 5/6 classification, the posture check, the evidence-collector seam and the admin API
 ---
 <!-- markdownlint-disable MD046 -->
 
 The incident and transparency subsystems cover *events* and *disclosures*.
 `baselith/core/compliance/` covers the thing they attach to: **which AI systems do we
-operate, in which risk category, under which role** — and the governance
-artefacts that follow from that answer.
+operate, in which risk category, under which role** — and whether the deployment
+is configured for the posture it claims.
 
 This matters because every AI Act obligation is conditional. Art. 11 technical
 documentation, Art. 27 FRIA, Art. 49 registration and Art. 73 incident reporting
@@ -17,37 +17,22 @@ it met them.
 
 Opt-in via `COMPLIANCE_ENABLED` (default off); Sacred Core, domain-agnostic.
 
-!!! warning "Moves out of baselith-core in 1.7"
-    The governance artefacts on this page — Annex IV technical documentation
-    (`annex_iv.py`), the Art. 9 risk file (`risk_management.py`), Art. 13
-    instructions for use (`instructions.py`), the FRIA (`fria.py`), the ROPA
-    (`ropa.py`), the DPIA (`dpia.py`), post-market monitoring (`post_market.py`,
-    `post_market_service.py`) and the review sweep (`review_sweep.py`), with the
-    services built for them (`documents.py`, `artefact_services.py`) and their
-    seven SQLite stores in `persistence.py` (`SQLiteTechnicalDocumentationStore`,
-    `SQLiteFriaStore`, `SQLiteRopaStore`, `SQLitePostMarketStore`,
-    `SQLiteRiskManagementStore`, `SQLiteInstructionsStore` and
-    `SQLiteDpiaStore`) — **move out of `baselith-core` in 1.7. No replacement is
-    shipped in this package.** The [SOC 2 engine](soc2.md) goes with them.
+!!! warning "Removed in 1.7"
+    The governance artefacts that used to sit beside the inventory — Annex IV
+    technical documentation, the Art. 9 risk file, Art. 13 instructions for use,
+    the FRIA, the ROPA, the DPIA, post-market monitoring and the review sweep,
+    with their services and seven SQLite stores, and the SOC 2 readiness
+    package — were **removed from `baselith-core` in 1.7. No replacement is
+    shipped in this package.** Reading one of their names from
+    `baselith.core.compliance` raises an `AttributeError` that says so, and the
+    matching `/compliance/...` admin routes answer `404`. See the
+    [upgrade notes](../advanced/upgrade-notes.md#the-compliance-governance-artefacts-were-removed-from-baselith-core-in-17)
+    for the full list.
 
-    Since 1.6, reading any of these names from `baselith.core.compliance`
-    (or from `baselith.core.compliance.soc2`) emits a `DeprecationWarning` that
-    names 1.7, and the matching `/compliance/...` admin routes are marked
-    `deprecated` in the OpenAPI document: `documentation`, `fria`, `ropa`,
-    `post-market`, `risk-management`, `instructions` and `dpia`. Until 1.7 every
-    one keeps working and returns the same object as before. Importing from a
-    defining submodule (`baselith.core.compliance.documents`, say) does not warn,
-    but those modules leave in 1.7 as well. Importing `persistence` does not warn
-    either, because it is not a package `__init__`: the seven stores above are
-    announced here instead.
-
-    What stays: the AI-system inventory (the types, Art. 5 screening, Art. 6
-    classification, the registry and its SQLite store), the deployment-posture
-    check (`profile`), the SOC 2 evidence-collector seam in
-    `baselith.core.compliance.evidence` and, in `persistence.py`,
-    `RecordExistsError`, `SQLiteJsonStore` and `SQLiteAiSystemStore`. The
-    `COMPLIANCE_*` environment variables are unchanged. See the
-    [upgrade notes](../advanced/upgrade-notes.md#the-compliance-governance-artefacts-move-out-of-baselith-core-in-17).
+    What this page covers is what stays: the AI-system inventory (the types,
+    Art. 5 screening, Art. 6 classification, the registry and its SQLite store),
+    the deployment-posture check, the evidence-collector seam and the public
+    SQLite store base.
 
 ## Layout
 
@@ -57,19 +42,10 @@ Opt-in via `COMPLIANCE_ENABLED` (default off); Sacred Core, domain-agnostic.
 | `prohibited.py` | Art. 5 prohibited practices — screened and audited |
 | `classification.py` | Art. 6 classification, including the Art. 6(3) derogation logic |
 | `registry.py` | The inventory; Art. 49 EU-database registration tracking |
-| `risk_management.py` | Art. 9 risk management system |
-| `annex_iv.py` | Art. 11 + Annex IV technical documentation |
-| `instructions.py` | Art. 13 instructions for use (deployer-facing) |
-| `fria.py` | Art. 27 fundamental rights impact assessment |
-| `ropa.py` | GDPR Art. 30 records of processing activities |
-| `dpia.py` | GDPR Art. 35/36 data protection impact assessment |
-| `post_market.py` | Art. 72 post-market monitoring plan |
-| `post_market_service.py` | Plan storage, observations, and the review sweep |
-| `review_sweep.py` | Daily sweep over the recurring reviews (Art. 9/72, GDPR 35) |
 | `profile.py` | Deployment posture check across every subsystem |
-| `documents.py` / `artefact_services.py` | Services for the governance artefacts (leave in 1.7) |
-| `persistence.py` | Durable SQLite stores. `SQLiteJsonStore` is the public base class of the durable stores; subclass it rather than copying the connection setup. It stays, with `RecordExistsError` and `SQLiteAiSystemStore`; the seven other stores leave in 1.7 |
-| `evidence.py` | The SOC 2 evidence-collector seam: `EvidenceDraft`, `EvidenceOutcome`, `CollectorSpec`, `register_evidence_collector` and `registered_collectors`. It imports nothing from `soc2`, so it keeps working when the engine leaves |
+| `profile_sources.py` | The posture-requirement seam: `register_profile_requirements`, `unregister_profile_requirements` and `registered_profile_sources`. Core asks for what it provides; a plugin that provides further obligations adds its own requirements at start-up |
+| `evidence.py` | The evidence-collector seam: `EvidenceDraft`, `EvidenceOutcome`, `CollectorSpec`, `register_evidence_collector` and `registered_collectors`. Core ships no collector; a plugin that owns evidence registers its own at start-up |
+| `persistence.py` | `RecordExistsError`, `SQLiteAiSystemStore` and `SQLiteJsonStore`, the public base class of the durable stores: subclass it rather than copying the connection setup |
 
 ## Registering a system
 
@@ -172,301 +148,6 @@ for duty in await registry.obligations(system.id):
 # …
 ```
 
-## Art. 9 risk management
-
-The obligation most easily mistaken for something the runtime already does.
-`baselith/core/world_model/risk_assessor.py` scores the risk of an *action* the agent is
-about to take; Art. 9 requires a **continuous iterative process across the whole
-lifecycle**, systematically reviewed and updated.
-
-Each `IdentifiedRisk` carries its analysis and its treatment, and a risk only
-**closes** when it is treated, its residual evaluated *and accepted by a named
-person*, **and** verified by testing — Art. 9(8) asks for evidence the measures
-perform, so acceptance alone leaves the risk open.
-
-```python
-from baselith.core.compliance import (
-    HarmCategory, IdentifiedRisk, RiskManagementSystem, RiskTreatment,
-    get_risk_management_service,
-)
-
-file = RiskManagementSystem(
-    system_id=system.id,
-    process_description="Quarterly cycle owned by the risk board.",
-    intended_purpose="Rank applications for a recruiter shortlist.",
-    foreseeable_misuse="Used as the sole decision rather than a shortlist.",
-    testing_regime="Shadow deployment with acceptance thresholds.",
-    deployer_information="Onboarding deck plus written limitations.",
-    responsible_contacts=["risk@acme.example"],
-    post_market_plan_id=plan.id,          # Art. 9(2)(c) feeds from Art. 72
-    risks=[IdentifiedRisk(
-        description="Under-detection for atypical CVs",
-        harm_categories=[HarmCategory.FUNDAMENTAL_RIGHTS],
-        under_foreseeable_misuse=True,
-        treatment=RiskTreatment.REDUCED,
-        measures="Threshold raised; every rejection reviewed.",
-        verification="Shadow run over 4 weeks; no regression.",
-    )],
-)
-service = get_risk_management_service()
-await service.save(file)
-await service.review(file.id)     # raises while any risk is open
-```
-
-`review()` **refuses** while risks remain open. A review signed over untreated
-or unverified risks records something that did not happen — and that record is
-exactly what an auditor would rely on.
-
-Two checks catch the common shortcuts: declaring foreseeable misuse in prose but
-analysing no risk under it is reported as a gap (Art. 9(2)(b)), and a file with
-no link to a post-market plan is reported as missing Art. 9(2)(c).
-
-## Annex IV technical documentation
-
-Nine sections, drawn up *before* placing on the market and kept at the
-authorities' disposal for **10 years** (Art. 18). `draft_from_system()`
-pre-fills what the registry already knows — general description, models,
-oversight contacts, applied standards, declaration — and leaves the rest empty
-on purpose: inventing content the operator never asserted would be worse than an
-obvious gap.
-
-```python
-from baselith.core.compliance import draft_from_system, get_technical_documentation_service
-
-doc = draft_from_system(system)
-print([s.value for s in doc.missing_sections()])
-# ['development_process', 'performance_metrics', 'risk_management', 'lifecycle_changes']
-
-service = get_technical_documentation_service()
-await service.set_section(doc.id, AnnexIVSection.RISK_MANAGEMENT, "…")
-print(doc.to_markdown())     # undocumented sections render as "**Not documented.**"
-```
-
-Approving an incomplete document is allowed but logged as such — the framework
-does not block a governance decision, it refuses to make it invisible.
-
-**Section 5 is the Art. 9 file, section 3/4 come from the Art. 13 instructions.**
-Pass them to the drafter rather than retyping their content:
-
-```python
-doc = draft_from_system(system, risk_file=risk_file, instructions=instructions)
-```
-
-## Art. 13 instructions for use
-
-Annex IV is written for authorities. Art. 13 is a **different artefact for a
-different reader**: the deployer. It is what makes the deployer's own duties
-performable — nobody can assign competent human oversight under Art. 26(2) to
-people who were never told the system's limitations.
-
-Art. 13(3) fixes sixteen content elements; `missing_elements()` names the empty
-ones and `issue()` refuses while any remain.
-
-```python
-from baselith.core.compliance import draft_instructions, get_instructions_service
-
-instructions = draft_instructions(
-    system, risk_file=risk_file, monitoring_plan=plan,
-    provider_contact="dpo@acme.example",
-)
-service = get_instructions_service()
-await service.save(instructions)
-print(instructions.to_markdown())
-await service.issue(instructions.id)      # raises while elements are missing
-```
-
-The draft fills what the framework already knows — identity, purpose, risk
-circumstances from the Art. 9 file, metrics from the Art. 72 plan, oversight
-contacts, and the Art. 12 log description from the audit configuration. What it
-leaves empty is deliberate: how to interpret the output, what the input must
-look like, what degrades accuracy. Inventing those would produce instructions
-that read complete and tell the deployer nothing true.
-
-## GDPR Art. 35/36 DPIA
-
-A DPIA and an Art. 27 FRIA are neighbours, not duplicates, and conflating them
-is how one of the two ends up unperformed: the DPIA protects **personal data**
-and is owed by the *controller* to the supervisory authority; the FRIA protects
-**fundamental rights** broadly and is owed by certain *deployers*. A system can
-need both, one, or neither.
-
-The gate that matters is Art. 36(1): where residual risk stays high after the
-envisaged measures, **prior consultation with the supervisory authority is a
-precondition for processing**, not a follow-up.
-
-```python
-from baselith.core.compliance import get_dpia_service
-
-service = get_dpia_service()
-await service.save(dpia)
-completed = await service.complete(dpia.id)   # raises on missing Art. 35(7) elements
-
-completed.may_start_processing   # False while a high residual risk is unconsulted
-await service.record_prior_consultation(dpia.id)
-```
-
-`await service.blocked()` lists every assessment whose processing may not
-lawfully start yet.
-
-Art. 35(9) is satisfied either by recording the views of data subjects **or** by
-recording why they were not sought — silence on both counts is reported as a
-gap.
-
-## Art. 27 FRIA
-
-Six statutory elements. `missing_elements()` names the empty ones, and
-`FriaService.complete()` **refuses** to stamp an assessment complete while any
-are missing — a completion flag over empty statutory elements is a false claim
-in the record.
-
-```python
-from baselith.core.compliance import FriaRisk, FundamentalRightsImpactAssessment, get_fria_service
-
-fria = FundamentalRightsImpactAssessment(
-    system_id=system.id,
-    deployer="City of Example",
-    processes_description="Benefit eligibility pre-screening.",
-    usage_period="12 months from go-live",
-    usage_frequency="Per application, ~400/day",
-    affected_categories=["applicants", "dependants"],
-    risks=[FriaRisk(description="Under-detection for atypical households")],
-    human_oversight_measures="Caseworker reviews every negative outcome.",
-    measures_if_materialised="Suspend automation, re-review manually.",
-    governance_arrangements="Monthly review by the data ethics board.",
-    complaint_mechanism="Published appeal route with a 10-day SLA.",
-)
-service = get_fria_service()
-await service.save(fria)
-await service.complete(fria.id)          # raises if any element is empty
-await service.notify_authority(fria.id)  # Art. 27(3)
-```
-
-## GDPR Art. 30 ROPA
-
-The first artefact a supervisory authority asks for. Controller entries
-(Art. 30(1)) and processor entries (Art. 30(2)) share one model with different
-required-element sets; a third-country transfer with neither safeguard nor
-documented derogation is reported as incomplete.
-
-```python
-from baselith.core.compliance import ProcessingActivity, get_ropa_service
-
-await get_ropa_service().save(
-    ProcessingActivity(
-        name="Support ticket triage",
-        controller_name="Acme",
-        controller_contact="dpo@acme.example",
-        purposes=["Route tickets to the right queue"],
-        data_subject_categories=["customers"],
-        personal_data_categories=["email", "ticket body"],
-        recipient_categories=["support staff"],
-        retention_period="24 months after ticket closure",
-        security_measures="Encryption at rest, RBAC, audit logging.",
-        ai_system_id=system.id,
-    )
-)
-```
-
-`review()` stamps a periodic review — a ROPA nobody revisits goes stale
-silently.
-
-## Art. 72 post-market monitoring
-
-Conformity assessment is a snapshot; Art. 72 is the obligation that the snapshot
-keeps being true. A plan declares the metrics watched in production with their
-alert thresholds; observations are evaluated as they arrive.
-
-```python
-from baselith.core.compliance import MonitoringMetric, PostMarketMonitoringPlan
-from baselith.core.compliance.post_market import ThresholdDirection
-
-plan = PostMarketMonitoringPlan(
-    system_id=system.id,
-    objectives="Detect accuracy drift and rising escalation rates.",
-    metrics=[
-        MonitoringMetric(name="accuracy", threshold=0.9,
-                         direction=ThresholdDirection.LOWER_BOUND),
-        MonitoringMetric(name="escalation_rate", threshold=0.15,
-                         direction=ThresholdDirection.UPPER_BOUND),
-    ],
-    data_sources=["inference logs", "human review queue"],
-    corrective_action_process="Freeze rollout, open an Art. 73 assessment.",
-    responsible_contacts=["ml-ops@acme.example"],
-)
-
-observation = plan.observe("accuracy", 0.86)
-if observation.is_breach:
-    # A breach is the usual trigger for the Art. 73 serious-incident question.
-    ...
-```
-
-An undeclared metric raises `KeyError` rather than appending silently — an
-observation nobody planned for is a plan gap. `is_review_overdue()` treats a
-plan that was *never* reviewed as overdue once its cadence has elapsed since
-creation: "not started" is not "not due".
-
-`PostMarketService` is what keeps the plan **alive**, which is the actual
-Art. 72(1) requirement — a plan drawn up at launch and never revisited monitors
-nothing:
-
-```python
-from baselith.core.compliance import get_post_market_service
-
-service = get_post_market_service()
-await service.save(plan)
-observation = await service.observe(plan.id, "accuracy", 0.86)   # persisted
-await service.review(plan.id)                                    # resets the cadence
-
-await service.overdue_reviews()      # plans past their cadence, never-reviewed included
-await service.open_breaches()        # (plan, observation) pairs that breached
-await service.incomplete()           # plans missing an Art. 72 element
-```
-
-Observations are stored **inside** the plan, so the collected-data history — the
-evidence that monitoring was actually active — survives a restart with it.
-Breaches are audited as *failed* events so they stand out in the trail instead
-of blending into routine telemetry.
-
-`observe()` and `review()` change the stored plan **atomically**: read, change
-and write are one step, so observations that overlap are all kept — also across
-workers sharing one SQLite file, where the step is a single write transaction.
-A custom `PostMarketStore` gets the same guarantee by offering
-`update(plan_id, change)` (apply `change` to the stored plan and return
-`(plan, result)`, or `None` for an unknown id), as both bundled stores do. A
-store without it still works: the service then serialises its own
-read-change-write, which protects one process and not several.
-
-## The review sweep
-
-Three obligations here are **recurring**, and each fails the same way — the
-artefact is produced once, nobody revisits it, and it quietly stops describing
-the system it documents:
-
-| Obligation | What goes stale |
-| ---------- | --------------- |
-| **Art. 9(1)** | The risk file, "regularly systematically reviewed and updated" |
-| **Art. 72(1)** | The monitoring system, which must stay *active* |
-| **GDPR Art. 35(11)** | The DPIA, reviewed where the risk changes |
-
-`ComplianceReviewScheduler` polls all three daily and emits one warning per
-overdue artefact **naming the article behind it**, plus a single audit record.
-It also surfaces DPIAs whose processing may not lawfully start because the
-Art. 36(1) prior consultation is outstanding — the one state here that is not
-merely untidy but unlawful.
-
-```python
-from baselith.core.compliance import ComplianceReviewScheduler, sweep_summary
-
-findings = await ComplianceReviewScheduler().sweep()
-if sweep_summary(findings)["needs_attention"]:
-    alert(findings)
-```
-
-Each subsystem is swept independently: a broken store in one must not hide the
-overdue artefacts in the others. Enable it with
-`COMPLIANCE_POST_MARKET_SWEEP_ENABLED`; a per-artefact `overdue_reviews()` that
-nobody polls only moves the failure one step, to information that exists unread.
-
 Bias examination for Art. 10(2)(f)/(g) and Art. 15 lives next door in
 [`baselith/core/evaluation/fairness.py`](evaluation.md) — group selection rates,
 demographic parity, disparate impact, equalized odds and per-group accuracy.
@@ -494,43 +175,23 @@ another tenant gets `403` whatever it holds, `compliance:manage` and the
 | `POST /compliance/systems/{id}/lifecycle` | Advance the lifecycle stage |
 | `GET /compliance/summary` | Inventory roll-up by category |
 | `GET /compliance/pending-registration` | Open Art. 49 EU-database duties |
-| `GET /compliance/documentation` | Annex IV documents, with missing sections named |
-| `POST /compliance/documentation/draft` | Draft Annex IV from a registered system |
-| `GET /compliance/risk-management` | Art. 9 files, flagging overdue reviews |
-| `GET /compliance/risk-management/{id}` | One file, rendered as Annex IV §5 |
-| `POST /compliance/risk-management/{id}/review` | Art. 9(1) review (422 if risks are open) |
-| `GET /compliance/instructions` | Art. 13 instructions, missing elements named |
-| `GET /compliance/instructions/{id}` | One set, rendered for the deployer |
-| `POST /compliance/instructions/draft` | Draft Art. 13 from registry + risk file + plan |
-| `POST /compliance/instructions/{id}/issue` | Issue to deployers (422 if incomplete) |
-| `GET /compliance/dpia` | DPIAs; `blocked_only` = may not start processing |
-| `POST /compliance/dpia/{id}/complete` | Complete (422 if Art. 35(7) elements missing) |
-| `POST /compliance/dpia/{id}/prior-consultation` | Record the Art. 36(1) consultation |
 | `GET /compliance/automated-decisions` | Art. 22 activities and their safeguard posture |
 | `GET /compliance/automated-decisions/{id}/subject-information` | The Art. 15(1)(h) disclosure |
-| `GET /compliance/fria` | Art. 27 assessments, with missing elements named |
-| `GET /compliance/ropa` | The Art. 30 register |
-| `GET /compliance/post-market` | Art. 72 plans, flagging overdue reviews |
-| `POST /compliance/post-market/{id}/observe` | Record a production measurement |
-| `POST /compliance/post-market/{id}/review` | Record a plan review |
 | `GET /compliance/profile` | Report the deployment posture against the profile |
 | `GET /compliance/audit/verify` | Verify the audit trail's hash chain (re-hashed on a worker thread, so other requests keep being served) |
 
-The documentation, risk-management, instructions, dpia, fria, ropa and
-post-market routes are `deprecated` since 1.6 and are removed in 1.7; the
-systems, summary, pending-registration, automated-decisions, profile and audit
-routes stay.
+The documentation, fria, ropa, post-market, risk-management, instructions and
+dpia routes were removed in 1.7 and answer `404`; the routes above are the whole
+surface.
 
 Every `GET` that lists records is [cursor-paginated](../api/rest.md#pagination)
 (`limit` 1–200, default 50, plus `cursor`; the answer adds `next_cursor` and
 `has_more` beside the list key). Payloads are bounded (names ≤ 200 characters,
-free text ≤ 10 000, lists ≤ 100 items, an observation's `context` ≤ 50 keys and
-16 KiB serialised). Every route is also served under `/v1` (the unprefixed
-paths are [deprecated](../api/rest.md#api-versioning)).
+free text ≤ 10 000, lists ≤ 100 items). Every route is also served under
+`/v1` (the unprefixed paths are [deprecated](../api/rest.md#api-versioning)).
 
 The surface is read-heavy plus the few transitions that carry a regulatory
-meaning. Authoring an Annex IV section or a FRIA is document work and belongs in
-a document tool, not a JSON POST.
+meaning: register, reclassify and advance the lifecycle.
 
 `POST /compliance/systems` records a declared prohibited practice as
 `PROHIBITED` rather than rejecting it — inventorying a banned system is a
@@ -558,12 +219,18 @@ export BASELITH_COMPLIANCE_PROFILE_STRICT=true   # fail startup on any gap
 | `ai-act-high-risk` | the above plus the AI system registry and Art. 73 clock |
 | `full` | every regime |
 
-The AI Act profiles also require a **durable path for every artefact store** and
-the review sweep. That is deliberate: Art. 18 obliges holding the documentation
-at the authorities' disposal for ten years, so an artefact kept only in memory is
-not an artefact — it is a computation that happened once. A profile that
-reported "satisfied" over volatile stores would be the exact false assurance
-these checks exist to prevent.
+A profile asks for the settings of what **this package provides**: the audit
+trail, privacy and retention, the incident clocks, the Art. 50 disclosures and the
+AI-system inventory, whose durable store (`COMPLIANCE_REGISTRY_DB_PATH`) the
+`ai-act-high-risk` and `full` profiles require. It does not ask for the stores or
+the review sweep of the governance artefacts that were removed in 1.7, so no
+variable that nothing reads has to be invented to satisfy a posture, and a
+satisfied report never vouches for an artefact this package cannot hold. The
+obligations of Art. 9, 11, 13, 27 and 72 are listed as *not provided* in the
+[regulatory matrix](../advanced/regulatory-compliance.md) and a profile does not
+evaluate them. Art. 18 obliges holding documentation at the authorities' disposal
+for ten years, which is why the inventory's volatile store is reported rather
+than waved through.
 
 The profile **reports; it never turns anything on.** Silently enabling durable
 audit storage, retention sweeps or incident clocks because an env var named a
@@ -579,12 +246,90 @@ for gap in report.gaps:
     print(gap.setting, "→", gap.why)
 ```
 
-## SOC 2 readiness
+## Adding requirements to a posture
 
-The same package carries a sub-package for a different kind of obligation: not a
-statute with a clock but an attestation an auditor issues. See
-[SOC 2 Readiness](soc2.md) for controls, hash-anchored evidence, readiness and
-the auditor's package.
+Whatever provides further obligations (a plugin that keeps its own records, for
+example) says what a posture means for it, in the one report the operator reads.
+`baselith.core.compliance.profile_sources` is the registry: a plugin registers a
+*source* at `initialize`, a function that receives the profile under evaluation
+and returns the `Requirement` objects that profile imposes on it, or none. Core
+never imports such a plugin.
+
+```python
+from baselith.core.compliance import (
+    ComplianceProfile,
+    Requirement,
+    register_profile_requirements,
+)
+
+
+def records_requirements(profile: ComplianceProfile) -> list[Requirement]:
+    if profile not in (ComplianceProfile.AI_ACT_HIGH_RISK, ComplianceProfile.FULL):
+        return []
+    path = my_settings().records_db_path
+    return [
+        Requirement(
+            setting="MY_RECORDS_DB_PATH",
+            why="Art. 18: the records are held for ten years.",
+            expected="a filesystem path",
+            satisfied=bool(path),
+            actual=path,
+        )
+    ]
+
+
+register_profile_requirements("my-records", records_requirements)
+```
+
+A source is asked once per evaluation, never for the `off` profile, and the
+requirements it returns follow core's in the report. Registering a name again
+replaces its source; `unregister_profile_requirements(name)` removes it. A source
+that raises does not disappear: the report shows a gap named after it, with the
+kind of failure and never its message, so a posture nobody could evaluate cannot
+read as met, and strict mode refuses to start.
+
+## The evidence-collector seam
+
+Some obligations are met by an attestation an auditor issues rather than by a
+statute with a clock. Whatever gathers that evidence reads facts the platform
+already holds, and the facts belong to the code that owns them, so the registry
+of collectors is a seam in core. Core registers no collector and runs none:
+whatever consumes the registry reads `registered_collectors()` and awaits each
+`run`. `baselith.core.compliance.evidence` defines what a collector returns
+(`EvidenceDraft`, with an `EvidenceOutcome` of `operated`, `exception` or
+`informational`) and where it registers:
+
+```python
+from baselith.core.compliance import (
+    EvidenceDraft,
+    EvidenceOutcome,
+    register_evidence_collector,
+    registered_collectors,
+)
+
+
+async def backup_restore_drill() -> EvidenceDraft:
+    return EvidenceDraft(
+        title="Backup restore drill",
+        summary="The latest backup restored into a scratch database.",
+        outcome=EvidenceOutcome.OPERATED,
+    )
+
+
+register_evidence_collector(
+    "backup_restore_drill",
+    backup_restore_drill,
+    description="Restores the latest backup into a scratch database",
+    criteria=("A1.3",),
+)
+print(sorted(registered_collectors()))   # ['backup_restore_drill']
+```
+
+Registration is idempotent (a second call under the same name replaces the
+first) and core registers nothing itself: a plugin that owns evidence registers
+its collectors from `initialize`, and core never imports a plugin.
+`registered_collectors()` returns a copy, so a caller cannot mutate the registry
+by editing the result.
 
 ## What this module does not do
 
@@ -593,22 +338,19 @@ the auditor's package.
   each step happened.
 - **It does not register with the EU database.** Art. 49 is an act toward the
   Commission; the registry tracks the duty and the returned id.
-- **It does not judge substance.** A FRIA with all six elements filled in may
-  still be a bad FRIA. Completeness is checkable; adequacy is not.
+- **It does not produce the governance artefacts.** Technical documentation,
+  the risk file, instructions for use, the FRIA, the ROPA, the DPIA and
+  post-market monitoring were removed in 1.7; no replacement is shipped in this
+  package.
 - **It is not legal advice.** `obligations_for()` is a checklist so an operator
   does not reconstruct it by hand — not a substitute for counsel.
 
 ## Durability
 
-Every store defaults to in-memory: right for a framework, wrong for production,
-where these records must outlive the process by years. Set
-`COMPLIANCE_REGISTRY_DB_PATH`, `COMPLIANCE_DOCUMENTS_DB_PATH`,
-`COMPLIANCE_FRIA_DB_PATH`, `COMPLIANCE_ROPA_DB_PATH`,
-`COMPLIANCE_POST_MARKET_DB_PATH`, `COMPLIANCE_RISK_DB_PATH`,
-`COMPLIANCE_INSTRUCTIONS_DB_PATH`, `COMPLIANCE_DPIA_DB_PATH` and, for the
-[SOC 2 readiness](soc2.md) engagement, `COMPLIANCE_SOC2_DB_PATH`. Every registration,
-reclassification and document write also lands in the
-[audit trail](audit-trail.md) as a `compliance.*` event.
+The registry store defaults to in-memory: right for a framework, wrong for
+production, where the inventory must outlive the process by years. Set
+`COMPLIANCE_REGISTRY_DB_PATH`. Every registration and reclassification also
+lands in the [audit trail](audit-trail.md) as a `compliance.*` event.
 
 The SQLite stores (`baselith/core/compliance/persistence.py`) never run a statement on the
 event loop: every public store operation makes exactly one `asyncio.to_thread`
@@ -618,6 +360,14 @@ Connections stay persistent and shared (`check_same_thread=False` plus an
 internal `RLock`, `PRAGMA journal_mode=WAL`); return values, exception types and
 transactional behaviour are unchanged.
 
+`SQLiteJsonStore` is the public base of those stores. A subclass names its own
+table, serializes its record to a JSON-able `dict` and wraps one blocking helper
+per operation: `_save` (upsert), `_add` (insert once; a second insert of the same
+id raises `RecordExistsError`), `_load`, `_load_all` and `_remove`; a
+read-modify-write that must not lose a concurrent writer's change calls
+`_mutate` through `asyncio.to_thread`, which holds the write lock from the read
+to the commit and rolls back when the change raises.
+
 Each file is **owner-only**: the store sets it to `0600` when it opens it,
 whatever the process umask says, because these are regulatory records and some
-name people. That covers every path above, the SOC 2 file included.
+name people.

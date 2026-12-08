@@ -16,7 +16,6 @@ register_module_aliases(
         "async_runs": "routes.async_runs",
         "chat": "routes.chat",
         "chat_ws": "routes.chat_ws",
-        "compliance_artefacts": "routes.compliance_artefacts",
         "console": "routes.console",
         "evaluation": "routes.evaluation",
         "feedback": "routes.feedback",

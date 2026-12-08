@@ -1,13 +1,18 @@
-"""AI-governance configuration (EU AI Act, GDPR accountability artefacts).
+"""AI-governance configuration (EU AI Act inventory and posture).
 
-Gates the AI system registry and the compliance document registries (Annex IV
-technical documentation, Art. 27 FRIA, GDPR Art. 30 ROPA). Opt-in and
-default-off: with ``COMPLIANCE_ENABLED`` unset nothing is registered and no
-storage is touched.
+Gates the AI system registry and the compliance routes. Opt-in and default-off:
+with ``COMPLIANCE_ENABLED`` unset nothing is registered and no storage is
+touched.
 
-Every store defaults to in-memory. That is the right default for a framework
-(tests, single-process development) and the wrong one for production, where
-these records must outlive the process by years — set the DB paths.
+The registry store defaults to in-memory. That is the right default for a
+framework (tests, single-process development) and the wrong one for production,
+where the inventory must outlive the process by years — set the DB path.
+
+The settings of the governance artefacts that were removed in 1.7 (their store
+paths and the review-sweep switch) bind nothing here; a deployment that still
+sets them boots as before. Whatever provides those artefacts reads its own, and
+adds them to a regulatory posture through
+:func:`~baselith.core.compliance.profile_sources.register_profile_requirements`.
 """
 
 from __future__ import annotations
@@ -37,41 +42,12 @@ class ComplianceConfig(AliasedSettings):
         default=False, alias="COMPLIANCE_BLOCK_PROHIBITED_PRACTICES"
     )
 
-    #: Durable stores. Unset keeps the non-durable in-memory reference stores,
-    #: so behaviour is unchanged unless a path is provided.
+    #: Durable store of the AI system registry. Unset keeps the non-durable
+    #: in-memory reference store, so behaviour is unchanged unless a path is
+    #: provided.
     registry_db_path: str | None = Field(
         default=None, alias="COMPLIANCE_REGISTRY_DB_PATH"
     )
-    documents_db_path: str | None = Field(
-        default=None, alias="COMPLIANCE_DOCUMENTS_DB_PATH"
-    )
-    fria_db_path: str | None = Field(default=None, alias="COMPLIANCE_FRIA_DB_PATH")
-    ropa_db_path: str | None = Field(default=None, alias="COMPLIANCE_ROPA_DB_PATH")
-    post_market_db_path: str | None = Field(
-        default=None, alias="COMPLIANCE_POST_MARKET_DB_PATH"
-    )
-    risk_db_path: str | None = Field(default=None, alias="COMPLIANCE_RISK_DB_PATH")
-    instructions_db_path: str | None = Field(
-        default=None, alias="COMPLIANCE_INSTRUCTIONS_DB_PATH"
-    )
-    dpia_db_path: str | None = Field(default=None, alias="COMPLIANCE_DPIA_DB_PATH")
-    #: SOC 2 readiness: scopes, controls and evidence, in one file. Evidence
-    #: recorded over a Type II period must outlive the process by the length of
-    #: the audit, so set it before the first engagement.
-    soc2_db_path: str | None = Field(default=None, alias="COMPLIANCE_SOC2_DB_PATH")
-
-    #: Run the daily Art. 72 review sweep, which surfaces plans past their
-    #: review cadence. Off by default like every other background loop.
-    post_market_sweep_enabled: bool = Field(
-        default=False, alias="COMPLIANCE_POST_MARKET_SWEEP_ENABLED"
-    )
-
-    #: Identity of the operator, used to pre-fill generated documentation.
-    provider_name: str | None = Field(default=None, alias="COMPLIANCE_PROVIDER_NAME")
-    provider_contact: str | None = Field(
-        default=None, alias="COMPLIANCE_PROVIDER_CONTACT"
-    )
-    dpo_contact: str | None = Field(default=None, alias="COMPLIANCE_DPO_CONTACT")
 
 
 _compliance_config: ComplianceConfig | None = None

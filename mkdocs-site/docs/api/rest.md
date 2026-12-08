@@ -104,13 +104,6 @@ handshake has no response a client reliably reads `Deprecation`/`Link`
 headers from, so the deprecation is announced here only. Move WebSocket
 clients to `/v1/chat/ws`.
 
-One announced exception to the `/v1` contract: 17 `/v1/compliance/...`
-operations (the documentation, FRIA, ROPA, post-market, risk-management,
-instructions and DPIA groups) are announced for removal in 1.7. They carry the
-OpenAPI `deprecated` flag only; no runtime `Deprecation` header is sent for them.
-The [upgrade notes](../advanced/upgrade-notes.md#the-compliance-governance-artefacts-move-out-of-baselith-core-in-17)
-list them.
-
 Set `API_V1_ENABLED=false` to disable the `/v1` copies; the unprefixed paths
 are then the only ones and are not marked deprecated.
 
@@ -299,9 +292,7 @@ GET /v1/webhooks/deliveries?limit=50&cursor=eyJvZmZzZXQiOjUwfQ
 | -------- | -------- | ----- |
 | `GET /webhooks`, `GET /webhooks/deliveries` | `endpoints`, `deliveries` | |
 | `GET /compliance/systems`, `/pending-registration` | `systems` | |
-| `GET /compliance/documentation`, `/fria`, `/dpia` | `documents`, `assessments` | |
-| `GET /compliance/ropa`, `/automated-decisions` | `activities` | `in_scope` counts the whole registry |
-| `GET /compliance/post-market`, `/risk-management`, `/instructions` | `plans`, `files`, `instructions` | |
+| `GET /compliance/automated-decisions` | `activities` | `in_scope` counts the whole registry |
 | `GET /prompts` | `prompts` | sorted by name; `total` counts every prompt |
 | `GET /runs/{run_id}/history` | `history` | |
 | `GET /approvals` | `pending` | newest first; keyset cursor on `(updated_at, run_id)` |
@@ -1096,7 +1087,7 @@ omits it leaves these routers unmounted (the table rows marked "mounted by
 | `GET`/`DELETE /admin/dlq`, `GET`/`DELETE /admin/dlq/{job_id}`, `POST /admin/dlq/{job_id}/replay` — list (`limit`/`offset`), inspect, purge, re-enqueue — [Task Queue › DLQ](../core-modules/task-queue.md#dead-letter-queue-dlq) | HTTP Basic (`verify_credentials`) | `ENABLE_FEEDBACK=true` (default); mounted by `create_app()` |
 | `POST`/`GET /webhooks`, `DELETE /webhooks/{endpoint_id}`, `GET /webhooks/deliveries`, `POST /webhooks/deliveries/{delivery_id}/replay` — [Webhooks › Management API](../core-modules/webhooks.md#management-api) | API key / Bearer (`require_user`) + `webhooks:read` / `webhooks:write` scope | `WEBHOOKS_ENABLED=true` |
 | `GET /privacy/providers`, `POST /privacy/export`, `POST /privacy/erase`, `POST /privacy/retention/sweep` (`202`) — [Privacy › Admin API](../core-modules/privacy.md#admin-api) | API key / Bearer (`require_user`) + `privacy:manage` scope | `PRIVACY_ENABLED=true` |
-| `/compliance/*` — systems, summary, documentation, FRIA, RoPA, post-market, profile, audit — [Compliance › Admin API](../core-modules/compliance.md#admin-api) | API key / Bearer (`require_user`) + `compliance:manage` scope, on a credential of the platform tenant (`default`): the registers are deployment-wide, so one bound to another tenant gets `403` whatever its scopes | `COMPLIANCE_ENABLED=true` |
+| `/compliance/*` — systems, summary, pending registration, automated decisions, profile, audit — [Compliance › Admin API](../core-modules/compliance.md#admin-api) | API key / Bearer (`require_user`) + `compliance:manage` scope, on a credential of the platform tenant (`default`): the registers are deployment-wide, so one bound to another tenant gets `403` whatever its scopes | `COMPLIANCE_ENABLED=true` |
 | `GET /runs/{run_id}/history`, `GET /runs/{run_id}/history/{version}`, `GET /runs/{run_id}/events` (SSE), `POST /runs/{run_id}/fork` — [Orchestration › Durable checkpointing](../core-modules/orchestration.md#durable-checkpointing-resume) | HTTP Basic (`verify_credentials`) | `ORCHESTRATOR_CHECKPOINT_ENABLED=true` (default) |
 | `GET /approvals`, `POST /approvals/{run_id}/decision`, `POST /approvals/{run_id}/resume` — [Orchestration › Durable approvals](../core-modules/orchestration.md#durable-human-in-the-loop-approvals-pause-decide-resume) | HTTP Basic (`verify_credentials`) | `ORCHESTRATOR_CHECKPOINT_ENABLED=true` (default) |
 | `GET /workflows`, `POST /workflows/validate`, `POST /workflows/generate`, `GET`/`PUT`/`DELETE /workflows/{id}`, `POST /workflows/{id}/run`, `GET /workflows/runs`, `GET /workflows/runs/{run_id}`, `POST /workflows/runs/{run_id}/resume` — [Workflow Catalog & API](../core-modules/workflow-catalog.md#http-api) | HTTP Basic (`verify_credentials`) | `WORKFLOWS_ENABLED=true` |

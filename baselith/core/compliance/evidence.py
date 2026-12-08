@@ -1,16 +1,16 @@
 """The evidence-collector registry: what a collector returns and where it registers.
 
 A collector reads something the platform already knows and turns it into an
-:class:`EvidenceDraft`. The registry is a seam, not a closed list: core ships
-collectors only for what ``baselith/core/`` itself owns, and a plugin that owns
-other evidence (an access review, a change log) registers its own with
-:func:`register_evidence_collector` at ``initialize`` — core never imports a
-plugin.
+:class:`EvidenceDraft`. The registry is a seam, not a closed list: core ships no
+collector of its own and runs none. A plugin that owns evidence registers its own
+with :func:`register_evidence_collector` at ``initialize`` — core never imports a
+plugin — and whatever consumes the registry reads :func:`registered_collectors`
+and awaits each ``run``.
 
-This module is deliberately independent of any consumer. It imports nothing
-from :mod:`baselith.core.compliance.soc2`, so whatever turns collected drafts
-into attestation evidence can change or leave without taking the registry (and
-every plugin registered against it) down with it.
+This module is deliberately independent of any consumer. It imports nothing but
+the standard library, so whatever turns collected drafts into attestation
+evidence can be replaced without taking the registry (and every plugin
+registered against it) down with it.
 """
 
 from __future__ import annotations

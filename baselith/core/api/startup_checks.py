@@ -13,10 +13,8 @@ import redis.asyncio as redis
 from baselith.core.api._regulatory_startup import (
     check_compliance_profile,
     register_consent_provider,
-    start_post_market_sweep,
     start_regulatory_subsystems,
     start_retention_scheduler,
-    stop_post_market_sweep,
     stop_regulatory_subsystems,
     stop_retention_scheduler,
 )
@@ -393,9 +391,7 @@ __all__ = [
     "check_compliance_profile",
     "register_consent_provider",
     "run_startup_health_checks",
-    "start_post_market_sweep",
     "start_regulatory_subsystems",
-    "stop_post_market_sweep",
     "stop_regulatory_subsystems",
     "start_retention_scheduler",
     "stop_retention_scheduler",

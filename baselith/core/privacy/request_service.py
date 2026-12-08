@@ -3,8 +3,8 @@
 Every step is an audit record (``privacy.request``) naming the request id and
 what happened, never the person: the register's own ``subject_ref`` stays in the
 register. ``milestones`` and ``overdue_milestones`` have the same shape as the
-incident services', so the compliance console's deadline timeline and alerts
-treat a data-subject request like any other running clock.
+incident services', so a deadline timeline or alert built for incidents
+treats a data-subject request like any other running clock.
 """
 
 from __future__ import annotations
