@@ -2,8 +2,8 @@
 
 The incident and transparency subsystems cover events and disclosures. This one
 covers the thing they attach to: **which AI systems do we operate, in which risk
-category, under which role** — and the governance artefacts that follow from
-that answer.
+category, under which role** — and whether the deployment is configured for the
+posture it claims.
 
 | Module | Regulatory anchor |
 | ------ | ----------------- |
@@ -11,27 +11,26 @@ that answer.
 | :mod:`~baselith.core.compliance.prohibited` | Art. 5 prohibited practices, screened and audited |
 | :mod:`~baselith.core.compliance.classification` | Art. 6 classification with the Art. 6(3) derogation logic |
 | :mod:`~baselith.core.compliance.registry` | The inventory, Art. 49 registration tracking |
-| :mod:`~baselith.core.compliance.annex_iv` | Art. 11 + Annex IV technical documentation |
-| :mod:`~baselith.core.compliance.fria` | Art. 27 fundamental rights impact assessment |
-| :mod:`~baselith.core.compliance.ropa` | GDPR Art. 30 records of processing activities |
-| :mod:`~baselith.core.compliance.post_market` | Art. 72 post-market monitoring plan |
+| :mod:`~baselith.core.compliance.profile` | The declared regulatory posture, checked against the configuration |
+| :mod:`~baselith.core.compliance.profile_sources` | The seam through which a plugin adds to what a posture requires |
+| :mod:`~baselith.core.compliance.evidence` | The evidence-collector seam a plugin registers against |
+| :mod:`~baselith.core.compliance.persistence` | The public SQLite JSON-store base and the inventory store |
 
 Opt-in via ``COMPLIANCE_ENABLED``; domain-agnostic infrastructure, so it lives
 in the Sacred Core.
 
-The governance artefacts — technical documentation, risk management,
-instructions for use, the FRIA, the DPIA, the record of processing, the
-post-market plan and the review sweep, with their services — are leaving core.
-Reading one of them from this package still works and warns; it is removed in
-1.7. Import it from its own module until then (the table is in
-:mod:`baselith.core.compliance._moved`).
+The governance artefacts that used to sit beside the inventory — technical
+documentation, risk management, instructions for use, the FRIA, the DPIA, the
+record of processing, the post-market plan and the review sweep, with their
+services — and the SOC 2 readiness package were removed in 1.7; no replacement
+is shipped in this package. Reading one of their names from here raises an
+:class:`AttributeError` that says so.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
-from baselith.core.compliance._moved import moved_getattr
 from baselith.core.compliance.classification import (
     ClassificationResult,
     classify_system,
@@ -48,8 +47,14 @@ from baselith.core.compliance.profile import (
     ComplianceProfile,
     ComplianceProfileError,
     ProfileReport,
+    Requirement,
     enforce_profile,
     evaluate_profile,
+)
+from baselith.core.compliance.profile_sources import (
+    register_profile_requirements,
+    registered_profile_sources,
+    unregister_profile_requirements,
 )
 from baselith.core.compliance.prohibited import (
     ProhibitedPractice,
@@ -76,80 +81,71 @@ from baselith.core.compliance.types import (
     RiskCategory,
 )
 
-if TYPE_CHECKING:  # pragma: no cover - the eager view, for type checkers
-    from baselith.core.compliance.annex_iv import (
-        AnnexIVSection,
-        TechnicalDocumentation,
-        draft_from_system,
-    )
-    from baselith.core.compliance.artefact_services import (
-        DpiaService,
-        InstructionsService,
-        RiskManagementService,
-        get_dpia_service,
-        get_instructions_service,
-        get_risk_management_service,
-        reset_artefact_services,
-    )
-    from baselith.core.compliance.documents import (
-        FriaService,
-        RopaService,
-        TechnicalDocumentationService,
-        get_fria_service,
-        get_ropa_service,
-        get_technical_documentation_service,
-        reset_document_services,
-    )
-    from baselith.core.compliance.dpia import (
-        DataProtectionImpactAssessment,
-        DpiaRisk,
-        DpiaTrigger,
-    )
-    from baselith.core.compliance.fria import (
-        FriaRisk,
-        FundamentalRightsImpactAssessment,
-    )
-    from baselith.core.compliance.instructions import (
-        InstructionsForUse,
-        draft_instructions,
-    )
-    from baselith.core.compliance.post_market import (
-        MonitoringMetric,
-        PostMarketMonitoringPlan,
-        PostMarketObservation,
-    )
-    from baselith.core.compliance.post_market_service import (
-        InMemoryPostMarketStore,
-        PostMarketService,
-        PostMarketStore,
-        get_post_market_service,
-        reset_post_market_service,
-    )
-    from baselith.core.compliance.review_sweep import (
-        ComplianceReviewScheduler,
-        sweep_summary,
-    )
-    from baselith.core.compliance.risk_management import (
-        HarmCategory,
-        IdentifiedRisk,
-        RiskLikelihood,
-        RiskManagementSystem,
-        RiskSeverity,
-        RiskTreatment,
-    )
-    from baselith.core.compliance.ropa import (
-        InternationalTransfer,
-        LawfulBasis,
-        ProcessingActivity,
-        ProcessingRole,
-    )
+#: Names this package exported before 1.7 and no longer does.
+_REMOVED_IN_1_7: Final = frozenset(
+    {
+        "AnnexIVSection",
+        "ComplianceReviewScheduler",
+        "DataProtectionImpactAssessment",
+        "DpiaRisk",
+        "DpiaService",
+        "DpiaTrigger",
+        "FriaRisk",
+        "FriaService",
+        "FundamentalRightsImpactAssessment",
+        "HarmCategory",
+        "IdentifiedRisk",
+        "InMemoryPostMarketStore",
+        "InstructionsForUse",
+        "InstructionsService",
+        "InternationalTransfer",
+        "LawfulBasis",
+        "MonitoringMetric",
+        "PostMarketMonitoringPlan",
+        "PostMarketObservation",
+        "PostMarketService",
+        "PostMarketStore",
+        "ProcessingActivity",
+        "ProcessingRole",
+        "RiskLikelihood",
+        "RiskManagementService",
+        "RiskManagementSystem",
+        "RiskSeverity",
+        "RiskTreatment",
+        "RopaService",
+        "TechnicalDocumentation",
+        "TechnicalDocumentationService",
+        "draft_from_system",
+        "draft_instructions",
+        "get_dpia_service",
+        "get_fria_service",
+        "get_instructions_service",
+        "get_post_market_service",
+        "get_risk_management_service",
+        "get_ropa_service",
+        "get_technical_documentation_service",
+        "reset_artefact_services",
+        "reset_document_services",
+        "reset_post_market_service",
+        "sweep_summary",
+    }
+)
 
-# The names above that only a type checker sees are leaving core. They are not
-# bound here, so each read reaches this hook and warns (see ``_moved``). The hook
-# is hidden from type checkers: bound for them, it would turn every misspelt
-# attribute into ``Any`` instead of an error.
+# Hidden from type checkers: bound for them, the hook would turn every misspelt
+# attribute into ``Any`` instead of an error, and a removed name would stop
+# being flagged at its use. Submodules (``from baselith.core.compliance import
+# persistence``) never reach the hook: the import system finds them itself.
 if not TYPE_CHECKING:
-    __getattr__ = moved_getattr(__name__)
+
+    def __getattr__(name: str) -> object:
+        """Say a removed name was removed, instead of reading as a typo."""
+        if name in _REMOVED_IN_1_7:
+            raise AttributeError(
+                f"{name} was removed from baselith.core.compliance in 1.7; "
+                "no replacement is shipped in this package"
+            )
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     # Types
@@ -177,64 +173,17 @@ __all__ = [
     "AiSystemNotFoundError",
     "get_ai_system_registry",
     "reset_ai_system_registry",
-    # Art. 11 / Annex IV
-    "AnnexIVSection",
-    "TechnicalDocumentation",
-    "draft_from_system",
-    "TechnicalDocumentationService",
-    "get_technical_documentation_service",
-    # Art. 9
-    "HarmCategory",
-    "IdentifiedRisk",
-    "RiskLikelihood",
-    "RiskManagementSystem",
-    "RiskSeverity",
-    "RiskTreatment",
-    "RiskManagementService",
-    "get_risk_management_service",
-    # Art. 13
-    "InstructionsForUse",
-    "draft_instructions",
-    "InstructionsService",
-    "get_instructions_service",
-    # Art. 27
-    "FriaRisk",
-    "FundamentalRightsImpactAssessment",
-    "FriaService",
-    "get_fria_service",
-    # GDPR Art. 35/36
-    "DataProtectionImpactAssessment",
-    "DpiaRisk",
-    "DpiaTrigger",
-    "DpiaService",
-    "get_dpia_service",
-    # GDPR Art. 30
-    "InternationalTransfer",
-    "LawfulBasis",
-    "ProcessingActivity",
-    "ProcessingRole",
-    "RopaService",
-    "get_ropa_service",
-    # Art. 72
-    "MonitoringMetric",
-    "PostMarketMonitoringPlan",
-    "PostMarketObservation",
-    "PostMarketService",
-    "PostMarketStore",
-    "InMemoryPostMarketStore",
-    "get_post_market_service",
-    "reset_post_market_service",
-    "ComplianceReviewScheduler",
-    "sweep_summary",
     # Deployment posture
     "ComplianceProfile",
     "ComplianceProfileError",
     "ProfileReport",
+    "Requirement",
     "evaluate_profile",
     "enforce_profile",
-    # Lifecycle
-    "reset_document_services",
-    "reset_artefact_services",
+    # Posture-requirement seam
+    "register_profile_requirements",
+    "registered_profile_sources",
+    "unregister_profile_requirements",
     # Evidence-collector seam
     "CollectorSpec",
     "EvidenceDraft",

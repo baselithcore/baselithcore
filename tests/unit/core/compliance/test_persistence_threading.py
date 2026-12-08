@@ -73,14 +73,7 @@ class TestJsonStoreBaseIsPublic:
             [
                 "RecordExistsError",
                 "SQLiteAiSystemStore",
-                "SQLiteDpiaStore",
-                "SQLiteFriaStore",
-                "SQLiteInstructionsStore",
                 "SQLiteJsonStore",
-                "SQLitePostMarketStore",
-                "SQLiteRiskManagementStore",
-                "SQLiteRopaStore",
-                "SQLiteTechnicalDocumentationStore",
             ]
         )
         assert all(hasattr(persistence, name) for name in persistence.__all__)

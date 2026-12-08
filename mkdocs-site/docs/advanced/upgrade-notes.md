@@ -887,38 +887,47 @@ that 0.x hid now propagates. `DistributedLock.release()` re-raises a
 It was removed from the `baselith-core` distribution. A deployment that enabled
 it in its plugin configuration must remove the entry.
 
-### The compliance governance artefacts move out of baselith-core in 1.7
+### The compliance governance artefacts were removed from baselith-core in 1.7
 
 Announced in 1.6, removed in 1.7. These pieces of `baselith.core.compliance`
-**leave `baselith-core`, and no replacement is shipped in this package**:
+**are gone from `baselith-core`, and no replacement is shipped in this package**:
 
 - Annex IV technical documentation, the Art. 9 risk file, Art. 13 instructions
   for use and the Art. 27 FRIA;
 - the GDPR Art. 30 ROPA and Art. 35/36 DPIA;
-- Art. 72 post-market monitoring and the review sweep over these records;
+- Art. 72 post-market monitoring and the review sweep over these records, with
+  the services built for them;
 - the seven durable stores of those records in
-  `baselith.core.compliance.persistence` (`SQLiteTechnicalDocumentationStore`,
+  `baselith.core.compliance.persistence`: `SQLiteTechnicalDocumentationStore`,
   `SQLiteFriaStore`, `SQLiteRopaStore`, `SQLitePostMarketStore`,
-  `SQLiteRiskManagementStore`, `SQLiteInstructionsStore` and `SQLiteDpiaStore`);
-  that module does not warn on import, so this is where they are announced;
-- the SOC 2 engine: scopes, controls, evidence, readiness, the criteria
-  catalogue, the starter controls, the auditor's package and the `soc2` stores.
-  Five seam names and `RecordExistsError` can also be read through `soc2`; those
-  are re-exports, and they stay at `baselith.core.compliance.evidence` and
-  `baselith.core.compliance.persistence`.
+  `SQLiteRiskManagementStore`, `SQLiteInstructionsStore` and `SQLiteDpiaStore`;
+- the SOC 2 engine, the whole `baselith.core.compliance.soc2` package: scopes,
+  controls, evidence, readiness, the criteria catalogue, the starter controls,
+  the auditor's package and its stores.
 
-Until 1.7 nothing stops working. Reading one of these names from
-`baselith.core.compliance` or `baselith.core.compliance.soc2` emits a
-`DeprecationWarning` that names 1.7 and returns the very same object as before
-(44 names in all, plus the `soc2` package). Importing from a defining submodule
-(`baselith.core.compliance.documents`, `...soc2.service`) does not warn, but
-those modules go in 1.7 as well. The matching admin routes are marked
-`deprecated` in the OpenAPI document (the versioned `/v1/compliance/...` paths
-below; the unprefixed copies were already
-[deprecated](#every-api-router-is-versioned-the-unprefixed-paths-are-deprecated)
-by API versioning), and in the `sdk/openapi.json` snapshot:
+**What changes for your code:**
 
-| Route group | Under `/v1/compliance` |
+- The package no longer exports 44 names: `AnnexIVSection`, `ComplianceReviewScheduler`, `DataProtectionImpactAssessment`, `DpiaRisk`, `DpiaService`, `DpiaTrigger`, `FriaRisk`, `FriaService`, `FundamentalRightsImpactAssessment`, `HarmCategory`, `IdentifiedRisk`, `InMemoryPostMarketStore`, `InstructionsForUse`, `InstructionsService`, `InternationalTransfer`, `LawfulBasis`, `MonitoringMetric`, `PostMarketMonitoringPlan`, `PostMarketObservation`, `PostMarketService`, `PostMarketStore`, `ProcessingActivity`, `ProcessingRole`, `RiskLikelihood`, `RiskManagementService`, `RiskManagementSystem`, `RiskSeverity`, `RiskTreatment`, `RopaService`, `TechnicalDocumentation`, `TechnicalDocumentationService`, `draft_from_system`, `draft_instructions`, `get_dpia_service`, `get_fria_service`, `get_instructions_service`, `get_post_market_service`, `get_risk_management_service`, `get_ropa_service`, `get_technical_documentation_service`, `reset_artefact_services`, `reset_document_services`, `reset_post_market_service`, `sweep_summary`.
+  Reading one raises `AttributeError: <name> was removed from
+  baselith.core.compliance in 1.7; no replacement is shipped in this package`
+  (`from baselith.core.compliance import <name>` reports it as an `ImportError`,
+  as Python does for any name a package does not define).
+- The defining modules are gone: `annex_iv`, `risk_management`, `instructions`,
+  `fria`, `ropa`, `dpia`, `post_market`, `post_market_service`, `review_sweep`,
+  `documents` and `artefact_services`. Importing one is a plain
+  `ModuleNotFoundError`, and so is importing `baselith.core.compliance.soc2` or
+  anything below it.
+- `baselith.core.compliance.persistence` exports `RecordExistsError`,
+  `SQLiteAiSystemStore` and `SQLiteJsonStore` only.
+- `baselith.core.api.startup_checks` no longer exports `start_post_market_sweep`
+  and `stop_post_market_sweep`, and the application no longer starts a review
+  sweep: setting `COMPLIANCE_POST_MARKET_SWEEP_ENABLED` starts nothing.
+
+**What changes on the wire:** seventeen operations under `/compliance` (and the
+same under `/v1/compliance`) answer `404`. In the OpenAPI document and the
+`sdk/openapi.json` snapshot they are gone.
+
+| Route group | Removed under `/compliance` and `/v1/compliance` |
 |---|---|
 | Technical documentation | `/documentation`, `/documentation/draft` |
 | FRIA | `/fria` |
@@ -928,30 +937,60 @@ by API versioning), and in the `sdk/openapi.json` snapshot:
 | Instructions for use | `/instructions`, `/instructions/{instructions_id}`, `/instructions/draft`, `/instructions/{instructions_id}/issue` |
 | DPIA | `/dpia`, `/dpia/{assessment_id}/complete`, `/dpia/{assessment_id}/prior-consultation` |
 
-The two `/automated-decisions` routes under the same prefix are not announced:
-they serve `baselith.core.privacy.automated_decisions`, which stays.
+The two `/automated-decisions` routes under the same prefix stay: they serve
+`baselith.core.privacy.automated_decisions`.
+
+**What changes in the environment:** twelve `COMPLIANCE_*` variables no longer bind
+anything. A deployment that still sets them boots as before; the values are
+ignored.
+
+```text
+COMPLIANCE_FRIA_DB_PATH               (default: unset)
+COMPLIANCE_ROPA_DB_PATH               (default: unset)
+COMPLIANCE_SOC2_DB_PATH               (default: unset)
+COMPLIANCE_PROVIDER_NAME              (default: unset)
+COMPLIANCE_PROVIDER_CONTACT           (default: unset)
+COMPLIANCE_DPO_CONTACT                (default: unset)
+COMPLIANCE_DOCUMENTS_DB_PATH          (default: unset)
+COMPLIANCE_RISK_DB_PATH               (default: unset)
+COMPLIANCE_INSTRUCTIONS_DB_PATH       (default: unset)
+COMPLIANCE_POST_MARKET_DB_PATH        (default: unset)
+COMPLIANCE_DPIA_DB_PATH               (default: unset)
+COMPLIANCE_POST_MARKET_SWEEP_ENABLED  (default: false)
+```
+
+`COMPLIANCE_ENABLED`, `COMPLIANCE_BLOCK_PROHIBITED_PRACTICES` and
+`COMPLIANCE_REGISTRY_DB_PATH` keep their meaning.
+
+**What changes in the posture check:** the compliance profiles
+(`BASELITH_COMPLIANCE_PROFILE`) ask for the settings of what this package
+provides and no longer for the stores or the review sweep of the removed
+artefacts. The `gdpr`, `ai-act-high-risk` and `full` profiles drop the five store
+paths and `COMPLIANCE_POST_MARKET_SWEEP_ENABLED`; the inventory's
+`COMPLIANCE_REGISTRY_DB_PATH` stays required by `ai-act-high-risk` and `full`. A
+deployment in strict mode (`BASELITH_COMPLIANCE_PROFILE_STRICT=true`) no longer
+has to set variables nothing reads to start, and its report no longer calls the
+posture satisfied on the strength of a store this package does not hold. The
+obligations of the removed artefacts are not evaluated by a profile. Whatever
+provides them can add its own requirements to the same report through
+`baselith.core.compliance.register_profile_requirements`; see
+[AI Governance & Compliance](../core-modules/compliance.md#adding-requirements-to-a-posture).
 
 **What stays:** the AI-system inventory (the types, Art. 5 screening, Art. 6
 classification, the registry and its SQLite store), the deployment-posture check
-(`baselith.core.compliance.profile`), the SOC 2 evidence-collector seam in
+(`baselith.core.compliance.profile`), the evidence-collector seam in
 `baselith.core.compliance.evidence` (`EvidenceDraft`, `EvidenceOutcome`,
 `CollectorSpec`, `register_evidence_collector`, `registered_collectors`) and, in
 `baselith.core.compliance.persistence`, `RecordExistsError`, `SQLiteJsonStore` and
-`SQLiteAiSystemStore`. The `COMPLIANCE_*` environment variables are unchanged.
+`SQLiteAiSystemStore`. The collector seam registers no collector of its own: core
+ships none. The posture-requirement seam
+(`baselith.core.compliance.profile_sources`: `register_profile_requirements`,
+`unregister_profile_requirements`, `registered_profile_sources`, and `Requirement`
+exported next to them) is new in 1.7 and registers no source of its own either.
 
-Two additions land with the announcement. The collector seam is its own module
-and imports nothing from `soc2`, so a plugin that registers collectors should
-import from `baselith.core.compliance.evidence` now: reading those five names
-through `soc2` warns and names that module, and `soc2.RecordExistsError` warns and
-names `baselith.core.compliance.persistence`. The JSON-store base class of the
-durable registers is public as
-`baselith.core.compliance.persistence.SQLiteJsonStore`.
-
-**Action:** if you use any listed piece, find the warnings with
-`python -W error::DeprecationWarning` (or pytest's `-W error::DeprecationWarning`),
-stop depending on them before 1.7, and take any clients of the deprecated routes
-off them. See [AI Governance & Compliance](../core-modules/compliance.md) and
-[SOC 2 Readiness](../core-modules/soc2.md).
+**Action:** if your code imports any of the names, modules or stores above,
+stop depending on them before you upgrade, and take any client of the removed
+routes off them. See [AI Governance & Compliance](../core-modules/compliance.md).
 
 ---
 

@@ -1,20 +1,18 @@
 """
 AI Governance / Compliance Router.
 
-Admin endpoints over the AI system registry and the governance artefacts that
-attach to it — Annex IV technical documentation, Art. 27 FRIA, GDPR Art. 30
-ROPA, Art. 72 post-market monitoring — gated by the ``compliance:manage``
-capability scope on top of ``require_user``. Mounted only when
-``COMPLIANCE_ENABLED`` is set.
+Admin endpoints over the AI system registry — the inventory, the Art. 6 risk
+category, the lifecycle — plus the deployment-posture check, the audit-chain
+verification and the GDPR Art. 22 automated-decision register, gated by the
+``compliance:manage`` capability scope on top of ``require_user``. Mounted only
+when ``COMPLIANCE_ENABLED`` is set.
 
 These records exist to be *shown* — to a DPO, an internal auditor, a market
 surveillance authority. Reaching them only from a Python REPL is not a surface
 those readers have, which is why this router exists.
 
 The API is deliberately read-heavy plus the few state transitions that carry a
-regulatory meaning (register, reclassify, advance lifecycle, review, observe).
-Authoring an Annex IV section or a FRIA is document work that belongs in a
-document tool, not in a JSON POST.
+regulatory meaning (register, reclassify, advance lifecycle).
 """
 
 from __future__ import annotations
@@ -22,9 +20,8 @@ from __future__ import annotations
 import asyncio
 from typing import Annotated, Any
 
-import orjson
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel, Field, StringConstraints, field_validator
+from pydantic import BaseModel, Field, StringConstraints
 
 from baselith.core.api.pagination import PageParams, page_params, paginated
 from baselith.core.auth.manager import AuthManager
@@ -55,7 +52,6 @@ def _enforce(request: Request) -> AuthUser:
 #: documents; nothing a reviewer reads needs more than these.
 _Token = Annotated[str, StringConstraints(min_length=1, max_length=200)]
 _MAX_LIST_ITEMS = 100
-_MAX_CONTEXT_BYTES = 16 * 1024
 
 
 def _bounded_list() -> Any:
@@ -90,26 +86,6 @@ class LifecycleRequest(BaseModel):
     """Move a registered system to a new lifecycle stage."""
 
     stage: str = Field(..., min_length=1, max_length=100)
-
-
-class ObservationRequest(BaseModel):
-    """A production measurement against a post-market monitoring plan."""
-
-    metric: str = Field(..., min_length=1, max_length=200)
-    value: float
-    context: dict[str, Any] = Field(default_factory=dict, max_length=50)
-
-    @field_validator("context")
-    @classmethod
-    def _bounded_context(cls, v: dict[str, Any]) -> dict[str, Any]:
-        """Cap the serialised size: key count alone does not bound nesting."""
-        try:
-            size = len(orjson.dumps(v))
-        except TypeError as exc:
-            raise ValueError("context must be JSON-serialisable") from exc
-        if size > _MAX_CONTEXT_BYTES:
-            raise ValueError(f"context exceeds {_MAX_CONTEXT_BYTES} bytes")
-        return v
 
 
 def _bad_request(exc: Exception) -> HTTPException:
@@ -295,176 +271,13 @@ async def pending_registration(
     return paginated(pending, page, key="systems", serialize=lambda s: s.to_dict())
 
 
-# === Governance artefacts ===================================================
-#
-# Deprecated since 1.6, removed in 1.7: the governance artefacts are leaving
-# core, so every route of the groups below is marked ``deprecated=True``. The
-# inventory (``/systems``, ``/summary``, ``/pending-registration``), ``/profile``,
-# ``/audit/verify`` and ``/automated-decisions`` stay.
-
-
-@router.get("/documentation", deprecated=True)
-async def list_documentation(
-    request: Request,
-    system_id: str | None = None,
-    incomplete_only: bool = False,
-    page: PageParams = Depends(page_params),
-) -> dict[str, Any]:
-    """List Annex IV technical documentation, with the missing sections named."""
-    _enforce(request)
-    from baselith.core.compliance.documents import get_technical_documentation_service
-
-    service = get_technical_documentation_service()
-    if incomplete_only:
-        documents = await service.incomplete()
-    elif system_id:
-        documents = await service.for_system(system_id)
-    else:
-        documents = await service.list_documents()
-    return paginated(documents, page, key="documents", serialize=lambda d: d.to_dict())
-
-
-@router.post(
-    "/documentation/draft", status_code=status.HTTP_201_CREATED, deprecated=True
-)
-async def draft_documentation(request: Request, system_id: str) -> dict[str, Any]:
-    """Draft an Annex IV document from a registered system's known facts."""
-    _enforce(request)
-    from baselith.core.compliance.annex_iv import draft_from_system
-    from baselith.core.compliance.documents import get_technical_documentation_service
-    from baselith.core.compliance.registry import (
-        AiSystemNotFoundError,
-        get_ai_system_registry,
-    )
-
-    try:
-        system = await get_ai_system_registry().require(system_id)
-    except AiSystemNotFoundError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
-        ) from exc
-    document = await get_technical_documentation_service().save(
-        draft_from_system(system)
-    )
-    return document.to_dict()
-
-
-@router.get("/fria", deprecated=True)
-async def list_fria(
-    request: Request,
-    system_id: str | None = None,
-    incomplete_only: bool = False,
-    page: PageParams = Depends(page_params),
-) -> dict[str, Any]:
-    """List Art. 27 FRIAs, with the missing statutory elements named."""
-    _enforce(request)
-    from baselith.core.compliance.documents import get_fria_service
-
-    service = get_fria_service()
-    if incomplete_only:
-        assessments = await service.incomplete()
-    elif system_id:
-        assessments = await service.for_system(system_id)
-    else:
-        assessments = await service.list_assessments()
-    return paginated(
-        assessments, page, key="assessments", serialize=lambda a: a.to_dict()
-    )
-
-
-@router.get("/ropa", deprecated=True)
-async def list_ropa(
-    request: Request,
-    incomplete_only: bool = False,
-    page: PageParams = Depends(page_params),
-) -> dict[str, Any]:
-    """List the GDPR Art. 30 register, with the missing elements named."""
-    _enforce(request)
-    from baselith.core.compliance.documents import get_ropa_service
-
-    service = get_ropa_service()
-    activities = (
-        await service.incomplete()
-        if incomplete_only
-        else await service.list_activities()
-    )
-    return paginated(
-        activities, page, key="activities", serialize=lambda a: a.to_dict()
-    )
-
-
-# === Post-market monitoring =================================================
-
-
-@router.get("/post-market", deprecated=True)
-async def list_post_market(
-    request: Request,
-    system_id: str | None = None,
-    page: PageParams = Depends(page_params),
-) -> dict[str, Any]:
-    """List Art. 72 monitoring plans, flagging overdue reviews."""
-    _enforce(request)
-    from baselith.core.compliance.post_market_service import get_post_market_service
-
-    service = get_post_market_service()
-    plans = (
-        await service.for_system(system_id) if system_id else await service.list_plans()
-    )
-    return paginated(
-        plans,
-        page,
-        key="plans",
-        serialize=lambda p: {**p.to_dict(), "review_overdue": p.is_review_overdue()},
-    )
-
-
-@router.post("/post-market/{plan_id}/observe", deprecated=True)
-async def record_observation(
-    request: Request, plan_id: str, payload: ObservationRequest
-) -> dict[str, Any]:
-    """Record a production measurement against a plan and evaluate its threshold."""
-    _enforce(request)
-    from baselith.core.compliance.post_market_service import get_post_market_service
-
-    try:
-        observation = await get_post_market_service().observe(
-            plan_id, payload.metric, payload.value, context=payload.context
-        )
-    except KeyError as exc:
-        # KeyError subclasses LookupError, so it must be handled first: an
-        # undeclared metric is a 400 (a plan gap), not a missing-plan 404.
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
-        ) from exc
-    except LookupError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
-        ) from exc
-    return observation.to_dict()
-
-
-@router.post("/post-market/{plan_id}/review", deprecated=True)
-async def review_plan(request: Request, plan_id: str) -> dict[str, Any]:
-    """Record a plan review, resetting the Art. 72(1) cadence."""
-    _enforce(request)
-    from baselith.core.compliance.post_market_service import get_post_market_service
-
-    try:
-        plan = await get_post_market_service().review(plan_id)
-    except LookupError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
-        ) from exc
-    return plan.to_dict()
-
-
-# The Art. 9 / Art. 13 / DPIA / Art. 22 artefact endpoints live in a sibling
-# module (500-line cap) and mount under this same prefix and scope.
-from baselith.plugins.api_routers.routes.compliance_artefacts import (  # noqa: E402
-    router as _artefacts_router,
+# The GDPR Art. 22 routes live in a sibling module and mount under this same
+# prefix and scope.
+from baselith.plugins.api_routers.routes.compliance_automated_decisions import (  # noqa: E402
+    router as _automated_decisions_router,
 )
 
-router.include_router(_artefacts_router)
+router.include_router(_automated_decisions_router)
 
 
 # === Deployment posture =====================================================

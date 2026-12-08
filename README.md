@@ -169,7 +169,7 @@ everything domain-specific is a plugin. See the
 | **Interoperability** | MCP server and client, A2A peers, AP2 signed mandates → [MCP](https://docs.baselithcore.xyz/core-modules/mcp/) |
 | **Evaluation and observability** | Trajectory eval in CI, LLM-as-judge, red-team, OTel and Prometheus with USD cost → [Evaluation](https://docs.baselithcore.xyz/core-modules/evaluation/) |
 | **Self-improvement, governed** | Skill evolution and prompt search, every change eval-gated and auditable → [Skill evolution](https://docs.baselithcore.xyz/core-modules/skill-evolution/) |
-| **Compliance** | EU AI Act, GDPR, NIS2, DORA primitives with evidence trails → [Regulatory](https://docs.baselithcore.xyz/advanced/regulatory-compliance/) |
+| **Compliance** | AI-system register with Art. 5 screening and Art. 6 classification, incident clocks (AI Act, GDPR, NIS2, DORA), consent and data-subject requests, transparency disclosures, a deployment-posture check and an audit chain. Governance documents (Annex IV, FRIA, ROPA, DPIA, SOC 2 readiness) are not part of the open-source core from 1.7 → [Regulatory](https://docs.baselithcore.xyz/advanced/regulatory-compliance/) |
 | **Deployment** | Docker, Helm, Terraform, SLO rules, typed SDKs → [Deployment](https://docs.baselithcore.xyz/advanced/deployment/) |
 
 </details>
@@ -180,7 +180,7 @@ Start from a [good first issue](https://github.com/baselithcore/baselithcore/iss
 pick up a [help wanted](https://github.com/baselithcore/baselithcore/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22)
 or ask in [Discussions](https://github.com/baselithcore/baselithcore/discussions).
 [CONTRIBUTING.md](https://github.com/baselithcore/baselithcore/blob/main/CONTRIBUTING.md) covers setup and the quality gates every PR
-passes: 13,000+ tests behind an 85% branch-coverage floor, strict typing, and
+passes: 16,000+ tests behind an 85% branch-coverage floor, strict typing, and
 architecture and docs-consistency checks. See also
 [GOVERNANCE](https://github.com/baselithcore/baselithcore/blob/main/GOVERNANCE.md), [SUPPORT](https://github.com/baselithcore/baselithcore/blob/main/SUPPORT.md), [SECURITY](https://github.com/baselithcore/baselithcore/blob/main/SECURITY.md) and
 the [Code of Conduct](https://github.com/baselithcore/baselithcore/blob/main/CODE_OF_CONDUCT.md).

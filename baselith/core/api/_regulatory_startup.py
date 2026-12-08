@@ -1,9 +1,9 @@
 """Regulatory and retention subsystems brought up by the FastAPI lifespan.
 
-The durable audit trail, the compliance-profile check, the governance review
-sweep, the consent DSR provider and the retention scheduler. Each step is
-individually opt-in and no-ops when its flag is unset. Re-exported from
-:mod:`baselith.core.api.startup_checks`, where the lifespan imports them.
+The durable audit trail, the compliance-profile check, the consent DSR provider
+and the retention scheduler. Each step is individually opt-in and no-ops when
+its flag is unset. Re-exported from :mod:`baselith.core.api.startup_checks`,
+where the lifespan imports them.
 """
 
 from __future__ import annotations
@@ -52,48 +52,6 @@ async def stop_retention_scheduler(app: Any) -> None:
         await scheduler.stop()
     except Exception as exc:
         logger.warning("Retention scheduler shutdown failed: %s", exc)
-
-
-def start_post_market_sweep(app: Any) -> None:
-    """Start the daily governance review sweep when configured.
-
-    Covers the three recurring obligations at once: the Art. 9(1) risk-file
-    review, the Art. 72(1) post-market review, and the GDPR Art. 35(11) DPIA
-    review plus any Art. 36(1) prior consultation still outstanding.
-
-    Opt-in: runs only when ``COMPLIANCE_ENABLED`` and
-    ``COMPLIANCE_POST_MARKET_SWEEP_ENABLED``. Best-effort — never blocks
-    startup.
-    """
-    app.state.post_market_scheduler = None
-    try:
-        from baselith.core.config.compliance import get_compliance_config
-
-        config = get_compliance_config()
-        if not (config.enabled and config.post_market_sweep_enabled):
-            return
-
-        from baselith.core.compliance.review_sweep import ComplianceReviewScheduler
-
-        scheduler = ComplianceReviewScheduler()
-        scheduler.start()
-        app.state.post_market_scheduler = scheduler
-        logger.info(
-            "📋 Compliance review sweep started (AI Act Art. 9/72, GDPR Art. 35)."
-        )
-    except Exception as exc:
-        logger.warning("Compliance review sweep setup failed: %s", exc)
-
-
-async def stop_post_market_sweep(app: Any) -> None:
-    """Stop the governance review sweep if one was started. Best-effort."""
-    scheduler = getattr(app.state, "post_market_scheduler", None)
-    if scheduler is None:
-        return
-    try:
-        await scheduler.stop()
-    except Exception as exc:
-        logger.warning("Compliance review sweep shutdown failed: %s", exc)
 
 
 def check_compliance_profile(app: Any) -> None:
@@ -151,8 +109,7 @@ def start_regulatory_subsystems(app: Any) -> None:
     1. the durable audit trail — first, so every later startup step is already
        covered by it (AI Act Art. 12/19, NIS2 Art. 21(2)(b), GDPR Art. 5(2));
     2. the compliance-profile check, which may fail startup in strict mode;
-    3. the Art. 72 post-market review sweep;
-    4. the consent log, attached to the DSR registry so Art. 15/17 requests
+    3. the consent log, attached to the DSR registry so Art. 15/17 requests
        actually reach it.
 
     Each step is individually opt-in and no-ops when its flag is unset.
@@ -161,7 +118,6 @@ def start_regulatory_subsystems(app: Any) -> None:
 
     start_audit_trail(app)
     check_compliance_profile(app)
-    start_post_market_sweep(app)
     register_consent_provider()
 
 
@@ -169,17 +125,14 @@ async def stop_regulatory_subsystems(app: Any) -> None:
     """Tear the regulatory subsystems down, in reverse order. Best-effort."""
     from baselith.core.observability.audit_setup import stop_audit_trail
 
-    await stop_post_market_sweep(app)
     await stop_audit_trail(app)
 
 
 __all__ = [
     "check_compliance_profile",
     "register_consent_provider",
-    "start_post_market_sweep",
     "start_regulatory_subsystems",
     "start_retention_scheduler",
-    "stop_post_market_sweep",
     "stop_regulatory_subsystems",
     "stop_retention_scheduler",
 ]
