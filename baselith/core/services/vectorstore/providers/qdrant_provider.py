@@ -347,14 +347,14 @@ class QdrantProvider:
         try:
             tenant_id = kwargs.pop("tenant_id", None)
 
-            # qdrant's point-id type also admits UUID, and list is invariant:
-            # a list[int | str] is not a list[int | str | UUID].
-            ids: list[int | str | UUID] = list(point_ids)
-
             if tenant_id:
                 scroll_filter = Filter(
                     must=[
-                        HasIdCondition(has_id=ids),
+                        # A fresh list takes the element type the installed
+                        # client declares for ``has_id``, which has changed
+                        # between releases; a pre-typed variable would pin
+                        # one of them, and list is invariant.
+                        HasIdCondition(has_id=list(point_ids)),
                         FieldCondition(
                             key="tenant_id", match=MatchValue(value=tenant_id)
                         ),

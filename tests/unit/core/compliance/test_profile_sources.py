@@ -55,10 +55,17 @@ def _reset_configs() -> None:
 def _clean(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("BASELITH_COMPLIANCE_PROFILE_STRICT", raising=False)
     _reset_configs()
-    before = set(registered_profile_sources())
-    yield
-    for name in set(registered_profile_sources()) - before:
+    # Every test here starts from the package alone. A source left registered by
+    # whatever ran earlier in the process (a plugin initialised and never shut
+    # down) would otherwise be read as a requirement of this package.
+    inherited = registered_profile_sources()
+    for name in inherited:
         unregister_profile_requirements(name)
+    yield
+    for name in registered_profile_sources():
+        unregister_profile_requirements(name)
+    for name, source in inherited.items():
+        register_profile_requirements(name, source)
     _reset_configs()
 
 
