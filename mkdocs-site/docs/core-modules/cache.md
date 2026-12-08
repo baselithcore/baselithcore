@@ -250,7 +250,13 @@ and return something `np.asarray` can consume.
 - **`SingleFlight`** — in-process: only the first caller for a key runs the
   factory; concurrent callers share the result (or exception). Wired into
   `LLMService.generate_response` miss handling, `SemanticLLMCache.get_or_compute`
-  and `CachedEmbedder.encode`.
+  and `CachedEmbedder.encode`. Cancellation stays with the caller it hits: a
+  cancelled waiter leaves the flight running for the owner and the other
+  waiters, and a cancelled owner hands the flight to the first waiter, which
+  runs its own factory instead of inheriting a cancellation it never asked for.
+  The owner's failure is re-raised to the owner and delivered to the waiters;
+  it is never left unread on the shared future, so asyncio does not log
+  `Future exception was never retrieved` for it.
 - **`RedisSingleFlight`** — **cross-worker**: elects one owner per key via a
   Redis `SET NX EX` lock; other workers poll with exponential backoff,
   re-reading the caller's cache via the `recheck` callable until the owner
