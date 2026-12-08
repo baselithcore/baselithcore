@@ -134,6 +134,12 @@ export BASELITH_COMPLIANCE_PROFILE_STRICT=true
 python backend.py     # fails fast, listing each gap with the article behind it
 ```
 
+The profile checks the settings of what this package provides. The obligations
+the matrix above marks *Not provided* (Art. 9, 11, 13, 27, 72, the ROPA and the
+DPIA) are not evaluated, so a satisfied report says nothing about them. Whatever
+provides them adds its own requirements to the same report; see
+[adding requirements to a posture](../core-modules/compliance.md#adding-requirements-to-a-posture).
+
 ```python
 from baselith.core.compliance import ComplianceProfile, evaluate_profile
 from baselith.core.observability.audit_setup import get_durable_audit_sink

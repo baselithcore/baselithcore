@@ -8,10 +8,11 @@ The registry store defaults to in-memory. That is the right default for a
 framework (tests, single-process development) and the wrong one for production,
 where the inventory must outlive the process by years — set the DB path.
 
-Six more settings (five store paths and the sweep switch) are read only by the
-compliance profile check (:mod:`baselith.core.compliance.profile`), which reports
-whether a deployment declaring a regulatory posture has configured them. Nothing
-in this package stores or schedules anything on their account.
+The settings of the governance artefacts that were removed in 1.7 (their store
+paths and the review-sweep switch) bind nothing here; a deployment that still
+sets them boots as before. Whatever provides those artefacts reads its own, and
+adds them to a regulatory posture through
+:func:`~baselith.core.compliance.profile_sources.register_profile_requirements`.
 """
 
 from __future__ import annotations
@@ -46,33 +47,6 @@ class ComplianceConfig(AliasedSettings):
     #: provided.
     registry_db_path: str | None = Field(
         default=None, alias="COMPLIANCE_REGISTRY_DB_PATH"
-    )
-
-    #: Reported by the compliance profile check as a durable-store requirement of
-    #: the ``ai-act-high-risk`` and ``full`` postures; no module of this package
-    #: reads it to open a store.
-    documents_db_path: str | None = Field(
-        default=None, alias="COMPLIANCE_DOCUMENTS_DB_PATH"
-    )
-    #: Reported by the compliance profile check, like ``COMPLIANCE_DOCUMENTS_DB_PATH``.
-    risk_db_path: str | None = Field(default=None, alias="COMPLIANCE_RISK_DB_PATH")
-    #: Reported by the compliance profile check, like ``COMPLIANCE_DOCUMENTS_DB_PATH``.
-    instructions_db_path: str | None = Field(
-        default=None, alias="COMPLIANCE_INSTRUCTIONS_DB_PATH"
-    )
-    #: Reported by the compliance profile check, like ``COMPLIANCE_DOCUMENTS_DB_PATH``.
-    post_market_db_path: str | None = Field(
-        default=None, alias="COMPLIANCE_POST_MARKET_DB_PATH"
-    )
-    #: Reported by the compliance profile check as a requirement of the ``gdpr``
-    #: and ``full`` postures; no module of this package reads it to open a store.
-    dpia_db_path: str | None = Field(default=None, alias="COMPLIANCE_DPIA_DB_PATH")
-
-    #: Reported by the compliance profile check, which asks whether a recurring
-    #: review sweep is switched on. This package runs no sweep: setting it starts
-    #: nothing.
-    post_market_sweep_enabled: bool = Field(
-        default=False, alias="COMPLIANCE_POST_MARKET_SWEEP_ENABLED"
     )
 
 

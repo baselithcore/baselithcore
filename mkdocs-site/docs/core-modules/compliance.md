@@ -43,6 +43,7 @@ Opt-in via `COMPLIANCE_ENABLED` (default off); Sacred Core, domain-agnostic.
 | `classification.py` | Art. 6 classification, including the Art. 6(3) derogation logic |
 | `registry.py` | The inventory; Art. 49 EU-database registration tracking |
 | `profile.py` | Deployment posture check across every subsystem |
+| `profile_sources.py` | The posture-requirement seam: `register_profile_requirements`, `unregister_profile_requirements` and `registered_profile_sources`. Core asks for what it provides; a plugin that provides further obligations adds its own requirements at start-up |
 | `evidence.py` | The evidence-collector seam: `EvidenceDraft`, `EvidenceOutcome`, `CollectorSpec`, `register_evidence_collector` and `registered_collectors`. Core ships no collector; a plugin that owns evidence registers its own at start-up |
 | `persistence.py` | `RecordExistsError`, `SQLiteAiSystemStore` and `SQLiteJsonStore`, the public base class of the durable stores: subclass it rather than copying the connection setup |
 
@@ -218,18 +219,18 @@ export BASELITH_COMPLIANCE_PROFILE_STRICT=true   # fail startup on any gap
 | `ai-act-high-risk` | the above plus the AI system registry and Art. 73 clock |
 | `full` | every regime |
 
-The `ai-act-high-risk` and `full` profiles also report a **durable path for each
-store they name** and the switch for a recurring review sweep, and `gdpr` and
-`full` report a durable path for the DPIA store. Of those settings only
-`COMPLIANCE_REGISTRY_DB_PATH` configures a store this package opens. The others
-(`COMPLIANCE_DOCUMENTS_DB_PATH`, `COMPLIANCE_RISK_DB_PATH`,
-`COMPLIANCE_INSTRUCTIONS_DB_PATH`, `COMPLIANCE_POST_MARKET_DB_PATH`,
-`COMPLIANCE_DPIA_DB_PATH` and `COMPLIANCE_POST_MARKET_SWEEP_ENABLED`) belong to
-artefacts that were removed in 1.7: the profile still reads them and nothing in
-this package starts, stores or schedules anything on their account. A deployment
-that does not keep those artefacts reads them as gaps this package cannot close.
-Art. 18 obliges holding documentation at the authorities' disposal for ten
-years, which is why a volatile store is reported rather than waved through.
+A profile asks for the settings of what **this package provides**: the audit
+trail, privacy and retention, the incident clocks, the Art. 50 disclosures and the
+AI-system inventory, whose durable store (`COMPLIANCE_REGISTRY_DB_PATH`) the
+`ai-act-high-risk` and `full` profiles require. It does not ask for the stores or
+the review sweep of the governance artefacts that were removed in 1.7, so no
+variable that nothing reads has to be invented to satisfy a posture, and a
+satisfied report never vouches for an artefact this package cannot hold. The
+obligations of Art. 9, 11, 13, 27 and 72 are listed as *not provided* in the
+[regulatory matrix](../advanced/regulatory-compliance.md) and a profile does not
+evaluate them. Art. 18 obliges holding documentation at the authorities' disposal
+for ten years, which is why the inventory's volatile store is reported rather
+than waved through.
 
 The profile **reports; it never turns anything on.** Silently enabling durable
 audit storage, retention sweeps or incident clocks because an env var named a
@@ -244,6 +245,48 @@ report = evaluate_profile(ComplianceProfile.AI_ACT_HIGH_RISK)
 for gap in report.gaps:
     print(gap.setting, "→", gap.why)
 ```
+
+## Adding requirements to a posture
+
+Whatever provides further obligations (a plugin that keeps its own records, for
+example) says what a posture means for it, in the one report the operator reads.
+`baselith.core.compliance.profile_sources` is the registry: a plugin registers a
+*source* at `initialize`, a function that receives the profile under evaluation
+and returns the `Requirement` objects that profile imposes on it, or none. Core
+never imports such a plugin.
+
+```python
+from baselith.core.compliance import (
+    ComplianceProfile,
+    Requirement,
+    register_profile_requirements,
+)
+
+
+def records_requirements(profile: ComplianceProfile) -> list[Requirement]:
+    if profile not in (ComplianceProfile.AI_ACT_HIGH_RISK, ComplianceProfile.FULL):
+        return []
+    path = my_settings().records_db_path
+    return [
+        Requirement(
+            setting="MY_RECORDS_DB_PATH",
+            why="Art. 18: the records are held for ten years.",
+            expected="a filesystem path",
+            satisfied=bool(path),
+            actual=path,
+        )
+    ]
+
+
+register_profile_requirements("my-records", records_requirements)
+```
+
+A source is asked once per evaluation, never for the `off` profile, and the
+requirements it returns follow core's in the report. Registering a name again
+replaces its source; `unregister_profile_requirements(name)` removes it. A source
+that raises does not disappear: the report shows a gap named after it, with the
+kind of failure and never its message, so a posture nobody could evaluate cannot
+read as met, and strict mode refuses to start.
 
 ## The evidence-collector seam
 

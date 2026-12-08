@@ -12,6 +12,7 @@ posture it claims.
 | :mod:`~baselith.core.compliance.classification` | Art. 6 classification with the Art. 6(3) derogation logic |
 | :mod:`~baselith.core.compliance.registry` | The inventory, Art. 49 registration tracking |
 | :mod:`~baselith.core.compliance.profile` | The declared regulatory posture, checked against the configuration |
+| :mod:`~baselith.core.compliance.profile_sources` | The seam through which a plugin adds to what a posture requires |
 | :mod:`~baselith.core.compliance.evidence` | The evidence-collector seam a plugin registers against |
 | :mod:`~baselith.core.compliance.persistence` | The public SQLite JSON-store base and the inventory store |
 
@@ -46,8 +47,14 @@ from baselith.core.compliance.profile import (
     ComplianceProfile,
     ComplianceProfileError,
     ProfileReport,
+    Requirement,
     enforce_profile,
     evaluate_profile,
+)
+from baselith.core.compliance.profile_sources import (
+    register_profile_requirements,
+    registered_profile_sources,
+    unregister_profile_requirements,
 )
 from baselith.core.compliance.prohibited import (
     ProhibitedPractice,
@@ -170,8 +177,13 @@ __all__ = [
     "ComplianceProfile",
     "ComplianceProfileError",
     "ProfileReport",
+    "Requirement",
     "evaluate_profile",
     "enforce_profile",
+    # Posture-requirement seam
+    "register_profile_requirements",
+    "registered_profile_sources",
+    "unregister_profile_requirements",
     # Evidence-collector seam
     "CollectorSpec",
     "EvidenceDraft",

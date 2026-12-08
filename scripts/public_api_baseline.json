@@ -355,6 +355,7 @@
       "ProhibitedPractice",
       "ProhibitedPracticeError",
       "ProhibitionScreening",
+      "Requirement",
       "RiskCategory",
       "classify_system",
       "enforce_practices",
@@ -363,9 +364,12 @@
       "get_ai_system_registry",
       "obligations_for",
       "register_evidence_collector",
+      "register_profile_requirements",
       "registered_collectors",
+      "registered_profile_sources",
       "reset_ai_system_registry",
-      "screen_practices"
+      "screen_practices",
+      "unregister_profile_requirements"
     ],
     "baselith.core.config": [
       "AppConfig",

@@ -216,14 +216,8 @@ Declared in `baselith.core.config.compliance`.
 | Variable | Type | Default | Description |
 | --- | --- | --- | --- |
 | `COMPLIANCE_BLOCK_PROHIBITED_PRACTICES` | `bool` | `False` | : Refuse to register a system that declares an Art. 5 prohibited practice, : instead of recording it as PROHIBITED and continuing. Off by default so : an operator can inventory a system *before* deciding to retire it. |
-| `COMPLIANCE_DOCUMENTS_DB_PATH` | `str \| None` | *empty* | : Reported by the compliance profile check as a durable-store requirement of : the `ai-act-high-risk` and `full` postures; no module of this package : reads it to open a store. |
-| `COMPLIANCE_DPIA_DB_PATH` | `str \| None` | *empty* | : Reported by the compliance profile check as a requirement of the `gdpr` : and `full` postures; no module of this package reads it to open a store. |
 | `COMPLIANCE_ENABLED` | `bool` | `False` |  |
-| `COMPLIANCE_INSTRUCTIONS_DB_PATH` | `str \| None` | *empty* | : Reported by the compliance profile check, like `COMPLIANCE_DOCUMENTS_DB_PATH`. |
-| `COMPLIANCE_POST_MARKET_DB_PATH` | `str \| None` | *empty* | : Reported by the compliance profile check, like `COMPLIANCE_DOCUMENTS_DB_PATH`. |
-| `COMPLIANCE_POST_MARKET_SWEEP_ENABLED` | `bool` | `False` | : Reported by the compliance profile check, which asks whether a recurring : review sweep is switched on. This package runs no sweep: setting it starts : nothing. |
 | `COMPLIANCE_REGISTRY_DB_PATH` | `str \| None` | *empty* | : Durable store of the AI system registry. Unset keeps the non-durable : in-memory reference store, so behaviour is unchanged unless a path is : provided. |
-| `COMPLIANCE_RISK_DB_PATH` | `str \| None` | *empty* | : Reported by the compliance profile check, like `COMPLIANCE_DOCUMENTS_DB_PATH`. |
 
 ## Evaluation configuration (`EVAL_`)
 
@@ -1117,4 +1111,4 @@ baselith config env        # unknown or misspelled variables in the environment
 baselith doctor            # connectivity and configuration diagnostics
 ```
 
-755 settings documented.
+749 settings documented.

@@ -940,26 +940,41 @@ same under `/v1/compliance`) answer `404`. In the OpenAPI document and the
 The two `/automated-decisions` routes under the same prefix stay: they serve
 `baselith.core.privacy.automated_decisions`.
 
-**What changes in the environment:** six `COMPLIANCE_*` variables no longer bind
+**What changes in the environment:** twelve `COMPLIANCE_*` variables no longer bind
 anything. A deployment that still sets them boots as before; the values are
 ignored.
 
 ```text
-COMPLIANCE_FRIA_DB_PATH        (default: unset)
-COMPLIANCE_ROPA_DB_PATH        (default: unset)
-COMPLIANCE_SOC2_DB_PATH        (default: unset)
-COMPLIANCE_PROVIDER_NAME       (default: unset)
-COMPLIANCE_PROVIDER_CONTACT    (default: unset)
-COMPLIANCE_DPO_CONTACT         (default: unset)
+COMPLIANCE_FRIA_DB_PATH               (default: unset)
+COMPLIANCE_ROPA_DB_PATH               (default: unset)
+COMPLIANCE_SOC2_DB_PATH               (default: unset)
+COMPLIANCE_PROVIDER_NAME              (default: unset)
+COMPLIANCE_PROVIDER_CONTACT           (default: unset)
+COMPLIANCE_DPO_CONTACT                (default: unset)
+COMPLIANCE_DOCUMENTS_DB_PATH          (default: unset)
+COMPLIANCE_RISK_DB_PATH               (default: unset)
+COMPLIANCE_INSTRUCTIONS_DB_PATH       (default: unset)
+COMPLIANCE_POST_MARKET_DB_PATH        (default: unset)
+COMPLIANCE_DPIA_DB_PATH               (default: unset)
+COMPLIANCE_POST_MARKET_SWEEP_ENABLED  (default: false)
 ```
 
 `COMPLIANCE_ENABLED`, `COMPLIANCE_BLOCK_PROHIBITED_PRACTICES` and
-`COMPLIANCE_REGISTRY_DB_PATH` keep their meaning. Five more variables
-(`COMPLIANCE_DOCUMENTS_DB_PATH`, `COMPLIANCE_RISK_DB_PATH`,
-`COMPLIANCE_INSTRUCTIONS_DB_PATH`, `COMPLIANCE_POST_MARKET_DB_PATH` and
-`COMPLIANCE_DPIA_DB_PATH`), and `COMPLIANCE_POST_MARKET_SWEEP_ENABLED`, are still
-read by the deployment-posture check, which reports them; nothing in this
-package opens a store or runs a sweep on their account.
+`COMPLIANCE_REGISTRY_DB_PATH` keep their meaning.
+
+**What changes in the posture check:** the compliance profiles
+(`BASELITH_COMPLIANCE_PROFILE`) ask for the settings of what this package
+provides and no longer for the stores or the review sweep of the removed
+artefacts. The `gdpr`, `ai-act-high-risk` and `full` profiles drop the five store
+paths and `COMPLIANCE_POST_MARKET_SWEEP_ENABLED`; the inventory's
+`COMPLIANCE_REGISTRY_DB_PATH` stays required by `ai-act-high-risk` and `full`. A
+deployment in strict mode (`BASELITH_COMPLIANCE_PROFILE_STRICT=true`) no longer
+has to set variables nothing reads to start, and its report no longer calls the
+posture satisfied on the strength of a store this package does not hold. The
+obligations of the removed artefacts are not evaluated by a profile. Whatever
+provides them can add its own requirements to the same report through
+`baselith.core.compliance.register_profile_requirements`; see
+[AI Governance & Compliance](../core-modules/compliance.md#adding-requirements-to-a-posture).
 
 **What stays:** the AI-system inventory (the types, Art. 5 screening, Art. 6
 classification, the registry and its SQLite store), the deployment-posture check
@@ -968,7 +983,10 @@ classification, the registry and its SQLite store), the deployment-posture check
 `CollectorSpec`, `register_evidence_collector`, `registered_collectors`) and, in
 `baselith.core.compliance.persistence`, `RecordExistsError`, `SQLiteJsonStore` and
 `SQLiteAiSystemStore`. The collector seam registers no collector of its own: core
-ships none.
+ships none. The posture-requirement seam
+(`baselith.core.compliance.profile_sources`: `register_profile_requirements`,
+`unregister_profile_requirements`, `registered_profile_sources`, and `Requirement`
+exported next to them) is new in 1.7 and registers no source of its own either.
 
 **Action:** if your code imports any of the names, modules or stores above,
 stop depending on them before you upgrade, and take any client of the removed

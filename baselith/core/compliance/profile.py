@@ -7,7 +7,10 @@ dozen independent flags right, and a single one left off is invisible until an
 auditor finds it.
 
 A profile inverts that. It names a regulatory posture and states which settings
-that posture requires; :func:`evaluate_profile` reports what is missing.
+that posture requires; :func:`evaluate_profile` reports what is missing. The
+requirements are those of what this package provides; whatever provides further
+obligations adds its own through
+:func:`~baselith.core.compliance.profile_sources.register_profile_requirements`.
 
 **It deliberately does not turn anything on.** Silently enabling durable audit
 storage, retention sweeps or incident clocks because an env var named a profile
@@ -22,6 +25,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
+from baselith.core.compliance.profile_sources import registered_profile_sources
 from baselith.core.observability.logging import get_logger
 
 logger = get_logger(__name__)
@@ -183,89 +187,26 @@ def _transparency_requirements() -> list[Requirement]:
     ]
 
 
-#: The governance artefacts an AI Act deployment must be able to produce years
-#: later, mapped to the setting that makes their store durable. An artefact kept
-#: only in memory is not an artefact: the obligation is to *hold it at the
-#: disposal* of authorities (Art. 18), not to have computed it once.
-_ARTEFACT_STORES: tuple[tuple[str, str, str], ...] = (
-    (
-        "registry_db_path",
-        "COMPLIANCE_REGISTRY_DB_PATH",
-        "Art. 49 — the AI system inventory must outlive the process.",
-    ),
-    (
-        "documents_db_path",
-        "COMPLIANCE_DOCUMENTS_DB_PATH",
-        "Art. 18 — Annex IV documentation is held at the authorities' disposal "
-        "for 10 years.",
-    ),
-    (
-        "risk_db_path",
-        "COMPLIANCE_RISK_DB_PATH",
-        "Art. 9(1) — the risk management file is reviewed and updated across "
-        "the lifecycle.",
-    ),
-    (
-        "instructions_db_path",
-        "COMPLIANCE_INSTRUCTIONS_DB_PATH",
-        "Art. 13 — the instructions issued to deployers must remain reproducible.",
-    ),
-    (
-        "post_market_db_path",
-        "COMPLIANCE_POST_MARKET_DB_PATH",
-        "Art. 72 — the observation history is the evidence that monitoring was active.",
-    ),
-)
-
-
 def _governance_requirements() -> list[Requirement]:
+    """The inventory: obligations attach to registered systems, so it must be kept."""
     from baselith.core.config.compliance import get_compliance_config
 
     config = get_compliance_config()
-    requirements = [
+    return [
         Requirement(
             setting="COMPLIANCE_ENABLED",
             why="AI Act Art. 6/11/49: obligations attach to registered systems; "
             "an unlisted system cannot be shown compliant.",
             satisfied=config.enabled,
             actual=config.enabled,
-        )
-    ]
-    requirements.extend(
+        ),
         Requirement(
-            setting=setting,
-            why=why,
+            setting="COMPLIANCE_REGISTRY_DB_PATH",
+            why="Art. 49 — the AI system inventory must outlive the process.",
             expected="a filesystem path",
-            satisfied=bool(getattr(config, attribute, None)),
-            actual=getattr(config, attribute, None),
-        )
-        for attribute, setting, why in _ARTEFACT_STORES
-    )
-    requirements.append(
-        Requirement(
-            setting="COMPLIANCE_POST_MARKET_SWEEP_ENABLED",
-            why="Art. 9(1)/72(1)/GDPR Art. 35(11): the reviews are recurring; "
-            "without the sweep an overdue artefact is never reported.",
-            satisfied=config.post_market_sweep_enabled,
-            actual=config.post_market_sweep_enabled,
-        )
-    )
-    return requirements
-
-
-def _dpia_requirements() -> list[Requirement]:
-    from baselith.core.config.compliance import get_compliance_config
-
-    config = get_compliance_config()
-    return [
-        Requirement(
-            setting="COMPLIANCE_DPIA_DB_PATH",
-            why="GDPR Art. 35/36: the assessment and its prior-consultation "
-            "state must survive to be shown to the supervisory authority.",
-            expected="a filesystem path",
-            satisfied=bool(config.dpia_db_path),
-            actual=config.dpia_db_path,
-        )
+            satisfied=bool(config.registry_db_path),
+            actual=config.registry_db_path,
+        ),
     ]
 
 
@@ -291,15 +232,53 @@ _AI_ACT_INCIDENTS = (
 )
 
 
+def _contributed_requirements(profile: ComplianceProfile) -> list[Requirement]:
+    """Ask every registered source what it adds for ``profile``.
+
+    A source that raises is reported as a gap rather than skipped: a posture that
+    could not be evaluated must not read as one that was met. Only the kind of
+    failure is shown, never its message, which may carry paths or credentials.
+    """
+    contributed: list[Requirement] = []
+    for name, source in registered_profile_sources().items():
+        try:
+            contributed.extend(source(profile))
+        except Exception as exc:
+            kind = type(exc).__name__
+            logger.warning(
+                "compliance_profile_source_failed",
+                extra={"source": name, "profile": profile.value, "error": kind},
+            )
+            contributed.append(
+                Requirement(
+                    setting=f"profile requirements of '{name}'",
+                    why=f"The source could not be evaluated ({kind}); its part of "
+                    "the posture is unknown.",
+                    expected="evaluable",
+                    satisfied=False,
+                    actual=kind,
+                )
+            )
+    return contributed
+
+
 def requirements_for(profile: ComplianceProfile) -> list[Requirement]:
-    """Return the requirements a profile imposes, evaluated against config."""
+    """Return the requirements a profile imposes, evaluated against config.
+
+    The requirements of this package come first, then those of every registered
+    source, in registration order.
+    """
     if profile is ComplianceProfile.OFF:
         return []
+    return [*_core_requirements(profile), *_contributed_requirements(profile)]
+
+
+def _core_requirements(profile: ComplianceProfile) -> list[Requirement]:
+    """The requirements of what this package provides."""
     if profile is ComplianceProfile.GDPR:
         return [
             *_audit_requirements(),
             *_privacy_requirements(),
-            *_dpia_requirements(),
             *_incident_requirements(*_GDPR_INCIDENTS),
         ]
     if profile is ComplianceProfile.NIS2:
@@ -322,7 +301,6 @@ def requirements_for(profile: ComplianceProfile) -> list[Requirement]:
     return [
         *_audit_requirements(),
         *_privacy_requirements(),
-        *_dpia_requirements(),
         *_transparency_requirements(),
         *_governance_requirements(),
         *_incident_requirements(

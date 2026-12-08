@@ -41,6 +41,7 @@ STAYING = frozenset(
         "ProhibitedPractice",
         "ProhibitedPracticeError",
         "ProhibitionScreening",
+        "Requirement",
         "RiskCategory",
         "classify_system",
         "enforce_practices",
@@ -49,9 +50,12 @@ STAYING = frozenset(
         "get_ai_system_registry",
         "obligations_for",
         "register_evidence_collector",
+        "register_profile_requirements",
         "registered_collectors",
+        "registered_profile_sources",
         "reset_ai_system_registry",
         "screen_practices",
+        "unregister_profile_requirements",
     }
 )
 
@@ -128,6 +132,7 @@ FINAL_LAYOUT = frozenset(
         "evidence",
         "persistence",
         "profile",
+        "profile_sources",
         "prohibited",
         "registry",
         "types",
@@ -200,7 +205,7 @@ def test_core_compliance_has_no_governance_modules() -> None:
 
 
 def test_all_is_exactly_the_staying_names() -> None:
-    assert len(compliance.__all__) == len(set(compliance.__all__)) == 31
+    assert len(compliance.__all__) == len(set(compliance.__all__)) == 35
     assert set(compliance.__all__) == STAYING
     for name in compliance.__all__:
         assert getattr(compliance, name) is not None

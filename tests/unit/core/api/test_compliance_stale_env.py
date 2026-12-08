@@ -33,6 +33,12 @@ STALE = (
     "COMPLIANCE_PROVIDER_NAME",
     "COMPLIANCE_PROVIDER_CONTACT",
     "COMPLIANCE_DPO_CONTACT",
+    "COMPLIANCE_DOCUMENTS_DB_PATH",
+    "COMPLIANCE_RISK_DB_PATH",
+    "COMPLIANCE_INSTRUCTIONS_DB_PATH",
+    "COMPLIANCE_POST_MARKET_DB_PATH",
+    "COMPLIANCE_DPIA_DB_PATH",
+    "COMPLIANCE_POST_MARKET_SWEEP_ENABLED",
 )
 
 
@@ -75,6 +81,12 @@ def test_the_configuration_loads_and_ignores_the_stale_variables() -> None:
         "provider_name",
         "provider_contact",
         "dpo_contact",
+        "documents_db_path",
+        "risk_db_path",
+        "instructions_db_path",
+        "post_market_db_path",
+        "dpia_db_path",
+        "post_market_sweep_enabled",
     ):
         assert field not in ComplianceConfig.model_fields, field
         assert not hasattr(config, field), field
