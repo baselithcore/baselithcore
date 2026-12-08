@@ -27,6 +27,8 @@ except ImportError:
     ORJSONResponse = None  # type: ignore[assignment, misc]
     StreamingResponse = None  # type: ignore[assignment, misc]
 
+from baselith.core.auth.principal import acting_as, bound_stream
+
 from .agent_card import AgentCard
 from .guards import (
     A2A_ERROR_PAYLOAD_TOO_LARGE,
@@ -35,6 +37,7 @@ from .guards import (
     jsonrpc_error_response,
     read_capped_body,
 )
+from .peer_identity import verified_peer
 from .protocol import A2AMethod
 from .responses import (
     A2AHealthResponse,
@@ -288,7 +291,8 @@ def create_a2a_router(
             )
 
         secret = get_a2a_shared_secret()
-        if secret is not None or get_a2a_peer_secrets():
+        signed = secret is not None or bool(get_a2a_peer_secrets())
+        if signed:
             # Signing configured (shared and/or per-peer): require a valid
             # signature. A request declaring X-A2A-Peer verifies against that
             # peer's own secret, MAC-bound.
@@ -312,20 +316,15 @@ def create_a2a_router(
                 "request while unauthenticated A2A is disabled)",
                 extra={"client": request.client.host if request.client else None},
             )
-            return ORJSONResponse(
-                status_code=401,
-                content={
-                    "jsonrpc": "2.0",
-                    "error": {
-                        "code": -32001,
-                        "message": (
-                            "Unauthorized: A2A request signing is required "
-                            "(set BASELITH_A2A_SHARED_SECRET)"
-                        ),
-                    },
-                    "id": None,
-                },
+            return jsonrpc_error_response(
+                401,
+                -32001,
+                "Unauthorized: A2A request signing is required "
+                "(set BASELITH_A2A_SHARED_SECRET)",
             )
+
+        # Named only when a signature was verified: the header alone is a claim.
+        peer = verified_peer(request.headers.get(PEER_HEADER), signed=signed)
 
         try:
             import json as _json
@@ -360,12 +359,13 @@ def create_a2a_router(
             and body.get("method") == A2AMethod.MESSAGE_STREAM.value
         ):
             return StreamingResponse(
-                sse_frames(server.dispatch_stream(body)),
+                sse_frames(bound_stream(peer, server.dispatch_stream(body))),
                 media_type="text/event-stream",
                 headers=dict(_STREAM_HEADERS),
             )
 
-        response = await server.dispatch(body)
+        with acting_as(peer):
+            response = await server.dispatch(body)
         return ORJSONResponse(content=response)
 
     @router.get("/health", response_model=A2AHealthResponse)

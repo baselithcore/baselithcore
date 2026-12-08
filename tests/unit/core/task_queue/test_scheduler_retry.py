@@ -149,3 +149,40 @@ class TestAmbientTraceContext:
     def test_caller_meta_still_wins(self, mock_get_queue, mock_queue, mock_config):
         TaskScheduler().enqueue(_noop, meta={"tenant_id": "acme"})
         assert mock_queue.enqueue.call_args.kwargs["meta"]["tenant_id"] == "acme"
+
+
+class TestAmbientPrincipal:
+    """A job carries who it acts for, so the worker can say so in what it records."""
+
+    def test_meta_carries_a_delegation_with_its_client_and_scopes(self):
+        from baselith.core.auth import AgentPrincipal, bind_principal, reset_principal
+
+        principal = AgentPrincipal(
+            user_id="alice",
+            client_id="agent-7",
+            scopes=frozenset({"b", "a"}),
+        )
+        token = bind_principal(principal)
+        try:
+            meta = ambient_job_meta()
+        finally:
+            reset_principal(token)
+
+        assert meta["principal"]["client_id"] == "agent-7"
+        assert meta["principal"]["scopes"] == ["a", "b"]
+        assert "token" not in str(meta["principal"]).lower()
+
+    def test_meta_has_no_principal_when_none_is_bound(self):
+        assert "principal" not in ambient_job_meta()
+
+    def test_a_job_does_not_gain_a_user_it_never_had(self):
+        """The principal travels as evidence; ``user_id`` still means what it meant."""
+        from baselith.core.auth import AgentPrincipal, bind_principal, reset_principal
+
+        token = bind_principal(AgentPrincipal(user_id="alice"))
+        try:
+            meta = ambient_job_meta()
+        finally:
+            reset_principal(token)
+
+        assert "user_id" not in meta

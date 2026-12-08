@@ -12,6 +12,7 @@ operators (CLI / admin endpoint) to advance the level.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Any, Final
@@ -129,6 +130,34 @@ def _accepts_keyword(fn: Any, name: str) -> bool:
     )
 
 
+#: Longest identifier shown to a reviewer: one is an identifier, not a paragraph.
+MAX_REQUESTER_CHARS = 64
+
+
+def _describe(who: dict[str, str]) -> str:
+    """``who`` as one short phrase for a reviewer.
+
+    Each identifier is one bounded line, so a subject or a client id from an
+    external identity provider cannot push the arguments out of view or fake a
+    second line of what the reviewer reads. The agent is the in-process name the
+    code declared, not an authenticated identity, and is labelled so.
+    """
+    from baselith.core.orchestration.hook_redaction import single_line
+
+    def shown(key: str) -> str:
+        # Quoted, so an identifier cannot read as another field of the phrase.
+        return json.dumps(single_line(who[key], MAX_REQUESTER_CHARS))
+
+    parts = []
+    if "user_id" in who:
+        parts.append(f"for user {shown('user_id')}")
+    if "client_id" in who:
+        parts.append(f"through client {shown('client_id')}")
+    if "agent_id" in who:
+        parts.append(f"by agent {shown('agent_id')} (declared)")
+    return " ".join(parts)
+
+
 async def enforce_approval(
     policy: AutonomyPolicy,
     category: str,
@@ -186,13 +215,14 @@ async def enforce_approval(
     if not force and not policy.requires_approval(category):
         return
 
+    from baselith.core.orchestration.checkpoint_approval_match import (
+        MAX_PREVIEW_CHARS,
+    )
+
     if reason:
         # Whoever passed it, the reason is one bounded line, and the combined
         # preview is cut after prefixing, so neither can push the arguments
         # out of view or fake a second line of what the reviewer reads.
-        from baselith.core.orchestration.checkpoint_approval_match import (
-            MAX_PREVIEW_CHARS,
-        )
         from baselith.core.orchestration.hook_redaction import single_line
 
         reason = single_line(reason, MAX_APPROVAL_REASON_CHARS) or None
@@ -201,6 +231,18 @@ async def enforce_approval(
         if len(combined) > MAX_PREVIEW_CHARS:
             combined = combined[:MAX_PREVIEW_CHARS] + "…"
         args_preview = combined
+
+    # Who asks, for the human who is asked: an approval that names only a tool
+    # reads the same whether a person's own agent or a third party's agent
+    # acting for them is behind it. Empty (and invisible) where nobody is bound.
+    from baselith.core.orchestration.hook_identity import requester
+
+    who = requester()
+    if who:
+        shown_who = f"[{_describe(who)}]"
+        args_preview = f"{shown_who} {args_preview}" if args_preview else shown_who
+        if len(args_preview) > MAX_PREVIEW_CHARS:
+            args_preview = args_preview[:MAX_PREVIEW_CHARS] + "…"
 
     # Passed positionally and only when known, so a duck-typed checkpoint that
     # predates the digest keeps working for callers that supply none.
@@ -234,6 +276,9 @@ async def enforce_approval(
         f"autonomy level {policy.level.name}."
     )
     request_context: dict[str, Any] = {"tool": tool_name, "category": category}
+    if who:
+        request_context["requested_by"] = who
+        description = f"{description} Requested by {_describe(who)}."
     if reason:
         description = f"{description} Reason: {reason}"
         request_context["reason"] = reason

@@ -22,6 +22,13 @@ from baselith.core.auth.mfa import (
     verify_totp_matched_counter,
 )
 from baselith.core.auth.oidc import OIDCVerifier
+from baselith.core.auth.principal import (
+    AgentPrincipal,
+    bind_principal,
+    current_principal,
+    principal_from_user,
+    reset_principal,
+)
 from baselith.core.auth.scopes import (
     KNOWN_SCOPES,
     ROLE_SCOPES,
@@ -42,6 +49,7 @@ from baselith.core.auth.types import (
 )
 
 __all__ = [
+    "AgentPrincipal",
     "AuthRole",
     "AuthUser",
     "AuthError",
@@ -54,6 +62,10 @@ __all__ = [
     "OIDCVerifier",
     "AuthManager",
     "get_auth_manager",
+    "bind_principal",
+    "current_principal",
+    "principal_from_user",
+    "reset_principal",
     # Multi-factor authentication (TOTP / RFC 6238)
     "TOTPProvider",
     "TOTPGuard",

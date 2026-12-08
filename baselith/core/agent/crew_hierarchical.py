@@ -65,10 +65,15 @@ class ReviewVerdict(str, Enum):
 
 @dataclass(frozen=True)
 class ReviewDecision:
-    """Parsed outcome of one manager review turn."""
+    """Parsed outcome of one manager review turn.
+
+    ``ran`` is ``False`` for the default approval given when the review could
+    not be obtained or read.
+    """
 
     verdict: ReviewVerdict
     feedback: str = ""
+    ran: bool = True
 
 
 def _brief_prompt(task_prompt: str) -> str:
@@ -158,7 +163,7 @@ async def _manager_review(
         raise  # a durable pause / lost lease, not a manager failure
     except Exception as exc:
         logger.warning(f"crew manager review failed, failing open to APPROVED: {exc}")
-        return ReviewDecision(ReviewVerdict.APPROVED)
+        return ReviewDecision(ReviewVerdict.APPROVED, ran=False)
 
 
 async def _run_hierarchical_task(
@@ -219,6 +224,7 @@ async def _run_hierarchical_task(
         latency_ms=latency_ms,
         cost_usd=crew._task_cost(task, result.output),
         review=review_flag,
+        reviewed=decision.ran,
     )
 
 

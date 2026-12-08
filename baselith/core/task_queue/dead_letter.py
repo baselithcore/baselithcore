@@ -53,8 +53,22 @@ from redis import Redis
 
 from baselith.core.config import get_task_queue_config
 from baselith.core.observability.logging import get_logger
-from baselith.core.observability.redaction import redact_sensitive
 from baselith.core.task_queue import get_queue, get_queue_redis_connection
+from baselith.core.task_queue.dead_letter_calls import (
+    UNAVAILABLE_ARGS,
+)
+from baselith.core.task_queue.dead_letter_calls import (
+    encode_args as _encode_args,
+)
+from baselith.core.task_queue.dead_letter_calls import (
+    principal_json as _principal_json,
+)
+from baselith.core.task_queue.dead_letter_calls import (
+    principal_meta as _principal_meta,
+)
+from baselith.core.task_queue.dead_letter_calls import (
+    redact_call as _redact_call,
+)
 
 logger = get_logger(__name__)
 
@@ -65,51 +79,6 @@ _INDEX_KEY = f"{_PREFIX}index"
 #: will happily resolve whatever string it is handed, so this is the gate
 #: between a stored record and an import.
 _FUNC_REF_RE = re.compile(r"^[A-Za-z_][\w]*(\.[A-Za-z_][\w]*)+$")
-
-#: Cap on the stored argument encodings. A failed bulk job can carry megabytes
-#: of payload, and the DLQ is a diagnostic record, not a copy of the input.
-_MAX_ARGS_CHARS = 4000
-
-#: Stored in ``args_json``/``kwargs_json`` when the real arguments could not be
-#: captured (unserialisable, oversized, or redaction failed). It must be
-#: distinguishable from ``"[]"``/``"{}"`` — those mean "the call genuinely took
-#: no arguments", and conflating the two replays ``func()`` with everything
-#: silently dropped. Records written before this field existed decode to the
-#: same sentinel, for the same reason.
-UNAVAILABLE_ARGS = ""
-
-
-def _redact_call(args: Any, kwargs: Any) -> tuple[list[Any], dict[str, Any]] | None:
-    """Return ``(args, kwargs)`` with secrets masked, or ``None`` on failure.
-
-    Reuses the structlog redaction processor, so the DLQ and the logs agree on
-    what counts as a secret instead of maintaining a second key list. ``None``
-    means "could not be captured" and must not be confused with an empty call.
-    """
-    payload: dict[str, Any] = {"args": list(args or ()), "kwargs": dict(kwargs or {})}
-    try:
-        cleaned = dict(redact_sensitive(None, "", payload))
-    except Exception as exc:  # redaction must never block a dead-letter write
-        logger.debug("DLQ redaction failed, arguments not captured: %s", exc)
-        return None
-    safe_args = cleaned.get("args")
-    safe_kwargs = cleaned.get("kwargs")
-    if not isinstance(safe_args, (list, tuple)) or not isinstance(safe_kwargs, dict):
-        return None
-    return list(safe_args), dict(safe_kwargs)
-
-
-def _encode_args(value: Any) -> str:
-    """JSON-encode call arguments, bounded and never raising.
-
-    Returns :data:`UNAVAILABLE_ARGS` when the value cannot be represented
-    compactly; replay then refuses the record rather than guessing.
-    """
-    try:
-        encoded = json.dumps(value, default=str)
-    except Exception:  # silent-ok: unserialisable args ⇒ record stays, replay refuses
-        return UNAVAILABLE_ARGS
-    return encoded if len(encoded) <= _MAX_ARGS_CHARS else UNAVAILABLE_ARGS
 
 
 def _replay_allowed_modules() -> tuple[str, ...]:
@@ -185,6 +154,10 @@ class DeadLetterRecord:
     #: replaying it meant unpickling bytes anyone with Redis write access could
     #: choose. Kept so records stored by an older version still load.
     payload_b64: str = ""
+    #: JSON of the agent principal the job was enqueued under (identifiers and
+    #: granted scope names, never a credential), or ``""`` when it had none. A
+    #: replay runs under it again: the cap must not end with the first failure.
+    principal: str = ""
 
     def to_redis(self) -> dict[str, str]:
         """Serialize to a flat ``str -> str`` mapping for a Redis hash."""
@@ -212,6 +185,7 @@ class DeadLetterRecord:
             args_json=data.get("args_json", UNAVAILABLE_ARGS),
             kwargs_json=data.get("kwargs_json", UNAVAILABLE_ARGS),
             payload_b64=data.get("payload_b64", ""),
+            principal=data.get("principal", ""),
         )
 
 
@@ -256,6 +230,7 @@ class DeadLetterQueue:
             traceback=traceback_str,
             failed_at=time.time(),
             tenant_id=str((job.meta or {}).get("tenant_id", "default")),
+            principal=_principal_json(job.meta or {}),
             args_repr=(repr(tuple(safe_args))[:2000] if redacted else "<unavailable>"),
             kwargs_repr=(repr(safe_kwargs)[:2000] if redacted else "<unavailable>"),
             args_json=(
@@ -432,7 +407,11 @@ class DeadLetterQueue:
             func_ref,
             *args,
             **kwargs,
-            meta={"tenant_id": record.tenant_id, "replayed_from": record.job_id},
+            meta={
+                "tenant_id": record.tenant_id,
+                "replayed_from": record.job_id,
+                **_principal_meta(record.principal),
+            },
         )
         # RQ ships no py.typed, so `enqueued.id` is `Any`.
         return str(enqueued.id)

@@ -94,6 +94,14 @@ personal data masked in the arguments, the digest is of the arguments the
 tool ran with, after the masking. Emission is best-effort: an audit failure
 can never break the tool path.
 
+When the task runs under an [agent principal](auth.md#the-agent-principal) the
+record also says who the call was for and through which client:
+`details.client_id` (a delegation's `act`, or a verified A2A peer),
+`details.delegated` and `details.on_behalf_of` (the user) when the client acts
+under a delegation's granted scopes. The event's `user_id` comes from the
+principal when no request bound a user context, which is the case for a queued
+job or a resumed run. An event raised with nothing bound is unchanged.
+
 A call that a tool pre-hook refused with `ToolHookDenied` is a `tool.blocked`
 whose `details.reason` is the hook's reason and whose `details.rule` is the
 rule id the hook gave, when it gave one. The reason is hook-authored text, so

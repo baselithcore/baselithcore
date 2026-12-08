@@ -23,6 +23,7 @@ import inspect
 from collections.abc import Mapping
 from typing import Any
 
+from baselith.core.auth.principal import current_principal
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.autonomy import AutonomyPolicy, enforce_approval
 from baselith.core.orchestration.checkpoint_approval_match import args_preview
@@ -84,6 +85,17 @@ async def _emit_tool_audit(
         agent_id = context.get("agent_id")
         if agent_id:
             details["agent_id"] = agent_id
+        # Who the call is for and through which client, when the task acts under a
+        # principal. The user is also the event's ``user_id`` (below, and by the
+        # audit logger when no request bound one); what the user id alone cannot
+        # say is that an agent acted *for* them, and which one.
+        principal = current_principal()
+        if principal is not None and principal.client_id:
+            details["client_id"] = principal.client_id
+        if principal is not None and principal.delegated:
+            details["delegated"] = True
+            if principal.user_id:
+                details["on_behalf_of"] = principal.user_id
         if blocked is not None:
             details["reason"] = blocked
         if rule is not None:
@@ -135,13 +147,17 @@ async def _run_pre_hooks(
     context: Mapping[str, Any], tool_name: str, category: str, args: Any | None
 ) -> PreHookOutcome:
     """Dispatch the pre-hooks and read their obligations (fail closed)."""
-    from baselith.core.orchestration.hook_identity import resolve_hook_identity
+    from baselith.core.orchestration.hook_identity import (
+        principal_identity,
+        resolve_hook_identity,
+    )
     from baselith.core.orchestration.hooks import ToolHookEvent
 
     hooks = _hooks_for(context)
     agent_id, run_id = resolve_hook_identity(
         _optional_str(context.get("agent_id")), _run_id(context)
     )
+    user_id, client_id = principal_identity()
     event = ToolHookEvent(
         tool_name=tool_name,
         category=category,
@@ -150,6 +166,8 @@ async def _run_pre_hooks(
         args_digest=_args_digest(args) if args is not None else None,
         agent_id=agent_id,
         run_id=run_id,
+        user_id=user_id,
+        client_id=client_id,
     )
     dispatch = hooks.dispatch_pre
     # A duck-typed registry that predates argument views takes the event only.

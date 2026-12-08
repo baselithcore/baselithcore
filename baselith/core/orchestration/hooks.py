@@ -94,6 +94,8 @@ class ToolHookEvent:
         args_view_complete: ``False`` when anything of the arguments was cut,
             dropped, blanked or left out by a budget; ``None`` without a view.
         result_view_complete: The same for ``result_view``.
+        user_id: Who the call is for, when the task acts under a principal.
+        client_id: The client an agent delegation acts through, when there is one.
     """
 
     tool_name: str
@@ -108,6 +110,8 @@ class ToolHookEvent:
     result_view: str | None = field(default=None, repr=False)
     args_view_complete: bool | None = None
     result_view_complete: bool | None = None
+    user_id: str | None = None
+    client_id: str | None = None
 
 
 ToolHook = Callable[[ToolHookEvent], Awaitable[ToolHookDecision]]

@@ -400,7 +400,7 @@ crew = Crew(
 result = await crew.run(inputs={"topic": "vector databases"})
 result.final          # the last task's output
 result.task_results   # per-task: name, output, text, agent_index,
-                      #           latency_ms, cost_usd, review
+                      #           latency_ms, cost_usd, review, reviewed
 ```
 
 - **Processes** — `process="sequential"` (default) threads each task's output
@@ -442,9 +442,14 @@ construction. Each task runs a bounded delegate → execute → review cycle
 
 Any manager LLM failure (brief, review call, or malformed review JSON)
 **fails open**: the worker output is accepted as `approved` and a warning is
-logged — coordination is never allowed to block delivery. Tasks still run in
-order, with each accepted output threading into the next task's context as in
-the sequential process.
+logged — coordination is never allowed to block delivery. A model reviewing a
+model is not an approval gate, so the crew does not refuse a deliverable it could
+not have judged. What it does is say so: `TaskResult.reviewed` is `True` when the
+manager actually judged the output (approved or asked for a revision), and `False`
+when the review could not be obtained or read and the approval is a default, so a
+caller that routes a deliverable on `review == "approved"` can tell the two apart.
+Tasks still run in order, with each accepted output threading into the next task's
+context as in the sequential process.
 
 ```python
 from baselith.core.agent import Agent, Crew, Task
@@ -461,6 +466,7 @@ crew = Crew(
 )
 result = await crew.run(inputs={"topic": "vector databases"})
 result.task_results[0].review   # "approved" | "revised"
+result.task_results[0].reviewed # True: the manager judged it. False: it did not run
 ```
 
 ### Coordination tax (latency & cost accounting)

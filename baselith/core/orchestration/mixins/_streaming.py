@@ -42,6 +42,7 @@ from collections.abc import AsyncGenerator
 from contextlib import AbstractContextManager, aclosing
 from typing import Any
 
+from baselith.core.auth.principal import AgentPrincipal, bound_stream
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.budget_context import (
     activate_budget,
@@ -49,6 +50,7 @@ from baselith.core.orchestration.budget_context import (
 )
 from baselith.core.orchestration.checkpoint_errors import CheckpointConflictError
 from baselith.core.orchestration.checkpoint_lease import end_checkpoint_attempt
+from baselith.core.orchestration.checkpoint_principal import resumed_principal
 from baselith.core.orchestration.checkpoint_scope import bind_checkpoint
 from baselith.core.orchestration.limits import (
     BudgetExceededError,
@@ -259,6 +261,7 @@ async def stream_with_loop_controls(
     chunks: list[str] = []
     completed = False
     manager: Any | None = None
+    run_principal: AgentPrincipal | None = None
     bound: AbstractContextManager[Any] | None = None
     # handler → output guard → moderation; closed outermost first on exit,
     # since a wrapper's own close never closes the generator it iterates.
@@ -284,12 +287,18 @@ async def stream_with_loop_controls(
         if manager is not None:
             context["checkpoint"] = manager
             run_id = manager.run_id
+            if resume:
+                # Bound around each step, never across a ``yield``: the consumer
+                # is another context, and what it is handed must not carry it.
+                run_principal = resumed_principal(
+                    manager.checkpoint.inputs, manager.checkpoint.tenant_id
+                )
         if isinstance(recalled, BaseException):
             raise recalled
         inject_capabilities(orchestrator, context, query=query)
         with dispatch_attribution(orchestrator, intent):
             bound = _bind(manager)
-            pipeline.append(handler.handle(query, context))
+            pipeline.append(bound_stream(run_principal, handler.handle(query, context)))
             pipeline.append(guard_stream(pipeline[-1]))
             pipeline.append(moderate_stream(pipeline[-1]))
             async for chunk in pipeline[-1]:

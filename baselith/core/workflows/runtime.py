@@ -386,6 +386,7 @@ class WorkflowRuntime:
         """Run once. The caller has already reserved an in-flight slot."""
         from baselith.core.orchestration.autonomy import ApprovalPendingError
         from baselith.core.orchestration.checkpoint import CheckpointLeaseHeldError
+        from baselith.core.orchestration.checkpoint_principal import RunPrincipalScope
 
         record = record or self._new_record(
             workflow, source, run_id or uuid.uuid4().hex
@@ -393,8 +394,13 @@ class WorkflowRuntime:
         record.status = RUNNING
         manager = None
         result: WorkflowResult | None = None
+        identity = RunPrincipalScope()
         try:
             manager = await self._open_checkpoint(workflow, input_data, record, resume)
+            if resume and manager is not None:
+                # The run continues under the identity it started with.
+                checkpoint = manager.checkpoint
+                identity.rebind(checkpoint.inputs, checkpoint.tenant_id)
             result = await asyncio.wait_for(
                 self._factory().execute(workflow, input_data, checkpoint=manager),
                 timeout=self._config.run_timeout_seconds,
@@ -426,6 +432,7 @@ class WorkflowRuntime:
             record.status, record.error = FAILED, f"{type(exc).__name__}: {exc}"
             await self._fail_checkpoint(manager, record.error)
         finally:
+            identity.release()
             self._inflight -= 1
             if manager is not None:
                 await manager.end_attempt()

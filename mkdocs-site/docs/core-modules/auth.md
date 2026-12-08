@@ -656,6 +656,76 @@ default) is the field a consumer's client registry persists to drive
 `validate_delegation` and `build_may_act_claim`; this module does not store it
 itself.
 
+## The agent principal
+
+A request that carries a delegated token knows who acts (the user, as `sub`), through
+which client (`act.client_id`) and with which scopes (the exchange narrowed them). The
+places where work happens *without* the request (a queued job, a resumed run, a tool
+call made deep in an agent loop, a call from a peer agent) used to know the tenant and,
+by an ambient variable, the user, and nothing about the client or about what it was
+granted.
+
+`baselith.core.auth.AgentPrincipal` is the narrow, serialisable projection of that
+identity that travels to those places. It is **evidence and a cap, not a credential**: it
+holds identifiers and the names of the granted scopes, never a token, and it is built
+only from something that authenticated (a verified token, a verified A2A peer, a job
+whose enqueuer was itself under one), never from a header a client chose.
+
+| Field | Meaning |
+|-------|---------|
+| `user_id`, `tenant_id` | Who the work is for, and the tenant that owns the data. |
+| `client_id` | The authenticated client the agent acts through: a delegation's `act`, or a verified A2A peer. `None` for a user acting as themselves. |
+| `scopes` | The concrete scopes a delegation was granted. `None` means *not a delegation, not narrowed*; an empty set is a delegation that holds nothing. |
+| `agent_id` | The in-process agent doing the work, when the code that builds the principal knows it. Never read from a token. |
+| `credential_id` | The token's `jti`, so an audit row can be tied to it. |
+
+```python
+from baselith.core.auth import current_principal, principal_from_user
+
+principal_from_user(user)          # a delegation: client_id + scopes; a session: neither
+principal = current_principal()    # the one the current task runs under, or None
+principal.delegated                # True only when scopes is not None
+principal.to_dict()                # JSON-safe, sorted scopes; AgentPrincipal.from_dict reads it back
+```
+
+`from_dict` reads a stored record **fail-closed**: only a record that says it is not a
+delegation (no `scopes`, or `None`) is read as one that is not narrowed. A record that is
+not a mapping, or whose `scopes` are not a list, is a delegation that was granted nothing,
+so a stored cap that has gone unreadable never turns into full authority. An identifier of
+the wrong type is dropped, never guessed, and every field is bounded.
+An admin impersonation also carries an `act`, without a `client_id`, and is not a
+delegation: the administrator sees what the target sees.
+
+**Where it is bound and where it is read.**
+
+| Where | What happens |
+|-------|--------------|
+| `TenantMiddleware` (every authenticated HTTP request), `enforce_auth`, the MCP gate and a plugin's own request guard | Bind the principal of the verified identity for the work the request starts; the middleware releases it with the tenant and the user, so the cap does not depend on which guard a route uses. |
+| `TaskScheduler.enqueue*`, `TenantAwareWorker` and the dead-letter queue | Carry it in the job's metadata, bind it around `perform_job`, and keep it on a dead-lettered job so a replay runs under it again ([Task queue](task-queue.md#who-a-job-runs-as)). |
+| Durable runs | Record it with the checkpoint and bind it again on resume ([Orchestration](orchestration.md#resumed-identity)). |
+| A2A dispatch | A verified `X-A2A-Peer` becomes the `client_id` ([A2A](a2a.md#per-peer-identity-x-a2a-peer)). |
+| The tool chokepoint | The audit record, the hook event and the approval request name the user and the client ([Audit trail](audit-trail.md#tool-invocations-toolinvoke--toolblocked)). |
+| A plugin's own permission checks | Read it to narrow a delegation (below). |
+
+**What it changes, and what it deliberately does not.** The core adds evidence
+everywhere and takes no authorization decision on the principal itself. A consumer that
+decides by user id alone (a permission lookup keyed by `user_id`, an `is_admin(user_id)`
+predicate) reads the owner's authority for a delegated agent. It can read
+`current_principal()` and, when `principal.delegated` is true and `principal.user_id` is
+the user it is asked about, narrow its answer to `principal.scopes`, with an explicit `*` or
+`admin` scope keeping the owner's authority. Asking about *another* user (an administrator
+acted upon, the target of a grant) is not a question about the caller. The guards that check
+scopes explicitly (`enforce_scopes`, the core role gate) already treat a delegation as the
+scoped identity it is.
+
+The cap is ambient, and ambient state is lost where the context is not copied (a bare
+thread, `run_in_executor`): treat it as a backstop behind the guards that check scopes
+explicitly, not as a replacement for them.
+
+Not done here, on purpose: a per-tool `required_scope` enforced at the tool chokepoint,
+a rate-limit dimension keyed by client, and granting scopes to a peer. Each is a decision
+about what to refuse, taken in its own release; the principal is the input they will read.
+
 ## Federated SSO (OpenID Connect)
 
 BaselithCore can accept bearer tokens minted by an external identity provider —

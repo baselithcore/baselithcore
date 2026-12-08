@@ -315,6 +315,10 @@ slots at once. Text-parsed turns are unaffected — the legacy loop emits one
 
 ### Gated tool execution
 
+The post-hook event of a ReAct tool call carries the same `user_id` and `client_id` as
+its pre-hook event (the [agent principal](auth.md#the-agent-principal) the loop runs
+under), so a hook can pair the two.
+
 Every tool call — text-parsed and native alike — passes through the same
 runtime gates as the parallel executor before it runs:
 

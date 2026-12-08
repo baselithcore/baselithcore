@@ -15,6 +15,46 @@ v0.4.0 module moves, see the [Migration Guide](migration-guide.md).
 
 ---
 
+## Work carries the identity it was started under
+
+**What changes.** `baselith.core.auth` exports `AgentPrincipal`, `current_principal`,
+`bind_principal`, `reset_principal` and `principal_from_user`: who acts, through which
+client and with which granted scopes (see [The agent principal](../core-modules/auth.md#the-agent-principal)).
+It is bound by the HTTP and MCP gates, carried in a queued job's metadata, recorded with a
+durable run and bound again when it resumes, and a verified A2A peer becomes its client.
+
+**What you will see.**
+
+- A `tool.invoke` / `tool.blocked` audit record gains `details.client_id` (and, for a
+  delegation, `details.delegated` and `details.on_behalf_of`); its `user_id` comes from the
+  principal when no request bound one (a queued job, a resumed run). `ToolHookEvent` gains
+  `user_id` and `client_id`; an approval request gains `requested_by` and its description
+  names the user and the client. Every one of these is absent when nothing is bound, and a
+  hook that does not read them is unaffected.
+- A job enqueued under a principal carries `meta["principal"]`. It is not `user_id`: that key
+  rebinds the user context, which decides where a `personal` plugin keeps its data. A caller's
+  own `meta` cannot replace it, a record the worker cannot read binds a principal that holds
+  nothing, and a dead-lettered job keeps it, so a replay runs under it again.
+- A durable run started under a delegation resumes under it: it no longer finishes with the
+  owner's whole authority after a restart. A run recorded before this, or started with
+  nothing bound, resumes as it did; a record that cannot be read, or that names another
+  tenant than the checkpoint's, resumes as a principal that holds nothing.
+- `baselith.core.context` is now a recorded **stable** module in the [stability
+  tiers](api-stability.md); nothing about its behaviour changes.
+
+**What does not change.** The core makes no authorization decision on the principal: it is
+evidence, and a consumer that enforces scopes reads it.
+A per-tool required scope, a per-client rate limit and per-peer grants stay for a later
+release and will be announced here first.
+
+## A crew result says whether the manager reviewed a task
+
+`TaskResult` gains `reviewed: bool | None`. In the hierarchical process it is `True` when the
+manager judged the output and `False` when the review could not be obtained or read (the
+manager failed, or answered something that is not the expected JSON) and the task was
+approved by default. Nothing else changes: the review stays fail-open, `review` still reads
+`"approved"` in that case, and the field is `None` outside the hierarchical process.
+
 ## Crews: the hand-off default becomes `protected` in 2.0
 
 **Nothing changes in this release.** A crew still pastes each task's output into the

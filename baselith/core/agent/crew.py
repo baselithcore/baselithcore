@@ -127,6 +127,13 @@ class TaskResult:
             ``"approved"`` (first output accepted, or fail-open) or
             ``"revised"`` (one feedback round happened). ``None`` for
             sequential/parallel runs.
+        reviewed: Whether the manager actually judged the deliverable.
+            ``False`` when the review could not run (the manager failed or
+            answered something unreadable) and the task was approved by
+            default: the crew keeps going, since a model reviewing a model is
+            not an approval gate, but ``review == "approved"`` alone cannot
+            tell the two cases apart. ``None`` outside the hierarchical
+            process.
     """
 
     name: str
@@ -136,6 +143,7 @@ class TaskResult:
     latency_ms: int = 0
     cost_usd: float = 0.0
     review: str | None = None
+    reviewed: bool | None = None
 
 
 @dataclass(frozen=True)

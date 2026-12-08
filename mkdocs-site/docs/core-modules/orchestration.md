@@ -1617,6 +1617,15 @@ To find the runs waiting for step 2, use
     `HUMAN` gate shows the value it would pass on.) A pause persisted by an
     earlier release has neither key and matches any visit once.
 
+The request tells the reviewer who asks. When the task runs under an
+[agent principal](auth.md#the-agent-principal), the approval context carries
+`requested_by` (`user_id`, `client_id` and `agent_id`, each only when known), the
+description the reviewer reads names the user and the client (each identifier
+quoted and cut to one bounded line; the agent is labelled as declared, since it is a
+name the code gave and not an authenticated identity), and the durable preview
+begins with the same line. With nobody bound the request is what it
+was. It is information for the reviewer: it changes no decision.
+
 A synchronous `human_intervention` channel, when present, still takes
 precedence (the classic blocking `request_approval` flow); the durable path
 engages only where that channel is absent. The parallel tool executor keeps
@@ -1835,6 +1844,32 @@ What a listing contains and what it leaves out:
 A decision recorded with `record_approval_decision` takes the run off the
 listing and nothing more: the run is still paused until it is resumed, as
 described in step 3 above.
+
+#### A resumed run keeps the identity it started under {#resumed-identity}
+
+A run started by a delegated agent holds the scopes the agent was granted. A
+resume re-enters the loop with the tenant and nothing else, so without more the
+same run would finish with its owner's whole authority: the cap would last until
+the first restart.
+
+A fresh run therefore records the [agent principal](auth.md#the-agent-principal)
+bound at that moment under `inputs["_principal"]`: identifiers and granted scope
+names, never a token. A resume binds it again for that attempt only, on every
+door: `process(resume=True)`, `process_stream(resume=True)`, the recovery sweep
+and a workflow run resumed past a human gate. A `RunPrincipalScope` held by the
+code that owns the attempt binds it and releases exactly that, so a nested
+`process` cannot release the outer run's identity and nothing a caller puts in
+the context is trusted; a stream binds it around each step and never across a
+`yield`, so the consumer is not handed it. The identity is the *run's*, so
+whoever resumes it (an approver, an operator, the sweep) does not replace it. A
+resume is never a way to widen it either: when the caller that resumes is itself a
+delegation (an agent re-sending a request whose run id it shares with its owner's),
+the attempt runs under the scopes both hold.
+
+Only the absence of the record means "no cap": a run that recorded none resumes
+as it always did. A record that is present and cannot be read, or that names a
+tenant other than the checkpoint's, is bound as a principal that holds nothing
+(with a `run_principal_tenant_mismatch` warning for the latter).
 
 #### Crash recovery (`ORCHESTRATOR_CHECKPOINT_RESUME_ON_STARTUP`)
 
@@ -2319,6 +2354,8 @@ default, and a hook must expect `None` wherever the type allows it.
 | `metadata` | `dict` | Phase-specific extras. The core executors put `ok` and `elapsed_ms` on `post`. |
 | `agent_id` | `str \| None` | The calling agent, when it has an identifier. |
 | `run_id` | `str \| None` | The run the call belongs to, when there is one. |
+| `user_id` | `str \| None` | Who the call is for, when the task runs under an [agent principal](auth.md#the-agent-principal). |
+| `client_id` | `str \| None` | The client an agent acts through (a delegation's `act`, or a verified A2A peer). `None` for a user acting as themselves. |
 | `args_view` | `Mapping[str, Any] \| None` | Masked, bounded, read-only copy of the arguments. Set only for a hook that asked for it and whose owner is granted it. |
 | `result_view` | `str \| None` | `post` only: masked, bounded text of the observation, under the same grant. |
 | `args_view_complete` | `bool \| None` | `False` when anything of the arguments was cut, dropped, blanked or left out. `None` when there is no view. |
@@ -2337,6 +2374,7 @@ event of a call with its `pre` event.
 | `agent_id` | An explicit identifier, else the name of the agent's contract (`AgentContract.name`, read through the `ContractValidator`), else the `agent_id` of the [ambient hook scope](#hook-run-scope), else the agent's `name` when the run [generated its own scope](#generated-run-identity), else `None`. Never an object id or a class name. |
 | `run_id` | The run-level id: the one the caller gave, else the `run_id` of the checkpoint, else the `run_id` of the [ambient hook scope](#hook-run-scope), else a [generated run id](#generated-run-identity) for a typed `Agent` or ReAct run, else `None`. Inside a child checkpoint scope it is still the run's id, never the scope's ledger id. |
 | `tenant_id` | The tenant bound to the request context; `None` outside a request. |
+| `user_id`, `client_id` | The [agent principal](auth.md#the-agent-principal) bound to the task: the user the work is for and the client it goes through. `None` where nothing is bound (a CLI, an evaluation harness). Evidence for a hook's decision, never a grant: the event carries identifiers, not scopes or a token. |
 
 Where the explicit identifier comes from, per call site:
 

@@ -11,6 +11,7 @@ from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.autonomy import ApprovalPendingError
 from baselith.core.orchestration.checkpoint_errors import CheckpointConflictError
 from baselith.core.orchestration.checkpoint_lease import end_checkpoint_attempt
+from baselith.core.orchestration.checkpoint_principal import RunPrincipalScope
 from baselith.core.orchestration.checkpoint_scope import bind_checkpoint
 from baselith.core.orchestration.limits import (
     BudgetExceededError,
@@ -189,9 +190,10 @@ class ExecutionMixin:
         token = activate_budget(budget)
         guarded: dict[str, Any] | None = None
         prior_checkpoint = context.get("checkpoint")
+        identity = RunPrincipalScope()
         try:
             result = await self._process_with_budget(
-                query, context, intent, budget, run_id, resume
+                query, context, intent, budget, run_id, resume, identity
             )
             # Output guardrails (PII redaction, harmful-content filter, and
             # opt-in content moderation) on the final response text before it
@@ -204,6 +206,7 @@ class ExecutionMixin:
         finally:
             # Stop this attempt's lease heartbeat and hand the run back —
             # only for a manager this call created, never a caller's.
+            identity.release()
             if context.get("checkpoint") is not prior_checkpoint:
                 await end_checkpoint_attempt(context.get("checkpoint"))
             deactivate_budget(token)
@@ -239,6 +242,7 @@ class ExecutionMixin:
         budget: LoopBudget,
         run_id: str | None = None,
         resume: bool = False,
+        identity: RunPrincipalScope | None = None,
     ) -> dict[str, Any]:
         """Body of :meth:`process`, run with the budget bound as ambient."""
         if getattr(self, "contract_validator", None) is not None:
@@ -265,6 +269,11 @@ class ExecutionMixin:
                 store, query, context, intent, budget, run_id, resume
             )
             context["checkpoint"] = checkpoint_mgr
+            # A resumed run continues under the identity it started with: a
+            # delegation's scope cap must outlive the restart that resumed it.
+            if resume and identity is not None:
+                checkpoint = checkpoint_mgr.checkpoint
+                identity.rebind(checkpoint.inputs, checkpoint.tenant_id)
             # Resume restores the previously-classified intent, skipping a
             # redundant (and possibly nondeterministic) re-classification.
             if checkpoint_mgr.checkpoint.intent:

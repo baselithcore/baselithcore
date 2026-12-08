@@ -712,6 +712,12 @@ Without a `checkpoint` argument, execution behavior is unchanged.
 
 ### Human approval gates (`HUMAN` nodes)
 
+A run resumed past a gate continues under the identity it started with: the
+[agent principal](auth.md#the-agent-principal) bound when the run began is recorded
+with its checkpoint and bound again for the resumed attempt, so a delegated agent's
+cap survives the pause and the approver does not become the actor
+([details](orchestration.md#resumed-identity)).
+
 A `HUMAN` node is a **durable approval gate** in the graph
 (`handle_human` in `baselith/core/workflows/node_handlers.py`). It reuses the pause
 contract of the ReAct autonomy gate — persist `awaiting_approval`, raise

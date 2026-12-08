@@ -680,7 +680,12 @@ intersects the caller's roles with the allowed set (raising `401`/`403`), and
 applies a per-role rate limit before returning the resolved role string. The
 authenticated `AuthUser` is attached to `request.state.user`; the tenant context
 is set to the user's tenant and the user context to the user's id (both
-identity-derived, never from a request header).
+identity-derived, never from a request header); `TenantMiddleware` binds them for
+every authenticated request and releases them with the request. The user's
+[agent principal](auth.md#the-agent-principal) (the client of an agent delegation
+and the scopes it was granted) is bound beside them, so the code below the gate
+that decides by user id alone, a queued job and a tool call can tell a delegated
+agent from its owner.
 
 `scoped` identities (least-privilege API keys) are admitted only at the coarse
 `require_user` gate so that capability-enforced routes (webhooks, compliance,

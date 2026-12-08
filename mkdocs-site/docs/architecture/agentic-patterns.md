@@ -446,7 +446,11 @@ print(response.success, response.result)
 
 **Module**: `baselith/core/human/`
 
-Human intervention for critical decisions.
+Human intervention for critical decisions. A request for approval says who is asking
+(the user, the client and the agent) when the task runs under an
+[agent principal](../core-modules/auth.md#the-agent-principal); a durable run that is
+paused and resumed keeps that identity
+([details](../core-modules/orchestration.md#resumed-identity)).
 
 ```python
 from baselith.core.human import HumanIntervention

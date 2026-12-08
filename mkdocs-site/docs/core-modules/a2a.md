@@ -393,6 +393,16 @@ asymmetric signatures, out of scope for the HMAC transport. Requests without
 the header keep the legacy shared-secret path, so a mesh can migrate peer by
 peer.
 
+Once a request is accepted with a declared peer, that peer id is as
+authenticated as a token's `client_id`, and the agent turn runs under an
+[agent principal](auth.md#the-agent-principal) whose `client_id` is the peer
+(for `message/send`, `message/stream` and the other methods alike), so the audit
+record, the tool-hook events and an approval request say which peer asked. Only
+a *verified* peer is recorded: a request signed with the shared secret, a
+deployment that accepts unsigned requests and a forged header all leave the
+turn without a principal. A peer is named, not narrowed (it has no `scopes`);
+per-peer grants are not part of the transport.
+
 Without the secret the dispatch endpoint **fails closed in production**:
 unsigned requests are rejected (`401`) unless the operator explicitly opts in
 with `BASELITH_A2A_ALLOW_UNAUTHENTICATED=true`. Outside production the protocol

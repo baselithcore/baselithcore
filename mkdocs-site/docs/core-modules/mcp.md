@@ -186,6 +186,11 @@ The scope is declared in `baselith/core/auth/scopes.py` (`SCOPE_MCP_INVOKE`) and
 of `KNOWN_SCOPES`, so it validates like any other capability — see [Auth ›
 Capability Scopes](auth.md#capability-scopes-fine-grained-authorization).
 
+The gate also binds the caller's [agent principal](auth.md#the-agent-principal) once the
+identity is admitted, so the work the request starts (a tool call, a queued job) can say
+which user it is for and which client it goes through. Binding is evidence: admission is
+decided above, as before.
+
 ### Audience binding (RFC 8707) {#audience-binding}
 
 A token is valid **for a resource**. Without that check, a token an authorization

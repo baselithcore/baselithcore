@@ -569,6 +569,31 @@ or a malformed carrier degrades to "no span" — never a failed job. See
 [Observability](../advanced/observability.md) for the collector/exporter side
 of the same trace.
 
+## Who a job runs as
+
+A job runs in another process, long after the request that enqueued it. The
+tenant and the trace already crossed that boundary; the identity did not, so a
+job started by a delegated agent ran with no trace of the agent or of what it
+was granted.
+
+`ambient_job_meta()` now also writes the request's
+[agent principal](auth.md#the-agent-principal) into the job's metadata
+(`meta["principal"]`: identifiers and granted scope names, never a token), and
+`TenantAwareWorker` binds it for the duration of `perform_job` and releases it
+afterwards, whatever the job does. Audit records, tool-hook events and approval
+requests raised by the job therefore name the user and the client. A job
+enqueued with nothing bound carries nothing and runs as before.
+
+The principal is the cap a job runs under, so it is protected on both sides of the
+queue. A caller's explicit `meta` never replaces it: the ambient principal is kept,
+and one supplied where none is bound is dropped. On the worker only the absence of
+the record means "no cap": a record that is present and cannot be read binds a
+principal that holds nothing, and so does a principal that could not be written when
+the job was enqueued or stored in the dead-letter record. A job that exhausts its retries is kept in the
+[dead-letter queue](#dead-letter-queue-dlq) with its principal (`principal` on the
+record, empty when it had none), and a replay enqueues it under that principal
+again; a record stored before this field replays as it did.
+
 ---
 
 ## Configuration

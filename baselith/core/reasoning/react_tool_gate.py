@@ -370,6 +370,7 @@ async def dispatch_post_hook(
     """
     from baselith.core.orchestration.hook_identity import (
         agent_id_of,
+        principal_identity,
         resolve_hook_identity,
         run_id_of,
     )
@@ -387,6 +388,7 @@ async def dispatch_post_hook(
         agent_id or agent_id_of(agent),
         run_id or run_id_of(getattr(agent, "_checkpoint", None)),
     )
+    user_id, client_id = principal_identity()
     try:
         await dispatch_post_event(
             hooks,
@@ -399,6 +401,8 @@ async def dispatch_post_hook(
                 metadata={"ok": ok, "elapsed_ms": round(elapsed_ms, 3)},
                 agent_id=agent_id,
                 run_id=run_id,
+                user_id=user_id,
+                client_id=client_id,
             ),
             args=args,
             result=result,

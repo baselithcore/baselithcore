@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Protocol
 from uuid import uuid4
 
+from baselith.core.observability._audit_attribution import attributed as _attributed
 from baselith.core.observability.logging import get_logger
 
 logger = get_logger(__name__)
@@ -197,29 +198,6 @@ class LoggerAuditSink:
     async def write(self, event: AuditEvent) -> None:
         """Log event at INFO level."""
         self.logger.info(event.to_json())
-
-
-def _attributed(
-    user_id: str | None, tenant_id: str | None
-) -> tuple[str | None, str | None]:
-    """Fill an unstated actor and tenant from the request's bound identity.
-
-    Most call sites sit several layers below the route and never see the
-    principal, so their records answered neither "who" nor "whose". The context
-    is read raw, with no ``"default"`` fallback: an event raised outside any
-    request stays unattributed rather than misattributed.
-    """
-    from baselith.core.context import (
-        get_current_user_id,
-        get_tenant_or_default,
-        tenant_is_bound,
-    )
-
-    if user_id is None:
-        user_id = get_current_user_id()
-    if tenant_id is None and tenant_is_bound():
-        tenant_id = get_tenant_or_default()
-    return user_id, tenant_id
 
 
 class AuditLogger:

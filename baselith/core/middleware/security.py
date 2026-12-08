@@ -16,13 +16,13 @@ from baselith.core.auth.types import AuthError
 from baselith.core.config import SecurityConfig, get_security_config
 from baselith.core.context import ReservedTenantError
 from baselith.core.context import bind_principal_tenant as _bind_principal_tenant
-from baselith.core.context import set_user_context as _set_user_ctx
 from baselith.core.middleware._admin_auth import client_bucket
 from baselith.core.middleware._admin_credentials import (
     VerifiedCredentialCache,
     verify_admin_hash,
 )
 from baselith.core.middleware._admin_lockout import AdminLockoutMixin
+from baselith.core.middleware._identity_binding import bind_user_identity
 from baselith.core.middleware._security_metrics import SECURITY_EVENTS
 
 # The distributed rate limiter lives in a sibling module (extracted to keep
@@ -305,10 +305,10 @@ class SecurityManager(AdminLockoutMixin):
             _bind_principal_tenant(user.tenant_id)
         except ReservedTenantError:
             self._refuse_reserved_tenant(user, client_ip, request.url.path)
-        # Bind the user id too (identity-derived), so plugins declaring
-        # ``tenancy: personal`` can resolve a per-user tenant via
-        # baselith.core.context.resolve_plugin_tenant even on a shared deployment.
-        _set_user_ctx(user.user_id)
+        # Bind the user id (identity-derived: ``tenancy: personal`` plugins resolve
+        # a per-user tenant from it) and the agent principal (the client of a
+        # delegation and the scopes it was granted).
+        bind_user_identity(user)
 
         logger.debug(
             "AUDIT | AUTH | ok | user=%s role=%s ip=%s path=%s",

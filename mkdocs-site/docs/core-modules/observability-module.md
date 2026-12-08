@@ -593,7 +593,10 @@ changed state, `0` when none) and `baselith_update_rollback_failed_runs{subject}
 
 ## Audit Log
 
-Immutable, append-only log for security-relevant events:
+Immutable, append-only log for security-relevant events. An event raised without a
+user id is attributed to the request's bound user, and, where no request bound one (a
+queued job, a resumed run), to the [agent principal](auth.md#the-agent-principal) the
+work runs under; with nothing bound it stays unattributed rather than misattributed.
 
 `AuditLogger` writes typed `AuditEventType` events to one or more sinks. The
 `log` method is async and keyword-only past the event type:
