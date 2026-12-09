@@ -9,6 +9,7 @@ model to another port does not break it.
 
 from __future__ import annotations
 
+import asyncio
 import os
 from unittest.mock import AsyncMock, patch
 
@@ -132,6 +133,20 @@ class TestRouting:
         probe = _catalog({A: VLLMProbe("unreachable"), B: VLLMProbe("ok", {"llama"})})
         with patch(_PROBE, probe):
             assert await reg.endpoint_for("llama", [A, B], None) == B
+
+    async def test_a_server_that_stays_down_stops_being_routed_to(self):
+        reg = VLLMEndpointRegistry(ttl=0.0, max_stale=0.05)
+        state = {A: VLLMProbe("ok", {"a-model"}), B: VLLMProbe("ok", {"b-model"})}
+        with patch(_PROBE, _catalog(state)):
+            assert await reg.endpoint_for("b-model", [A, B], None) == B
+            state[B] = VLLMProbe("unreachable")
+            # one blip: the last catalog is still trusted
+            assert await reg.endpoint_for("b-model", [A, B], None) == B
+            await asyncio.sleep(0.08)
+            # still down past max_stale: no longer routed to
+            assert await reg.endpoint_for("b-model", [A, B], None) is None
+            state[B] = VLLMProbe("ok", {"b-model"})
+            assert await reg.endpoint_for("b-model", [A, B], None) == B
 
     async def test_the_first_server_wins_a_duplicate(self):
         reg = VLLMEndpointRegistry()

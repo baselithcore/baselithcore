@@ -57,6 +57,9 @@ DEFAULT_TTL = 60.0
 DEFAULT_MISS_REFRESH = 5.0
 #: Probe deadline: short, because routing runs on the request path.
 DEFAULT_TIMEOUT = 2.0
+#: Seconds a server that stopped answering keeps its last catalog (one blip must
+#: not lose its models); past it the server is unreachable and routing skips it.
+DEFAULT_MAX_STALE = 300.0
 
 
 def split_endpoints(raw: str | None) -> list[str]:
@@ -100,6 +103,8 @@ def _single_endpoint(config: LLMConfig) -> str | None:
 class _Entry:
     probe: VLLMProbe
     fetched_at: float = field(default_factory=time.monotonic)
+    #: When the server last answered; carried over while a stale catalog is kept.
+    ok_at: float = field(default_factory=time.monotonic)
 
 
 class VLLMEndpointRegistry:
@@ -110,7 +115,9 @@ class VLLMEndpointRegistry:
         ttl: float = DEFAULT_TTL,
         miss_refresh: float = DEFAULT_MISS_REFRESH,
         timeout: float = DEFAULT_TIMEOUT,
+        max_stale: float = DEFAULT_MAX_STALE,
     ) -> None:
+        self._max_stale = max_stale
         self._ttl = ttl
         self._miss_refresh = miss_refresh
         self._timeout = timeout
@@ -203,20 +210,29 @@ class VLLMEndpointRegistry:
 
     def _store(self, endpoint: str, probe: VLLMProbe) -> None:
         previous = self._entries.get(endpoint)
+        entry = _Entry(probe)
         if (
             probe.status != "ok"
             and previous is not None
             and previous.probe.status == "ok"
         ):
-            # Stale-while-error: keep routing to what the server last served
-            # rather than losing its models on one failed probe.
-            logger.warning(
-                "vllm_catalog_probe_failed",
-                extra={"endpoint": endpoint, "status": probe.status},
-            )
-            probe = previous.probe
+            if entry.fetched_at - previous.ok_at < self._max_stale:
+                # Stale-while-error: keep routing to what the server last served
+                # rather than losing its models on one failed probe -- but only
+                # for ``max_stale`` seconds, so a server that stays down stops
+                # being routed to (and warned about) instead of lingering.
+                logger.warning(
+                    "vllm_catalog_probe_failed",
+                    extra={"endpoint": endpoint, "status": probe.status},
+                )
+                entry = _Entry(previous.probe, ok_at=previous.ok_at)
+            else:
+                logger.warning(
+                    "vllm_endpoint_unreachable",
+                    extra={"endpoint": endpoint, "status": probe.status},
+                )
         with self._lock:
-            self._entries[endpoint] = _Entry(probe)
+            self._entries[endpoint] = entry
 
     def _lookup(self, model: str, endpoints: list[str]) -> str | None:
         hits = [

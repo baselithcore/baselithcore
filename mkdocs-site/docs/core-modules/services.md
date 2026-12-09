@@ -790,7 +790,8 @@ LLM_VLLM_NATIVE_TOOLS=true                # false without --enable-auto-tool-cho
   per server; plugins holding their own SDK receive, through
   `resolve_governed_client_config`, the `/v1` root of the server that serves
   their pinned model (per scope). A server that does not answer is skipped
-  (its last good catalog keeps routing), a model on two servers goes to the
+  (its last good catalog keeps routing for five minutes, then the server is
+  treated as unreachable until it answers again), a model on two servers goes to the
   first listed, and a model no reachable server serves fails with the list of
   what is served. `LLM_VLLM_API_BASE` is the one-server form and joins the
   list; with a single server nothing is probed on the request path. URL
