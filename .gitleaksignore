@@ -50,3 +50,18 @@ ce05817f025e1f05dc8e12dce18302224bb51c53:baselith/core/plugins/manifest_rewrite.
 # their historical paths.
 ce05817f025e1f05dc8e12dce18302224bb51c53:core/plugins/manifest_rewrite.py:generic-api-key:30
 595298f00a8725442ef4f6aff05bd9a85a291ea4:core/world_model/mandates.py:generic-api-key:130
+
+# Triaged false positives (2026-12-09), all from the security hardening commit:
+# documentation examples of the per-key principal id (a 12-character digest
+# prefix, not a credential), and test fixtures that feed made-up credentials to
+# the code that redacts, encrypts or refuses them.
+ca429d06ac5168221f4a823d48ad5bc495c0d973:mkdocs-site/docs/advanced/security.md:generic-api-key:195
+ca429d06ac5168221f4a823d48ad5bc495c0d973:mkdocs-site/docs/advanced/upgrade-notes.md:generic-api-key:459
+ca429d06ac5168221f4a823d48ad5bc495c0d973:mkdocs-site/docs/core-modules/config.md:generic-api-key:1001
+ca429d06ac5168221f4a823d48ad5bc495c0d973:tests/unit/core/connectors/test_http_cleartext_credentials.py:generic-api-key:23
+ca429d06ac5168221f4a823d48ad5bc495c0d973:tests/unit/core/orchestration/test_approval_preview.py:curl-auth-header:158
+ca429d06ac5168221f4a823d48ad5bc495c0d973:tests/unit/core/orchestration/test_approval_preview.py:generic-api-key:176
+ca429d06ac5168221f4a823d48ad5bc495c0d973:tests/unit/core/orchestration/test_approval_preview_names.py:curl-auth-header:293
+ca429d06ac5168221f4a823d48ad5bc495c0d973:tests/unit/core/orchestration/test_approval_preview_names.py:private-key:299
+ca429d06ac5168221f4a823d48ad5bc495c0d973:tests/unit/core/orchestration/test_approval_preview_names.py:jwt:304
+ca429d06ac5168221f4a823d48ad5bc495c0d973:tests/unit/core/security/test_encryption_context.py:generic-api-key:14
