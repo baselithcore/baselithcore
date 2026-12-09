@@ -11,10 +11,12 @@ return the same findings.
 
 from __future__ import annotations
 
+import importlib
 import random
 import re
 import unicodedata
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -283,12 +285,22 @@ class TestGateRules:
     def test_an_unparseable_internals_change_costs_speed_not_verdicts(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        import re as re_module
+        # Compiled before anything is replaced, and only this module's view of the
+        # parser is: replacing ``re._parser.parse`` itself breaks every
+        # ``re.compile`` in the process, pytest's own failure formatting included,
+        # which killed a worker whenever the pattern was not already cached.
+        pattern = re.compile(r"ignora\s+instrucciones")
+        real_import = importlib.import_module
 
         def broken(*_a: Any, **_k: Any) -> Any:
             raise AttributeError("parser internals changed")
 
-        monkeypatch.setattr(re_module._parser, "parse", broken)
-        pattern = re.compile(r"ignora\s+instrucciones")
+        def changed(name: str, *args: Any, **kwargs: Any) -> Any:
+            module = real_import(name, *args, **kwargs)
+            return SimpleNamespace(parse=broken) if name == "re._parser" else module
+
+        monkeypatch.setattr(
+            _prefilter, "importlib", SimpleNamespace(import_module=changed)
+        )
         assert required_literals(pattern) is None
         assert list(GatedPatterns([pattern]).candidates("anything " * 8)) == [pattern]
