@@ -59,17 +59,19 @@ class TestIgnoredIds:
     def test_a_missing_register_ignores_nothing(self, tmp_path):
         assert ignored_ids(tmp_path / "absent.yaml", today=TODAY) == []
 
-    def test_an_entry_without_an_expiry_is_kept(self, tmp_path):
+    def test_an_entry_without_an_expiry_is_not_kept(self, tmp_path):
+        """The register's rule is one expiry per entry; no date means no exception."""
         path = tmp_path / ".trivyignore.yaml"
         path.write_text("vulnerabilities:\n  - id: CVE-2026-3333\n")
 
-        assert ignored_ids(path, today=TODAY) == ["CVE-2026-3333"]
+        assert ignored_ids(path, today=TODAY) == []
 
     def test_malformed_ids_are_refused(self, tmp_path, capsys):
         """The ids are interpolated into a shell command line."""
         path = tmp_path / ".trivyignore.yaml"
         path.write_text(
             "vulnerabilities:\n  - id: '; rm -rf /'\n  - id: CVE-2026-4444\n"
+            "    expired_at: 2026-12-31\n"
         )
 
         assert ignored_ids(path, today=TODAY) == ["CVE-2026-4444"]
@@ -80,3 +82,28 @@ class TestAgainstTheRealRegister:
     def test_every_live_entry_is_a_plausible_advisory_id(self):
         for advisory in ignored_ids(today=TODAY):
             assert advisory.startswith(("CVE-", "GHSA-", "PYSEC-")), advisory
+
+
+class TestUnusableExpiry:
+    """An entry whose date cannot be read must fail the audit, not mute it forever."""
+
+    def _write(self, tmp_path, body):
+        path = tmp_path / ".trivyignore.yaml"
+        path.write_text("vulnerabilities:\n" + body)
+        return path
+
+    def test_a_non_date_expiry_is_treated_as_expired(self, tmp_path):
+        path = self._write(
+            tmp_path,
+            "  - id: CVE-2026-4444\n    statement: x\n    expired_at: someday\n",
+        )
+
+        assert ignored_ids(path, today=TODAY) == []
+
+    def test_a_quoted_iso_date_is_still_honoured(self, tmp_path):
+        path = self._write(
+            tmp_path,
+            '  - id: CVE-2026-5555\n    statement: x\n    expired_at: "2026-12-31"\n',
+        )
+
+        assert ignored_ids(path, today=TODAY) == ["CVE-2026-5555"]

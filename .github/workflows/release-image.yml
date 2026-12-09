@@ -80,6 +80,7 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       tags: ${{ steps.meta.outputs.tags }}
       image: ${{ steps.meta.outputs.image }}
+      sha: ${{ steps.commit.outputs.sha }}
     steps:
       - name: Resolve image tag
         id: meta
@@ -88,6 +89,7 @@ jobs:
           IMAGE_NAME: ${{ github.repository }}
           INPUT_TAG: ${{ inputs.tag }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           # An image is cut for a version, never for "whatever this run was
@@ -133,7 +135,21 @@ jobs:
           case "${TAG}" in
             *-*) ;;
             [0-9]*.[0-9]*.[0-9]*)
-              TAGS="${TAG} ${TAG%.*} ${TAG%%.*} latest"
+              # The moving tags only ever move FORWARD. Re-running an old
+              # release (a dispatch, or a re-published one) would otherwise
+              # roll `latest`, the major and the minor back to it — signed and
+              # attested — under every deployment that tracks them. An image
+              # older than the newest published release keeps its exact tag
+              # and leaves the moving ones where they are.
+              HIGHEST="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/git/matching-refs/tags/v" \
+                --jq '.[].ref' | sed 's#^refs/tags/v##' \
+                | { grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V | tail -n 1)"
+              if [ -n "${HIGHEST}" ] \
+                && [ "$(printf '%s\n%s\n' "${HIGHEST}" "${TAG}" | sort -V | tail -n 1)" != "${TAG}" ]; then
+                echo "::warning::${TAG} is older than the newest release ${HIGHEST}: publishing its exact tag only, the moving tags stay where they are"
+              else
+                TAGS="${TAG} ${TAG%.*} ${TAG%%.*} latest"
+              fi
               ;;
           esac
 
@@ -141,6 +157,49 @@ jobs:
           echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
           echo "image=${REGISTRY}/${IMAGE_NAME}" | tr '[:upper:]' '[:lower:]' >> "$GITHUB_OUTPUT"
           echo "Image tags to publish: ${TAGS}"
+
+      # Every later job builds, scans and signs ONE commit, resolved here and
+      # handed down as a SHA. A bare `ref: <tag>` is ambiguous with a branch of
+      # the same name (checkout tries the branch first, so a dispatch naming a
+      # branch `9.9.9` would build that branch under the version it was given),
+      # and a tag that moves between the build and the publish job would split
+      # one release across two trees. The commit must also already be part of
+      # main: the identity operators verify names this workflow on main or a
+      # release tag, and a tag on any other commit is not a release.
+      - name: Pin the release commit
+        id: commit
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-${RELEASE_TAG:-}}"
+          ref="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}")"
+          kind="$(jq -r '.object.type' <<<"${ref}")"
+          sha="$(jq -r '.object.sha' <<<"${ref}")"
+          if [ "${kind}" = "tag" ]; then
+            # An annotated tag points at a tag object; follow it to the commit.
+            obj="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${sha}")"
+            kind="$(jq -r '.object.type' <<<"${obj}")"
+            sha="$(jq -r '.object.sha' <<<"${obj}")"
+          fi
+          if [ "${kind}" != "commit" ] || ! [[ "${sha}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::tag ${TAG} does not resolve to a commit" >&2
+            exit 1
+          fi
+          # `behind` = the commit is an ancestor of main; `identical` = it is
+          # main's head. Anything else (ahead, diverged) is not on main.
+          status="$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...${sha}" --jq '.status')"
+          case "${status}" in
+            identical|behind) ;;
+            *)
+              echo "::error::refusing to publish ${TAG}: commit ${sha} is not on main (${status})" >&2
+              exit 1
+              ;;
+          esac
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+          echo "Release ${TAG} builds commit ${sha}"
 
   build-amd64:
     name: Build linux/amd64
@@ -165,7 +224,7 @@ jobs:
           # image tagged 0.31.0 whose baselith/core/_version.py still said 0.30.0. The
           # tag is pushed by the release job before this one starts. Empty (a
           # bare workflow_dispatch) keeps the default ref.
-          ref: ${{ inputs.tag || github.event.release.tag_name }}
+          ref: ${{ needs.meta.outputs.sha }}
           persist-credentials: false
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f  # v3
@@ -203,7 +262,7 @@ jobs:
           # The rest is provenance a puller can read straight off the manifest.
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.revision=${{ needs.meta.outputs.sha }}
             org.opencontainers.image.version=${{ needs.meta.outputs.tag }}
             org.opencontainers.image.licenses=AGPL-3.0-only
             org.opencontainers.image.title=BaselithCore
@@ -231,7 +290,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
         with:
-          ref: ${{ inputs.tag || github.event.release.tag_name }}
+          ref: ${{ needs.meta.outputs.sha }}
           persist-credentials: false
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f  # v3
@@ -253,7 +312,7 @@ jobs:
           cache-to: type=registry,ref=${{ needs.meta.outputs.image }}:buildcache-arm64,mode=max
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.revision=${{ needs.meta.outputs.sha }}
             org.opencontainers.image.version=${{ needs.meta.outputs.tag }}
             org.opencontainers.image.licenses=AGPL-3.0-only
             org.opencontainers.image.title=BaselithCore
@@ -296,7 +355,7 @@ jobs:
         with:
           # Only .trivyignore.yaml is read here; the scan targets the pushed
           # digest, not the working tree.
-          ref: ${{ inputs.tag || github.event.release.tag_name }}
+          ref: ${{ needs.meta.outputs.sha }}
           persist-credentials: false
       - name: Log in to GHCR
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9  # v3
@@ -368,7 +427,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
         with:
-          ref: ${{ inputs.tag || github.event.release.tag_name }}
+          ref: ${{ needs.meta.outputs.sha }}
           persist-credentials: false
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f  # v3
@@ -389,6 +448,8 @@ jobs:
           AMD64_DIGEST: ${{ needs.build-amd64.outputs.digest }}
           ARM64_DIGEST: ${{ needs.build-arm64.outputs.digest }}
           SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
+          # The commit that was built, not the one that started the run (see `meta`).
+          REVISION: ${{ needs.meta.outputs.sha }}
         run: |
           set -euo pipefail
           # The tag set comes from the `meta` job (exact version, minor, major,
@@ -405,7 +466,7 @@ jobs:
           # is the index here.
           docker buildx imagetools create \
             --annotation "index:org.opencontainers.image.source=${SOURCE_URL}" \
-            --annotation "index:org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --annotation "index:org.opencontainers.image.revision=${REVISION}" \
             --annotation "index:org.opencontainers.image.version=${TAG}" \
             "${TAG_ARGS[@]}" \
             "${IMAGE}@${AMD64_DIGEST}" \

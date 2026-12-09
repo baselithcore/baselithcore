@@ -31,6 +31,25 @@ REGISTER = REPO_ROOT / ".trivyignore.yaml"
 VALID_ID = re.compile(r"^[A-Za-z][A-Za-z0-9._-]{2,63}$")
 
 
+def _expiry(raw: object) -> date | None:
+    """The entry's expiry as a date, or None when it is missing or unreadable.
+
+    YAML reads a bare ``2026-12-11`` as a date but a quoted one as a string, and
+    an entry with no date at all as nothing. The unreadable cases must not mean
+    "never expires": that is exactly the blind spot the register exists to stop.
+    """
+    if isinstance(raw, datetime):
+        return raw.date()
+    if isinstance(raw, date):
+        return raw
+    if isinstance(raw, str):
+        try:
+            return date.fromisoformat(raw.strip())
+        except ValueError:
+            return None
+    return None
+
+
 def ignored_ids(register: Path = REGISTER, today: date | None = None) -> list[str]:
     """Advisory ids whose accepted-risk entry has not expired."""
     if not register.exists():
@@ -43,8 +62,16 @@ def ignored_ids(register: Path = REGISTER, today: date | None = None) -> list[st
         if not VALID_ID.match(advisory):
             print(f"skipping malformed register id {advisory!r}", file=sys.stderr)
             continue
-        expiry = entry.get("expired_at")
-        if isinstance(expiry, date) and expiry < now:
+        expiry = _expiry(entry.get("expired_at"))
+        if expiry is None:
+            print(
+                f"{advisory}: accepted-risk entry has no usable `expired_at` "
+                "(missing, or not a YYYY-MM-DD date) — treated as expired; "
+                "the audit will report it again",
+                file=sys.stderr,
+            )
+            continue
+        if expiry < now:
             print(
                 f"{advisory}: accepted-risk entry expired on {expiry} — "
                 "re-argue it or drop the entry; the audit will report it again",
