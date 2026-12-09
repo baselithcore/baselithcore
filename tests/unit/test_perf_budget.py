@@ -199,6 +199,75 @@ class TestCheckPerfBudget:
         assert any("POST /new-thing" in v and "no budget" in v for v in violations)
 
 
+class TestRequiresLlm:
+    """Chat needs a model; a run without one must not fail for lacking chat."""
+
+    BUDGET_WITH_CHAT: dict[str, object] = {
+        "min_total_requests": 100,
+        "endpoints": {
+            "GET /health": {
+                "min_requests": 40,
+                "p95_ms": 300,
+                "max_failure_ratio": 0.0,
+            },
+            "POST /chat": {
+                "min_requests": 10,
+                "p95_ms": 5000,
+                "max_failure_ratio": 0.0,
+                "requires_llm": True,
+            },
+        },
+    }
+
+    def _run(self, tmp_path: Path, *rows: str) -> tuple[dict, EndpointStats | None]:
+        return parse_stats(_csv(tmp_path, list(rows), total=(300, 0, 4)))
+
+    def test_without_a_model_the_chat_rows_may_be_absent(self, tmp_path: Path) -> None:
+        endpoints, aggregate = self._run(tmp_path, _row("GET /health", 300, 0, 4))
+
+        assert (
+            check_perf_budget(
+                endpoints, aggregate, self.BUDGET_WITH_CHAT, skip_llm=True
+            )
+            == []
+        )
+
+    def test_by_default_an_absent_chat_row_is_still_a_violation(
+        self, tmp_path: Path
+    ) -> None:
+        endpoints, aggregate = self._run(tmp_path, _row("GET /health", 300, 0, 4))
+
+        violations = check_perf_budget(endpoints, aggregate, self.BUDGET_WITH_CHAT)
+
+        assert any("POST /chat: budgeted but absent" in v for v in violations)
+
+    def test_a_run_that_includes_chat_is_held_to_its_budget_even_when_skipping_is_allowed(
+        self, tmp_path: Path
+    ) -> None:
+        endpoints, aggregate = self._run(
+            tmp_path,
+            _row("GET /health", 300, 0, 4),
+            _row("POST /chat", 30, 0, 9000, "POST"),
+        )
+
+        violations = check_perf_budget(
+            endpoints, aggregate, self.BUDGET_WITH_CHAT, skip_llm=True
+        )
+
+        assert any(
+            "POST /chat: p95 9000ms over the 5000ms budget" in v for v in violations
+        )
+
+    def test_the_shipped_chat_entries_are_marked_and_cover_the_stream_ttft(
+        self,
+    ) -> None:
+        endpoints = load_budget()["endpoints"]
+
+        for name in ("POST /chat", "POST /chat/stream", "TTFT POST /chat/stream"):
+            assert endpoints[name]["requires_llm"] is True, name
+        assert "requires_llm" not in endpoints["GET /health"]
+
+
 class TestShippedBudget:
     def test_the_committed_budget_is_well_formed(self) -> None:
         budget = load_budget()

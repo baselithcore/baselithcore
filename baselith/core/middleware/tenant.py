@@ -13,6 +13,11 @@ use, so the token is verified once and every layer agrees on who is calling.
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from baselith.core.auth import AuthUser
+from baselith.core.auth.principal import (
+    bind_principal,
+    principal_from_user,
+    reset_principal,
+)
 from baselith.core.context import (
     ReservedTenantError,
     bind_principal_tenant,
@@ -104,15 +109,22 @@ class TenantMiddleware:
             )
             return
         user_token = set_user_context(user_id) if user_id else None
-        if structlog and bind_contextvars is not None:
-            bind_contextvars(tenant_id=tenant_id)
-
+        # The principal of the verified identity, with the tenant and the user it
+        # is bound beside: the cap a delegation carries must not depend on which
+        # guard a route happens to use. Anonymous callers bind none.
+        principal_token = None
         try:
+            if isinstance(user, AuthUser) and user.is_authenticated:
+                principal_token = bind_principal(principal_from_user(user))
+            if structlog and bind_contextvars is not None:
+                bind_contextvars(tenant_id=tenant_id)
             await self.app(scope, receive, send)
         finally:
             reset_tenant_context(token)
             if user_token is not None:
                 reset_user_context(user_token)
+            if principal_token is not None:
+                reset_principal(principal_token)
 
     @staticmethod
     async def _refuse_reserved_tenant(

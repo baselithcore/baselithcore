@@ -100,14 +100,18 @@ class TestGuardHygiene:
     def test_protocol_conformance(self):
         assert isinstance(InMemoryTOTPGuard(), TOTPGuard)
 
-    def test_memory_bounded_lru(self):
+    def test_memory_is_bounded_without_forgetting_live_entries(self):
+        """The bound refuses new identities; it never evicts one in its window.
+
+        (It used to evict the oldest, so a flood of other identities could make
+        the guard forget a code that had just been used.)
+        """
         guard = InMemoryTOTPGuard(max_identities=3)
-        for i in range(5):
-            guard.consume(f"u{i}", 1)
+        results = [guard.consume(f"u{i}", 1) for i in range(5)]
+        assert results == [True, True, True, False, False]
         assert len(guard._last_counter) == 3
-        # Oldest identities evicted first.
-        assert "u0" not in guard._last_counter
-        assert "u4" in guard._last_counter
+        assert "u0" in guard._last_counter
+        assert "u4" not in guard._last_counter
 
     def test_invalid_params_rejected(self):
         with pytest.raises(ValueError):

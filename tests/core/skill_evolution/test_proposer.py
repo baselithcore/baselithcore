@@ -62,7 +62,7 @@ async def test_no_proposal_below_occurrence_threshold(tmp_path: Path) -> None:
     assert calls == []
 
 
-async def test_valid_generation_writes_skill_without_promoting(tmp_path: Path) -> None:
+async def test_valid_generation_stages_skill_without_promoting(tmp_path: Path) -> None:
     async def generate(prompt: str) -> str:
         assert "parser assumed UTF-8" in prompt
         return VALID_SKILL
@@ -76,7 +76,9 @@ async def test_valid_generation_writes_skill_without_promoting(tmp_path: Path) -
     assert proposal is not None
     assert proposal.name == "avoid-utf8-assumption"
     assert proposal.source_pattern_ids == [seeded.id]
-    assert (tmp_path / "avoid-utf8-assumption" / "SKILL.md").exists()
+    # Staged outside the catalog: nothing a tenant reads exists yet.
+    assert not (tmp_path / "avoid-utf8-assumption").exists()
+    assert await writer.has_staged("avoid-utf8-assumption")
     # Promotion is the gate's job (after acceptance), never the proposer's.
     stored = await store.get(seeded.id)
     assert stored is not None and stored.status is PatternStatus.CANDIDATE

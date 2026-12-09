@@ -56,17 +56,34 @@ free-form strings.
   leaves the skill byte-for-byte as it was, and so does one made from a body
   that changed while the model was generating (the write is conditional on the
   body the revision was made from; a skill that cannot be read at all is left
-  alone too). A draft that is dropped or a revision that is rejected does not
-  put its patterns on cooldown, because it cost one generation and nothing was
-  validated: only a rejection by the gate does. One unlucky generation therefore
-  cannot discard what earlier cycles proved; the gate still decides whether the
-  revised version stays. A skill that does not exist yet is written create-only
-  (`write(proposal, replace=False)`, which links the file into place atomically), so
-  a skill that appeared since the check is never overwritten. Source patterns of a
+  alone too). A draft that is dropped or a revision that is rejected for its
+  shape does not put its patterns on cooldown, because it cost one generation
+  and nothing was validated: only a rejection by the gate, or a generation
+  dropped as unsafe (below), does. One unlucky generation therefore cannot
+  discard what earlier cycles proved; the gate still decides whether the revised
+  version stays. A skill that does not exist yet is staged create-only, so a
+  skill that appeared since the check is never overwritten. Source patterns of a
   rejected proposal go on a **rejection cooldown** (`record_rejection`,
   `rejection_cooldown_seconds` default `86_400.0` — one day) and are
   filtered from candidate selection until it expires, so the same broken
   synthesis is not re-proposed on every cycle.
+
+  **What goes in, and what is allowed out.** A pattern is text distilled from
+  evaluations, so it is shaped by whoever sent the request behind them, and the
+  skill compiled from it is read by every tenant (its name and description are
+  pasted into every agent's system prompt). Each pattern therefore reaches the
+  generator cleaned of invisible characters and HTML comments, cut to 1 200
+  characters and inside the untrusted-content envelope, with the sentence that says
+  what the envelope means; the failure notes of a revision prompt get the same.
+  What comes out is checked by code before anything is staged
+  (`baselith/core/skill_evolution/vetting.py`): a generation is dropped when its
+  body or description is flagged by the indirect-injection scan (an instruction
+  addressed to the model, an exfiltrating markdown or HTML link, hidden CSS,
+  invisible characters), carries any HTML comment, has a description that is not
+  one plain line, or has a body over `max_body_bytes` (default 32 KiB). The log
+  names the reason, never the text. A revision is bounded in bytes as well as
+  lines (`max_changed_bytes`, default 4 096, measured on the same diff): one line of
+  100 KB used to count as one changed line.
 - **`ManagedSkillWriter`** — versioned writes under the managed root
   (default `data/skills/managed/`): active `SKILL.md`,
   `.versions/<n>.md` history, `meta.json` (`version`, `best_score`),
@@ -75,9 +92,14 @@ free-form strings.
   body)` replaces the body of an existing skill and keeps its name and
   description, archiving the previous version so `rollback()` and the integrity
   hash follow; `read_body(name)` and `read_description(name)` read them back.
+  These write **into the catalog**. The evolution loop does not use them: it
+  **stages** a candidate and publishes it only once it is accepted (see
+  [Staging](#staging-a-candidate-is-judged-outside-the-catalog)).
 - **`SkillGate`** — `review(name, validate)` accepts a version only when
-  its validation score strictly beats the recorded best; otherwise the
-  skill is rolled back. The validator may return a scalar score **or a
+  its validation score strictly beats the recorded best; a skill with no
+  accepted version yet must reach `min_first_score` (default `0.5`, in
+  `(0, 1]`), and a score that is not a finite number is refused. A rejected
+  candidate is deleted. The validator may return a scalar score **or a
   `FitnessVector`** (see
   [Governed self-modification](#governed-self-modification)). **The
   pattern store is never touched on rejection** — knowledge persists even
@@ -90,6 +112,58 @@ free-form strings.
   evaluation events; `evolve(validate)` runs one explicit propose→gate
   cycle; `build_skill_evolution_service()` picks the Postgres store when
   Postgres is enabled.
+
+## Staging: a candidate is judged outside the catalog
+
+A generated skill is text a model wrote, headed for a catalog every tenant
+reads, so it is not put there to be judged. `SkillProposer.propose()` **stages**
+it under a staging root that is a hidden sibling of the managed root
+(`data/skills/.managed-staging/<name>/`, or `ManagedSkillWriter(root,
+staging_root=...)`; a staging root inside the catalog root, or containing it, is
+refused). Nothing a tenant can read exists until the gate accepts it:
+
+1. `propose()` stages `SKILL.md` and a `stage.json` that pins its SHA-256. For a
+   revision the live skill is untouched.
+2. `SkillGate.review(name, validate, publish=False)` scores the candidate. While
+   `validate` runs it is readable at `writer.staged_path(name)` and is in no
+   catalog: a validator that has to run the skill builds an isolated catalog over
+   `writer.staging_root`.
+3. A rejected, denied or failed candidate is **deleted**, a first version
+   included. Before, a first version had no archive to roll back to, so a
+   rejected or denied one stayed on disk, hash-valid and listed to every tenant,
+   and a first version scoring `0.0` was accepted.
+4. `SkillGate.publish(decision)` moves an accepted candidate into the catalog:
+   a new skill by one directory rename, complete with its hash and best score; a
+   revision by archiving the live version and replacing `SKILL.md` atomically. It
+   refuses a staged file that no longer matches its pinned digest, and a skill
+   that appeared (new) or changed (revision) since staging.
+
+**Filesystems.** The default staging root, `<parent of root>/.<root name>-staging`,
+is a sibling of the managed root and so on its filesystem, and publishing is a plain
+rename. If the managed root is a mount point (a volume mounted at
+`data/skills/managed`) or you pass a `staging_root` on another device, the rename
+fails with `EXDEV`; the publish then copies the staged files into a temporary
+sibling inside the destination's own filesystem, checks the SHA-256 against the one
+pinned at staging **again**, and renames that into place atomically. A copy that no
+longer matches is refused and removed, and the candidate stays staged. Any other
+error from the rename still refuses the publish.
+
+`evolve()` deletes the candidate in a `finally` block, so an error or a
+cancellation leaves nothing behind either, and clears candidates orphaned by a
+dead run (older than six hours). A candidate that is **waiting for a person** is
+not an orphan: while the approval is requested the candidate carries an
+`approval.pending` mark (`writer.mark_approval_pending(name)`, dropped by
+`writer.clear_approval_pending(name)` once the person has decided), and neither
+`purge_stale_staging()` nor staging a candidate of the same name touches a marked
+candidate for up to seven days (`PENDING_APPROVAL_SECONDS`), after which the
+ordinary rule applies and the mark no longer protects it. A denied, failed or
+cancelled candidate is deleted at once, mark and all, and an approved one is
+published without the mark. `writer.discard(name)` is the call for a caller
+that runs the steps itself; it deletes the staged candidate and nothing else, so
+a rejected revision never rolls the live skill back to an older version. A version
+written straight into the catalog with `write()` is still reviewed by
+`SkillGate.review`; if it is rejected, `writer.withdraw(name)` restores the
+previous version or, for a first version that was never accepted, removes it.
 
 ## Wiring
 
@@ -170,14 +244,20 @@ propose→gate cycle is governed like any high-stakes action:
   recorded as `self_modify.rollback` with
   `action="skill_evolution.approval_rollback"`. See
   [Audit Trail](audit-trail.md#self-modification-self_modify).
-- **Human approval.** Pass `autonomy_policy=` (and optionally
-  `human_intervention=`) to `evolve()`: an eval-accepted skill
-  additionally requires human approval under the `self_modify` autonomy
-  category — required at `SUPERVISED` **and** `SEMI_AUTONOMOUS`,
-  automatic only at `FULLY_AUTONOMOUS` (see
+- **Human approval.** An eval-accepted skill additionally requires human
+  approval under the `self_modify` autonomy category — required at
+  `SUPERVISED` **and** `SEMI_AUTONOMOUS`, automatic only at
+  `FULLY_AUTONOMOUS` (see
   [Orchestration › AutonomyPolicy](orchestration.md#autonomypolicy-three-tier-spectrum)).
-  Denied or unavailable approval rolls the version back (fail closed).
-  `None` keeps the eval-gate-only behavior.
+  **A new skill needs a person by default**: with no `autonomy_policy` the
+  supervised policy applies to a skill that does not exist yet, and with no
+  `human_intervention` channel the approval is denied. A revision of a skill that
+  already stands needs none unless you pass a policy. Pass
+  `autonomy_policy=` (and `human_intervention=`) to choose for both, and
+  `AutonomyPolicy(level=AutonomyLevel.FULLY_AUTONOMOUS)` to opt out. The request
+  names the skill, the SHA-256 of what is staged and a preview of it, and the
+  skill is not in the catalog while the person decides. Denied or unavailable
+  approval deletes the candidate (fail closed).
 - **Rejection cooldown.** The source patterns of a rejected proposal go on
   the proposer's cooldown: they stay `CANDIDATE` (re-proposable), but not
   on the very next cycle.
@@ -222,17 +302,18 @@ pricier loses. Scalar-returning validators are unchanged.
 - **Single distillation owner**: only `SkillEvolutionService` subscribes
   to `EVALUATION_COMPLETED` — a second bridge would double-count pattern
   occurrences.
-- **Fail-closed gate**: a raising validator rejects (and rolls back) even
-  the first version; `evolve()` refuses to run without proposer + gate +
+- **Fail-closed gate**: a raising validator rejects (and deletes the candidate
+  of) even the first version, and a first version must reach `min_first_score`; `evolve()` refuses to run without proposer + gate +
   validator. Source patterns are promoted only after acceptance, so
   rejected knowledge stays re-proposable.
 - **Integrity**: the writer records a SHA-256 of every accepted version in
   `meta.json`; `make_activation_guard` blocks activation of a managed
   skill whose on-disk content no longer matches (the same fail-closed
   model as plugin `integrity_sha256`).
-- **Tenancy**: patterns are tenant-scoped (Postgres), but managed skills
-  are a shared catalog — `evolve()` therefore refuses synthesis under a
-  non-default tenant unless `allow_tenant_synthesis=True`.
+- **Tenancy**: patterns are tenant-scoped (Postgres, and the in-memory store
+  too: a pattern is visible only under the tenant it was stored under), but
+  managed skills are a shared catalog — `evolve()` therefore refuses synthesis
+  under a non-default tenant unless `allow_tenant_synthesis=True`.
 - **Unscored events** (missing/None score) are skipped, never fabricated
   into failures; integer run ids (including `0`) attribute correctly.
 
@@ -245,5 +326,8 @@ pricier loses. Scalar-returning validators are unchanged.
 - Impact attribution without `run_id` uses a process-wide window —
   accurate only for single-loop processes.
 - A managed skill whose generated name collides with a plugin-shipped
-  skill is shadowed by the plugin's (first-provider-wins); the collision
-  is logged at catalog refresh.
+  skill is shadowed by the plugin's: the catalog takes providers in the order of
+  trust, plugins first (sorted by name), then the roots added with
+  `register_skill_root`. Before, those roots were sorted by label together with
+  the plugins, so a managed root labelled `managed` replaced a skill shipped by
+  a plugin whose name sorted after it. The collision is logged at catalog refresh.

@@ -70,6 +70,83 @@ wiring needed.
   `chat_feedback` is conversation-keyed (no `user_id`), so it participates in
   retention only — not subject export/erasure.
 
+The same plugin registers `RunStateDataProvider` (name `run_state`) whenever
+`PRIVACY_ENABLED` is set, **with or without Postgres**: it follows the configured
+checkpoint backend (`ORCHESTRATOR_CHECKPOINT_BACKEND`: Postgres, a SQLite file or
+memory). It exports and erases the durable run state of a subject:
+
+- **Subject mapping** — nothing in the checkpoint tables is a user column. A run's
+  own document records who it is for, and the provider reads two places:
+  `inputs._principal.user_id` (the authenticated identity bound when the run
+  started) and `inputs.user_id` (a `user_id` the caller's context carried). Tenant
+  scoping is the same as `PostgresDataProvider`.
+- **Erasure** — the subject's runs from `agent_checkpoints`, every snapshot of them
+  in `agent_checkpoint_history`, and the `tool_invocations` rows of those runs
+  (Postgres only). The ledger rows go **first**, because the runs are how a retry
+  finds them: a failure part-way leaves the request retryable rather than leaving
+  rows nothing can name.
+- **Export** — each run's id, status, query, intent, answer, error and timestamps
+  (at most 1000 runs, with `truncated: true` beyond that). Step results and tool
+  outputs are erased with the run but not exported.
+- A store that cannot erase by subject (a custom one) raises, so the service lists
+  the provider under `failed` instead of reporting a clean zero.
+- **Retention** — the provider is also a `RetentionProvider`: when
+  `PRIVACY_RETENTION_DAYS` is set, finished (`completed` / `failed`) runs, their
+  history snapshots and completed tool-ledger rows older than the horizon are
+  deleted with the interactions (the query, tool results and answer a run keeps
+  are personal data, and used to outlive the horizon). A run that is `running` or
+  `awaiting_approval` is never touched, whatever its age. The in-memory and SQLite
+  stores cannot purge and simply keep their runs. **Behaviour change:** a
+  deployment that already sets `PRIVACY_RETENTION_DAYS` now trims its run state
+  too; one that does not is unaffected.
+- **Export reads in bulk** — the runs of a subject are loaded 100 to a statement
+  (`load_many`) instead of one query per run (up to 1,000), and the export reads
+  the replica when `DB_REPLICA_URL` is set (the erasure's lookups never do).
+
+## Erasure coverage
+
+What `erase_subject` and the tenant purge actually reach, so a clean report is
+not read as more than it is.
+
+| Store | Subject erasure | Tenant purge | Note |
+| ----- | --------------- | ------------ | ---- |
+| `interactions`, `feedback` | yes (`user_id`) | yes | `postgres` provider |
+| Consent log | yes | **no** (reported) | keyed by subject, not swept by tenant |
+| `agent_checkpoints`, `agent_checkpoint_history` | yes, runs that recorded a user | yes (`tenant_id`; the history column is migration 017) | `run_state` provider |
+| `tool_invocations` | yes, through the runs found | yes | the ledger has a `run_id`, no user |
+| SQLite checkpoint file | yes, runs that recorded a user | **no** (reported) | the purge reads Postgres tables |
+| In-memory checkpoint store | this process only | **no** (reported) | one store per worker |
+| `chat_feedback` | no (conversation-keyed) | yes | retention sweeps it |
+| Chat-history cache | **no** | Redis keyspace yes; local cache **no** (reported) | see below |
+| Data-subject request register | no | **no** (reported) | kept as accountability evidence (Art. 12(3)) |
+| Audit trail | no | **no** (reported) | append-only by design; `AUDIT_RETENTION_DAYS` governs it |
+| pgvector / Qdrant points | no | yes (`delete_by_filter` on `tenant_id`) | a failure **blocks** the purge |
+
+The honest gaps:
+
+- **A run with no recorded user is unreachable by a subject request.** The tables
+  have no subject column and none is invented; such a run leaves with the tenant
+  purge. A tool-ledger row whose run is already deleted cannot be traced to anyone
+  and is only bounded by the ledger's own retention (`purge_completed_before`).
+- **The chat-history cache is not erased per subject.** Its key is
+  `"<user>:<conversation_id>"`, but the Redis backend stores a SHA-256 digest of
+  it (nothing to match a user against) and the local backend lives in each worker's
+  memory, where one worker cannot reach another. Entries expire after
+  `CHAT_MEMORY_TTL` (default one hour); a tenant purge drops the tenant's whole
+  Redis keyspace.
+- **No retention sweep covers run state.** Completed checkpoints stay until deleted;
+  erase them per subject or per tenant.
+- **A run still executing re-persists its in-memory state** at its next step, after
+  an erasure. Erase once the run is finished or cancelled.
+
+`purge_tenant_data()` returns the same `{table: rows}` map as before (a
+`TenantPurgeResult`, a `dict` subclass), and its `.unreachable` attribute names,
+for the deployment as configured, each store above marked *reported* that this
+deployment actually runs, with the reason. `result.to_dict()` gives
+`{"deleted": ..., "unreachable": ...}`. An empty `unreachable` means nothing this
+code knows of was missed, not that no other store exists. A blocked purge
+(`TenantPurgeBlockedError`) carries the same map.
+
 ## Retention enforcement (Art. 5(1)(e))
 
 Retention is not just available on demand — it is **enforced** by a background
@@ -81,6 +158,77 @@ the scheduler runs that sweep once shortly after startup, then daily
 loop. With `PRIVACY_RETENTION_DAYS=0` (the default) nothing runs — retention is
 opt-in. Deployments preferring external orchestration can instead leave the
 scheduler off and drive `POST /privacy/retention/sweep` from a cron job.
+
+### Every delete is a bounded batch
+
+Each retention delete (`feedback`, `interactions`, `chat_feedback`) runs through
+`baselith.core.db.batched_delete.delete_in_batches`: statements of at most
+`RETENTION_DELETE_BATCH_ROWS` rows (default 5,000), one commit each, until a batch
+comes back short. A single `DELETE` over a large backlog used to run past
+`DB_STATEMENT_TIMEOUT_MS`, get cancelled, and leave the next run to start from
+nothing; now every batch that committed stays committed and a cancelled or failed
+sweep resumes where it stopped. Feedback is still removed before its parent
+interaction.
+
+### Runtime-state retention (`RETENTION_*_DAYS`)
+
+The durable runtime tables only ever grow: a finished checkpoint, an A2A task, a
+webhook delivery or a tool-ledger row stays until someone deletes it. Their
+retention is **opt-in** and independent of the personal-data horizon above: every
+`RETENTION_*_DAYS` defaults to `0` (keep forever, exactly as before), and at boot a
+`runtime_state_grows_without_bound` **warning** names the tables of the subsystems
+the deployment actually runs on Postgres that nothing trims.
+
+| Variable | Deletes | Never deletes |
+| --- | --- | --- |
+| `RETENTION_CHECKPOINT_DAYS` | `completed` / `failed` checkpoints not updated for N days, **with** their history snapshots (one statement) | `running`, `awaiting_approval`, a run whose lease has not run out |
+| `RETENTION_TOOL_LEDGER_DAYS` | `completed` ledger rows older than N days (keep it above the task queue's redelivery window) | `in_flight`, `failed` |
+| `RETENTION_WEBHOOK_DELIVERY_DAYS` | `success` / `failed` delivery records older than N days | `pending` deliveries |
+| `RETENTION_A2A_TASK_DAYS` | `completed` / `canceled` / `failed` / `rejected` tasks not updated for N days | `submitted`, `working`, `input-required`, `auth-required`, `unknown` |
+| `RETENTION_WEBHOOK_OUTBOX_DAYS` | `dead` outbox entries older than N days | `pending` (delivered ones are removed on delivery) |
+| `RETENTION_DELETE_BATCH_ROWS` | rows per `DELETE` statement of **every** sweep above and the privacy and tenant-purge ones (default 5,000) | |
+
+Terminal states are named positively in each statement, so a state added later
+is kept until someone decides it is finished. The same `RetentionScheduler`
+(`baselith.core.privacy.scheduler`) runs both sweeps once a day: it starts when
+either the privacy horizon *or* any `RETENTION_*_DAYS` is set, runs the privacy
+sweep only when its horizon is on, and the runtime sweep
+(`baselith.core.privacy.runtime_retention.sweep_runtime_retention`) as the `system`
+maintenance identity. One failing table is recorded and does not stop the others; a
+backend that cannot purge (memory/SQLite checkpoints, the in-memory webhook
+store) is reported as skipped, not failed.
+
+### The sweep runs as the system tenant
+
+Retention is deployment-wide: it deletes expired rows of every tenant. A
+background task has no request tenant, and under `DB_RLS_ENABLED=true` an
+unbound checkout is refused (`TenantContextError`), so the scheduler runs each
+sweep inside `system_tenant_scope()` — the same scope the crash-recovery sweep
+and the other maintenance loops use. The route enters it too, **after** the
+platform-credential check (so a credential bound to another tenant never
+reaches it) and after the horizon is validated; before, it ran as the caller's
+tenant and under RLS reached only the platform tenant's rows although it was
+documented as deployment-wide. The sweep's own audit record therefore carries
+tenant `system`, the identity it acted as.
+
+### A sweep that could not purge is a failed sweep
+
+A provider that raises no longer disappears into "purged 0". It does not stop
+the others, but `RetentionReport.failed` names it (provider to exception
+*class*; the message can quote a row and stays in the server log), and
+`report.complete` is false. Then:
+
+- the service logs `AUDIT | PRIVACY | retention sweep FAILED …` at **error**
+  level (and `privacy_purge_provider_failed` per provider);
+- the `privacy.retention` audit event has `success=false` and
+  `details.failed`;
+- the scheduler logs `privacy_retention_sweep_failed` instead of
+  `privacy_retention_sweep_done`;
+- the route answers `500` with `code: retention_sweep_failed`, naming the
+  providers and how many records the others purged;
+- `mas_privacy_retention_sweeps_total{outcome}` counts `ok`, `failed` and
+  `error` (the sweep itself raised). Alert on anything but `ok`: a retention
+  sweep that silently does nothing leaves expired personal data stored.
 
 ### Indexes the sweep depends on
 
@@ -117,6 +265,8 @@ svc = get_data_subject_service()
 bundle = await svc.export_subject("subject-123")   # Art. 15/20 access, portability
 report = await svc.erase_subject("subject-123")    # Art. 17 erasure
 sweep  = await svc.purge_expired(30 * 86400)       # Art. 5(1)(e) retention
+# Deployment-wide: call it inside system_tenant_scope() under RLS, and check
+# sweep.complete / sweep.failed (a provider that raised is NOT "purged 0").
 
 # Art. 16 — correct inaccurate data across providers.
 fixed = await svc.rectify_subject("subject-123", {"email": "new@example.test"})
@@ -324,7 +474,7 @@ at `/privacy`, gated by the `privacy:manage`
 | `GET /privacy/providers`      | List registered data providers       |
 | `POST /privacy/export`        | Export all data for a subject        |
 | `POST /privacy/erase`         | Erase all data for a subject         |
-| `POST /privacy/retention/sweep` | Purge records older than N days (N ≥ 1). Deployment-wide, so limited to platform-level credentials (tenant `default`): a credential bound to another tenant gets `403` whatever its scopes |
+| `POST /privacy/retention/sweep` | Purge records older than N days (N ≥ 1). Deployment-wide, so limited to platform-level credentials (the tenant named by `PLATFORM_TENANT_ID`, `default` unless set): a credential bound to another tenant gets `403` whatever its scopes. Runs as the `system` tenant, so it reaches every tenant's rows under RLS. `202` when every provider answered; `500` (`code: retention_sweep_failed`, naming the providers) when one could not purge |
 | `POST /privacy/rectify`       | Correct a subject's data (Art. 16); providers that cannot rectify are listed in `unsupported` |
 | `POST /privacy/restrict`      | Restrict or release processing (Art. 18) |
 | `POST /privacy/object`        | Record an objection (Art. 21); a direct-marketing objection is always upheld |
@@ -343,6 +493,12 @@ Every request is audit-logged with the subject id and affected record counts.
 | `PRIVACY_DSR_REQUESTS_DB_PATH` | `None` | Path of the durable request register (`SQLiteDsrRequestStore`, Art. 12(3)); unset keeps the in-memory store, which forgets open requests on restart |
 | `PRIVACY_CONSENT_DB_PATH` | `None` | Path of the durable Art. 7 consent log (`SQLiteConsentStore`); unset keeps the in-memory store |
 | `PRIVACY_AUTOMATED_DECISIONS_DB_PATH` | `None` | Path of the durable Art. 22 register (`SQLiteAutomatedDecisionStore`); unset keeps the in-memory store |
+
+Runtime-state retention has its own variables (`RETENTION_CHECKPOINT_DAYS`,
+`RETENTION_TOOL_LEDGER_DAYS`, `RETENTION_WEBHOOK_DELIVERY_DAYS`,
+`RETENTION_A2A_TASK_DAYS`, `RETENTION_WEBHOOK_OUTBOX_DAYS`, all default `0`, and
+`RETENTION_DELETE_BATCH_ROWS`, default `5000`): see
+[Runtime-state retention](#runtime-state-retention-retention__days).
 
 Each of the three SQLite files is set to `0600` (owner-only) when its store
 opens it, whatever the process umask says.

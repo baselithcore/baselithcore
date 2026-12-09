@@ -90,14 +90,40 @@ code is dead the moment it is first accepted, even though its HMAC still
 matches for the rest of the skew window. Failed attempts are throttled per
 identity (default: 5 failures → refused for 300 s; success clears the window).
 
-The default `InMemoryTOTPGuard` protects a **single process**. Multi-replica
-deployments inject a shared-storage implementation of the `TOTPGuard`
-protocol (e.g. Redis `SET NX` on `totp_used:{identity}:{counter}` plus a
-fixed-window failure counter):
+Which guard a provider gets when you do not pass one follows the deployment's
+cache backend, the way the A2A nonce ledger and the AP2 replay guard are chosen:
+
+| `CACHE_BACKEND` | Guard | Scope |
+| --- | --- | --- |
+| `redis` | `RedisTOTPGuard` | Every worker and replica: a code used on one is refused on all |
+| anything else | `InMemoryTOTPGuard` | One process |
+
+`RedisTOTPGuard` claims each `(identity, step)` with an atomic `SET NX EX` (so two
+workers racing on one code cannot both win), keeps a per-identity high-water mark
+so a code older than one already consumed is refused (the strictly-newer rule above,
+now fleet-wide), and counts failures in a fixed-window counter that is created with
+its TTL so it can never become a permanent lockout. Identities and counters are
+hashed into the key. A call Redis cannot answer is answered by the in-memory guard
+and a rate-limited warning says so: the per-process protection is the floor, and a
+cache outage does not become a login outage. To force a specific guard (or a store
+of your own implementing the `TOTPGuard` protocol), pass it:
 
 ```python
-provider = TOTPProvider(guard=MyRedisTOTPGuard())
+provider = TOTPProvider(guard=RedisTOTPGuard(sync_redis_client))
 ```
+
+**Eviction never forgets.** The in-memory guard keeps each table to
+`max_identities` (default 10 000) *live* entries and sweeps expired ones first. When
+every slot is still inside its window it does **not** evict the oldest to make room,
+because a flood of other identities would then reset a victim's lockout or re-open
+the code they had just used. Identities already tracked are unaffected; for a *new*
+one, `consume` is refused (an acceptance that cannot be remembered is a replay
+waiting to happen) and failed attempts share one overflow allowance
+(`max_failures` per window across all of them), so throwaway identities cannot buy
+unthrottled guessing. A `totp_guard_saturated` warning, once a minute, says the
+table is full: at that scale use the Redis guard. A consumed counter is remembered
+for `(2 x valid_window + 1) x period + 30` seconds, which the provider computes from
+its own settings.
 
 Calls **without** `identity=` remain pure/stateless (back-compat) — reserve
 them for non-login checks such as verifying an enrollment confirmation code.
@@ -112,7 +138,7 @@ them for non-login checks such as verifying an enrollment confirmation code.
 | `generate_totp(secret, ...)`               | Compute the current TOTP code.                         |
 | `verify_totp(secret, code, ...)`           | Verify a code with clock-skew tolerance.               |
 | `verify_totp_matched_counter(...)`         | Like `verify_totp`, returns the matched time-step counter (what a replay guard records). |
-| `TOTPGuard` / `InMemoryTOTPGuard`          | Replay + brute-force guard protocol and its single-process default. |
+| `TOTPGuard` / `InMemoryTOTPGuard` / `RedisTOTPGuard` | Replay + brute-force guard protocol, its single-process implementation and the cross-worker one. |
 | `provisioning_uri(secret, account_name, issuer, *, period, digits, algorithm)` | Build the `otpauth://` QR-enrollment URI (keyword-only `period`/`digits`/`algorithm` default to `30`/`6`/`"sha1"`). |
 | `generate_recovery_codes(count)`           | Mint single-use recovery codes (plaintext, show once). |
 | `hash_recovery_code(code)`                 | SHA-256 hash for storage at rest.                      |

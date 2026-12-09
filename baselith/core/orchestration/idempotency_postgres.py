@@ -45,6 +45,7 @@ from typing import Any
 from psycopg.rows import dict_row
 
 from baselith.core.context import get_current_tenant_id
+from baselith.core.db.batched_delete import delete_in_batches
 from baselith.core.db.connection import get_async_cursor
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.idempotency import ToolOutcome
@@ -96,12 +97,17 @@ WHERE key = %s
 # then completed or re-claimed), so ``updated_at < cutoff`` implies
 # ``created_at < cutoff``: the redundant bound changes no result but lets the
 # sweep range-scan ``ix_tool_invocations_created_at`` instead of seq-scanning
-# the whole ledger. Both placeholders take the same retention seconds.
+# the whole ledger. Both placeholders take the same retention seconds. The sweep
+# deletes one bounded batch per statement (the batch size is the final
+# ``LIMIT %s``) so a large backlog never outlives ``DB_STATEMENT_TIMEOUT_MS``.
 _PURGE = """
-DELETE FROM tool_invocations
-WHERE status = 'completed'
-  AND created_at < now() - make_interval(secs => %s)
-  AND updated_at < now() - make_interval(secs => %s)
+DELETE FROM tool_invocations WHERE key IN (
+    SELECT key FROM tool_invocations
+    WHERE status = 'completed'
+      AND created_at < now() - make_interval(secs => %s)
+      AND updated_at < now() - make_interval(secs => %s)
+    LIMIT %s
+)
 """
 
 
@@ -197,10 +203,9 @@ class PostgresToolLedger:
         Returns:
             Number of rows deleted.
         """
-        async with get_async_cursor() as cur:
-            await cur.execute(_PURGE, (max_age_seconds, max_age_seconds))
-            # psycopg reports -1 when the count is unknown; never surface it.
-            deleted = int(cur.rowcount or 0)
+        deleted = await delete_in_batches(
+            _PURGE, (max_age_seconds, max_age_seconds), cursor_factory=get_async_cursor
+        )
         if deleted:
             logger.info(f"tool ledger purged {deleted} completed rows")
-        return max(0, deleted)
+        return deleted

@@ -9,12 +9,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime
-from enum import Enum
 from pathlib import Path
 from typing import Any, Protocol
 from uuid import uuid4
 
+from baselith.core.observability._audit_attribution import attributed as _attributed
+from baselith.core.observability._audit_event_type import AuditEventType
 from baselith.core.observability.logging import get_logger
 
 logger = get_logger(__name__)
@@ -24,90 +26,19 @@ logger = get_logger(__name__)
 # garbage-collected mid-flight (see ``audit_emit``).
 _pending_tasks: set[asyncio.Task[None]] = set()
 
+# Callables of components holding audit rows back (an aggregate awaiting its
+# window); the shutdown flush runs them first so those rows are emitted too.
+_drain_hooks: list[Callable[[], None]] = []
 
-class AuditEventType(str, Enum):
-    """Types of audit events."""
 
-    # Authentication
-    AUTH_LOGIN = "auth.login"
-    AUTH_LOGOUT = "auth.logout"
-    AUTH_FAILED = "auth.failed"
+def register_drain_hook(hook: Callable[[], None]) -> None:
+    """Have ``hook`` run at the start of :func:`flush_pending_audit_events`.
 
-    # Data access
-    DATA_READ = "data.read"
-    DATA_WRITE = "data.write"
-    DATA_DELETE = "data.delete"
-
-    # API operations
-    API_REQUEST = "api.request"
-    API_ERROR = "api.error"
-
-    # Agent operations
-    AGENT_INVOKE = "agent.invoke"
-    AGENT_COMPLETE = "agent.complete"
-    AGENT_ERROR = "agent.error"
-
-    # Tool invocations (emitted from the orchestration enforcement chokepoint)
-    TOOL_INVOKE = "tool.invoke"
-    TOOL_BLOCKED = "tool.blocked"
-    # First resolution of whether a plugin's tool hooks may read argument and
-    # result views (baselith.core.orchestration.hooks); success = granted.
-    TOOL_HOOK_GRANT = "tool.hook_grant"
-
-    # Human-in-the-loop: a reviewer approved or denied a paused run. Emitted by
-    # baselith.core.orchestration.checkpoint_approvals with the deciding principal.
-    APPROVAL_DECISION = "approval.decision"
-
-    # Self-modification: any change the system makes to its own future
-    # behavior (skill synthesis, prompt tuning, routing overrides).
-    SELF_MODIFY_PROPOSE = "self_modify.propose"
-    SELF_MODIFY_APPLY = "self_modify.apply"
-    SELF_MODIFY_REJECT = "self_modify.reject"
-    SELF_MODIFY_ROLLBACK = "self_modify.rollback"
-
-    # Plugin operations
-    PLUGIN_LOAD = "plugin.load"
-    PLUGIN_UNLOAD = "plugin.unload"
-    PLUGIN_ERROR = "plugin.error"
-
-    # Chat operations
-    CHAT_REQUEST = "chat.request"
-    CHAT_RESPONSE = "chat.response"
-
-    # Admin operations
-    ADMIN_ACTION = "admin.action"
-    CONFIG_CHANGE = "config.change"
-
-    # Data-subject rights (GDPR Chapter III)
-    PRIVACY_EXPORT = "privacy.export"
-    PRIVACY_ERASE = "privacy.erase"
-    PRIVACY_RECTIFY = "privacy.rectify"
-    PRIVACY_RESTRICT = "privacy.restrict"
-    PRIVACY_OBJECT = "privacy.object"
-    PRIVACY_CONSENT = "privacy.consent"
-    PRIVACY_RETENTION = "privacy.retention"
-    PRIVACY_REQUEST = "privacy.request"
-
-    # AI transparency (EU AI Act Art. 50)
-    TRANSPARENCY_DISCLOSURE = "transparency.disclosure"
-    TRANSPARENCY_MARK = "transparency.mark"
-
-    # Regulatory incident reporting (NIS2 Art. 23, DORA Art. 19,
-    # AI Act Art. 73, GDPR Art. 33/34)
-    INCIDENT_OPEN = "incident.open"
-    INCIDENT_MILESTONE = "incident.milestone"
-    INCIDENT_CLOSE = "incident.close"
-
-    # AI-system governance (EU AI Act Art. 11/17/27/72)
-    COMPLIANCE_REGISTER = "compliance.register"
-    COMPLIANCE_ASSESSMENT = "compliance.assessment"
-
-    # Agent-initiated commerce (AP2 payment execution)
-    PAYMENT_EXECUTED = "payment.executed"
-    PAYMENT_FAILED = "payment.failed"
-
-    # Generic
-    CUSTOM = "custom"
+    Idempotent for the same callable. The hook should emit what it is holding
+    through :func:`audit_emit`; a hook that raises is logged and skipped.
+    """
+    if hook not in _drain_hooks:
+        _drain_hooks.append(hook)
 
 
 class AuditEvent:
@@ -161,6 +92,12 @@ class AuditEvent:
         """Convert event to JSON string."""
         return json.dumps(self.to_dict(), default=str)
 
+    def log_fields(self) -> dict[str, Any]:
+        """The event as structured log fields (``timestamp`` is the log's own)."""
+        fields = self.to_dict()
+        fields["event_timestamp"] = fields.pop("timestamp")
+        return fields
+
 
 class AuditSink(Protocol):
     """Protocol for audit log sinks."""
@@ -195,31 +132,13 @@ class LoggerAuditSink:
         self.logger = logger or get_logger("audit")
 
     async def write(self, event: AuditEvent) -> None:
-        """Log event at INFO level."""
-        self.logger.info(event.to_json())
+        """Log event at INFO level, one structured field per attribute.
 
-
-def _attributed(
-    user_id: str | None, tenant_id: str | None
-) -> tuple[str | None, str | None]:
-    """Fill an unstated actor and tenant from the request's bound identity.
-
-    Most call sites sit several layers below the route and never see the
-    principal, so their records answered neither "who" nor "whose". The context
-    is read raw, with no ``"default"`` fallback: an event raised outside any
-    request stays unattributed rather than misattributed.
-    """
-    from baselith.core.context import (
-        get_current_user_id,
-        get_tenant_or_default,
-        tenant_is_bound,
-    )
-
-    if user_id is None:
-        user_id = get_current_user_id()
-    if tenant_id is None and tenant_is_bound():
-        tenant_id = get_tenant_or_default()
-    return user_id, tenant_id
+        Not a pre-rendered JSON string: the redaction pass would scan all of
+        it as free text, mask ``"session_id": null`` into invalid JSON, and
+        every shipper would have to parse a document inside a log field.
+        """
+        self.logger.info("audit_event", **event.log_fields())
 
 
 class AuditLogger:
@@ -440,7 +359,7 @@ def dispatch_event(audit_logger: AuditLogger, event: AuditEvent) -> None:
     except RuntimeError:
         # No loop: degrade to the non-blocking logger representation rather
         # than dropping the event entirely.
-        logger.info(event.to_json())
+        logger.info("audit_event", **event.log_fields())
         return
 
     task = loop.create_task(audit_logger.log_event(event))
@@ -453,7 +372,8 @@ async def flush_pending_audit_events(timeout: float = 3.0) -> int:
 
     A fire-and-forget emission is only a task until its sink write finishes;
     a shutdown that closes the pools first, or simply ends the loop, loses it.
-    The lifespan teardown awaits this before the pools close.
+    The lifespan teardown awaits this before the pools close. Rows a component
+    is holding back (:func:`register_drain_hook`) are emitted first.
 
     Args:
         timeout: Upper bound, in seconds, on the whole wait.
@@ -462,6 +382,11 @@ async def flush_pending_audit_events(timeout: float = 3.0) -> int:
         How many emissions were still unfinished when the wait ended (and
         were cancelled); ``0`` means every pending event reached its sinks.
     """
+    for hook in tuple(_drain_hooks):
+        try:
+            hook()
+        except Exception:
+            logger.warning("audit_drain_hook_failed", exc_info=True)
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
@@ -494,6 +419,7 @@ __all__ = [
     "audit_emit",
     "flush_pending_audit_events",
     "get_audit_logger",
+    "register_drain_hook",
     "reset_audit_logger",
     "set_audit_logger",
 ]

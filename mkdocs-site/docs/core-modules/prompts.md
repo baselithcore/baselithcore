@@ -252,6 +252,37 @@ changing the registry's synchronous contract:
 `PromptNotFoundError` otherwise — a label can never point at a version the
 catalog does not hold.
 
+**A version is immutable.** `name@version` is the text every replica renders when
+it resolves the version, and a label such as `production` may point at it. Writing
+it again with the same text is a no-op; with other text, `register()` and
+`push_version()` raise `PromptConflictError` and change nothing (the HTTP error
+handler answers it as `409 conflict`; it is a `DuplicateRegistrationError`). The
+backend enforces it across replicas, so a replica that has not refreshed yet is
+stopped too: `PostgresPromptBackend` upserts with `... DO UPDATE SET description,
+variables, metadata WHERE prompt_versions.template = EXCLUDED.template` and treats
+a row it did not touch as the conflict. New text goes under a new version, then
+`push_label` moves the label. Files loaded from `BASELITH_PROMPTS_DIR` and the
+packaged catalog still seed the local store directly, as they are the deployment's
+own files.
+
+**Labels pushed with a version are persisted.** `push_version` writes each label in
+`version.labels` to the backend after the version itself, so another replica, and
+this one after a restart, resolves it; a backend error raises and leaves the
+local registry as it was. A label that moves is audited as any promotion.
+
+**Every change of the text behind a label leaves a record.** The records carry
+checksums (`name@version#<checksum>`), never the text:
+
+| When | Record |
+| ---- | ------ |
+| A write over an existing version with other text is refused | `self_modify.reject`, `action="prompt.content"`, `success=false`, `details.labels` names the labels that point at it |
+| A refresh imports a version whose text differs from the one held locally and a label points at it (the backend wins, as before) | `self_modify.apply`, `action="prompt.content"`, actor `system:prompt-sync`; an unlabelled version is only logged (`prompt_content_changed`) |
+
+`register()`, `push_version()` and `push_label()` take an optional `actor`
+(`"system:<component>"` for automation; `None` takes the user bound to the request,
+or marks the change unattributed) and `push_label()` a `reason`. The admin route
+does not pass one yet, so its records carry the request's user when one is bound.
+
 ```python
 from baselith.core.prompts.store_postgres import PostgresPromptBackend
 from baselith.core.prompts.sync import PromptSynchronizer

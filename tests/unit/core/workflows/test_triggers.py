@@ -113,7 +113,11 @@ def test_replay_memory_forgets_entries_older_than_the_window():
     verifier = _verifier(tolerance=60)
     verifier.verify("w1", BODY, _sign("w1"))
     assert len(verifier._seen) == 1
-    verifier._evict(time.time() + 120)
+    # A signature stays acceptable for ``tolerance`` after its timestamp and
+    # the timestamp may be ``tolerance`` ahead, so it is remembered 2x + 1.
+    verifier._evict(time.time() + 100)
+    assert len(verifier._seen) == 1
+    verifier._evict(time.time() + 130)
     assert not verifier._seen
 
 

@@ -1,5 +1,5 @@
 {
-  "_comment": "Ceilings for the scheduled Locust smoke run (.github/workflows/perf-smoke.yml), checked by scripts/check_perf_budget.py. Set deliberately with wide headroom: a shared CI runner is noisy, so these catch a dead backend or a 10x regression, not a 10% drift. There is no --update-baseline on purpose \u2014 a budget must never absorb a regression by being rewritten from the run that broke it. Calibrated against a real 40s run at 10 users with chat skipped (70 health requests at p95 3ms, 20 feedback at p95 39ms); CI runs 60s, so the request floors sit well below what a healthy run produces and only a dead or crawling backend trips them.",
+  "_comment": "Ceilings for the scheduled Locust smoke run (.github/workflows/perf-smoke.yml), checked by scripts/check_perf_budget.py. Set deliberately with wide headroom: a shared CI runner is noisy, so these catch a dead backend or a 10x regression, not a 10% drift. There is no --update-baseline on purpose \u2014 a budget must never absorb a regression by being rewritten from the run that broke it. Calibrated against a real 40s run at 10 users with chat skipped (70 health requests at p95 3ms, 20 feedback at p95 39ms); CI runs 60s, so the request floors sit well below what a healthy run produces and only a dead or crawling backend trips them. Chat and its streaming time-to-first-token (requires_llm) are driven against the stub model in benchmarks/fake_llm.py behind benchmarks/serve.py (in-memory retrieval, deterministic 48-token reply, ~260 ms of model time per call): measured locally at 10 users / 30 s, POST /chat p95 550 ms, POST /chat/stream p95 630 ms, TTFT p95 500 ms; the ceilings are ~10x that, so they trip on a 10x regression or a dead stream, not on runner noise. A run made without a model (--skip-llm / BASELITH_PERF_SKIP_CHAT) may omit them.",
   "min_total_requests": 100,
   "endpoints": {
     "GET /health": {
@@ -11,6 +11,24 @@
       "min_requests": 10,
       "p95_ms": 1500,
       "max_failure_ratio": 0.0
+    },
+    "POST /chat": {
+      "min_requests": 30,
+      "p95_ms": 5000,
+      "max_failure_ratio": 0.0,
+      "requires_llm": true
+    },
+    "POST /chat/stream": {
+      "min_requests": 15,
+      "p95_ms": 6000,
+      "max_failure_ratio": 0.0,
+      "requires_llm": true
+    },
+    "TTFT POST /chat/stream": {
+      "min_requests": 15,
+      "p95_ms": 4000,
+      "max_failure_ratio": 0.0,
+      "requires_llm": true
     }
   }
 }

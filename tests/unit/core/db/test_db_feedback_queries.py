@@ -71,6 +71,9 @@ def install(monkeypatch: pytest.MonkeyPatch):
     def _install(rows_for: Callable[[str], list[dict[str, Any]]] = lambda _q: []):
         recorder = _Recorder(rows_for)
         monkeypatch.setattr(fb, "get_async_connection", recorder.connection)
+        # Analytics reads go through the read-replica accessor (the primary when
+        # no replica is configured); the recorder stands in for either pool.
+        monkeypatch.setattr(fb, "get_async_read_connection", recorder.connection)
         monkeypatch.setattr(fb, "get_current_tenant_id", lambda: TENANT)
         return recorder
 
@@ -439,3 +442,30 @@ async def test_analytics_holds_at_most_two_pool_connections(install):
 
     assert len(recorder.calls) == 6
     assert recorder.peak == 2
+
+
+async def test_analytics_reads_from_the_replica_accessor_and_writes_do_not(
+    install, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Dashboards tolerate lag; an insert (and its read-back listing) must not."""
+    recorder = install()
+    used: list[str] = []
+
+    def _tagged(name: str):
+        @asynccontextmanager
+        async def _connection():
+            used.append(name)
+            async with recorder.connection() as conn:
+                yield conn
+
+        return _connection
+
+    monkeypatch.setattr(fb, "get_async_connection", _tagged("primary"))
+    monkeypatch.setattr(fb, "get_async_read_connection", _tagged("replica"))
+
+    await fb.get_feedback_analytics(days=7)
+    assert set(used) == {"replica"}
+
+    used.clear()
+    await fb.get_feedbacks()
+    assert used == ["primary"]

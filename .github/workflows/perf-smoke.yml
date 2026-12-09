@@ -5,12 +5,22 @@
 # A red run means the API stopped surviving modest concurrency — a signal for
 # maintainers, never a PR blocker.
 #
-# Chat traffic needs a reachable LLM, which this job has none of, so the profile
-# is told to skip it (BASELITH_PERF_SKIP_CHAT) rather than record a run that is
-# 100% failures. The verdict comes from scripts/check_perf_budget.py, not from
-# Locust's exit code: that only reports request failures, so a run that made
-# zero requests — a backend that never came up — used to look exactly like a
-# pass.
+# Chat traffic needs a model. This job has no real one, so it gets a
+# deterministic stub (benchmarks/fake_llm.py: OpenAI-compatible, 48 tokens, one
+# every 5 ms) and the backend is started by benchmarks/serve.py, which is
+# backend.py with only the retrieval seam (embedder, reranker, vector search)
+# swapped for an in-memory stand-in: there is no Qdrant here and no model to
+# download. Auth, the rate limiter, Redis, Postgres, the orchestrator and the
+# provider path are the real ones, so chat p95 and the time to first token
+# (the `TTFT POST /chat/stream` row) measure the framework, not a vendor.
+# The verdict comes from scripts/check_perf_budget.py, not from Locust's exit
+# code: that only reports request failures, so a run that made zero requests —
+# a backend that never came up — used to look exactly like a pass.
+#
+# The artifact also carries the cold-start probe (perf_startup.json: import,
+# create_app and lifespan time, modules, RSS, heavy SDKs) and the live
+# backend's RSS before and after the run (perf_rss.txt), so memory and start-up
+# can be compared between runs, not just latency.
 name: Perf Smoke
 
 on:
@@ -71,7 +81,11 @@ jobs:
       TRUSTED_HOSTS: '["127.0.0.1","localhost"]'
       BASELITH_API_KEY: perf-smoke-key
       API_KEYS_USER: '["perf-smoke-key"]'
-      BASELITH_PERF_SKIP_CHAT: "true"
+      # Chat goes through the real OpenAI provider path to the stub below.
+      LLM_PROVIDER: openai
+      LLM_API_KEY: perf-smoke-stub
+      LLM_API_BASE: http://127.0.0.1:8099/v1
+      LLM_MODEL: bench-model
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
         with:
@@ -87,13 +101,32 @@ jobs:
         # broken migration instead of leaving a backend that answers /health
         # while core's tables are absent.
         run: python -m alembic upgrade head
+      - name: Record cold start
+        # Offline probe in a throwaway interpreter (no Postgres, no Redis): the
+        # import / create_app / lifespan breakdown, modules, RSS at ready and
+        # the heavy SDKs a started app holds. Uploaded, not gated.
+        run: python -m benchmarks.startup > perf_startup.json
+      - name: Start the stub model
+        run: |
+          nohup python -m benchmarks.fake_llm --port 8099 --tokens 48 --delay-ms 5 > fake_llm.log 2>&1 &
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8099/v1/models > /dev/null; then
+              echo "stub model up after ${i}s"; exit 0
+            fi
+            sleep 1
+          done
+          echo "stub model never came up"; cat fake_llm.log; exit 1
       - name: Start backend
         run: |
           export SECRET_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(64))')"
-          nohup python backend.py > backend.log 2>&1 &
+          nohup python -m benchmarks.serve > backend.log 2>&1 &
+          echo $! > backend.pid
           for i in $(seq 1 90); do
             if curl -sf http://127.0.0.1:8000/health > /dev/null; then
-              echo "backend healthy after ${i}s"; exit 0
+              echo "backend healthy after ${i}s"
+              echo "cold_start_seconds_to_healthy ${i}" > perf_rss.txt
+              echo "rss_kib_at_ready $(ps -o rss= -p "$(cat backend.pid)" | tr -d ' ')" >> perf_rss.txt
+              exit 0
             fi
             sleep 1
           done
@@ -110,6 +143,7 @@ jobs:
           locust -f tests/load/locustfile.py --host http://127.0.0.1:8000 \
             --headless -u "${USERS}" -r "${SPAWN_RATE}" -t "${DURATION}" \
             --only-summary --csv perf
+          echo "rss_kib_after_run $(ps -o rss= -p "$(cat backend.pid)" | tr -d ' ')" >> perf_rss.txt
       - name: Check performance budget
         run: python scripts/check_perf_budget.py --stats perf_stats.csv --report
       - name: Upload results
@@ -119,5 +153,8 @@ jobs:
           name: perf-smoke-results
           path: |
             perf_*.csv
+            perf_startup.json
+            perf_rss.txt
             backend.log
+            fake_llm.log
           retention-days: 30

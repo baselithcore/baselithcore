@@ -58,7 +58,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 
 logger = get_logger(__name__)
 
-__all__ = ["apply_history_cache_control", "generate_messages"]
+__all__ = ["apply_history_cache_control", "generate_messages", "result_from_turn"]
 
 
 def apply_history_cache_control(
@@ -152,6 +152,68 @@ def _build_create_kwargs(
     return create_kwargs
 
 
+def result_from_turn(
+    provider: AnthropicProvider,
+    messages: list[Message],
+    response: Any,
+    blocks: list[Any],
+    usage: Usage,
+    *,
+    kwargs: dict[str, Any],
+    model: str,
+) -> LLMResult:
+    """Build the consolidated :class:`LLMResult` for one finished message turn.
+
+    Shared by the buffered turn and its streaming twin, so a streamed turn
+    cannot drift from a buffered one in what it hands back: the same text,
+    tool calls, usage record (estimated when the API reported none) and
+    replayable assistant ``message``.
+
+    Args:
+        provider: The owning provider (publishes usage to the caller's sink).
+        messages: The conversation the turn answered (for the usage estimate).
+        response: The final API response (stop reason and details).
+        blocks: Every content block of the turn, continuations included.
+        usage: Merged metered usage; empty when the API reported none.
+        kwargs: The caller's provider kwargs (``usage_sink``).
+        model: Model name (for the estimate and the log line).
+    """
+    turn = from_anthropic_content(blocks)
+    text = "".join(
+        block.text for block in blocks if getattr(block, "type", None) == "text"
+    ).strip()
+    tool_calls = [
+        ToolCall(id=use.id, name=use.name, arguments=dict(use.input))
+        for use in turn.tool_uses
+    ]
+
+    if usage.is_empty:
+        usage = Usage.estimate(
+            estimate_tokens(render_as_prompt(messages), model),
+            estimate_tokens(text, model),
+        )
+    provider._record_usage(kwargs, usage)
+
+    logger.debug(
+        "anthropic_messages_turn",
+        extra={
+            "model": model,
+            "turns": len(messages),
+            "tool_calls": len(tool_calls),
+        },
+    )
+    return LLMResult(
+        text=text or None,
+        tool_calls=tool_calls,
+        stop_reason=getattr(response, "stop_reason", None),
+        stop_details=stop_details_from(response),
+        usage=usage,
+        native=True,
+        raw=response,
+        message=turn,
+    )
+
+
 async def generate_messages(
     provider: AnthropicProvider,
     messages: list[Message],
@@ -190,40 +252,8 @@ async def generate_messages(
             kwargs=kwargs,
         )
         response, blocks, usage = await provider._create(kwargs, create_kwargs)
-
-        turn = from_anthropic_content(blocks)
-        text = "".join(
-            block.text for block in blocks if getattr(block, "type", None) == "text"
-        ).strip()
-        tool_calls = [
-            ToolCall(id=use.id, name=use.name, arguments=dict(use.input))
-            for use in turn.tool_uses
-        ]
-
-        if usage.is_empty:
-            usage = Usage.estimate(
-                estimate_tokens(render_as_prompt(messages), model),
-                estimate_tokens(text, model),
-            )
-        provider._record_usage(kwargs, usage)
-
-        logger.debug(
-            "anthropic_messages_turn",
-            extra={
-                "model": model,
-                "turns": len(messages),
-                "tool_calls": len(tool_calls),
-            },
-        )
-        return LLMResult(
-            text=text or None,
-            tool_calls=tool_calls,
-            stop_reason=getattr(response, "stop_reason", None),
-            stop_details=stop_details_from(response),
-            usage=usage,
-            native=True,
-            raw=response,
-            message=turn,
+        return result_from_turn(
+            provider, messages, response, blocks, usage, kwargs=kwargs, model=model
         )
 
     except Exception as e:

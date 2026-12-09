@@ -31,11 +31,10 @@ from psycopg.rows import dict_row
 from baselith.core.db.connection import get_async_cursor, system_tenant_scope
 from baselith.core.db.ddl import skip_runtime_ddl
 from baselith.core.observability.logging import get_logger
+from baselith.core.orchestration import checkpoint_erasure as erasure
 from baselith.core.orchestration.checkpoint import (
     DEFAULT_RESUMABLE_LIMIT,
     MAX_RESUMABLE_LIMIT,
-    RESUMABLE_STATUSES,
-    STATUS_RUNNING,
     Checkpoint,
 )
 from baselith.core.orchestration.checkpoint_errors import (
@@ -43,6 +42,10 @@ from baselith.core.orchestration.checkpoint_errors import (
     CheckpointLeaseHeldError,
 )
 from baselith.core.orchestration.checkpoint_memory import summarize_run
+from baselith.core.orchestration.checkpoint_postgres_ops import (
+    CheckpointBulkOps,
+    atomic,
+)
 from baselith.core.orchestration.checkpoint_postgres_sql import (
     _CLAIM,
     _HISTORY_INSERT,
@@ -55,6 +58,7 @@ from baselith.core.orchestration.checkpoint_postgres_sql import (
     _RENEW,
     _STEP_UPDATE,
     _UPSERT,
+    _resumable_query,
     _run_list_query,
 )
 
@@ -132,8 +136,11 @@ CREATE TABLE IF NOT EXISTS agent_checkpoint_history (
     step INTEGER NOT NULL DEFAULT 0,
     data JSONB NOT NULL,
     created_at TIMESTAMPTZ DEFAULT NOW(),
+    tenant_id TEXT NOT NULL DEFAULT 'default',
     PRIMARY KEY (run_id, version)
 );
+ALTER TABLE agent_checkpoint_history
+    ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'default';
 """
 
 # Above this size the JSON dump is pushed off the event loop: the checkpoint
@@ -142,7 +149,7 @@ CREATE TABLE IF NOT EXISTS agent_checkpoint_history (
 _OFFLOAD_THRESHOLD_BYTES = 256 * 1024
 
 
-class PostgresCheckpointStore:
+class PostgresCheckpointStore(CheckpointBulkOps):
     """Durable checkpoint persistence backed by PostgreSQL.
 
     With ``history_enabled`` every save also appends an immutable snapshot row
@@ -215,7 +222,7 @@ class PostgresCheckpointStore:
             raw = orjson.dumps(checkpoint.to_dict())
         self._last_payload_bytes = len(raw)
         payload = raw.decode()
-        async with get_async_cursor() as cur:
+        async with get_async_cursor() as cur, atomic(cur, self._history_enabled):
             await cur.execute(
                 _UPSERT,
                 (
@@ -242,6 +249,7 @@ class PostgresCheckpointStore:
                         checkpoint.status,
                         checkpoint.step,
                         payload,
+                        checkpoint.tenant_id or "default",
                     ),
                 )
                 await self._trim_history(cur, checkpoint.run_id)
@@ -283,7 +291,7 @@ class PostgresCheckpointStore:
             expected,
             checkpoint.owner,
         )
-        async with get_async_cursor() as cur:
+        async with get_async_cursor() as cur, atomic(cur, self._history_enabled):
             await cur.execute(_STEP_UPDATE, params)
             updated = cur.rowcount
             if updated and self._history_enabled:
@@ -371,7 +379,7 @@ class PostgresCheckpointStore:
 
     async def delete(self, run_id: str) -> None:
         """Remove a checkpoint (e.g. after successful completion)."""
-        async with get_async_cursor() as cur:
+        async with get_async_cursor() as cur, atomic(cur, self._history_enabled):
             await cur.execute(
                 "DELETE FROM agent_checkpoints WHERE run_id = %s", (run_id,)
             )
@@ -380,6 +388,14 @@ class PostgresCheckpointStore:
                     "DELETE FROM agent_checkpoint_history WHERE run_id = %s",
                     (run_id,),
                 )
+
+    async def find_subject_runs(self, subject_id: str, tenant_id: str) -> list[str]:
+        """Run ids the subject started in the tenant (see ``checkpoint_erasure``)."""
+        return await erasure.pg_find_subject_runs(subject_id, tenant_id)
+
+    async def erase_runs(self, run_ids: list[str], tenant_id: str) -> int:
+        """Delete runs and their history snapshots; returns the rows removed."""
+        return await erasure.pg_erase_runs(run_ids, tenant_id)
 
     async def list_snapshots(self, run_id: str) -> list[dict[str, Any]]:
         """Version-ascending summaries of the run's recorded snapshots."""
@@ -420,7 +436,9 @@ class PostgresCheckpointStore:
         runs stay inspectable after the fact.
         """
         sql, params = _run_list_query(tenant_id, status, max(1, min(limit, 500)))
-        async with get_async_cursor(row_factory=dict_row) as cur:
+        # An operator listing: the read replica serves it when one is configured
+        # (replica lag is fine here; an approval decision never reads this).
+        async with get_async_cursor(row_factory=dict_row, read_only=True) as cur:
             await cur.execute(sql, params)
             rows = await cur.fetchall()
         out: list[dict[str, Any]] = []
@@ -459,15 +477,7 @@ class PostgresCheckpointStore:
         """
         page_size = DEFAULT_RESUMABLE_LIMIT if limit is None else limit
         page_size = max(1, min(page_size, MAX_RESUMABLE_LIMIT))
-        sql = "SELECT run_id FROM agent_checkpoints WHERE status = ANY(%s)"
-        params: list[Any] = [list(RESUMABLE_STATUSES)]
-        if tenant_id is not None:
-            sql += " AND tenant_id = %s"
-            params.append(tenant_id)
-        # ``status <> 'running'`` is false (sorts first) for the runs recovery
-        # can actually re-enter.
-        sql += " ORDER BY (status <> %s), updated_at ASC LIMIT %s"
-        params.extend([STATUS_RUNNING, page_size])
+        sql, params = _resumable_query(tenant_id, page_size)
         async with get_async_cursor(row_factory=dict_row) as cur:
             await cur.execute(sql, params)
             rows = await cur.fetchall()

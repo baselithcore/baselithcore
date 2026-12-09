@@ -53,32 +53,77 @@ class SingleFlight(Generic[T]):
         self._lock = asyncio.Lock()
 
     async def do(self, key: Any, factory: Callable[[], Awaitable[T]]) -> T:
-        """Run ``factory`` exactly once for ``key`` while concurrent callers wait."""
-        async with self._lock:
-            existing = self._inflight.get(key)
-            if existing is not None:
-                future = existing
-                owner = False
-            else:
-                loop = asyncio.get_running_loop()
-                future = loop.create_future()
-                self._inflight[key] = future
-                owner = True
+        """Run ``factory`` exactly once for ``key`` while concurrent callers wait.
 
-        if owner:
-            try:
-                value = await factory()
-            except BaseException as exc:
-                future.set_exception(exc)
-                async with self._lock:
-                    self._inflight.pop(key, None)
-                raise
-            future.set_result(value)
+        The owner's outcome reaches every waiter: its value, or the exception its
+        factory raised. Two things stay separate from that outcome, because they are the
+        business of one caller and not of the key:
+
+        * a waiter that is cancelled leaves the flight running for the owner and the
+          other waiters;
+        * an owner that is cancelled does not cancel the waiters: the first of them
+          takes the flight over and runs *its* factory.
+        """
+        while True:
             async with self._lock:
-                self._inflight.pop(key, None)
-            return value
+                existing = self._inflight.get(key)
+                if existing is not None:
+                    future = existing
+                    owner = False
+                else:
+                    loop = asyncio.get_running_loop()
+                    future = loop.create_future()
+                    self._inflight[key] = future
+                    owner = True
 
-        return await future
+            if owner:
+                return await self._lead(key, future, factory)
+
+            try:
+                # Shielded: cancelling a waiter cancels its own await, never the Future
+                # the owner will resolve (a cancelled Future made the owner's
+                # ``set_result`` raise ``InvalidStateError`` after it had the value).
+                return await asyncio.shield(future)
+            except asyncio.CancelledError:
+                task = asyncio.current_task()
+                own_cancel = task is not None and task.cancelling() > 0
+                if own_cancel or not future.cancelled():
+                    raise
+                # The owner was cancelled and withdrew the flight: this waiter was not.
+                continue
+
+    async def _lead(
+        self, key: Any, future: asyncio.Future[T], factory: Callable[[], Awaitable[T]]
+    ) -> T:
+        """Run ``factory`` as the owner of the flight and resolve ``future`` with it.
+
+        The key is released before ``future`` is resolved and without awaiting: a task
+        cancelled again while it waited for a lock here would leave the key bound to a
+        finished Future for good, and every later caller of that key would get its
+        stale outcome.
+        """
+        try:
+            value = await factory()
+        except asyncio.CancelledError:
+            self._release(key, future)
+            future.cancel()
+            raise
+        except BaseException as exc:
+            self._release(key, future)
+            future.set_exception(exc)
+            # The owner re-raises ``exc`` itself, and the waiters read it from their own
+            # await. With no waiter nothing would ever read the Future, and asyncio would
+            # log an ERROR "Future exception was never retrieved" for it.
+            future.exception()
+            raise
+        self._release(key, future)
+        future.set_result(value)
+        return value
+
+    def _release(self, key: Any, future: asyncio.Future[T]) -> None:
+        """Unbind ``key`` if it still holds ``future`` (never a newer flight's)."""
+        if self._inflight.get(key) is future:
+            del self._inflight[key]
 
     def in_flight(self) -> int:
         """Return the number of currently coalesced keys (testing/diagnostics)."""

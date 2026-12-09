@@ -29,8 +29,15 @@ from jwt.algorithms import requires_cryptography
 from pydantic import SecretStr
 
 from baselith.core.observability.logging import get_logger
+from baselith.core.utils.runtime_env import is_production_env
 
 logger = get_logger(__name__)
+
+# Shortest acceptable HMAC ring entry. ``SECRET_KEY`` is held to the same floor
+# (see baselith.core.config._security_posture), and a ring entry is exactly as
+# capable: under HS256 every one of them can mint a token this deployment
+# accepts, so a 6-character entry is a 6-character signing key.
+MIN_HMAC_RING_KEY_CHARS = 32
 
 # Algorithms that disable signature verification. Accepting one turns every
 # token into an unauthenticated assertion, so they are refused at construction
@@ -60,6 +67,13 @@ class JWTKeyRing:
         signing_key: Private key for asymmetric signing. Omit on a service that
             should only be able to *verify* — the ring then refuses to sign,
             which is the point of using an asymmetric algorithm at all.
+        accept_legacy_secret_key: With a ring configured, whether a token
+            carrying no ``kid`` is still verified (against the deployment
+            secret and every ring entry). ``True`` keeps tokens minted before
+            the ring in flight; ``False`` refuses them, which is what finally
+            retires a ``SECRET_KEY`` that leaked: rotating through the ring
+            only replaces the *signing* key while the secret stays accepted.
+            Without a ring there is nothing to rotate to and the flag is moot.
     """
 
     def __init__(
@@ -69,6 +83,7 @@ class JWTKeyRing:
         keys: dict[str, str | SecretStr] | None = None,
         active_kid: str | None = None,
         signing_key: str | SecretStr | None = None,
+        accept_legacy_secret_key: bool = True,
     ) -> None:
         if algorithm.strip().lower() in {a.lower() for a in FORBIDDEN_ALGORITHMS}:
             raise ValueError(
@@ -79,6 +94,8 @@ class JWTKeyRing:
         self._secret = _unwrap(secret_key)
         self._keys = {kid: _unwrap(key) for kid, key in (keys or {}).items()}
         self._signing_key_raw = _unwrap(signing_key) if signing_key else None
+        self._accept_legacy_secret_key = accept_legacy_secret_key
+        validate_hmac_ring(self._keys, algorithm)
 
         if active_kid and active_kid not in self._keys:
             raise ValueError(
@@ -98,6 +115,25 @@ class JWTKeyRing:
             )
 
         self._prepared: dict[str, Any] = {}
+
+        if self.accepts_legacy_secret_key and self._keys and is_production_env():
+            logger.warning(
+                "jwt_ring_accepts_legacy_secret_key: JWT_KEYS is configured but "
+                "JWT_ACCEPT_LEGACY_SECRET_KEY is still true, so tokens without a "
+                "key id are verified against SECRET_KEY and a leaked SECRET_KEY "
+                "stays usable after you rotate through the ring. Once the tokens "
+                "minted before the ring have expired, set "
+                "JWT_ACCEPT_LEGACY_SECRET_KEY=false."
+            )
+
+    @property
+    def accepts_legacy_secret_key(self) -> bool:
+        """Whether kid-less tokens are still verified while a ring is configured.
+
+        Only meaningful for an HMAC ring: under an asymmetric algorithm the
+        deployment secret is never a verification candidate in the first place.
+        """
+        return self._accept_legacy_secret_key and not self.is_asymmetric
 
     @property
     def is_asymmetric(self) -> bool:
@@ -153,7 +189,11 @@ class JWTKeyRing:
         Used for tokens carrying no ``kid`` — those minted before the ring was
         introduced, or by a peer still running the old configuration. Trying
         each is what makes a rotation seamless for tokens already in flight.
+        With ``accept_legacy_secret_key`` off, a configured ring refuses such
+        tokens outright (see :meth:`decode`), so there are no candidates.
         """
+        if self._keys and not self._accept_legacy_secret_key:
+            return []
         raws = list(self._keys.values()) or []
         # The HMAC deployment secret is only a legitimate candidate under HMAC:
         # under RS*/ES*/EdDSA PyJWT raises InvalidKeyError for it — which is
@@ -178,6 +218,24 @@ class JWTKeyRing:
             headers=headers,
         )
 
+    def could_have_issued(self, token: str) -> bool:
+        """Whether the token's *unverified* header allows a local signature.
+
+        ``False`` only when verification here is certain to fail: the header
+        names a different ``alg`` than the one this ring pins, or a ``kid`` that
+        a configured ring does not hold. Anything else, including a header that
+        does not parse, is ``True`` so that :meth:`decode` stays the one place
+        that judges (and reports) a token. A ``True`` is never an acceptance.
+        """
+        try:
+            header = jwt.get_unverified_header(token)
+        except jwt.InvalidTokenError:
+            return True
+        if header.get("alg") != self.algorithm:
+            return False
+        kid = header.get("kid")
+        return not (kid and self._keys and kid not in self._keys)
+
     def decode(self, token: str, **kwargs: Any) -> dict[str, Any]:
         """Verify a token against whichever ring key its ``kid`` names.
 
@@ -194,6 +252,12 @@ class JWTKeyRing:
             # Malformed header — let the real decode below produce the error, so
             # the caller sees one consistent exception type.
             pass
+
+        if not kid and self._keys and not self._accept_legacy_secret_key:
+            # A ring is configured and the operator retired the legacy path:
+            # an unlabelled token can only have come from before the ring (or
+            # from a leaked deployment secret), and neither is trusted anymore.
+            raise jwt.InvalidTokenError("Token carries no key id")
 
         if kid:
             try:
@@ -253,6 +317,30 @@ class JWTKeyRing:
         return prepared
 
 
+def validate_hmac_ring(keys: dict[str, str], algorithm: str) -> None:
+    """Refuse an HMAC ring entry shorter than :data:`MIN_HMAC_RING_KEY_CHARS`.
+
+    Asymmetric rings hold public keys in PEM form, which have no length floor
+    of this kind. Only the entry's ``kid`` is ever named, never its material.
+
+    Raises:
+        ValueError: An HMAC entry is too short to be a secret.
+    """
+    if algorithm in requires_cryptography:
+        return
+    short = sorted(
+        kid for kid, key in keys.items() if len(key) < MIN_HMAC_RING_KEY_CHARS
+    )
+    if short:
+        raise ValueError(
+            f"JWT_KEYS entr{'y' if len(short) == 1 else 'ies'} {short} "
+            f"{'is' if len(short) == 1 else 'are'} shorter than "
+            f"{MIN_HMAC_RING_KEY_CHARS} characters. Under {algorithm} every ring "
+            "entry can sign tokens this deployment accepts: use a random value "
+            '(python -c "import secrets; print(secrets.token_urlsafe(48))").'
+        )
+
+
 def parse_key_map(raw: str | SecretStr | None) -> dict[str, str]:
     """Parse ``kid1=key1,kid2=key2`` into a mapping.
 
@@ -284,4 +372,10 @@ def parse_key_map(raw: str | SecretStr | None) -> dict[str, str]:
     return out
 
 
-__all__ = ["FORBIDDEN_ALGORITHMS", "JWTKeyRing", "parse_key_map"]
+__all__ = [
+    "FORBIDDEN_ALGORITHMS",
+    "MIN_HMAC_RING_KEY_CHARS",
+    "JWTKeyRing",
+    "parse_key_map",
+    "validate_hmac_ring",
+]

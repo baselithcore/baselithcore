@@ -46,11 +46,12 @@ __all__ = [
 #: a table introduced later declares its own policy in the migration that
 #: creates it (``009_tool_invocations.py``, ``011_webhooks.py``,
 #: ``013_online_eval_results.py``, ``015_mcp_tasks.py``,
-#: ``016_webhook_outbox.py``). Keep this tuple in
+#: ``016_webhook_outbox.py``, ``017_checkpoint_history_tenant.py``). Keep this tuple in
 #: step with the union of those lists — ``tests/unit/test_schema_ownership.py`` fails
 #: otherwise.
 RLS_PROTECTED_TABLES: tuple[str, ...] = (
     "a2a_tasks",
+    "agent_checkpoint_history",
     "agent_checkpoints",
     "agent_patterns",
     "chat_feedback",

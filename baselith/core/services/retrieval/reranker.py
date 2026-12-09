@@ -20,8 +20,10 @@ else:
 
 from baselith.core.config.services import get_chat_config
 from baselith.core.models.domain import SearchResult
-from baselith.core.nlp._remote import RemoteCrossEncoder, use_remote_reranker
+from baselith.core.nlp import models as _nlp_models
+from baselith.core.nlp._remote import use_remote_reranker
 from baselith.core.nlp.rerank import score_pairs
+from baselith.core.utils.concurrency import run_inference
 
 logger = get_logger(__name__)
 
@@ -78,10 +80,11 @@ class Reranker:
                 if self._model is None and self._enabled:
                     try:
                         logger.info(f"Loading CrossEncoder model: {self.model_name}")
-                        self._model = (
-                            cast("CrossEncoder", RemoteCrossEncoder())
-                            if self._remote
-                            else CrossEncoder(self.model_name)
+                        # The process-wide instance (remote client included) the
+                        # rest of the stack uses, not a second copy of the weights.
+                        self._model = cast(
+                            "CrossEncoder",
+                            _nlp_models.get_reranker(str(self.model_name)),
                         )
                     except Exception as e:
                         logger.error(f"Failed to load CrossEncoder model: {e}")
@@ -109,7 +112,7 @@ class Reranker:
         Rerank a list of SearchResults based on relevance to the query.
 
         Cross-encoder inference is synchronous, CPU/GPU-bound torch work, so it
-        is offloaded to a worker thread to avoid blocking the event loop.
+        runs on the bounded inference pool to avoid blocking the event loop.
 
         Args:
             query: The search query.
@@ -139,10 +142,12 @@ class Reranker:
             if not pairs:
                 return results[:top_k]
 
-            # Predict scores (offloaded so blocking torch inference does not
-            # stall the event loop). ``score_pairs`` picks the device's batch
-            # size — the library default is a padding trap off CUDA.
-            scores = await asyncio.to_thread(score_pairs, model, pairs)
+            # Predict scores on the bounded inference pool (blocking torch work
+            # must not stall the event loop, nor run unbounded next to the
+            # embedder). ``run_inference`` carries the caller's tenant and span
+            # into the worker; ``score_pairs`` picks the device's batch size —
+            # the library default is a padding trap off CUDA.
+            scores = await run_inference(score_pairs, model, pairs)
 
             # Assign new scores
             for idx, score in zip(valid_indices, scores, strict=True):

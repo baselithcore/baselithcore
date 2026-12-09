@@ -83,7 +83,7 @@ C2PA-shaped assertion a deployer can promote into a manifest.
 | **Art. 7** | Consent and its proof | `baselith/core/privacy/consent.py` — append-only record chain, withdrawal as a new state, durable via `PRIVACY_CONSENT_DB_PATH` |
 | **Art. 15 / 20** | Access and portability | `baselith/core/privacy/service.py` (`export_subject`) |
 | **Art. 16** | Rectification | `baselith/core/privacy/service.py` (`rectify_subject`); providers that cannot comply are named, not skipped |
-| **Art. 17** | Erasure | `baselith/core/privacy/service.py` (`erase_subject`) |
+| **Art. 17** | Erasure | `baselith/core/privacy/service.py` (`erase_subject`); durable run state through `baselith/core/privacy/run_state.py`. [What it reaches and what it does not](../core-modules/privacy.md#erasure-coverage) |
 | **Art. 18** | Restriction of processing | `baselith/core/privacy/service.py` (`restrict_subject`) |
 | **Art. 21** | Objection | `baselith/core/privacy/service.py` (`record_objection`) — direct-marketing objections are absolute |
 | **Art. 22** | Automated decision-making safeguards | `baselith/core/privacy/automated_decisions.py` — scope test, Art. 22(2) grounds, the three Art. 22(3) channels, and the Art. 15(1)(h) disclosure |

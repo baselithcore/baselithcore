@@ -132,12 +132,24 @@ def compute_entry_hash(
     return hmac.new(secret, message, hashlib.sha256).hexdigest()
 
 
+def keyed_digest(message: bytes, key: bytes | None) -> str:
+    """Tag ``message``: HMAC-SHA256 under ``key``, plain SHA-256 when there is none.
+
+    The one place the chain's side records (the checkpoint, the purge receipts)
+    pick between the two, so they stay in step with the chain's own digest.
+    """
+    if key is None:
+        return hashlib.sha256(message).hexdigest()
+    return hmac.new(key, message, hashlib.sha256).hexdigest()
+
+
 __all__ = [
     "GENESIS_HASH",
     "REQUIRE_KEY_ENV",
     "AuditChainKeyError",
     "coerce_chain_key",
     "compute_entry_hash",
+    "keyed_digest",
     "require_chain_key_from_env",
     "storable_payload",
 ]

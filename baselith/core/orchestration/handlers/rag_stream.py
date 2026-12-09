@@ -14,6 +14,7 @@ retrieval metadata are exposed on the mutable orchestration context
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncGenerator
 from typing import Any
 
@@ -24,12 +25,17 @@ from baselith.core.orchestration.handlers.rag import (
     StandardRagHandler,
     build_rag_user_prompt_async,
 )
+from baselith.core.orchestration.mixins._speculative import claim_prefetch
 
 logger = get_logger(__name__)
 
 
 class StandardRagStreamHandler:
     """StreamHandler for 'qa_docs': retrieve, then stream the LLM answer."""
+
+    #: The prompt is built from retrieved chunks and the chat history; recalled
+    #: long-term memory is never read, so the orchestrator skips the recall.
+    consumes_memory_context = False
 
     def __init__(
         self,
@@ -57,6 +63,39 @@ class StandardRagStreamHandler:
             embedder=embedder,
         )
 
+    async def prefetch(
+        self, query: str, context: dict[str, Any]
+    ) -> tuple[list[Any], str, list[str]]:
+        """Retrieve ahead of :meth:`handle` (``CHAT_SPECULATIVE_RETRIEVAL``).
+
+        Exactly the retrieval :meth:`handle` would do, started before the
+        intent is known. The orchestrator awaits it as a task and
+        :meth:`handle` takes its result instead of searching again, or cancels
+        it when the request turns out to need another handler.
+
+        Returns:
+            ``(results, context_text, sources)``, as the retrieval delegate does.
+        """
+        return await self._rag.retrieve(query, context)
+
+    async def _retrieve(
+        self, query: str, context: dict[str, Any]
+    ) -> tuple[list[Any], str, list[str]]:
+        """The prefetched retrieval when this request made one, else a fresh one."""
+        task = claim_prefetch(self, query)
+        if task is not None:
+            try:
+                prefetched: tuple[list[Any], str, list[str]] = await task
+                return prefetched
+            except asyncio.CancelledError:
+                current = asyncio.current_task()
+                if (
+                    current is not None and current.cancelling()
+                ) or not task.cancelled():
+                    raise
+                # The prefetch was cancelled by someone else: search normally.
+        return await self._rag.retrieve(query, context)
+
     async def handle(
         self, query: str, context: dict[str, Any]
     ) -> AsyncGenerator[str, None]:
@@ -71,7 +110,7 @@ class StandardRagStreamHandler:
             Response text chunks as the LLM produces them.
         """
         try:
-            results, context_text, sources = await self._rag.retrieve(query, context)
+            results, context_text, sources = await self._retrieve(query, context)
         except Exception as exc:
             logger.error(f"Error in streaming RAG retrieval: {exc}")
             yield "An error occurred while searching for information."

@@ -323,11 +323,13 @@ and creates a `tenant_isolation` policy on every tenant-scoped table;
 `011_webhooks.py` creates `webhook_endpoints` and `webhook_deliveries` with the
 widened policy (system-tenant escape included) from the start, as do
 `013_online_eval_results.py`, `015_mcp_tasks.py` and `016_webhook_outbox.py` for
-their tables. The
+their tables, and `017_checkpoint_history_tenant.py` gives
+`agent_checkpoint_history` (a full copy of the run state per version) the tenant
+column and policy it never had. The
 current list — `interactions`, `feedback`, `chat_feedback`, `agent_patterns`,
-`a2a_tasks`, `agent_checkpoints`, `mcp_tasks`, `online_eval_results`,
-`tool_invocations`, `webhook_deliveries`, `webhook_endpoints`, `webhook_outbox` —
-lives in
+`a2a_tasks`, `agent_checkpoints`, `agent_checkpoint_history`, `mcp_tasks`,
+`online_eval_results`, `tool_invocations`, `webhook_deliveries`,
+`webhook_endpoints`, `webhook_outbox` — lives in
 `baselith.core.db.ddl.RLS_PROTECTED_TABLES`.
 
 The policy is symmetric: for an ordinary tenant a row is visible, **and may be
@@ -384,6 +386,24 @@ startup whenever `DB_RLS_ENABLED` is on — the role's `rolsuper` and
 the remediation; elsewhere it logs at ERROR.
 `BASELITH_ALLOW_RLS_BYPASS=true` is the auditable opt-out for a deployment that
 knows why (a single-tenant install that wants the GUC and nothing else).
+
+Three limits, stated rather than hidden:
+
+- **The probe also reports what no policy covers**, without refusing a boot over
+  it: tenant tables outside the protected list that have no policy, policy-bearing
+  tables this role owns without `FORCE`, and the pgvector `vs_<collection>` tables
+  (see below). `ERROR` in production, `WARNING` elsewhere.
+- **pgvector collections are not isolated by RLS.** A `vs_<collection>` table keeps
+  the tenant only inside its JSONB payload; every search ANDs the tenant filter in,
+  but the database has no policy to fall back on, and none can read a payload key.
+  The tenant purge removes them with `delete_by_filter(key="tenant_id")`, not with
+  a policy. Use Qdrant with per-tenant collections, or a tenant column of your own,
+  where that is not enough.
+- **A check that could not run is not a check that passed.** In production, if the
+  database was unreachable at boot, the process is *unverified*: the first working
+  pool checkout re-probes, and `GET /health/ready` answers `503` until a probe finds
+  the posture sound. See
+  [Database](../core-modules/db.md#when-the-check-cannot-run).
 
 !!! warning "Transaction poolers need the transaction scope"
     By default the tenant GUC is bound per **session**. Behind a
@@ -906,6 +926,28 @@ callers that degrade gracefully (falling back to a template, skipping the
 cache) swallow the exception, and the only trace of it is a failed span in the
 observability view — the feature silently stops using the LLM while the service
 looks healthy.
+
+---
+
+## Tenant admins and the platform tenant
+
+An admin credential is the administrator of **its own tenant**. A token with
+`roles: ["admin"]` and `tenant_id: "acme"` manages `acme` through the
+tenant-scoped routes (webhooks, feedback, quotas, runs, ...) and nothing beyond
+it. The surfaces that act on the whole deployment (plugin management and
+updates, the Backstage export, indexing, `GET /status`, the compliance registers
+and the retention sweep) answer `403` to it: they are limited to credentials of
+the **platform tenant**.
+
+That tenant is `default` unless `PLATFORM_TENANT_ID` names another. In a
+multi-tenant deployment set a dedicated one (`PLATFORM_TENANT_ID=platform`) and
+issue the operators' tokens with that tenant claim: otherwise a token that
+carries no tenant claim falls back to `default`, which would then be the
+platform tenant. Startup logs a warning when `OIDC_TENANT_CLAIM` or
+`DB_RLS_ENABLED` is set while the value is still `default`. Configured
+`API_KEYS_ADMIN` and `API_KEYS_JOB` keys are the operator's own credentials and are
+bound to the platform tenant, whichever id it is; user and scoped keys stay in
+`default`. See [Platform tenant](security.md#platform-tenant).
 
 ---
 

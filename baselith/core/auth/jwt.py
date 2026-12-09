@@ -2,7 +2,6 @@
 JWT token handling.
 """
 
-import asyncio
 import time
 from collections import OrderedDict
 from datetime import UTC, datetime
@@ -15,9 +14,13 @@ from baselith.core.auth._jwt_claims import _RESERVED_CLAIMS as _RESERVED_CLAIMS
 from baselith.core.auth._jwt_claims import (
     _sanitize_extra_claims as _sanitize_extra_claims,
 )
-from baselith.core.auth._jwt_issue import TokenIssuanceMixin
 from baselith.core.auth._jwt_keys import FORBIDDEN_ALGORITHMS, JWTKeyRing
-from baselith.core.auth._token_epoch import TokenEpochMixin
+from baselith.core.auth._jwt_rotation import RefreshRotationMixin
+from baselith.core.auth._token_epoch import (
+    epoch_matches,
+    parse_epoch,
+    revoked_at_prefix,
+)
 from baselith.core.auth.types import (
     AuthRole,
     AuthUser,
@@ -26,6 +29,10 @@ from baselith.core.auth.types import (
 )
 from baselith.core.cache.redis_cache import create_redis_client
 from baselith.core.config.cache import get_redis_cache_config
+from baselith.core.config.token_lifecycle import (
+    TokenLifecycleConfig,
+    get_token_lifecycle_config,
+)
 from baselith.core.observability.logging import get_logger
 from baselith.core.security.digest import credential_digest
 from baselith.core.utils.logsafe import sanitize_log_value
@@ -44,15 +51,15 @@ _GENERIC_INVALID_TOKEN = "Invalid token"  # noqa: S105
 # ring at construction; re-exported here for callers that referenced it.
 _FORBIDDEN_ALGORITHMS = FORBIDDEN_ALGORITHMS
 
-# Upper bound for the in-process verify cache. A successful verification is
-# cached for at most this many seconds (and never past the token's own exp), so
-# repeated authenticated requests skip the signature check and the Redis
-# blacklist round-trip. The short window bounds revocation staleness: a token
-# revoked via revoke_token may still be accepted for up to this long.
-_VERIFY_CACHE_MAX_TTL = 5.0
+# The in-process verify cache holds a successful verification for at most
+# ``AUTH_REVOCATION_CACHE_SECONDS`` (default 5, 0 disables; never past the
+# token's own exp), so repeated authenticated requests skip the signature check
+# and the Redis blacklist round-trip. That window is the revocation staleness
+# bound: a token revoked on another worker may still be accepted for up to this
+# long (a revoke on this worker evicts at once).
 
 # Hard cap on the number of cached verifications. Entries expire after at most
-# _VERIFY_CACHE_MAX_TTL seconds but are only evicted lazily on access/revoke, so
+# the TTL above but are only evicted lazily on access/revoke, so
 # without a ceiling a flood of distinct valid tokens (rotation, token spray)
 # could grow the dict unbounded between sweeps. When full, the oldest entry is
 # evicted (LRU). 8192 ≈ a few hundred KB of AuthUser refs — generous for the
@@ -60,14 +67,16 @@ _VERIFY_CACHE_MAX_TTL = 5.0
 _VERIFY_CACHE_MAX_ENTRIES = 8192
 
 
-class JWTHandler(TokenIssuanceMixin, TokenEpochMixin):
+class JWTHandler(RefreshRotationMixin):
     """
     JWT token handler using industry-standard PyJWT library.
 
     Minting (``create_token`` / ``create_refresh_token``) lives in
     :class:`~baselith.core.auth._jwt_issue.TokenIssuanceMixin`; per-user epoch storage
-    in :class:`~baselith.core.auth._token_epoch.TokenEpochMixin`. What remains here is
-    the verification side: decoding, revocation and the verify cache.
+    in :class:`~baselith.core.auth._token_epoch.TokenEpochMixin`; refresh-token
+    rotation in :class:`~baselith.core.auth._jwt_rotation.RefreshRotationMixin`
+    (which builds on both). What remains here is the verification side:
+    decoding, revocation and the verify cache.
     """
 
     def __init__(
@@ -82,7 +91,12 @@ class JWTHandler(TokenIssuanceMixin, TokenEpochMixin):
         keys: dict[str, str | SecretStr] | None = None,
         active_kid: str | None = None,
         signing_key: str | SecretStr | None = None,
+        lifecycle: TokenLifecycleConfig | None = None,
     ) -> None:
+        # Refresh-family lifetime and legacy-key acceptance come from the
+        # deployment's token-lifecycle settings; ``AuthManager`` does not pass
+        # them, so the handler reads them itself.
+        lifecycle = lifecycle or get_token_lifecycle_config()
         # Accept SecretStr so callers can keep the key wrapped (no plaintext in
         # tracebacks/Sentry frames) and unwrap only here at the last moment.
         self._secret_key = (
@@ -99,10 +113,14 @@ class JWTHandler(TokenIssuanceMixin, TokenEpochMixin):
             keys=keys,
             active_kid=active_kid,
             signing_key=signing_key,
+            accept_legacy_secret_key=lifecycle.jwt_accept_legacy_secret_key,
         )
         self._algorithm = algorithm
         self._token_lifetime = token_lifetime
         self._refresh_lifetime = refresh_lifetime
+        # Longest a refresh lineage may be rotated, counted from its login (0 =
+        # unbounded). See baselith.core.auth._jwt_rotation.
+        self._refresh_absolute_lifetime = lifecycle.refresh_absolute_lifetime_seconds
         self._issuer = issuer
         self._audience = audience
         # When True, verify_token rejects tokens missing aud/iss claims even if
@@ -122,6 +140,7 @@ class JWTHandler(TokenIssuanceMixin, TokenEpochMixin):
         # the raw token (never the token itself, to avoid storing credentials in
         # memory). Maps token-hash -> (AuthUser, expiry_monotonic).
         self._verify_cache: OrderedDict[str, tuple[AuthUser, float]] = OrderedDict()
+        self._verify_cache_seconds = lifecycle.auth_revocation_cache_seconds
 
         config = get_redis_cache_config()
         self._redis = create_redis_client(config.url)
@@ -134,33 +153,22 @@ class JWTHandler(TokenIssuanceMixin, TokenEpochMixin):
         # Per-user token epoch (see baselith.core.auth._token_epoch): bumping it
         # invalidates every access token already minted for that user.
         self._epoch_prefix = config.cache_prefix + ":jwt_user_epoch:"
+        # When each user's epoch last moved, for tokens that carry no epoch
+        # (legacy refresh tokens, federated OIDC tokens).
+        self._revoked_at_prefix = revoked_at_prefix(config.cache_prefix)
 
-    async def rotate_refresh_token(self, refresh_token: str) -> tuple[str, str]:
+    def could_have_issued(self, token: str) -> bool:
+        """Whether this handler's key ring could have signed ``token``.
+
+        Reads the unverified header only. ``False`` means local verification
+        would certainly fail (see :meth:`JWTKeyRing.could_have_issued`); it is
+        used to route a federated bearer straight to the identity provider.
         """
-        Consume a refresh token, revoke it, and return a new (access_token, refresh_token) pair.
+        return self._keyring.could_have_issued(token)
 
-        Raises:
-            InvalidTokenError: If token is invalid or not a refresh token
-            TokenExpiredError: If token is expired
-        """
-        user = await self.verify_token(refresh_token, expected_type="refresh")
-
-        await self.revoke_token(refresh_token)
-
-        new_access = self.create_token(
-            user.user_id,
-            user.roles,
-            tenant_id=user.metadata.get("tenant_id"),
-        )
-        new_refresh = self.create_refresh_token(
-            user.user_id,
-            roles=user.roles,
-            tenant_id=user.metadata.get("tenant_id"),
-            # Preserve the lineage: descendants stay revocable as one family.
-            family=user.metadata.get("family"),
-        )
-
-        return new_access, new_refresh
+    def forget_verified(self) -> None:
+        """Drop every cached verification (a local sign-out-everywhere ran)."""
+        self._verify_cache.clear()
 
     async def revoke_token(self, token: str) -> None:
         """
@@ -234,7 +242,7 @@ class JWTHandler(TokenIssuanceMixin, TokenEpochMixin):
 
         Note:
             A successful verification is cached in-process for a short window
-            (see ``_VERIFY_CACHE_MAX_TTL``), keyed on a sha256 hash of the raw
+            (``AUTH_REVOCATION_CACHE_SECONDS``), keyed on a sha256 hash of the raw
             token. Cache hits skip both the signature check and the Redis
             blacklist lookup, so a revocation may take up to that window to take
             effect. The cache never extends past the token's own ``exp``.
@@ -295,27 +303,18 @@ class JWTHandler(TokenIssuanceMixin, TokenEpochMixin):
             if not payload.get("iss"):
                 raise InvalidTokenError("Token missing required 'iss' claim")
 
-        jti = payload.get("jti")
         family = payload.get("family")
         is_refresh = payload.get("type") == "refresh"
 
-        # The revocation checks are three independent Redis reads (jti
-        # blacklist, family blacklist, user epoch). Issue them concurrently so
-        # a verify-cache miss pays one Redis round-trip of wall-clock instead
-        # of up to three in series — M2M clients that mint a token per request
-        # miss the cache every time. Check order below is unchanged: blacklist
-        # first, then family, then epoch. A Redis failure on the blacklist
-        # reads still propagates (fail closed); ``epoch_is_current`` degrades
-        # internally as before.
-        async def _none() -> None:
-            return None
-
-        is_blacklisted, family_revoked, epoch_ok = await asyncio.gather(
-            self._redis.get(self._blacklist_prefix + jti) if jti else _none(),
-            self._redis.get(self._family_blacklist_prefix + family)
-            if family and is_refresh
-            else _none(),
-            self.epoch_is_current(payload),
+        # The revocation checks are up to three independent Redis reads (jti
+        # blacklist, family blacklist, user epoch). They are issued as ONE MGET:
+        # a verify-cache miss pays a single round trip, and no task is spawned
+        # per read (M2M clients that mint a token per request miss the cache
+        # every time). A Redis failure fails the whole read and propagates, so
+        # the token is refused; check order below is unchanged: blacklist
+        # first, then family, then epoch.
+        is_blacklisted, family_revoked, epoch_ok = await self._revocation_state(
+            payload, is_refresh=is_refresh
         )
 
         if is_blacklisted:
@@ -323,19 +322,11 @@ class JWTHandler(TokenIssuanceMixin, TokenEpochMixin):
             # already consumed by rotation — someone (victim or thief) holds
             # a stolen copy (RFC 9700 §4.14.2). Revoke the whole rotation
             # family so the thief's freshly minted descendant dies with it.
-            # TTL = refresh lifetime: no descendant can outlive that window.
             if family and is_refresh:
                 logger.warning(
                     "jwt_refresh_reuse_detected_family_revoked", family=family
                 )
-                try:
-                    await self._redis.setex(
-                        self._family_blacklist_prefix + family,
-                        self._refresh_lifetime,
-                        b"1",
-                    )
-                except Exception:  # pragma: no cover - detection best-effort
-                    logger.error("jwt_family_revocation_failed", family=family)
+                await self._revoke_family(family)
             raise InvalidTokenError("Token has been revoked")
         if family_revoked:
             raise InvalidTokenError("Token family has been revoked")
@@ -370,7 +361,7 @@ class JWTHandler(TokenIssuanceMixin, TokenEpochMixin):
         # Cache the result, bounding the TTL to both the short max window and the
         # token's remaining lifetime so we never serve a verification past exp.
         remaining = float(payload["exp"]) - time.time()
-        ttl = min(_VERIFY_CACHE_MAX_TTL, remaining)
+        ttl = min(self._verify_cache_seconds, remaining)
         if ttl > 0:
             self._verify_cache[cache_key] = (user, now + ttl)
             self._verify_cache.move_to_end(cache_key)
@@ -381,3 +372,46 @@ class JWTHandler(TokenIssuanceMixin, TokenEpochMixin):
                 self._verify_cache.popitem(last=False)
 
         return user
+
+    async def _revocation_state(
+        self, payload: dict[str, Any], *, is_refresh: bool
+    ) -> tuple[Any, Any, bool]:
+        """``(blacklisted, family_revoked, epoch_current)`` in one Redis read.
+
+        Every key the verdict needs goes into a single ``MGET``. A token whose
+        epoch cannot be judged from one counter read (no ``tv`` claim on a
+        refresh token: it also needs the revoked-at stamp) keeps the dedicated
+        path, :meth:`epoch_is_current`.
+
+        Raises:
+            Exception: Whatever the client raises. The blacklist is a security
+                read: the caller refuses the token rather than guess.
+        """
+        jti = payload.get("jti")
+        family = payload.get("family")
+        user_id = payload.get("sub")
+        claimed = payload.get("tv")
+        keys: list[str] = []
+        slot: dict[str, int] = {}
+        if jti:
+            slot["jti"] = len(keys)
+            keys.append(self._blacklist_prefix + jti)
+        if family and is_refresh:
+            slot["family"] = len(keys)
+            keys.append(self._family_blacklist_prefix + family)
+        batched_epoch = bool(user_id) and claimed is not None
+        if batched_epoch:
+            slot["epoch"] = len(keys)
+            keys.append(self._epoch_prefix + str(user_id))
+        values = await self._redis.mget(keys) if keys else []
+        if batched_epoch:
+            epoch_ok = epoch_matches(
+                claimed, parse_epoch(values[slot["epoch"]], str(user_id))
+            )
+        else:
+            epoch_ok = await self.epoch_is_current(payload)
+        return (
+            values[slot["jti"]] if "jti" in slot else None,
+            values[slot["family"]] if "family" in slot else None,
+            epoch_ok,
+        )

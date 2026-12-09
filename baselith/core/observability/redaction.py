@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, MutableMapping
+from functools import lru_cache
 from typing import Any
 
 from baselith.core.config import get_app_config
@@ -141,11 +142,44 @@ _CREDENTIAL_NEEDLES: tuple[str, ...] = tuple(
 )
 
 
-def _key_is_sensitive(key: str) -> bool:
+# One alternation instead of a Python-level scan of every marker per key; the
+# same predicate (a marker occurs anywhere in the lowercased key).
+_KEY_MARKER_RE = re.compile(
+    "|".join(
+        re.escape(m) for m in sorted(_SENSITIVE_KEY_MARKERS, key=len, reverse=True)
+    )
+)
+#: Keys longer than this are judged every time rather than remembered, so one
+#: giant attacker-chosen dict key cannot pin memory in the cache below.
+_KEY_CACHE_MAX_CHARS = 128
+
+
+def _judge_key(key: str) -> bool:
     lowered = key.lower()
     if lowered in _SENSITIVE_EXACT_KEYS:
         return True
-    return any(marker in lowered for marker in _SENSITIVE_KEY_MARKERS)
+    return _KEY_MARKER_RE.search(lowered) is not None
+
+
+@lru_cache(maxsize=1024)
+def _judge_short_key(key: str) -> bool:
+    return _judge_key(key)
+
+
+def _key_is_sensitive(key: str) -> bool:
+    """Whether a structured field named ``key`` holds a secret (by its name).
+
+    A log pipeline sees the same few dozen field names on every entry, so the
+    verdict is remembered (pure function of the name, nothing about a value).
+    """
+    if len(key) > _KEY_CACHE_MAX_CHARS:
+        return _judge_key(key)
+    return _judge_short_key(key)
+
+
+def _is_blank(value: Any) -> bool:
+    """``None`` or an empty string: nothing in it to protect or to mask."""
+    return value is None or (isinstance(value, str) and not value)
 
 
 def _mask_email(match: re.Match[str]) -> str:
@@ -201,7 +235,7 @@ def _redact_value(value: Any) -> Any:
         return {
             k: (
                 _REDACTED
-                if isinstance(k, str) and _key_is_sensitive(k)
+                if isinstance(k, str) and _key_is_sensitive(k) and not _is_blank(v)
                 else _redact_value(v)
             )
             for k, v in value.items()
@@ -300,7 +334,12 @@ def redact_sensitive(
         pass
 
     for key in list(event_dict.keys()):
-        if isinstance(key, str) and key != "event" and _key_is_sensitive(key):
+        if (
+            isinstance(key, str)
+            and key != "event"
+            and _key_is_sensitive(key)
+            and not _is_blank(event_dict[key])
+        ):
             event_dict[key] = _REDACTED
         else:
             event_dict[key] = _redact_value(event_dict[key])
@@ -334,6 +373,10 @@ def _mask_credentials(text: str, pairs: re.Pattern[str], mask: str) -> str:
     def pair(m: re.Match[str]) -> str:
         value = m.group("v") if m.group("sep") is not None else m.group("wv")
         if m.group("k").lower() == "code" and value.strip("\"'").isdigit():
+            return m.group(0)
+        # Nothing to hide in an absent value: masking ``"session_id": null``
+        # turned a valid JSON document into an invalid one.
+        if value.strip("\"'") == "" or value.lower() in ("null", "none"):
             return m.group(0)
         return _mask_pair(m, mask)
 

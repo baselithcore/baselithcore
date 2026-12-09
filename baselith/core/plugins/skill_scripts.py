@@ -10,6 +10,13 @@ scripts run (via ``sys.executable``), stdin is closed, both output streams
 are capped, and the process is killed on timeout. JSON printed to stdout is
 parsed into ``SkillScriptResult.parsed_json`` for structured consumption.
 
+The script is third-party code, so it does not inherit this process's
+environment (which holds every ``.env`` secret): it gets ``PATH``, ``HOME``,
+the locale, the temp directory and the interpreter's output-encoding switches
+(:func:`baselith.core.security.child_env.scrubbed_env`), nothing else. A
+``SKILL.md`` has no key to declare more, so a script reads what it needs from
+its own files or arguments.
+
 "Model proposes, code disposes": the model only ever names a skill and a
 relative script filename — resolution and validation happen here.
 """
@@ -24,8 +31,22 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
 from baselith.core.observability.logging import get_logger
+from baselith.core.security.child_env import PYTHON_IO_ENV, scrubbed_env
 
 from .declarative import DeclarativeSkillLoader, SkillLoadError, SkillSandboxError
+
+#: What a skill script keeps on top of the minimal base environment: the
+#: interpreter's I/O switches and the CA bundle settings (a path, never a
+#: credential) so a script that reaches the network works behind a private CA.
+#: Proxy variables are left out on purpose: they commonly carry userinfo.
+SCRIPT_ENV: tuple[str, ...] = (
+    *PYTHON_IO_ENV,
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+)
+
 
 if TYPE_CHECKING:
     from baselith.core.reasoning.react_types import ToolDefinition
@@ -147,6 +168,7 @@ async def run_skill_script(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         cwd=str(path.parent.parent),  # the skill directory
+        env=scrubbed_env(SCRIPT_ENV),
     )
     timed_out = False
     try:

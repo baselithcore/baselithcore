@@ -144,6 +144,22 @@ class VectorStoreConfig(AliasedSettings):
     index_batch_size: int = Field(default=32, ge=1, alias="INDEX_BATCH_SIZE")
     index_max_concurrency: int = Field(default=8, ge=1, alias="INDEX_MAX_CONCURRENCY")
 
+    # == Qdrant index options (opt-in) ==
+    qdrant_quantization: Literal["none", "scalar"] = Field(
+        default="none",
+        description="Scalar (int8) quantization for NEW Qdrant collections: the "
+        "searched copy of every vector is a quarter of the size, candidates are "
+        "rescored against the originals. 'none' (default) changes nothing; an "
+        "existing collection keeps its configuration.",
+    )
+    qdrant_hnsw_ef: int = Field(
+        default=0,
+        ge=0,
+        le=10_000,
+        description="Qdrant query-time HNSW candidate list size ('hnsw_ef'), "
+        "applied to every search. 0 leaves Qdrant's default.",
+    )
+
     # == pgvector HNSW tuning ==
     # Defaults are pgvector's own, so a deployment that never touches these
     # behaves exactly as before. ``m`` and ``ef_construction`` are *build*

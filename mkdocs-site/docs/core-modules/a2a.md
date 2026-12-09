@@ -376,6 +376,13 @@ window per replica. A Redis outage degrades per-call to the process-local
 ledger with a warning — towards the documented per-replica posture, never
 towards accepting replays outright.
 
+The claim goes to a *synchronous* Redis client, so an async caller should use
+`await averify_signature(...)` (same arguments, same decisions): it runs the
+claim in a worker thread instead of freezing the event loop for the round trip.
+The same pattern covers the other single-use guards: `RedisClaimLedger.aclaim`
+(workflow triggers) and the AP2 `RedisReplayGuard.aregister_once` (still
+fail-closed).
+
 #### Per-peer identity (`X-A2A-Peer`)
 
 With ONE mesh-wide secret every peer can both mint and verify, so any
@@ -392,6 +399,16 @@ one identity instead of the whole mesh; true non-repudiation would need
 asymmetric signatures, out of scope for the HMAC transport. Requests without
 the header keep the legacy shared-secret path, so a mesh can migrate peer by
 peer.
+
+Once a request is accepted with a declared peer, that peer id is as
+authenticated as a token's `client_id`, and the agent turn runs under an
+[agent principal](auth.md#the-agent-principal) whose `client_id` is the peer
+(for `message/send`, `message/stream` and the other methods alike), so the audit
+record, the tool-hook events and an approval request say which peer asked. Only
+a *verified* peer is recorded: a request signed with the shared secret, a
+deployment that accepts unsigned requests and a forged header all leave the
+turn without a principal. A peer is named, not narrowed (it has no `scopes`);
+per-peer grants are not part of the transport.
 
 Without the secret the dispatch endpoint **fails closed in production**:
 unsigned requests are rejected (`401`) unless the operator explicitly opts in
@@ -597,7 +614,16 @@ that in two ways:
   tenants under `system_tenant_scope()`, measures silence from the row's
   `updated_at` (its last save), keeps each row's own `tenant_id`, and writes
   with a conditional `UPDATE` that leaves a row alone if it moved since it was
-  read (a live worker saved progress, or another replica's sweep won).
+  read (a live worker saved progress, or another replica's sweep won). All the
+  tasks of one sweep are failed in **one** `UPDATE` (`unnest` arrays carry each
+  row's `(status, updated_at)` as read, and the update matches a row only while it
+  still equals them), so a sweep is one statement, not one per task. Migration
+  `018_live_run_partial_indexes` adds `ix_a2a_tasks_live ON a2a_tasks (tenant_id)
+  WHERE status IN ('submitted', 'working')`, so finding the candidates reads the
+  few live rows instead of the table (9.1 ms to 0.04 ms on 300,000 finished tasks).
+  `PostgresTaskStore.purge_terminal(older_than_seconds)` deletes `completed`,
+  `canceled`, `failed` and `rejected` tasks in bounded batches (opt-in:
+  `RETENTION_A2A_TASK_DAYS`, default `0` keeps them).
 
 ```python
 from baselith.core.a2a import PostgresTaskStore

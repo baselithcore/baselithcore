@@ -8,8 +8,12 @@ eager construction of the auth/security singletons. Extracted from
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import redis.asyncio as redis
 
+from baselith.core.api._probe_group import run_in_precedence
+from baselith.core.api._redis_posture import evicting_policy, eviction_warning
 from baselith.core.api._regulatory_startup import (
     check_compliance_profile,
     register_consent_provider,
@@ -59,6 +63,7 @@ def warm_auth_singletons() -> None:
         )
     _warn_unbound_jwt_claims()
     _warn_missing_trusted_hosts()
+    _warn_shared_platform_tenant()
 
 
 def _warn_missing_trusted_hosts() -> None:
@@ -120,6 +125,54 @@ def _warn_missing_trusted_hosts() -> None:
         raise
     except Exception:  # pragma: no cover - advisory only
         logger.debug("Trusted-host check skipped", exc_info=True)
+
+
+def _warn_shared_platform_tenant() -> None:
+    """Warn, once, when a multi-tenant deployment keeps ``default`` as platform tenant.
+
+    Deployment-wide surfaces (plugin management, the Backstage export,
+    indexing, the status page, the compliance registers) are limited to
+    credentials of the platform tenant, ``default`` unless
+    ``PLATFORM_TENANT_ID`` says otherwise. ``default`` is also where API keys
+    and a token with no tenant claim land, so in a deployment that issues
+    tenant-bound tokens (``OIDC_TENANT_CLAIM``) or isolates tenants in the
+    database (``DB_RLS_ENABLED``) it is a tenant like any other, and a
+    claim-less admin token would hold platform power.
+
+    Advisory only: it never refuses to start (a deployment may mean exactly
+    this), and it stays silent for a single-tenant one, which shows neither
+    signal.
+    """
+    try:
+        from baselith.core.auth.platform import platform_tenant_id
+        from baselith.core.config import get_security_config
+        from baselith.core.config.platform_tenant import DEFAULT_PLATFORM_TENANT_ID
+
+        if platform_tenant_id() != DEFAULT_PLATFORM_TENANT_ID:
+            return
+        signals = [
+            name
+            for name, present in (
+                ("OIDC_TENANT_CLAIM", bool(get_security_config().oidc_tenant_claim)),
+                ("DB_RLS_ENABLED", bool(get_storage_config().db_rls_enabled)),
+            )
+            if present
+        ]
+        if not signals:
+            return
+        logger.warning(
+            "🛡️ PLATFORM_TENANT_ID is still '%s' while this deployment looks "
+            "multi-tenant (%s): a token that carries no tenant claim falls back "
+            "to that tenant and so holds platform power over plugin management, "
+            "the Backstage export, indexing, the status page and the compliance "
+            "registers. Set PLATFORM_TENANT_ID to a dedicated tenant id (for "
+            "example 'platform') and issue operator tokens carrying that tenant; "
+            "configured admin and job API keys follow the id.",
+            DEFAULT_PLATFORM_TENANT_ID,
+            ", ".join(signals),
+        )
+    except Exception:  # pragma: no cover - advisory only
+        logger.debug("Platform-tenant posture check skipped", exc_info=True)
 
 
 #: Hostnames the shipped ``.env.example`` allows so a local copy works as-is.
@@ -295,6 +348,10 @@ async def _enforce_rls_posture(postgres_reachable: bool) -> None:
             "Row-level-security posture check skipped (database unreachable); "
             "tenant isolation at the database has not been verified."
         )
+        # Production with RLS on: readiness stays down until a probe succeeds.
+        from baselith.core.db.rls_verification import note_posture_check_skipped
+
+        note_posture_check_skipped("timeout")
 
 
 #: Deadlines for the startup Redis ping. Without them a blackholed Redis (SYN
@@ -322,6 +379,62 @@ async def _ping_redis(url: str) -> None:
         await client.aclose()
 
 
+async def _check_postgres(is_production: bool, log_fn: Callable[..., None]) -> None:
+    """The database chain: warm + ping, RLS posture, then schema revision.
+
+    The order inside the chain is real: the posture read uses the pool the
+    probe warmed, and the revision check is told whether the probe succeeded.
+    """
+    postgres_reachable = False
+    try:
+        postgres_reachable = await _probe_postgres()
+    except Exception as exc:
+        log_fn(
+            "Startup health check FAILED — PostgreSQL unreachable: %s",
+            type(exc).__name__,
+        )
+
+    # Deliberately outside the try above: a role that silently bypasses
+    # row-level security is a security misconfiguration, not an
+    # infrastructure blip, and must not be swallowed by the handler that
+    # reports an unreachable database.
+    await _enforce_rls_posture(postgres_reachable)
+
+    # Raises in ``DB_SCHEMA_CHECK=strict`` (the production default) when the
+    # schema is behind the packaged head; see baselith.core.api._schema_check.
+    await check_schema_revision(
+        is_production=is_production, postgres_reachable=postgres_reachable
+    )
+
+
+async def _check_redis(is_production: bool, log_fn: Callable[..., None]) -> None:
+    """The cache chain: ping, then (only if it answered) the eviction policy.
+
+    Never raises: an unreachable Redis is reported, not fatal.
+    """
+    try:
+        await _ping_redis(CACHE_REDIS_URL)
+        logger.info("✅ Startup health check: Redis OK")
+    except Exception as exc:
+        log_fn(
+            "Startup health check FAILED — Redis unreachable: %s",
+            type(exc).__name__,
+        )
+        return
+    # Revocation and replay state share this Redis (see _redis_posture):
+    # an evicting server can un-revoke a credential without a trace.
+    policy = await evicting_policy(
+        CACHE_REDIS_URL,
+        connect_timeout=STARTUP_REDIS_CONNECT_TIMEOUT_S,
+        socket_timeout=STARTUP_REDIS_SOCKET_TIMEOUT_S,
+        overall_timeout=STARTUP_REDIS_PROBE_TIMEOUT_S,
+    )
+    if policy is not None:
+        # An error where it matters (production); informational in the
+        # dev quickstart, whose Redis is capped and evicting on purpose.
+        (logger.error if is_production else logger.info)(eviction_warning(policy))
+
+
 async def run_startup_health_checks() -> None:
     """
     Ping critical infrastructure services at startup.
@@ -336,45 +449,19 @@ async def run_startup_health_checks() -> None:
     LLM preflight in strict mode, and a schema behind the packaged migration
     head under ``DB_SCHEMA_CHECK=strict`` (the production default).
 
+    The database, cache and LLM checks are independent chains and run
+    concurrently, so a degraded infrastructure costs the slowest timeout
+    rather than their sum. When several refuse to start, the one reported is
+    the one the sequential order always reported — RLS posture, schema
+    revision, LLM preflight — whichever answered first
+    (:func:`~baselith.core.api._probe_group.run_in_precedence`).
+
     Raises:
         SchemaRevisionMismatchError: The database answers but is not at the
             packaged Alembic head and ``DB_SCHEMA_CHECK`` resolves to strict.
     """
     is_production = is_production_env()
     log_fn = logger.error if is_production else logger.warning
-
-    postgres_reachable = False
-    if POSTGRES_ENABLED:
-        try:
-            postgres_reachable = await _probe_postgres()
-        except Exception as exc:
-            log_fn(
-                "Startup health check FAILED — PostgreSQL unreachable: %s",
-                type(exc).__name__,
-            )
-
-        # Deliberately outside the try above: a role that silently bypasses
-        # row-level security is a security misconfiguration, not an
-        # infrastructure blip, and must not be swallowed by the handler that
-        # reports an unreachable database.
-        await _enforce_rls_posture(postgres_reachable)
-
-    if CACHE_REDIS_URL:
-        try:
-            await _ping_redis(CACHE_REDIS_URL)
-            logger.info("✅ Startup health check: Redis OK")
-        except Exception as exc:
-            log_fn(
-                "Startup health check FAILED — Redis unreachable: %s",
-                type(exc).__name__,
-            )
-
-    if POSTGRES_ENABLED:
-        # Raises in ``DB_SCHEMA_CHECK=strict`` (the production default) when
-        # the schema is behind the packaged head; see baselith.core.api._schema_check.
-        await check_schema_revision(
-            is_production=is_production, postgres_reachable=postgres_reachable
-        )
 
     # Which provider will actually serve, and can it. Unlike the probes above
     # this one can *stop* a rollout (strict mode), because the failure it
@@ -383,7 +470,15 @@ async def run_startup_health_checks() -> None:
     # host, successfully, at a cost that appears in no ledger.
     from baselith.core.services.llm.preflight import run_llm_preflight
 
-    await run_llm_preflight()
+    await run_in_precedence(
+        _check_postgres(is_production, log_fn) if POSTGRES_ENABLED else _noop(),
+        _check_redis(is_production, log_fn) if CACHE_REDIS_URL else _noop(),
+        run_llm_preflight(),
+    )
+
+
+async def _noop() -> None:
+    """A check that is switched off (keeps :func:`run_in_precedence` positional)."""
 
 
 __all__ = [

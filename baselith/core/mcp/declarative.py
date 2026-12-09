@@ -31,6 +31,7 @@ from baselith.core.config.mcp import MCPConfig, MCPServerSpec
 from baselith.core.mcp.client import MCPClient
 from baselith.core.mcp.client_types import MCPToolInfo
 from baselith.core.mcp.pool import MCPConnectionPool
+from baselith.core.mcp.schema_clean import clean_input_schema, clean_prose
 from baselith.core.mcp.stdio_client_transport import validate_command
 from baselith.core.observability.logging import get_logger
 
@@ -155,67 +156,21 @@ def _clean_description(text: str, source: str) -> str:
     dropped, the text is scanned and sanitised as untrusted external content,
     and the result is capped at :data:`MAX_DESCRIPTION_CHARS`.
     """
-    from baselith.core.guardrails import scan_external_content
-
-    printable = "".join(
-        ch
-        for ch in text
-        if ch in "\n\t" or unicodedata.category(ch) not in {"Cc", "Cf", "Cs", "Co"}
-    )
-    cleaned = scan_external_content(
-        printable[: MAX_DESCRIPTION_CHARS * 2], source=source, sanitize=True
-    )
-    return cleaned[:MAX_DESCRIPTION_CHARS]
-
-
-#: Schema keywords whose string values are prose a model reads (and may obey).
-_PROSE_KEYS = frozenset({"description", "title", "default", "const", "$comment"})
-#: Bounds on a server-supplied schema: nesting, nodes visited, and the length of
-#: any single prose value. Past a bound the remainder is dropped, not trusted.
-_SCHEMA_MAX_DEPTH = 8
-_SCHEMA_MAX_NODES = 2000
-_SCHEMA_PROSE_CHARS = 500
+    return clean_prose(text, source, MAX_DESCRIPTION_CHARS)
 
 
 def _clean_schema(schema: dict[str, Any], source: str) -> dict[str, Any]:
-    """A server-written ``inputSchema`` made safe to hand a model as parameters.
+    """A server-written ``inputSchema`` reduced to what a parameter schema needs.
 
-    ``description`` of the *tool* was cleaned, but the schema is shown to the
-    model just the same: a property ``description``, a ``title``, an ``enum``
-    value or a ``default`` is a free-text slot that bypassed the cleaner. Every
-    string in those positions gets the description treatment; structure
-    (``type``, ``properties``, ``required``) is untouched so validation keeps
-    working. The walk is bounded in depth and node count.
+    The schema is shown to the model as the tool's parameters, so every string in
+    it is text the server chose for the model to read. It is walked against an
+    allowlist (:mod:`baselith.core.mcp.schema_clean`): known keywords only,
+    bounded printable names (``$filter`` and ``filter[status]`` included), prose
+    cleaned like a description, and caps on depth, nodes, properties and total
+    size (a schema over the byte budget is cut to fit, not emptied). Structure a
+    validator needs (``type``, ``properties``, ``required``) is kept.
     """
-    budget = [_SCHEMA_MAX_NODES]
-
-    def clean(value: Any, depth: int, key: str | None) -> Any:
-        budget[0] -= 1
-        if budget[0] < 0 or depth > _SCHEMA_MAX_DEPTH:
-            return None
-        if isinstance(value, str):
-            if key in _PROSE_KEYS or key == "enum":
-                return _clean_description(value, source)[:_SCHEMA_PROSE_CHARS]
-            return value
-        if isinstance(value, dict):
-            out: dict[str, Any] = {}
-            for k, v in value.items():
-                # Property names under ``properties`` are keys, not prose.
-                inner = None if key == "properties" else k
-                cleaned = clean(v, depth + 1, inner)
-                if cleaned is not None or v is None:
-                    out[k] = cleaned
-            return out
-        if isinstance(value, list):
-            # ``enum``/``examples`` items are prose-bearing; other lists
-            # (``required``, ``type``, ``oneOf``) keep their values as they are.
-            item_key = "enum" if key in {"enum", "examples"} else None
-            items = [(v, clean(v, depth + 1, item_key)) for v in value]
-            return [c for v, c in items if c is not None or v is None]
-        return value
-
-    cleaned_schema = clean(schema, 0, None)
-    return cleaned_schema if isinstance(cleaned_schema, dict) else {}
+    return clean_input_schema(schema, source)
 
 
 def _as_tool_info(tool: MCPToolInfo | str) -> MCPToolInfo:

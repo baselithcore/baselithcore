@@ -149,3 +149,73 @@ class TestHierarchicalRun:
         second_prompt = worker_svc.generate.await_args_list[1].args[0]
         assert "ALPHA-FACTS" in second_prompt  # accepted output threads forward
         assert result.final == "summary"
+
+
+@pytest.mark.asyncio
+class TestAReviewThatDidNotRunIsSaidSo:
+    """The manager's review stays fail-open, and the result says when it did not run.
+
+    A model reviewing a model is not an approval gate, so a manager that is
+    down or answers nonsense must not stop the crew. But ``review == "approved"``
+    read the same whether the manager approved or never judged anything, and a
+    caller deciding what to do with a deliverable has to be able to tell.
+    """
+
+    async def test_an_answered_review_is_marked_as_having_run(self):
+        crew = Crew(
+            agents=[_agent("draft")],
+            tasks=[Task("write")],
+            process="hierarchical",
+            manager=_agent("brief", APPROVED_JSON),
+        )
+
+        (task,) = (await crew.run()).task_results
+
+        assert task.review == "approved" and task.reviewed is True
+
+    async def test_a_revision_is_marked_as_having_run(self):
+        crew = Crew(
+            agents=[_agent("draft", "draft-2")],
+            tasks=[Task("write")],
+            process="hierarchical",
+            manager=_agent("brief", REVISE_JSON),
+        )
+
+        (task,) = (await crew.run()).task_results
+
+        assert task.review == "revised" and task.reviewed is True
+
+    async def test_a_manager_that_is_down_is_marked_as_not_having_reviewed(self):
+        manager_svc = AsyncMock()
+        manager_svc.generate = AsyncMock(side_effect=RuntimeError("provider down"))
+        crew = Crew(
+            agents=[_agent("draft")],
+            tasks=[Task("write")],
+            process="hierarchical",
+            manager=Agent(llm_service=manager_svc),
+        )
+
+        (task,) = (await crew.run()).task_results
+
+        assert task.review == "approved"  # fail-open, as before
+        assert task.reviewed is False
+
+    async def test_an_unreadable_review_is_marked_as_not_having_reviewed(self):
+        crew = Crew(
+            agents=[_agent("draft")],
+            tasks=[Task("write")],
+            process="hierarchical",
+            manager=_agent("brief", "definitely not JSON"),
+        )
+
+        (task,) = (await crew.run()).task_results
+
+        assert task.review == "approved" and task.reviewed is False
+
+    async def test_a_crew_with_no_manager_has_nothing_to_say_about_review(self):
+        crew = Crew(agents=[_agent("a", "b")], tasks=[Task("one"), Task("two")])
+
+        results = (await crew.run()).task_results
+
+        assert [r.review for r in results] == [None, None]
+        assert [r.reviewed for r in results] == [None, None]

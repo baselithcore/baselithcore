@@ -228,6 +228,53 @@ class TestJobContextRestoration:
         assert get_current_plugin() is None
         assert get_bound_llm_policy() is None
 
+    def test_the_principal_of_the_enqueuer_is_restored_and_released(self, monkeypatch):
+        from baselith.core.auth import current_principal
+        from baselith.core.task_queue.worker import TenantAwareWorker
+
+        seen: dict[str, object] = {}
+
+        def _inner(self, job, queue):
+            seen["principal"] = current_principal()
+            return "done"
+
+        monkeypatch.setattr("rq.worker.Worker.perform_job", _inner)
+        meta = {
+            "principal": {
+                "user_id": "alice",
+                "client_id": "agent-7",
+                "scopes": ["users.read"],
+            }
+        }
+
+        TenantAwareWorker.perform_job(
+            TenantAwareWorker.__new__(TenantAwareWorker), self._job(meta), MagicMock()
+        )
+
+        principal = seen["principal"]
+        assert principal is not None
+        assert principal.client_id == "agent-7" and principal.delegated is True
+        assert principal.scopes == frozenset({"users.read"})
+        assert current_principal() is None  # released with the job
+
+    def test_a_job_with_no_principal_binds_none(self, monkeypatch):
+        from baselith.core.auth import current_principal
+
+        seen: dict[str, object] = {}
+
+        def _inner(self, job, queue):
+            seen["principal"] = current_principal()
+            return "done"
+
+        monkeypatch.setattr("rq.worker.Worker.perform_job", _inner)
+        from baselith.core.task_queue.worker import TenantAwareWorker
+
+        TenantAwareWorker.perform_job(
+            TenantAwareWorker.__new__(TenantAwareWorker), self._job({}), MagicMock()
+        )
+
+        assert seen["principal"] is None
+
     def test_unattributed_job_binds_nothing(self, monkeypatch):
         _result, seen = self._run_and_capture(monkeypatch, {})
 

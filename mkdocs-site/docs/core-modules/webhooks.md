@@ -56,8 +56,16 @@ service: `memory` (the default) keeps the in-memory store, `postgres` selects
   secret; plaintext rows written before the keys were configured keep reading
   after they are.
 - **Retention.** `PostgresWebhookStore.purge_deliveries_before(cutoff)` deletes
-  delivery records created before `cutoff` (unix seconds) and returns the count.
-  Nothing in the app schedules it — call it from your own job. Migration
+  delivery records created before `cutoff` (unix seconds) and returns the count,
+  in bounded batches (`RETENTION_DELETE_BATCH_ROWS`, one commit each; with
+  `finished_only=True` it keeps deliveries still `pending`). Set
+  `RETENTION_WEBHOOK_DELIVERY_DAYS` to have the retention scheduler call it daily
+  with `finished_only=True`, and `RETENTION_WEBHOOK_OUTBOX_DAYS` to have it drop
+  `dead`-lettered outbox entries (`PostgresOutbox.purge_dead`); both default to `0`
+  (keep forever), see [Runtime-state retention](privacy.md#runtime-state-retention-retention_days).
+  Without them, call it from your own job. The delivery listing
+  (`list_deliveries`) is served by the read replica when `DB_REPLICA_URL` is set.
+  Migration
   `012_webhook_retention_idx` adds `ix_webhook_deliveries_created_at`, so the
   sweep is an index range scan over the expired rows instead of a read of the
   whole `(tenant_id, created_at)` index.
@@ -174,7 +182,11 @@ When enabled, the `api-routers` plugin mounts a scoped management API at
 | `POST /webhooks/deliveries/{id}/replay`    | `webhooks:write` |
 
 `POST /webhooks` returns the signing `secret` **once** at creation — store it;
-it is never returned again (endpoint reads are redacted).
+it is never returned again (endpoint reads are redacted). Custom `headers` are
+redacted the same way in every response (`POST /webhooks` and `GET /webhooks`):
+the names are shown, each value is `***`. A header is how an endpoint carries
+the receiver's own bearer token, and a `webhooks:read` holder is not the
+receiver; the stored endpoint keeps the real values for delivery.
 
 Both list routes are [cursor-paginated](../api/rest.md#pagination) (`limit`
 1–200, `cursor`, answered with `next_cursor` / `has_more`). The registration
@@ -286,6 +298,39 @@ answers a fixed `400 Webhook URL is not an allowed destination.` and the
 detail ("resolves to a blocked address 10.0.0.5", "could not resolve host")
 goes to the operator log only, so a `webhooks:write` holder cannot use the
 endpoint as a DNS/IP oracle for the internal network.
+
+The **delivery records** keep to the same rule. A delivery blocked at dispatch
+(a host re-pointed at an internal name since registration) is stored with the
+fixed `last_error` code `ssrf_blocked` and nothing else; the guard's wording is
+logged (`webhook_delivery_blocked_ssrf`, with the endpoint and tenant) for the
+operator. Without this, `GET /webhooks/deliveries` would answer the question
+"does this internal name exist, and what does it resolve to?" for anyone able
+to register a public hostname and repoint its CNAME. Records written by an
+older build still hold the full sentence after `ssrf_blocked:`; every response
+that shows a delivery (`GET /webhooks/deliveries` and the replay route) cuts it
+back to the code. The other `last_error` values are `http_<status>` and, for a
+transport failure, the exception class and a bounded message.
+
+## Credential headers over plain http {#credential-headers-over-plain-http}
+
+A receiver's token in an endpoint header (`Authorization`, `X-Api-Key`, anything
+named `*token*`, `*key*`, `*secret*`, a cookie) must not travel in the clear, so
+the shared rule of
+[`baselith.core.security.cleartext`](security.md#credentials-in-the-clear)
+applies to webhooks:
+
+- **Registration** (`WebhookService.register_endpoint`) raises
+  `InsecureCredentialTransportError` (a `ValueError`) when the URL is plain
+  `http` to a host that may be public and `headers` carry a credential; the
+  management API answers `422` naming the header names. `https` URLs, plain
+  `http` without such a header, loopback and cluster-internal names are
+  accepted, and with `WEBHOOK_ALLOW_INTERNAL=true` a private address literal is
+  too.
+- **Dispatch** repeats the check for a record that reached the store before it
+  existed: nothing is sent, no retry is spent, and the delivery is recorded
+  `failed` with the fixed `last_error` code `insecure_credential_transport`
+  (attempts `0`). The check runs before any DNS lookup. There is no setting to
+  turn it off.
 
 ## Reserved delivery headers
 

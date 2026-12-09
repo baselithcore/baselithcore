@@ -71,7 +71,15 @@ const history = await ops.getRunHistory("run-123", { limit: 20 });
 
 for await (const page of ops.iterPages((o) => ops.listApprovals(o))) {
   for (const pending of page.pending) {
-    await ops.decideApproval(pending.run_id, { approved: true, reason: "reviewed" });
+    // Echo the listing's tool_name and args_digest: the decision is then recorded
+    // only if the run still waits on the request the reviewer read.
+    const request = pending.pending_approval as { tool_name?: string; args_digest?: string };
+    await ops.decideApproval(pending.run_id, {
+      approved: true,
+      reason: "reviewed",
+      tool_name: request.tool_name,
+      args_digest: request.args_digest,
+    });
     await ops.resumeRun(pending.run_id);
   }
 }
@@ -127,7 +135,12 @@ The runs and approvals routes use the admin HTTP Basic credentials:
 | `fetchImpl`   | global  | Inject a custom `fetch` (testing/proxies)    |
 
 `timeoutMs` bounds the wait for the response headers only, so a long SSE
-stream is never cut by it. `decideApproval`, `resumeRun` and
+stream is never cut by it. `decideApproval` takes `tool_name` and `args_digest`
+from the listing's `pending_approval`: with either, the server records the
+decision only if the run still waits on that request and answers `409`
+otherwise (`code` is `approval_mismatch`, `approval_already_decided` or
+`approval_conflict`); `result.bound` says whether the check ran. Leaving both
+out still works but is deprecated. `decideApproval`, `resumeRun` and
 `replayWebhookDelivery` are non-idempotent: they always send an
 `Idempotency-Key` (pass `{ idempotencyKey }` to choose it) and are retried only
 when the request never left the client (`ApiConnectionError.notSent`, e.g.

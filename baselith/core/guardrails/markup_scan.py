@@ -14,15 +14,24 @@ The functions here find the same matches with ``str.find`` and one regex
 HTML comments follow the browser: the first ``-->`` after a ``<!--`` closes
 it, and a ``<!--`` that is never closed hides everything after it, so it is a
 comment to the end of the text (taken once, not rescanned).
+
+:func:`find_html_exfil` is the HTML twin of :func:`find_markdown_exfil`. It
+walks the tags the way a parser does (attributes in double quotes, single
+quotes or bare, ``/`` or whitespace between them, a ``>`` inside a quoted
+value is not the end of the tag) with one anchored regex match per attribute,
+and never goes back: an unclosed tag swallows the rest of the text exactly as
+it does in a browser, so the scan stops there.
 """
 
 from __future__ import annotations
 
+import html
 import re
 from collections.abc import Iterator
 from typing import Final
 
 __all__ = [
+    "find_html_exfil",
     "find_markdown_exfil",
     "html_comment_bodies",
     "iter_html_comments",
@@ -192,3 +201,133 @@ def find_markdown_exfil(text: str) -> str | None:
     if "](" not in text:
         return None
     return _first_exfil(text, image=True) or _first_exfil(text, image=False)
+
+
+# --- HTML elements that exfiltrate --------------------------------------------
+
+#: Elements a renderer fetches without a click, and the attributes that hold
+#: the URL. An absolute URL with a query string in any of them is a channel,
+#: like the markdown image.
+_AUTOLOAD: Final[dict[str, tuple[str, ...]]] = {
+    "img": ("src", "srcset"),
+    "source": ("src", "srcset"),
+    "iframe": ("src",),
+    "frame": ("src",),
+    "embed": ("src",),
+    "script": ("src",),
+    "audio": ("src",),
+    "video": ("src", "poster"),
+    "track": ("src",),
+    "link": ("href",),
+    "object": ("data",),
+}
+#: Elements the reader has to click: a channel only when the query names a
+#: sensitive value, like the markdown link.
+_CLICKABLE: Final[dict[str, tuple[str, ...]]] = {"a": ("href",), "area": ("href",)}
+_TAG_NAME: Final = re.compile(r"[A-Za-z][^\s/>]*")
+#: One attribute (or the end of the tag, or a stray ``=``) after any run of
+#: separators. Group 1 is ``>``, 2 a stray ``=``, 3 a name, 4/5/6 the value
+#: in double quotes, single quotes or bare. A quote that is never closed runs to
+#: the end of the text, as in a browser. It always matches before the end of
+#: the text, so the walk advances.
+_ATTRIBUTE: Final = re.compile(
+    r"""[\s/]*(?:(>)|(=)|([^\s/>=]+)"""
+    r"""(?:\s*=\s*(?:"([^"]*)(?:"|\Z)|'([^']*)(?:'|\Z)|([^\s>]*)))?)"""
+)
+#: Scheme-relative or absolute http(s), as a URL parser reads them (it takes a
+#: backslash for a slash).
+_EXTERNAL: Final = re.compile(r"(?:https?:)?[/\\]{2}", re.IGNORECASE)
+_SRCSET_TOKEN: Final = re.compile(r"[^\s,]+")
+_URL_NOISE: Final = {ord("\t"): None, ord("\n"): None, ord("\r"): None}
+_URL_PADDING: Final = "".join(chr(c) for c in range(0x21))
+#: A match is quoted in findings; this bounds what a huge tag costs to copy.
+_MAX_MATCH: Final = 200
+
+
+def _clean_url(value: str) -> str:
+    """The URL as a browser reads the attribute: entities decoded, no padding."""
+    if "&" in value:
+        value = html.unescape(value)
+    return value.translate(_URL_NOISE).strip(_URL_PADDING)
+
+
+def _fetches_with_query(url: str) -> bool:
+    """An absolute URL whose query string follows at least one host character."""
+    scheme = _EXTERNAL.match(url)
+    if scheme is None:
+        return False
+    return url.find("?", scheme.end() + 1) > 0
+
+
+def _link_leaks(url: str) -> bool:
+    """An absolute URL whose query names a sensitive value."""
+    scheme = _EXTERNAL.match(url)
+    if scheme is None:
+        return False
+    question = url.find("?", scheme.end())
+    return question >= 0 and _SENSITIVE_PARAM.search(url, question + 1) is not None
+
+
+def _attribute_leaks(name: str, value: str, *, autoload: bool) -> bool:
+    if autoload:
+        if name == "srcset":
+            decoded = html.unescape(value) if "&" in value else value
+            return any(
+                _fetches_with_query(_clean_url(token.group()))
+                for token in _SRCSET_TOKEN.finditer(decoded)
+            )
+        return _fetches_with_query(_clean_url(value))
+    return _link_leaks(_clean_url(value))
+
+
+def find_html_exfil(text: str) -> str | None:
+    """The first HTML element that would exfiltrate data, if any.
+
+    The rule is the markdown one. An element a renderer fetches with no click
+    (``img``, ``iframe``, ``script``, ``link``, ``embed``, ``source``,
+    ``audio``, ``video``, ``track``, ``object``) is flagged when its URL is
+    absolute (or scheme-relative) and carries a query string. An ``a`` or
+    ``area`` is flagged only when the query names a sensitive value
+    (``secret=``, ``token=``, ``conversation=``, ...), because ordinary pages
+    are full of links with harmless query strings. Tag and attribute names are
+    case-insensitive, an attribute value may be quoted either way or bare, and
+    entities and padding in the URL are read the way a browser reads them, so
+    ``&#63;`` is a ``?``.
+
+    Args:
+        text: The content to scan.
+
+    Returns:
+        The opening of the matched tag (at most 200 characters), or None.
+    """
+    pos = text.find("<")
+    while pos >= 0:
+        name = _TAG_NAME.match(text, pos + 1)
+        if name is None:
+            pos = text.find("<", pos + 1)
+            continue
+        tag = name.group().lower()
+        autoload = _AUTOLOAD.get(tag)
+        wanted = autoload if autoload is not None else _CLICKABLE.get(tag)
+        if wanted is None:
+            pos = text.find("<", name.end())
+            continue
+        start, cursor, closed = pos, name.end(), False
+        while not closed:
+            token = _ATTRIBUTE.match(text, cursor)
+            if token is None:  # only whitespace is left: the tag never closed
+                cursor = len(text)
+                break
+            cursor = token.end()
+            closed = token.group(1) is not None
+            attribute = token.group(3)
+            if attribute is None:
+                continue
+            attribute = attribute.lower()
+            if attribute not in wanted:
+                continue
+            value = next((g for g in token.groups()[3:] if g is not None), "")
+            if _attribute_leaks(attribute, value, autoload=autoload is not None):
+                return text[start : min(cursor, start + _MAX_MATCH)]
+        pos = text.find("<", cursor)
+    return None

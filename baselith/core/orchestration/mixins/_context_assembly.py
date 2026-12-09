@@ -73,6 +73,29 @@ def enforce_tenant_isolation(context: dict[str, Any]) -> None:
         logger.debug(f"Tenant isolation check skipped: {e}")
 
 
+def consumes_memory_context(handler: Any) -> bool:
+    """Whether ``handler`` reads the recalled memory the orchestrator injects.
+
+    Recall (an embedding and a vector search) fills ``context["memory_context"]``
+    and ``context["recent_history"]`` ahead of the first token. A handler that
+    never reads them can say so by setting ``consumes_memory_context = False``
+    and the recall is skipped for its requests. Anything else, including a
+    handler that says nothing, is assumed to read them: handlers outside this
+    repository do, and a missing attribute must not silently take that away.
+
+    Args:
+        handler: The flow or stream handler chosen for the request.
+
+    Returns:
+        ``False`` only when the handler explicitly opted out.
+    """
+    return getattr(handler, "consumes_memory_context", True) is not False
+
+
+async def skip_memory_recall() -> None:
+    """Stand-in for :func:`inject_memory_context` when the handler opted out."""
+
+
 async def inject_memory_context(
     orchestrator: Any, query: str, context: dict[str, Any], budget: LoopBudget
 ) -> None:
@@ -285,8 +308,10 @@ def rag_only_intent(orchestrator: Any, context: dict[str, Any]) -> str | None:
 
 __all__ = [
     "annotate_modality",
+    "consumes_memory_context",
     "enforce_tenant_isolation",
     "inject_capabilities",
     "inject_memory_context",
     "rag_only_intent",
+    "skip_memory_recall",
 ]

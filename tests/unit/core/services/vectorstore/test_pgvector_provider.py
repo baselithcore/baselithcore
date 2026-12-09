@@ -1,5 +1,6 @@
 """Unit tests for the PostgreSQL + pgvector vector store provider."""
 
+import re
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -34,8 +35,17 @@ def _patched(cursor):
     )
 
 
+def _positional(sql):
+    """The statement with named placeholders folded back to ``%s``.
+
+    ``search()`` names its placeholders so the query vector is bound once; the
+    assertions here are about the predicates, which read the same either way.
+    """
+    return re.sub(r"%\(\w+\)s", "%s", sql)
+
+
 def _sqls(cursor):
-    return [c.args[0] for c in cursor.execute.call_args_list]
+    return [_positional(c.args[0]) for c in cursor.execute.call_args_list]
 
 
 def _vector_call(cursor):
@@ -52,11 +62,12 @@ def _vector_call(cursor):
 
 
 def _search_sql(cursor):
-    return _vector_call(cursor).args[0]
+    return _positional(_vector_call(cursor).args[0])
 
 
 def _search_params(cursor):
-    return _vector_call(cursor).args[1]
+    params = _vector_call(cursor).args[1]
+    return list(params.values()) if isinstance(params, dict) else params
 
 
 @pytest.mark.asyncio

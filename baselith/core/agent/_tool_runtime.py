@@ -25,19 +25,29 @@ not already have run when an earlier one is denied.
 is recorded through ``run_step`` — the same step wrapper the ReAct loop uses —
 so a resumed ``Agent.run`` replays the recorded observation instead of calling
 the tool again, in whatever order the regenerated turn asks for it. Those turns
-run their calls one at a time, as the ReAct loop does under a checkpoint:
-per-step saves must not interleave.
+run their calls one at a time, as the ReAct loop does under a checkpoint, unless
+``ORCHESTRATOR_DURABLE_PARALLEL`` is on: the calls then overlap exactly as they
+do without a checkpoint. Replay does not depend on the order they ran in (a step
+is keyed by its tool, arguments and occurrence), the occurrences are drawn up
+front in emission order, and the store already serialises step saves.
 """
 
 from __future__ import annotations
 
 import asyncio
 import inspect
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from baselith.core.agent._tool_dispatch import gate_tool_call, run_prepared_call
 from baselith.core.orchestration.call_keys import CallOccurrences
+from baselith.core.orchestration.durable_fanout import (
+    concurrent_steps_allowed,
+    run_durable_fanout,
+)
 from baselith.core.reasoning.react_tools import MAX_PARALLEL_TOOL_CALLS
+from baselith.core.utils.concurrency import run_tool_call
+from baselith.core.utils.fanout import Halt, run_fanout
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from baselith.core.agent.agent import Agent
@@ -104,7 +114,9 @@ async def invoke_tool(
     async def _run() -> Any:
         if inspect.iscoroutinefunction(fn):
             return await fn(**arguments)
-        result = await asyncio.to_thread(fn, **arguments)
+        # The tool pool, not the default executor infrastructure shares; the
+        # caller's tenant and principal travel with the call.
+        result = await run_tool_call(fn, **arguments)
         # A sync callable can still return an awaitable (a partial wrapping a
         # coroutine function, say). Constructing a coroutine binds no loop, so
         # awaiting it here is correct even though the thread built it.
@@ -174,18 +186,51 @@ async def execute_tool_calls(
 
     if runnable and checkpoint is not None:
         tenant_id = _checkpoint_tenant(checkpoint)
-        for position, definition, call, run_arguments in runnable:
-            outcomes[position] = await _run_checkpointed(
-                agent,
+        if len(runnable) > 1 and concurrent_steps_allowed(checkpoint):
+            gate = asyncio.Semaphore(MAX_PARALLEL_TOOL_CALLS)
+            # Drawn here, in emission order, before any call runs (identical
+            # calls of one turn are interchangeable, so only the set matters).
+            drawn = [
+                checkpoint.next_occurrence(call.name, dict(call.arguments or {}))
+                for _, _, call, _ in runnable
+            ]
+            overlapped = await run_durable_fanout(
                 checkpoint,
-                definition,
-                call,
-                run_id=run_id,
-                step=step_offset + position,
-                tenant_id=tenant_id,
-                run_arguments=run_arguments,
-                hook_context=context,
+                [
+                    partial(
+                        _checkpointed_unit,
+                        agent,
+                        checkpoint,
+                        definition,
+                        call,
+                        run_id=run_id,
+                        step=step_offset + position,
+                        tenant_id=tenant_id,
+                        run_arguments=run_arguments,
+                        hook_context=context,
+                        occurrence=occurrence,
+                        gate=gate,
+                    )
+                    for (position, definition, call, run_arguments), occurrence in zip(
+                        runnable, drawn, strict=True
+                    )
+                ],
             )
+            for (position, *_), outcome in zip(runnable, overlapped, strict=True):
+                outcomes[position] = outcome
+        else:
+            for position, definition, call, run_arguments in runnable:
+                outcomes[position] = await _run_checkpointed(
+                    agent,
+                    checkpoint,
+                    definition,
+                    call,
+                    run_id=run_id,
+                    step=step_offset + position,
+                    tenant_id=tenant_id,
+                    run_arguments=run_arguments,
+                    hook_context=context,
+                )
     elif runnable:
         counter = occurrences if occurrences is not None else CallOccurrences()
         gate = asyncio.Semaphore(MAX_PARALLEL_TOOL_CALLS)
@@ -196,6 +241,7 @@ async def execute_tool_calls(
             run_arguments: dict[str, Any] | None,
             step: int,
             occurrence: int,
+            _halt: Halt | None = None,
         ) -> tuple[str, bool]:
             async with gate:
                 return await run_prepared_call(
@@ -210,22 +256,41 @@ async def execute_tool_calls(
                 )
 
         # Occurrences are drawn here, in emission order, before any call runs.
-        results = await asyncio.gather(
-            *(
-                _one(
+        drawn_occurrences = [
+            counter.next(call.name, call.arguments) for _, _, call, _ in runnable
+        ]
+        # A hard failure of one call cancels the others and waits for them.
+        results = await run_fanout(
+            [
+                partial(
+                    _one,
                     definition,
                     call,
                     run_arguments,
                     step_offset + position,
-                    counter.next(call.name, call.arguments),
+                    occurrence,
                 )
-                for position, definition, call, run_arguments in runnable
-            )
+                for (position, definition, call, run_arguments), occurrence in zip(
+                    runnable, drawn_occurrences, strict=True
+                )
+            ]
         )
         for (position, *_), outcome in zip(runnable, results, strict=True):
             outcomes[position] = outcome
 
     return [outcome if outcome is not None else ("", True) for outcome in outcomes]
+
+
+async def _checkpointed_unit(
+    agent: Agent[Any],
+    checkpoint: Any,
+    definition: ToolDefinition,
+    call: ToolCall,
+    halt: Halt,
+    **options: Any,
+) -> tuple[str, bool]:
+    """One call of an overlapped durable turn (the trailing ``halt`` is unused)."""
+    return await _run_checkpointed(agent, checkpoint, definition, call, **options)
 
 
 def _checkpoint_tenant(checkpoint: Any) -> str | None:
@@ -250,36 +315,55 @@ async def _run_checkpointed(
     tenant_id: str | None,
     run_arguments: dict[str, Any] | None = None,
     hook_context: dict[str, Any] | None = None,
+    occurrence: int | None = None,
+    gate: asyncio.Semaphore | None = None,
 ) -> tuple[str, bool]:
     """Run one approved call as a checkpoint step, or replay its record.
 
     The step stores ``{"observation", "is_error"}`` — JSON, so the Postgres
     store round-trips it — and the ledger claim runs inside the step under the
     same occurrence, so the two layers agree on which call this is.
+
+    ``occurrence`` is the one an overlapped turn drew up front; ``gate`` bounds
+    how many calls *execute* at once (a replayed call holds no slot, and every
+    step takes its replay cursor in emission order whatever it has to wait for).
     """
     arguments = dict(call.arguments or {})
-    occurrence = checkpoint.next_occurrence(call.name, arguments)
+    if occurrence is None:
+        occurrence = checkpoint.next_occurrence(call.name, arguments)
+    drawn = occurrence
 
     async def _execute() -> dict[str, Any]:
+        if gate is None:
+            return await _prepared()
+        async with gate:
+            return await _prepared()
+
+    async def _prepared() -> dict[str, Any]:
         observation, is_error = await run_prepared_call(
             agent,
             definition,
             call,
             run_id=run_id,
             step=step,
-            occurrence=occurrence,
+            occurrence=drawn,
             tenant_id=tenant_id,
             run_arguments=run_arguments,
             hook_context=hook_context,
         )
         return {"observation": observation, "is_error": is_error}
 
+    # The key stays the model's arguments (a resumed run asks for the same
+    # call again); what is stored is what the tool received, so a value a
+    # pre-hook had masked is not kept in the step or the trajectory.
+    stored = {} if run_arguments is None else {"persisted_args": dict(run_arguments)}
     recorded = await checkpoint.run_step(
         call.name,
         arguments,
         _execute,
         category=definition.category,
-        occurrence=occurrence,
+        occurrence=drawn,
+        **stored,
     )
     if isinstance(recorded, dict):
         return str(recorded.get("observation", "")), bool(recorded.get("is_error"))

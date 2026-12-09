@@ -7,7 +7,6 @@ argument and are bound with ``functools.partial`` at registration time.
 
 from __future__ import annotations
 
-import asyncio
 import inspect
 from typing import TYPE_CHECKING, Any
 
@@ -15,7 +14,8 @@ from baselith.core.observability.logging import get_logger
 
 from .builder import NodeType, WorkflowDefinition, WorkflowNode
 from .conditions import _safe_condition
-from .durable import NODE_CHECKPOINT_KEY
+from .durable import current_node_scope
+from .node_gate import tool_category
 
 if TYPE_CHECKING:
     from .executor import ExecutionContext, WorkflowExecutor
@@ -98,7 +98,7 @@ async def handle_subgraph(
         raise ValueError(
             f"Subgraph node {node.id!r} has no workflow in config['workflow']"
         )
-    checkpoint = context.__dict__.get(NODE_CHECKPOINT_KEY)
+    checkpoint = current_node_scope(context)
     # The nested run inherits the gate: a tool inside a subgraph is no less a
     # tool call than one at the top level.
     result = await executor.execute(
@@ -133,7 +133,7 @@ async def handle_agent(
     last = context.get_last_output()
     template = node.config.get("prompt")
     prompt = template.replace("{input}", str(last)) if template else str(last or "")
-    checkpoint = context.__dict__.get(NODE_CHECKPOINT_KEY)
+    checkpoint = current_node_scope(context)
     if checkpoint is not None and _accepts_checkpoint(agent.run):
         # Durable run: the node visit's own scope, so the agent's tool calls
         # (or a crew's tasks) replay when an interrupted node is re-entered.
@@ -174,11 +174,9 @@ async def _enforce_tool_gate(
     if not gate:
         return args
     # Lazy: ``baselith.core.workflows`` must stay importable without orchestration.
-    from baselith.core.orchestration.autonomy import ALL_CATEGORIES, DESTRUCTIVE
     from baselith.core.orchestration.enforcement import enforce_tool_invocation
 
-    declared = node.config.get("category", DESTRUCTIVE)
-    category = declared if declared in ALL_CATEGORIES else DESTRUCTIVE
+    category = tool_category(node)
     tool_name = node.tool_id or getattr(fn, "__name__", None) or node.id
     rewritten = await enforce_tool_invocation(
         gate, tool_name, category, args=args, accepts_rewrite=True
@@ -205,27 +203,43 @@ async def handle_tool(
     arguments = node.config.get("arguments")
     if arguments is None:
         last_output = context.get_last_output()
-        result = fn(await _enforce_tool_gate(node, fn, context, last_output))
-    else:
-        # Named arguments (templated against the run scope), for tools that
-        # take keyword parameters - the shape plugin tools are registered in.
-        from ._scope import build_scope, render_value
+        return await _call_tool(
+            fn, await _enforce_tool_gate(node, fn, context, last_output)
+        )
+    # Named arguments (templated against the run scope), for tools that take
+    # keyword parameters - the shape plugin tools are registered in.
+    from ._scope import build_scope, render_value
 
-        kwargs = render_value(arguments, build_scope(context))
-        if not isinstance(kwargs, dict):
-            raise ValueError(
-                f"Tool node {node.id!r}: config['arguments'] must be a mapping"
-            )
-        run_kwargs = await _enforce_tool_gate(node, fn, context, kwargs)
-        if not isinstance(run_kwargs, dict):
-            # Never fall back to the unredacted arguments.
-            raise PermissionError(
-                f"Tool node {node.id!r}: redacted arguments are not a mapping"
-            )
-        result = fn(**run_kwargs)
-    if asyncio.iscoroutine(result):
-        return await result
-    return result
+    kwargs = render_value(arguments, build_scope(context))
+    if not isinstance(kwargs, dict):
+        raise ValueError(
+            f"Tool node {node.id!r}: config['arguments'] must be a mapping"
+        )
+    run_kwargs = await _enforce_tool_gate(node, fn, context, kwargs)
+    if not isinstance(run_kwargs, dict):
+        # Never fall back to the unredacted arguments.
+        raise PermissionError(
+            f"Tool node {node.id!r}: redacted arguments are not a mapping"
+        )
+    return await _call_tool(fn, **run_kwargs)
+
+
+async def _call_tool(fn: Any, *args: Any, **kwargs: Any) -> Any:
+    """Call a TOOL node's callable without blocking the event loop.
+
+    A coroutine function is awaited where it is. Anything else may block (an
+    HTTP client, a file read, a database driver): it runs on the tool pool, as
+    the typed agent's sync tools do, with the caller's tenant and principal,
+    and an awaitable it returns (a ``partial`` over a coroutine function) is
+    awaited here. Inline, one slow tool stalled every other request of the
+    process for its whole duration (251 ms for four 50 ms tools).
+    """
+    if inspect.iscoroutinefunction(fn):
+        return await fn(*args, **kwargs)
+    from baselith.core.utils.concurrency import run_tool_call
+
+    result = await run_tool_call(fn, *args, **kwargs)
+    return await result if inspect.isawaitable(result) else result
 
 
 async def handle_human(node: WorkflowNode, context: ExecutionContext) -> Any:

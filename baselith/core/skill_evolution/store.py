@@ -12,6 +12,7 @@ import asyncio
 from datetime import UTC, datetime
 from typing import Protocol, runtime_checkable
 
+from baselith.core.context import get_tenant_or_default
 from baselith.core.skill_evolution.types import (
     Pattern,
     PatternKind,
@@ -58,34 +59,38 @@ class PatternStore(Protocol):
 class InMemoryPatternStore:
     """Volatile :class:`PatternStore` for tests and Postgres-less deployments.
 
-    NOT tenant-aware (patterns from every tenant share one namespace),
-    unlike the Postgres backend — see the tenancy guard in
-    :mod:`baselith.core.skill_evolution.service`.
+    Tenant-aware, like the Postgres backend: a pattern belongs to the tenant
+    bound when it was stored and is visible only under that tenant. A pattern
+    carries text distilled from a tenant's requests, and the skills compiled
+    from it are read by every tenant, so one tenant's patterns must never be
+    what another tenant's synthesis starts from (see the tenancy guard in
+    :mod:`baselith.core.skill_evolution.service`).
     """
 
     def __init__(self) -> None:
-        self._patterns: dict[str, Pattern] = {}
+        self._by_tenant: dict[str, dict[str, Pattern]] = {}
         self._lock = asyncio.Lock()
+
+    def _patterns(self) -> dict[str, Pattern]:
+        """The current tenant's patterns."""
+        return self._by_tenant.setdefault(get_tenant_or_default(), {})
 
     async def upsert(self, pattern: Pattern) -> Pattern:
         async with self._lock:
+            patterns = self._patterns()
             existing = next(
-                (
-                    p
-                    for p in self._patterns.values()
-                    if p.fingerprint == pattern.fingerprint
-                ),
+                (p for p in patterns.values() if p.fingerprint == pattern.fingerprint),
                 None,
             )
             if existing is None:
-                self._patterns[pattern.id] = pattern
+                patterns[pattern.id] = pattern
                 return pattern
             merged = existing.merge_observations(pattern.evidence)
-            self._patterns[existing.id] = merged
+            patterns[existing.id] = merged
             return merged
 
     async def get(self, pattern_id: str) -> Pattern | None:
-        return self._patterns.get(pattern_id)
+        return self._patterns().get(pattern_id)
 
     async def list_patterns(
         self,
@@ -96,7 +101,7 @@ class InMemoryPatternStore:
     ) -> list[Pattern]:
         rows = [
             p
-            for p in self._patterns.values()
+            for p in self._patterns().values()
             if (kind is None or p.kind is kind)
             and (status is None or p.status is status)
         ]
@@ -105,10 +110,11 @@ class InMemoryPatternStore:
 
     async def set_status(self, pattern_id: str, status: PatternStatus) -> bool:
         async with self._lock:
-            pattern = self._patterns.get(pattern_id)
+            patterns = self._patterns()
+            pattern = patterns.get(pattern_id)
             if pattern is None:
                 return False
-            self._patterns[pattern_id] = pattern.model_copy(
+            patterns[pattern_id] = pattern.model_copy(
                 update={"status": status, "updated_at": datetime.now(UTC)}
             )
             return True

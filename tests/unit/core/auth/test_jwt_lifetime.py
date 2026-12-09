@@ -20,6 +20,7 @@ from baselith.core.auth.types import AuthRole
 def mock_redis():
     redis = AsyncMock()
     redis.get.return_value = None
+    redis.mget.side_effect = lambda keys: [None] * len(keys)
     return redis
 
 

@@ -66,18 +66,26 @@ vulnerabilities:
       - uv.lock
     statement: >-
       Remote code execution in transformers, fixed in 5.3.0. Unreachable fix:
-      mineru[pipeline] caps transformers<5.0.0 in every published release
-      (3.4.4 and 4.0.0a4), and 4.57.6 is the newest 4.x with no backport.
+      mineru[pipeline] caps transformers<5.0.0 in every 3.x release
+      (3.4.5 is the newest), and 4.57.6 is the newest 4.x with no backport.
       Present only when the heavy `mineru` extra is installed (MinerU is the
       default OCR backend then); exercised solely by mineru's own pipeline over
       local documents, under byte/page/time caps. The `huggingface` extra that
-      core actually imports resolves transformers 5.12.1 (unaffected).
+      core actually imports resolves transformers 5.14.1 (unaffected).
       Re-argued 2026-11-13: mineru 4.2.1 (latest) lifts the transformers cap
       (`torch` extra, transformers>=5.10.1) but still has no `pipeline` extra
       and no `mineru.cli.common`/`do_parse`, so baselith/plugins/document_sources/
       readers/ocr_mineru.py cannot move to it without a port; the 3.x line stays
       capped at <5.0.0 and the argument above is unchanged.
-    expired_at: 2026-12-11
+      Re-argued 2026-12-08: unchanged. mineru 3.4.5 (the newest 3.x,
+      2026-08-14) still caps transformers<5.0.0. mineru 4.4.0 (latest) lifts
+      the cap under its `torch` extra but still ships no `mineru.cli.common`,
+      no `do_parse`/`read_fn` and no `pipeline` extra (checked by unpacking the
+      4.4.0 wheel), so baselith/plugins/document_sources/readers/ocr_mineru.py
+      cannot move to it without a port. OSV still lists no 4.x release as
+      fixed (fixes are 5.x only); the locked 5.14.1 and the current 5.27.0 are
+      not reported.
+    expired_at: 2027-01-08
   - id: CVE-2026-5241
     paths:
       - uv.lock
@@ -94,7 +102,15 @@ vulnerabilities:
       and no `mineru.cli.common`/`do_parse`, so baselith/plugins/document_sources/
       readers/ocr_mineru.py cannot move to it without a port; the 3.x line stays
       capped at <5.0.0 and the argument above is unchanged.
-    expired_at: 2026-12-11
+      Re-argued 2026-12-08: unchanged. mineru 3.4.5 (the newest 3.x,
+      2026-08-14) still caps transformers<5.0.0. mineru 4.4.0 (latest) lifts
+      the cap under its `torch` extra but still ships no `mineru.cli.common`,
+      no `do_parse`/`read_fn` and no `pipeline` extra (checked by unpacking the
+      4.4.0 wheel), so baselith/plugins/document_sources/readers/ocr_mineru.py
+      cannot move to it without a port. OSV still lists no 4.x release as
+      fixed (fixes are 5.x only); the locked 5.14.1 and the current 5.27.0 are
+      not reported.
+    expired_at: 2027-01-08
   - id: CVE-2026-9856
     paths:
       - uv.lock
@@ -115,7 +131,15 @@ vulnerabilities:
       and no `mineru.cli.common`/`do_parse`, so baselith/plugins/document_sources/
       readers/ocr_mineru.py cannot move to it without a port; the 3.x line stays
       capped at <5.0.0 and the argument above is unchanged.
-    expired_at: 2026-12-11
+      Re-argued 2026-12-08: unchanged. mineru 3.4.5 (the newest 3.x,
+      2026-08-14) still caps transformers<5.0.0. mineru 4.4.0 (latest) lifts
+      the cap under its `torch` extra but still ships no `mineru.cli.common`,
+      no `do_parse`/`read_fn` and no `pipeline` extra (checked by unpacking the
+      4.4.0 wheel), so baselith/plugins/document_sources/readers/ocr_mineru.py
+      cannot move to it without a port. OSV still lists no 4.x release as
+      fixed (fixes are 5.x only); the locked 5.14.1 and the current 5.27.0 are
+      not reported.
+    expired_at: 2027-01-08
   - id: CVE-2026-80047
     paths:
       - uv.lock
@@ -137,7 +161,15 @@ vulnerabilities:
       and no `mineru.cli.common`/`do_parse`, so baselith/plugins/document_sources/
       readers/ocr_mineru.py cannot move to it without a port; the 3.x line stays
       capped at <5.0.0 and the argument above is unchanged.
-    expired_at: 2026-12-11
+      Re-argued 2026-12-08: unchanged. mineru 3.4.5 (the newest 3.x,
+      2026-08-14) still caps transformers<5.0.0. mineru 4.4.0 (latest) lifts
+      the cap under its `torch` extra but still ships no `mineru.cli.common`,
+      no `do_parse`/`read_fn` and no `pipeline` extra (checked by unpacking the
+      4.4.0 wheel), so baselith/plugins/document_sources/readers/ocr_mineru.py
+      cannot move to it without a port. OSV still lists no 4.x release as
+      fixed (fixes are 5.x only); the locked 5.14.1 and the current 5.27.0 are
+      not reported.
+    expired_at: 2027-01-08
 
   # ----------------------------------------------------------------
   # accelerate 1.14.0 — present only with the `huggingface` extra installed
@@ -183,7 +215,15 @@ vulnerabilities:
       closed unmerged, and 1.15.0 is still the latest release.
       Re-argue at expiry: check the advisory for a first patched version and
       re-lock to it the day one exists.
-    expired_at: 2026-12-11
+      Re-argued 2026-12-08: still no fix in the code. accelerate 1.16.0
+      (2026-11-16) is out and OSV no longer reports it, but only because the
+      advisory's range ends at 1.14.0: load_checkpoint_in_model in 1.16.0
+      still reads the index `weight_map` without sanitising its entries (the
+      function was diffed against 1.14.0; nothing changed on that path).
+      Bumping the lock would silence the scanner without removing the
+      weakness, so it stays at 1.14.0 and the risk stays declared.
+      Reachability and blast radius are unchanged.
+    expired_at: 2027-01-15
 
   # ----------------------------------------------------------------
   # pip's own vendored tree — visible only since pip 26 ships an SBOM
@@ -250,7 +290,14 @@ vulnerabilities:
       by unpacking the pip 26.3 wheel, and reproduced with the pinned Trivy
       0.71.0 on a venv holding pip 26.3: both advisories are reported against
       "Python" with no entry, and none with this register.
-    expired_at: 2026-12-11
+      Re-argued 2026-12-08: unchanged. pip 26.3 is still the latest release;
+      its wheel has no pip/_vendor/setuptools, ships only
+      pkg_resources/__init__.py, and its bom.cdx.json still lists setuptools
+      70.3.0. A class named PackageIndex does exist in the wheel
+      (pip/_internal/models/index.py) but it is pip's own URL holder, unrelated
+      to setuptools.package_index. Not re-run with Trivy in this check (no
+      scanner on the machine): the CI image scan is the confirmation.
+    expired_at: 2027-01-22
   - id: CVE-2026-59890
     statement: >-
       The SECOND advisory against the same phantom setuptools 70.3.0, and the
@@ -284,7 +331,14 @@ vulnerabilities:
       first release-image scan from main after this entry lands there; it is
       left open rather than dismissed by hand, because a dismissal is not tied
       to the expiry below and could keep the finding hidden after it lapses.
-    expired_at: 2026-12-11
+      Re-argued 2026-12-08: unchanged. pip 26.3 is still the latest release;
+      its wheel has no pip/_vendor/setuptools, ships only
+      pkg_resources/__init__.py, and its bom.cdx.json still lists setuptools
+      70.3.0. A class named PackageIndex does exist in the wheel
+      (pip/_internal/models/index.py) but it is pip's own URL holder, unrelated
+      to setuptools.package_index. Not re-run with Trivy in this check (no
+      scanner on the machine): the CI image scan is the confirmation.
+    expired_at: 2027-01-22
 # ==================================================================
 # Secret-scanner exceptions
 # ==================================================================

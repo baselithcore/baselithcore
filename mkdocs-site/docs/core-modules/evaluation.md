@@ -278,7 +278,10 @@ The query and response text are **not** stored unless
 `baselith.core.observability.redaction.redact_text` masked e-mail addresses and
 credentials, cut to 4 000 characters. A retention sweep deletes records older
 than `EVAL_ONLINE_RETENTION_DAYS` (30; `0` keeps them) every hour; the Postgres
-sweep runs as the `system` maintenance identity.
+sweep runs as the `system` maintenance identity, deleting in bounded batches
+(`RETENTION_DELETE_BATCH_ROWS`, one commit each) so a large store never runs one
+long statement. The record listing is served by the read replica when
+`DB_REPLICA_URL` is set.
 
 ### Read API
 

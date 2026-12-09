@@ -12,7 +12,6 @@ from typing import Any
 
 from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import ORJSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
@@ -109,6 +108,16 @@ def create_app() -> FastAPI:
             )
 
             assume_production_when_undeclared()
+            # The config was built while the environment still read as
+            # development, so its placeholder check only warned. Now that
+            # production is assumed, a template credential refuses the boot.
+            from baselith.core.config._security_posture import (
+                check_admin_password_posture,
+                check_template_placeholders,
+            )
+
+            check_template_placeholders(_security_config)
+            check_admin_password_posture(_security_config)
             _get_logger(__name__).warning(
                 "AUTH_REQUIRED is on but APP_ENV/ENVIRONMENT is undeclared: "
                 "assuming production posture (signed plugins enforced, "
@@ -123,7 +132,6 @@ def create_app() -> FastAPI:
         title="Baselith-Core",
         version=__version__,
         lifespan=lifespan,
-        default_response_class=ORJSONResponse,
         docs_url=None if _docs_off else "/docs",
         redoc_url=None if _docs_off else "/redoc",
         openapi_url=None if _docs_off else "/openapi.json",
@@ -146,7 +154,7 @@ def create_app() -> FastAPI:
     # no per-chunk flush, so a buffered stream breaks token-by-token output.
     app.add_middleware(
         SmartGzipMiddleware,
-        minimum_size=500,
+        minimum_size=1000,
         excluded_paths=["/chat/stream", "/v1/chat/stream"],
     )
     # === Idempotency-Key replay for mutating requests (pure ASGI) ===

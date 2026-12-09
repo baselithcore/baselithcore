@@ -359,6 +359,16 @@ The machinery enforces what it can. The rest is on the connector author:
   `ya29.`/`1//` tokens. A numeric `code` (a status) is kept.
 - **Keep credentials out of URLs.** Error messages quote the host, never the
   query string. Even so, send tokens in headers.
+- **A credential never travels over plain `http` to a public host.** Before a
+  request is sent, `ConnectorHttp` checks the merged request (the call's
+  headers, an injected client's default headers and cookies) and the injected
+  client's `auth`. A credential header (`Authorization`, `X-Api-Key`, anything
+  named `*token*`, `*key*`, `*secret*`, a cookie) on a plain-`http` URL whose
+  host may be public is refused with `ConnectorEgressError` before anything is
+  sent; the message names the header and the host, never the value, and the
+  refusal does not count against the circuit breaker. `https`, loopback and
+  cluster-internal names are unaffected. The rule is shared with the other
+  clients: [credentials in the clear](security.md#credentials-in-the-clear).
 - **An injected `client=` must come from `create_hardened_async_client`.**
   Anything else is refused with `ValueError`, because it would bypass the SSRF
   guard. The injected client's own `SsrfPolicy` then replaces

@@ -483,12 +483,11 @@ class OpenAIProvider:
                     if content:
                         tokens += estimate_tokens(content)
                         yield content, tokens
-                usage = getattr(chunk, "usage", None)
-                total = getattr(usage, "total_tokens", None) if usage else None
-                # Only the terminal chunk carries a real integer count; the
-                # strict type check also keeps this inert for test doubles.
-                if isinstance(total, int) and total > 0:
+                metered, total = extract_usage(chunk)
+                if total > 0:  # only the terminal chunk carries a count
                     tokens = total
+                    # The record, not just the total: cached tokens bill apart.
+                    self._record_usage(kwargs, metered)
                     yield "", tokens
 
         except Exception as e:

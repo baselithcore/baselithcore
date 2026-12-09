@@ -12,6 +12,8 @@ operators (CLI / admin endpoint) to advance the level.
 
 from __future__ import annotations
 
+import json
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Any, Final
@@ -129,6 +131,34 @@ def _accepts_keyword(fn: Any, name: str) -> bool:
     )
 
 
+#: Longest identifier shown to a reviewer: one is an identifier, not a paragraph.
+MAX_REQUESTER_CHARS = 64
+
+
+def _describe(who: dict[str, str]) -> str:
+    """``who`` as one short phrase for a reviewer.
+
+    Each identifier is one bounded line, so a subject or a client id from an
+    external identity provider cannot push the arguments out of view or fake a
+    second line of what the reviewer reads. The agent is the in-process name the
+    code declared, not an authenticated identity, and is labelled so.
+    """
+    from baselith.core.orchestration.hook_redaction import single_line
+
+    def shown(key: str) -> str:
+        # Quoted, so an identifier cannot read as another field of the phrase.
+        return json.dumps(single_line(who[key], MAX_REQUESTER_CHARS))
+
+    parts = []
+    if "user_id" in who:
+        parts.append(f"for user {shown('user_id')}")
+    if "client_id" in who:
+        parts.append(f"through client {shown('client_id')}")
+    if "agent_id" in who:
+        parts.append(f"by agent {shown('agent_id')} (declared)")
+    return " ".join(parts)
+
+
 async def enforce_approval(
     policy: AutonomyPolicy,
     category: str,
@@ -138,7 +168,7 @@ async def enforce_approval(
     timeout: int | None = None,
     checkpoint: Any | None = None,
     args_digest: str | None = None,
-    args_preview: str | None = None,
+    args_preview: str | Callable[[], str | None] | None = None,
     force: bool = False,
     reason: str | None = None,
 ) -> None:
@@ -170,7 +200,14 @@ async def enforce_approval(
             arguments never covers another. Without it, a decision matches by
             tool and category as before.
         args_preview: Redacted, bounded text of the arguments the reviewer is
-            shown on the durable request (the digest alone is unreadable).
+            shown (the digest alone is unreadable): on the durable request,
+            and as ``context["args_preview"]`` of a synchronous one (a longer
+            text is cut, head and tail kept and the cut announced). It is
+            what :func:`~baselith.core.orchestration.approval_preview.args_preview`
+            builds, with ``args_digest`` as ``context["args_digest"]``. May be
+            a zero-argument callable returning that text: it is called only
+            once the matrix (or ``force``) asks for a person, so a call that
+            needs no approval never pays for a preview.
         force: Ask for approval even when the matrix would not (a tool hook
             required it). The rest of the gate is unchanged: a recorded
             decision is consumed, a missing channel pauses or refuses.
@@ -186,21 +223,45 @@ async def enforce_approval(
     if not force and not policy.requires_approval(category):
         return
 
+    if callable(args_preview):
+        args_preview = args_preview()
+
+    from baselith.core.orchestration.approval_preview import (
+        MAX_PREVIEW_CHARS,
+        compose_preview,
+        cut_with_marker,
+    )
+
+    # The arguments as the reviewer will read them, before a reason or a
+    # requester is put in front: what a synchronous channel is shown, and what
+    # the stored preview is built around. A caller's own text is bounded here,
+    # and its cut announced, like the preview this module's callers build.
+    arguments = (
+        cut_with_marker(args_preview, MAX_PREVIEW_CHARS)
+        if args_preview is not None
+        else None
+    )
+
     if reason:
         # Whoever passed it, the reason is one bounded line, and the combined
-        # preview is cut after prefixing, so neither can push the arguments
-        # out of view or fake a second line of what the reviewer reads.
-        from baselith.core.orchestration.checkpoint_approval_match import (
-            MAX_PREVIEW_CHARS,
-        )
+        # preview is built so that neither it nor the requester can push the
+        # arguments out of view or fake a second line of what the reviewer reads.
         from baselith.core.orchestration.hook_redaction import single_line
 
         reason = single_line(reason, MAX_APPROVAL_REASON_CHARS) or None
-    if reason:
-        combined = f"{reason} | {args_preview}" if args_preview else reason
-        if len(combined) > MAX_PREVIEW_CHARS:
-            combined = combined[:MAX_PREVIEW_CHARS] + "…"
-        args_preview = combined
+
+    # Who asks, for the human who is asked: an approval that names only a tool
+    # reads the same whether a person's own agent or a third party's agent
+    # acting for them is behind it. Empty (and invisible) where nobody is bound.
+    from baselith.core.orchestration.hook_identity import requester
+
+    who = requester()
+    shown_who = f"[{_describe(who)}]" if who else ""
+    if reason or shown_who:
+        # The lead gives way before the arguments do, and a cut is announced.
+        args_preview = compose_preview(shown_who, reason or "", arguments)
+    else:
+        args_preview = arguments
 
     # Passed positionally and only when known, so a duck-typed checkpoint that
     # predates the digest keeps working for callers that supply none.
@@ -234,9 +295,18 @@ async def enforce_approval(
         f"autonomy level {policy.level.name}."
     )
     request_context: dict[str, Any] = {"tool": tool_name, "category": category}
+    if who:
+        request_context["requested_by"] = who
+        description = f"{description} Requested by {_describe(who)}."
     if reason:
         description = f"{description} Reason: {reason}"
         request_context["reason"] = reason
+    # What the person is asked to approve: the arguments as the call will run
+    # with them (redacted, bounded) and the digest a durable decision binds to.
+    if arguments:
+        request_context["args_preview"] = arguments
+    if args_digest is not None:
+        request_context["args_digest"] = args_digest
     approved = await human_intervention.request_approval(
         description,
         timeout=timeout,

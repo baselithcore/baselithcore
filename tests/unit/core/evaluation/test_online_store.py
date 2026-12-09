@@ -136,10 +136,11 @@ async def test_postgres_save_binds_the_record_tenant(pg) -> None:
 async def test_postgres_purge_runs_as_system(pg) -> None:
     store, cursor, tenants = pg
     assert await store.purge_before(123.0) == 2
-    assert cursor.calls[0] == (
-        "DELETE FROM online_eval_results WHERE created_at < %s",
-        (123.0,),
-    )
+    # One bounded batch: the cutoff, then the batch size as the final bind.
+    sql, params = cursor.calls[0]
+    assert sql.startswith("DELETE FROM online_eval_results WHERE id IN (SELECT id")
+    assert "created_at < %s LIMIT %s" in sql
+    assert params == (123.0, 5000)
     assert tenants == ["system"]
 
 

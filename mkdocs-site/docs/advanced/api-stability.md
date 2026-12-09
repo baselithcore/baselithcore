@@ -26,7 +26,7 @@ The current split:
 
 | Tier | Packages |
 | --- | --- |
-| `stable` | `baselith`, `baselith.core.agent`, `baselith.core.api`, `baselith.core.auth`, `baselith.core.cache`, `baselith.core.config`, `baselith.core.db`, `baselith.core.events`, `baselith.core.guardrails`, `baselith.core.lifecycle`, `baselith.core.middleware`, `baselith.core.models`, `baselith.core.observability`, `baselith.core.plugins`, `baselith.core.resilience`, `baselith.core.security` |
+| `stable` | `baselith`, `baselith.core.agent`, `baselith.core.api`, `baselith.core.auth`, `baselith.core.cache`, `baselith.core.config`, `baselith.core.db`, `baselith.core.events`, `baselith.core.guardrails`, `baselith.core.lifecycle`, `baselith.core.middleware`, `baselith.core.models`, `baselith.core.observability`, `baselith.core.plugins`, `baselith.core.resilience`, `baselith.core.security`, and the module `baselith.core.context` |
 | `beta` | 35 packages — the production infrastructure: `baselith.core.memory`, `baselith.core.orchestration`, `baselith.core.mcp`, `baselith.core.task_queue`, `baselith.core.services`, … |
 | `experimental` | 14 packages — the cognitive and research surface: `baselith.core.swarm`, `baselith.core.meta`, `baselith.core.planning`, `baselith.core.skill_evolution`, … |
 | `deprecated` | `baselith.core.doc_sources`, `baselith.core.routers`, `baselith.core.scraper` — the domain shims frozen by the Sacred Core rule |
@@ -43,6 +43,15 @@ In one table, `PACKAGE_STABILITY` in
 that exist, so a new package cannot arrive unclassified and an entry cannot
 outlive the package it describes. Sixty scattered literals give no such
 guarantee.
+
+A few single-module surfaces are not packages and are classified one by one in
+`MODULE_STABILITY`, next to it. `baselith.core.context` (the tenant, user and
+plugin the current task works for, and the seams that resolve a plugin's tenant
+from them) is `stable`: 31 plugins build on it and its functions have kept their
+signatures since the namespace move. The gate checks that each classified module
+still exists and, like a package, that its tier never weakens; a module that is
+not listed (`_version`, `_core_version`) is data the release job writes, not
+surface.
 
 ```python
 from baselith.core.stability import stability_of

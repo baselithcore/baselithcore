@@ -43,6 +43,8 @@ __all__ = [
     "identified_stream",
     "resolve_hook_identity",
     "run_id_of",
+    "principal_identity",
+    "requester",
     "run_identity_scope",
 ]
 
@@ -167,6 +169,53 @@ def ambient_tenant() -> str | None:
 def declared_agent_name(validator: Any) -> str | None:
     """The ``AgentContract.name`` behind a contract validator, if any."""
     return _nonempty(getattr(validator, "agent_name", None))
+
+
+def principal_identity() -> tuple[str | None, str | None]:
+    """``(user_id, client_id)`` the current task acts under, for a hook event.
+
+    The user is who the work is for and the client is the one an agent delegation
+    acts through; both are ``None`` where no principal is bound (a CLI, an
+    evaluation harness), exactly as before the principal existed.
+    """
+    from baselith.core.auth.principal import current_principal
+
+    principal = current_principal()
+    if principal is None:
+        return None, None
+    return principal.user_id, principal.client_id
+
+
+#: Longest identifier carried in an approval request's ``requested_by``.
+MAX_REQUESTER_FIELD_CHARS = 256
+
+
+def requester(agent_id: str | None = None) -> dict[str, str]:
+    """Who is asking, for the human who is asked to approve.
+
+    Args:
+        agent_id: The in-process agent when the caller knows it; otherwise the
+            ambient hook scope's, then the principal's.
+
+    Returns:
+        The user, the client and the agent that are known, by name; empty when
+        nobody is bound.
+    """
+    from baselith.core.auth.principal import current_principal
+
+    principal = current_principal()
+    scope_agent = _nonempty(agent_id) or current_hook_scope().agent_id
+    who: dict[str, str] = {}
+    if principal is not None and principal.user_id:
+        who["user_id"] = principal.user_id
+    if principal is not None and principal.client_id:
+        who["client_id"] = principal.client_id
+    agent = scope_agent or (principal.agent_id if principal is not None else None)
+    if agent:
+        # Declared by the code that named the agent, and bounded like the
+        # authenticated fields beside it.
+        who["agent_id"] = agent[:MAX_REQUESTER_FIELD_CHARS]
+    return who
 
 
 def agent_id_of(agent: Any) -> str | None:

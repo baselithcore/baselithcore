@@ -97,6 +97,23 @@ def ambient_job_meta() -> dict[str, Any]:
     except Exception as exc:  # a metadata probe must never block enqueueing
         logger.debug(f"Ambient job context unavailable: {exc}")
     try:
+        # Who the work acts for and through which client. Evidence for what the
+        # job records, never a credential, and deliberately not ``user_id``: that
+        # key rebinds the *user context*, which decides where a ``personal``
+        # plugin keeps its data, and a job must not start landing it elsewhere.
+        from baselith.core.auth import current_principal
+
+        principal = current_principal()
+        if principal is not None:
+            meta["principal"] = principal.to_dict()
+    except Exception as exc:
+        # A cap that cannot be written must not become "no cap": the job is still
+        # enqueued, and runs as a delegation that holds nothing.
+        meta["principal"] = {"scopes": []}
+        logger.warning(
+            f"Ambient principal unreadable, enqueued as holding nothing: {exc}"
+        )
+    try:
         from baselith.core.services.llm.policy import (
             get_bound_llm_policy,
             policy_as_meta,
@@ -112,9 +129,20 @@ def ambient_job_meta() -> dict[str, Any]:
 
 
 def _merge_meta(meta: dict[str, Any] | None) -> dict[str, Any]:
-    """Ambient context under an explicit *meta* — the caller always wins."""
-    merged = ambient_job_meta()
+    """Ambient context under an explicit *meta* — the caller wins, except for who acts.
+
+    ``principal`` is the cap a job runs under, so it is never taken from the
+    caller: the ambient one is kept, and a caller that supplies one where none is
+    bound has it dropped. A plugin that forwards request-derived ``meta`` must not
+    be able to shed (or forge) the identity the work was enqueued under.
+    """
+    ambient = ambient_job_meta()
+    merged = dict(ambient)
     merged.update(meta or {})
+    if "principal" in ambient:
+        merged["principal"] = ambient["principal"]
+    else:
+        merged.pop("principal", None)
     return merged
 
 
@@ -197,17 +225,45 @@ class TaskScheduler:
             retry_config = Retry(max=retries, interval=retry_intervals(retries, delay))
 
         job_meta = _merge_meta(meta)
-        job = queue.enqueue(
-            func,
-            *args,
-            job_timeout=timeout,
-            result_ttl=res_ttl,
-            failure_ttl=fail_ttl,
-            retry=retry_config,
-            meta=job_meta,
-            job_id=job_id,
-            **kwargs,
-        )
+        tenant_id = job_meta.get("tenant_id")
+        counted = False
+        if config.max_queue_depth > 0 or config.max_tenant_inflight > 0:
+            # Both caps off (the default) costs nothing: this is never reached.
+            import uuid
+
+            from baselith.core.task_queue import get_queue_redis_connection
+            from baselith.core.task_queue.admission import admit
+
+            job_id = job_id or uuid.uuid4().hex
+            counted = admit(
+                get_queue_redis_connection(),
+                queue,
+                tenant_id,
+                job_id,
+                max_depth=config.max_queue_depth,
+                max_tenant_inflight=config.max_tenant_inflight,
+                timeout=timeout,
+                attempts=(retries or 0) + 1,
+            )
+        try:
+            job = queue.enqueue(
+                func,
+                *args,
+                job_timeout=timeout,
+                result_ttl=res_ttl,
+                failure_ttl=fail_ttl,
+                retry=retry_config,
+                meta=job_meta,
+                job_id=job_id,
+                **kwargs,
+            )
+        except BaseException:
+            if counted and job_id:
+                from baselith.core.task_queue import get_queue_redis_connection
+                from baselith.core.task_queue.admission import release
+
+                release(get_queue_redis_connection(), tenant_id, job_id)
+            raise
 
         # Initialize task status. The owning tenant is recorded with it so a
         # status read can refuse a caller from another tenant.

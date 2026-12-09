@@ -109,3 +109,26 @@ async def test_ambient_binding_and_durable_step_without_checkpoint() -> None:
     assert await durable_step(None, "x", {}, fn) == 7
     assert await durable_step(None, "x", {}, fn) == 7
     assert ran == [1, 1]  # no checkpoint: nothing recorded, nothing replayed
+
+
+def _const(value: Any) -> Any:
+    async def fn() -> Any:
+        return value
+
+    return fn
+
+
+async def test_has_recorded_steps_sees_only_its_own_path() -> None:
+    mgr = await _manager(InMemoryCheckpointStore(), "scoped")
+    crew, other = mgr.scope("crew", {"n": 1}), mgr.scope("crew", {"n": 2})
+    await mgr.run_step("root_tool", {}, _const("x"))
+    assert not crew.has_recorded_steps()
+
+    await crew.scope("task", {}).run_step("lookup", {}, _const("y"))
+    await crew.run_step("crew_handoff", {"v": 1}, _const({"mode": "raw"}))
+
+    assert crew.has_recorded_steps()
+    assert crew.has_recorded_steps("crew_handoff")
+    assert not crew.has_recorded_steps("something_else")
+    assert not other.has_recorded_steps()
+    assert not other.has_recorded_steps("crew_handoff")

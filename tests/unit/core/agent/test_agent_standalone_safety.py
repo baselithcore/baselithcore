@@ -288,9 +288,17 @@ class TestStrictToolSchemas:
 class TestGuardScope:
     """The guard is for standalone runs and for explicitly destructive tools."""
 
-    async def test_agent_inside_an_orchestrated_request_is_not_guarded(
+    async def test_agent_inside_a_request_with_no_policy_is_still_guarded(
         self,
     ) -> None:
+        """An ambient budget alone says nothing about approval.
+
+        This used to pin the opposite (the guard stood down for any
+        "orchestrated" request, which left a nested agent running destructive
+        tools with no policy at all). The guard now stands down only when the
+        request publishes a policy the agent is gated by; see
+        ``test_agent_request_gate``.
+        """
         calls, wipe = _recorder()
         svc = _service([_call("wipe", {"target": "db"}), LLMResult(text="ok")])
         agent = Agent(
@@ -307,7 +315,8 @@ class TestGuardScope:
         finally:
             deactivate_budget(token)
 
-        assert calls == ["db"]
+        assert calls == []
+        assert "no approval policy" in _result_block(svc).content
 
     async def test_connector_action_left_at_default_category_runs(self) -> None:
         from baselith.core.connectors.types import ActionSpec

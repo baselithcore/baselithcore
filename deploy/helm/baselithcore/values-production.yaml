@@ -136,8 +136,12 @@ config:
   APP_ENV: production
   AUTH_REQUIRED: "true"
   JWT_STRICT_VALIDATION: "true"
-  # SECRETS_BACKEND defaults to 'env' in code; set via extraEnv if you need
-  # 'file' (kept out of the ConfigMap to avoid Trivy KSV-0109 false positive).
+  # Refuse a plugin whose integrity digest covers only a superseded hash surface
+  # (production already refuses an unsigned one). Re-sign such a plugin.
+  BASELITH_REQUIRE_SIGNED_PLUGINS: "true"
+  # SECRETS_BACKEND (connector credentials) defaults to 'env' in code. The
+  # framework's own credentials can come from mounted secrets with the
+  # `<NAME>_FILE` form, set via extraEnv (see values.yaml).
 
 secrets:
   create: false

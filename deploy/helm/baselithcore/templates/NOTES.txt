@@ -27,3 +27,34 @@ point secrets.existingSecret at a Secret managed by External Secrets / Vault.
 
 Autoscaling disabled: running {{ .Values.replicaCount }} fixed replica(s).
 {{- end }}
+{{- /*
+Connection budget: how many PostgreSQL connections this release can ask for at
+full scale-out, against what the server hands out. Every API worker process and
+every RQ worker pod owns a pool of up to DB_POOL_MAX_SIZE. Advisory: it never
+fails a render (a deployment may front PostgreSQL with PgBouncer, which this
+arithmetic cannot see).
+*/ -}}
+{{- $pool := int (default 20 (default .Values.database.poolMaxSize .Values.config.DB_POOL_MAX_SIZE)) }}
+{{- $apiPods := int (ternary .Values.autoscaling.maxReplicas .Values.replicaCount .Values.autoscaling.enabled) }}
+{{- $perPod := int .Values.webConcurrency }}
+{{- $workerPods := 0 }}
+{{- if .Values.worker.enabled }}
+{{- $workerPods = int (ternary .Values.worker.keda.maxReplicaCount .Values.worker.replicaCount (and .Values.worker.keda.enabled true)) }}
+{{- end }}
+{{- $processes := add (mul $apiPods $perPod) $workerPods }}
+{{- $demand := mul $processes $pool }}
+{{- $available := sub (int .Values.database.maxConnections) 3 }}
+{{- if gt $demand $available }}
+
+WARNING: PostgreSQL connection budget. At full scale-out this release can hold
+{{ $demand }} connections ({{ $apiPods }} API pod(s) x {{ $perPod }} worker(s)
+{{- if $workerPods }} + {{ $workerPods }} queue worker pod(s){{ end }}, each pool up to
+DB_POOL_MAX_SIZE={{ $pool }}) against the {{ $available }} a non-superuser role gets from
+database.maxConnections={{ .Values.database.maxConnections }} (PostgreSQL keeps 3 for superusers). The overflow
+appears under load as "FATAL: sorry, too many clients already", on whichever
+process loses the race. Either set database.poolMaxSize to at most
+{{ div $available (max $processes 1) }}, raise max_connections on the server and database.maxConnections
+to match, or put PgBouncer in front of PostgreSQL (docs/advanced/deployment.md,
+"Connection pooling"). The migrations Job, the backup CronJob and any psql
+session need connections too and are not counted here.
+{{- end }}

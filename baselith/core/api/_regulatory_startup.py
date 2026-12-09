@@ -16,28 +16,42 @@ logger = get_logger(__name__)
 
 
 def start_retention_scheduler(app: Any) -> None:
-    """Start the background DSR retention sweep when configured (Art. 5(1)(e)).
+    """Start the background retention sweep when configured (Art. 5(1)(e)).
 
-    Opt-in: runs only when ``PRIVACY_ENABLED`` and ``PRIVACY_RETENTION_DAYS > 0``.
+    Opt-in on either of two independent switches: the personal-data horizon
+    (``PRIVACY_ENABLED`` and ``PRIVACY_RETENTION_DAYS > 0``) and the runtime-state
+    horizons (any ``RETENTION_*_DAYS > 0``, see
+    :mod:`baselith.core.config.retention`). One scheduler serves both.
     Stores the scheduler on ``app.state.retention_scheduler`` (``None`` when not
-    started) so :func:`stop_retention_scheduler` can tear it down. Best-effort —
-    a failure here must never block startup.
+    started) so :func:`stop_retention_scheduler` can tear it down. Always logs a
+    WARNING that names the runtime tables nothing trims while their horizon is
+    off. Best-effort — a failure here must never block startup.
     """
     app.state.retention_scheduler = None
     try:
         from baselith.core.config.privacy import get_privacy_config
+        from baselith.core.config.retention import get_retention_config
+        from baselith.core.privacy.runtime_retention import warn_unbounded_growth
 
         privacy = get_privacy_config()
-        if not (privacy.enabled and privacy.retention_days > 0):
+        runtime = get_retention_config()
+        warn_unbounded_growth(runtime)
+        privacy_on = privacy.enabled and privacy.retention_days > 0
+        if not (privacy_on or runtime.enabled):
             return
 
         from baselith.core.privacy.scheduler import RetentionScheduler
 
-        scheduler = RetentionScheduler(privacy.retention_days * 86400)
+        scheduler = RetentionScheduler(
+            privacy.retention_days * 86400 if privacy_on else 0,
+            runtime=runtime.enabled,
+        )
         scheduler.start()
         app.state.retention_scheduler = scheduler
         logger.info(
-            "🗓️ Retention scheduler started (horizon=%dd).", privacy.retention_days
+            "🗓️ Retention scheduler started (privacy horizon=%dd, runtime=%s).",
+            privacy.retention_days if privacy_on else 0,
+            runtime.enabled,
         )
     except Exception as exc:
         logger.warning("Retention scheduler setup failed: %s", exc)

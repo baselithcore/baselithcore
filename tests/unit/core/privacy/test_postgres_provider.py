@@ -138,8 +138,28 @@ class TestRetention:
         assert "DELETE FROM interactions" in cursors[1].calls[0][0]
         assert "DELETE FROM chat_feedback" in cursors[2].calls[0][0]
         # Retention is global (all tenants): only the cutoff is bound, no tenant.
-        assert cursors[1].calls[0][1] == (3600,)
+        assert cursors[1].calls[0][1][:-1] == (3600,)
         assert "tenant_id" not in cursors[1].calls[0][0]
+        # ...and every statement is one bounded batch: the size is the last bind.
+        assert all("LIMIT %s" in c.calls[0][0] for c in cursors)
+        assert cursors[1].calls[0][1][-1] == 5000
+
+    @pytest.mark.asyncio
+    async def test_a_backlog_is_deleted_in_several_bounded_batches(self, monkeypatch):
+        full = 5000  # the default batch size: a full batch means "maybe more"
+        cursors = _patch(
+            monkeypatch,
+            [
+                _Cur(rowcount=0),  # feedback: nothing expiring
+                _Cur(rowcount=full),
+                _Cur(rowcount=full),
+                _Cur(rowcount=17),  # last, short batch ends the loop
+                _Cur(rowcount=0),  # chat_feedback
+            ],
+        )
+        assert await PostgresDataProvider().purge_expired(60) == 2 * full + 17
+        interactions = [c for c in cursors if "FROM interactions" in c.calls[0][0]]
+        assert len(interactions) == 3
 
     @pytest.mark.asyncio
     async def test_optional_chat_feedback_failure_isolated(self, monkeypatch):

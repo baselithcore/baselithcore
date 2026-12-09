@@ -75,7 +75,7 @@ def status_path(task_id: str, root_path: str = "") -> str:
     status_code=202,
     dependencies=[Depends(require_scope(SCOPE_CHAT_WRITE))],
     response_model=AsyncRunAccepted,
-    responses=problem_responses(401, 403, 422, 503),
+    responses=problem_responses(401, 403, 422, 429, 503),
 )
 async def submit_async_run(
     req: AsyncRunRequest, request: Request, response: Response
@@ -88,6 +88,19 @@ async def submit_async_run(
     try:
         task_id = await asyncio.to_thread(_enqueue, req.query, req.conversation_id)
     except Exception as exc:
+        from baselith.core.task_queue.admission import (
+            REASON_TENANT_BUSY,
+            TaskAdmissionError,
+        )
+
+        if isinstance(exc, TaskAdmissionError):
+            # Refused at the door by TASK_QUEUE_MAX_QUEUE_DEPTH / _MAX_TENANT_INFLIGHT:
+            # capacity (503) or fairness (429), either way retryable.
+            raise HTTPException(
+                status_code=429 if exc.reason == REASON_TENANT_BUSY else 503,
+                detail=str(exc),
+                headers={"Retry-After": str(exc.retry_after)},
+            ) from exc
         logger.warning("async_run_enqueue_failed error=%s", exc)
         raise HTTPException(status_code=503, detail="task queue unavailable") from exc
     url = status_path(task_id, str(request.scope.get("root_path") or ""))

@@ -3,11 +3,16 @@
 The LLM is an injected async callable (prompt -> full ``SKILL.md`` text),
 never a hard dependency: callers wire it to the model service, tests mock
 it. Malformed generations are dropped without touching disk or pattern
-state — "model proposes, code disposes".
+state — "model proposes, code disposes". So are generations that carry an
+instruction aimed at the model that will read them, a hidden or exfiltrating
+construct, or more bytes than the budget (see
+:mod:`baselith.core.skill_evolution.vetting`); their source patterns go on
+cooldown like a gate rejection.
 
-The proposer only WRITES the draft; it never changes pattern status.
-Promotion of the source patterns happens after the gate accepts the skill
-(see :meth:`baselith.core.skill_evolution.service.SkillEvolutionService.evolve`).
+The proposer only STAGES the draft, outside the catalog; it never changes
+pattern status and never publishes. Publishing is the gate's job, after the
+gate accepts the skill and, for a new skill, a person approves it (see
+:meth:`baselith.core.skill_evolution.service.SkillEvolutionService.evolve`).
 A rejected proposal keeps its knowledge, but its source patterns go on a
 cooldown (:meth:`SkillProposer.record_rejection`) so the same broken
 synthesis is not re-proposed — and re-validated at real eval cost — on
@@ -27,6 +32,12 @@ from baselith.core.skill_evolution.types import (
     Pattern,
     PatternStatus,
     SkillProposal,
+)
+from baselith.core.skill_evolution.vetting import (
+    DEFAULT_MAX_BODY_BYTES,
+    frame_failure_notes,
+    frame_patterns,
+    generated_skill_problem,
 )
 from baselith.core.skill_evolution.writer import ManagedSkillWriter
 
@@ -69,6 +80,8 @@ class SkillProposer:
         require_sections: bool = True,
         max_changed_lines: int = 20,
         max_sections_changed: int = 2,
+        max_changed_bytes: int = 4_096,
+        max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
     ) -> None:
         """Initialize the proposer.
 
@@ -97,11 +110,18 @@ class SkillProposer:
                 unlucky generation would discard what earlier cycles proved.
             max_sections_changed: How many sections (by heading) a revision
                 may add, remove or change.
+            max_changed_bytes: How many UTF-8 bytes the changed lines of a
+                revision may hold. The line bound alone lets one line of any
+                length through as "one line".
+            max_body_bytes: The most a generated skill body may weigh, new or
+                revised.
         """
         if max_changed_lines < 1:
             raise ValueError("max_changed_lines must be >= 1")
         if max_sections_changed < 1:
             raise ValueError("max_sections_changed must be >= 1")
+        if max_changed_bytes < 1 or max_body_bytes < 1:
+            raise ValueError("max_changed_bytes and max_body_bytes must be >= 1")
         self._store = store
         self._writer = writer
         self._generate = generate
@@ -112,6 +132,8 @@ class SkillProposer:
         self._require_sections = require_sections
         self._max_changed_lines = max_changed_lines
         self._max_sections_changed = max_sections_changed
+        self._max_changed_bytes = max_changed_bytes
+        self._max_body_bytes = max_body_bytes
         #: pattern id -> rejection timestamp (in-process rejected-edit buffer)
         self._rejected_at: dict[str, float] = {}
 
@@ -131,12 +153,13 @@ class SkillProposer:
         return True
 
     async def propose(self) -> SkillProposal | None:
-        """Run one propose step: select patterns, generate, validate, write.
+        """Run one propose step: select patterns, generate, validate, stage.
 
         Returns:
-            The written proposal (source pattern ids attached, statuses
+            The staged proposal (source pattern ids attached, statuses
             untouched), or None when no pattern is ripe or the generation
-            is malformed/unwritable — nothing is written in that case.
+            is malformed, unsafe or unwritable — nothing is staged in that
+            case. A staged proposal is in no catalog: the gate publishes it.
         """
         candidates = await self._select_candidates()
         if not candidates:
@@ -151,6 +174,11 @@ class SkillProposer:
 
         draft = self._parse(generated, candidates)
         if draft is None:
+            return None
+        problem = generated_skill_problem(draft, max_body_bytes=self._max_body_bytes)
+        if problem is not None:
+            logger.warning("Generated skill '%s' dropped: %s", draft.name, problem)
+            self.record_rejection(draft.source_pattern_ids)
             return None
 
         try:
@@ -169,7 +197,7 @@ class SkillProposer:
         return await self._revise(draft, existing, candidates)
 
     async def _create(self, proposal: SkillProposal) -> SkillProposal | None:
-        """Write a skill that does not exist yet, if it carries the sections."""
+        """Stage a skill that does not exist yet, if it carries the sections."""
         if self._require_sections:
             missing = missing_sections(proposal.body)
             if missing:
@@ -180,9 +208,10 @@ class SkillProposer:
                 )
                 return None
         try:
-            # Create-only: a skill that appeared since the check is never
-            # overwritten by a generated document.
-            await self._writer.write(proposal, replace=False)
+            # Staged, not written: the catalog does not see it until the gate
+            # accepts it. A skill that appeared since the check is never
+            # replaced by a generated document.
+            await self._writer.stage(proposal)
         except (ValueError, OSError) as exc:
             logger.warning("Generated skill rejected by writer: %s", exc)
             return None
@@ -203,7 +232,10 @@ class SkillProposer:
         from baselith.core.optimization.evolution.types import Candidate
 
         mutator = ReflectiveMutator(
-            self._generate, max_changed_lines=self._max_changed_lines
+            self._generate,
+            max_changed_lines=self._max_changed_lines,
+            max_changed_bytes=self._max_changed_bytes,
+            frame_failures=frame_failure_notes,
         )
         notes = [f"{p.title}: {p.summary}" for p in sources]
         try:
@@ -217,11 +249,20 @@ class SkillProposer:
         if problem is not None:
             logger.warning("Revision of skill '%s' rejected: %s", draft.name, problem)
             return None
+        unsafe = generated_skill_problem(
+            SkillProposal(name=draft.name, description=draft.description, body=child),
+            max_body_bytes=self._max_body_bytes,
+        )
+        if unsafe is not None:
+            logger.warning("Revision of skill '%s' dropped: %s", draft.name, unsafe)
+            self.record_rejection(draft.source_pattern_ids)
+            return None
         try:
-            # ``expected_body`` makes the write conditional on the skill still
+            # ``expected_body`` makes the staging conditional on the skill still
             # being what the model was shown: a revision accepted while this
-            # one was being generated is never silently overwritten.
-            await self._writer.revise(
+            # one was being generated is never silently overwritten. The live
+            # skill is not touched until the gate publishes the candidate.
+            await self._writer.stage_revision(
                 draft.name,
                 child,
                 source_pattern_ids=draft.source_pattern_ids,
@@ -267,13 +308,12 @@ class SkillProposer:
         ]
 
     def _render_context(self, patterns: list[Pattern]) -> str:
-        """Render the selected patterns as the generation context block."""
-        blocks = [
-            f"### Pattern ({p.kind.value}, observed {p.occurrences}x)\n"
-            f"{p.title}\n{p.summary}"
-            for p in patterns
-        ]
-        return "\n\n".join(blocks)
+        """Render the selected patterns as the generation context block.
+
+        The patterns are text distilled from other people's requests: they go
+        in bounded, cleaned and inside the untrusted envelope.
+        """
+        return frame_patterns(patterns)
 
     def _parse(self, generated: str, sources: list[Pattern]) -> SkillProposal | None:
         """Parse and validate a generated SKILL.md; None when malformed."""

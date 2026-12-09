@@ -196,6 +196,31 @@ delay at all, so a job whose dependency is briefly down would previously
 exhaust its whole retry budget in under a second and be dead-lettered before
 that dependency could plausibly recover.
 
+### Admission control (`TASK_QUEUE_MAX_QUEUE_DEPTH`, `TASK_QUEUE_MAX_TENANT_INFLIGHT`)
+
+Without a cap, a producer that enqueues faster than the workers drain grows the queue
+without bound and every other tenant's jobs wait behind it. Two caps, **both off (`0`)
+by default** so nothing changes until a deployment sets them, refuse the work at the
+door (`baselith/core/task_queue/admission.py`, checked by `TaskScheduler.enqueue` before
+the job is created or a status written):
+
+| Cap | Refuses when | `/agent/async` answers |
+| --- | --- | --- |
+| `TASK_QUEUE_MAX_QUEUE_DEPTH` | the target queue already holds this many *waiting* jobs (capacity of the service) | `503` + `Retry-After` |
+| `TASK_QUEUE_MAX_TENANT_INFLIGHT` | the tenant already has this many jobs *queued or running* (fairness) | `429` + `Retry-After` |
+
+A refusal raises `TaskAdmissionError` (`reason` is `queue_full` or `tenant_busy`,
+`retry_after` in seconds) from `enqueue` and `enqueue_task`; callers other than the HTTP
+route decide for themselves. The per-tenant count is a Redis sorted set per tenant
+(`task:inflight:<tenant>`, job id to deadline): a job is added at admission, removed when
+its status turns terminal (`TaskTracker.set_status` with `completed`, `failed` or
+`cancelled`), and stops counting at its own deadline (timeout times attempts, plus an
+hour) if it was lost with its worker, so a crashed worker cannot hold a tenant's slots
+forever. The slot is taken *before* the count, so two concurrent enqueues can both be
+refused at the boundary but never both admitted over it; an enqueue that fails after
+admission gives its slot back. Only `enqueue` is checked; `enqueue_at`/`enqueue_in`
+(delayed work) are not. The worker model is unchanged: one job per process.
+
 ### Idempotent enqueue (`job_id`)
 
 `enqueue`/`enqueue_at`/`enqueue_in` accept an explicit `job_id`. Enqueueing
@@ -317,12 +342,27 @@ binds it from the job metadata, and a run finished by the recovery sweep is
 re-bound to its checkpoint's tenant before the notifier runs — so only that
 tenant's subscribers receive the answer.
 
+A run's conversation history belongs to **the user who enqueued it**. The job
+carries the request's [agent principal](#who-a-job-runs-as) but no `user_id`
+(that key would rebind where a `personal` plugin keeps its data), and the history
+key reads the principal's user when no user context is bound
+(see [Chat › Conversation History](chat.md#conversation-history)). Two users who
+post the same `conversation_id` therefore get two separate conversations, and a
+user's queued turns continue the same conversation as their `POST /chat` turns.
+
+A queued run is **not** under the per-request cost ceilings
+(`AGENT_MAX_TOKENS`, the graph query and hop limits): `CostControlMiddleware`
+opens that context for HTTP requests (and the chat WebSocket does so per turn),
+and a worker opens none, so the `cost_controller.track_*` calls are no-ops
+there. What bounds a queued run is the job timeout and the orchestrator's own
+loop budget.
+
 The `api-routers` plugin exposes it over HTTP (authenticated via
 `require_user`):
 
 | Method & path | Response |
 | ------------- | -------- |
-| `POST /agent/async` — body `{"query": "...", "conversation_id": null}` | `202` with `{"task_id": ..., "status_url": "/v1/agent/status/{task_id}"}` and the same URL in `Location` (unprefixed when `API_V1_ENABLED=false`); `503` when the queue is unavailable |
+| `POST /agent/async` — body `{"query": "...", "conversation_id": null}` | `202` with `{"task_id": ..., "status_url": "/v1/agent/status/{task_id}"}` and the same URL in `Location` (unprefixed when `API_V1_ENABLED=false`); `503` when the queue is unavailable or full, `429` when the tenant is over its in-flight cap (both with `Retry-After`, only when [admission control](#admission-control-task_queue_max_queue_depth-task_queue_max_tenant_inflight) is configured) |
 | `GET /agent/status/{task_id}` | The TaskTracker record (`status`, `progress`, `result`, `tenant_id`, ...); `404` for an unknown task id **or one enqueued by another tenant** (indistinguishable by design), `503` when the tracker is unreachable |
 
 ```bash
@@ -569,6 +609,31 @@ or a malformed carrier degrades to "no span" — never a failed job. See
 [Observability](../advanced/observability.md) for the collector/exporter side
 of the same trace.
 
+## Who a job runs as
+
+A job runs in another process, long after the request that enqueued it. The
+tenant and the trace already crossed that boundary; the identity did not, so a
+job started by a delegated agent ran with no trace of the agent or of what it
+was granted.
+
+`ambient_job_meta()` now also writes the request's
+[agent principal](auth.md#the-agent-principal) into the job's metadata
+(`meta["principal"]`: identifiers and granted scope names, never a token), and
+`TenantAwareWorker` binds it for the duration of `perform_job` and releases it
+afterwards, whatever the job does. Audit records, tool-hook events and approval
+requests raised by the job therefore name the user and the client. A job
+enqueued with nothing bound carries nothing and runs as before.
+
+The principal is the cap a job runs under, so it is protected on both sides of the
+queue. A caller's explicit `meta` never replaces it: the ambient principal is kept,
+and one supplied where none is bound is dropped. On the worker only the absence of
+the record means "no cap": a record that is present and cannot be read binds a
+principal that holds nothing, and so does a principal that could not be written when
+the job was enqueued or stored in the dead-letter record. A job that exhausts its retries is kept in the
+[dead-letter queue](#dead-letter-queue-dlq) with its principal (`principal` on the
+record, empty when it had none), and a replay enqueues it under that principal
+again; a record stored before this field replays as it did.
+
 ---
 
 ## Configuration
@@ -602,6 +667,8 @@ QUEUE_REDIS_URL=redis://localhost:6379/2
 | `health_check_interval`     | `TASK_QUEUE_HEALTH_CHECK_INTERVAL` | `30.0` | Idle-connection health check (s) |
 | `socket_timeout`            | `TASK_QUEUE_SOCKET_TIMEOUT` | `10.0` | Per-command read deadline (s) on the enqueue-side pool, so a Redis that accepts and stops answering cannot hang an enqueue while it holds a pooled connection. Not applied to the worker: its blocking dequeue opens its own connection, which a read deadline would cut short — never hand `get_queue_redis_connection()` to a `Worker` |
 | `socket_connect_timeout`    | `TASK_QUEUE_SOCKET_CONNECT_TIMEOUT` | `2.0` | TCP connect deadline (s) for a new task-queue connection |
+| `max_queue_depth`           | `TASK_QUEUE_MAX_QUEUE_DEPTH` | `0` (off) | Refuse an enqueue (503) while the queue holds this many waiting jobs — [admission control](#admission-control-task_queue_max_queue_depth-task_queue_max_tenant_inflight) |
+| `max_tenant_inflight`       | `TASK_QUEUE_MAX_TENANT_INFLIGHT` | `0` (off) | Refuse an enqueue (429) while the tenant has this many jobs queued or running |
 | `dlq_retention_seconds`     | `TASK_QUEUE_DLQ_RETENTION_SECONDS` | `604800` | DLQ record TTL (s); `0` keeps records forever |
 | `dlq_replay_allowed_modules` | `TASK_QUEUE_DLQ_REPLAY_ALLOWED_MODULES` | `["core.", "plugins."]` | Module prefixes a dead-lettered job may be replayed from; empty refuses every replay |
 

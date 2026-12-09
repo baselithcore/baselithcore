@@ -36,6 +36,11 @@ from baselith.core.orchestration.checkpoint import (
     CheckpointLeaseHeldError,
     record_approval_decision,
 )
+from baselith.core.orchestration.checkpoint_approvals import (
+    DECISION_ALREADY_DECIDED,
+    DECISION_MISMATCH,
+)
+from baselith.core.orchestration.checkpoint_errors import CheckpointConflictError
 from baselith.core.orchestration.checkpoint_factory import get_default_checkpoint_store
 from baselith.plugins.api_routers.routes.admin import verify_credentials
 from baselith.plugins.api_routers.schemas import (
@@ -67,6 +72,12 @@ class ApprovalDecision(BaseModel):
     authenticated request; a body field is a string the client chose, which
     answers none of the questions an auditor asks. It is kept only as an
     optional display label recorded beside the real principal.
+
+    ``tool_name`` and ``args_digest`` bind the decision to the request the
+    reviewer read: echo the values ``GET /approvals`` returned under
+    ``pending_approval``. When either is sent, the decision is recorded only if
+    the run's pending request still matches it. Omitting both is deprecated:
+    the decision then lands on whatever the run holds pending when it arrives.
     """
 
     approved: bool
@@ -77,6 +88,22 @@ class ApprovalDecision(BaseModel):
         "comes from the authenticated request, never from this field.",
     )
     reason: str | None = Field(default=None, max_length=2000)
+    tool_name: str | None = Field(
+        default=None,
+        max_length=200,
+        description="The tool the reviewer read (``pending_approval.tool_name`` "
+        "of the listing). The decision is refused with 409 if the run now "
+        "waits on another tool.",
+    )
+    args_digest: str | None = Field(
+        default=None,
+        max_length=128,
+        description="The arguments the reviewer read "
+        "(``pending_approval.args_digest`` of the listing). The decision is "
+        "refused with 409 if the run now waits on a call with other "
+        "arguments, or on one that carries no digest. Omitting both "
+        "``tool_name`` and ``args_digest`` is deprecated.",
+    )
 
 
 def _require_store() -> Any:
@@ -180,10 +207,15 @@ async def list_pending_approvals(
     )
 
 
+def _conflict(code: str, message: str) -> HTTPException:
+    """A 409 whose problem document carries a stable, distinguishable ``code``."""
+    return HTTPException(status_code=409, detail={"code": code, "message": message})
+
+
 @router.post(
     "/{run_id}/decision",
     response_model=ApprovalRecorded,
-    responses=problem_responses(401, 404, 422, 503),
+    responses=problem_responses(401, 404, 409, 422, 503),
 )
 async def decide(
     run_id: str,
@@ -199,31 +231,81 @@ async def decide(
     established, not anything the request body claims: an approval is a human
     taking responsibility for a side effect the policy refused to let the
     agent take alone, and an identity the caller typed is not evidence of who
-    that human was.
+    that human was. (Every reviewer of this router shares that one admin
+    credential, so the record says *an administrator* decided, not which
+    person; per-person attribution needs per-person authentication in front of
+    the router.)
+
+    A request holds **one** decision: a second one on the same request answers
+    **409** (``approval_already_decided``) instead of replacing the first, so a
+    denial cannot be overwritten before the resume. With ``tool_name`` and/or
+    ``args_digest`` the decision is also bound to the request the reviewer read:
+    one that no longer matches (the run moved on to another call, a stale tab, a
+    retried POST) answers **409** (``approval_mismatch``) and records nothing.
+    ``bound`` in the response says whether such a check was asked for; omitting
+    both fields still works, is deprecated, and is logged.
     """
     store = _require_store()
     principal = ApprovalPrincipal(id=reviewer, auth_method=_AUTH_METHOD)
-    recorded = await record_approval_decision(
-        store,
-        run_id,
-        decision.approved,
-        approver=principal,
-        reason=decision.reason,
-        approver_label=decision.approver,
-    )
+    bound = decision.tool_name is not None or decision.args_digest is not None
+    if not bound:
+        logger.warning(
+            "approval_decision_unbound run=%s: the decision names neither "
+            "tool_name nor args_digest, so it applies to whatever the run holds "
+            "pending (deprecated; echo the listing's values)",
+            run_id,
+        )
+    why: list[str] = []
+    try:
+        recorded = await record_approval_decision(
+            store,
+            run_id,
+            decision.approved,
+            approver=principal,
+            reason=decision.reason,
+            approver_label=decision.approver,
+            expected_tool=decision.tool_name,
+            expected_digest=decision.args_digest,
+            allow_overwrite=False,
+            reason_out=why,
+        )
+    except CheckpointConflictError as exc:
+        raise _conflict(
+            "approval_conflict",
+            f"Run '{run_id}' changed while the decision was recorded; "
+            "read the pending request again.",
+        ) from exc
     if not recorded:
+        if why[:1] == [DECISION_ALREADY_DECIDED]:
+            raise _conflict(
+                "approval_already_decided",
+                f"The pending request of run '{run_id}' already holds a "
+                "decision; it cannot be replaced.",
+            )
+        if why[:1] == [DECISION_MISMATCH]:
+            raise _conflict(
+                "approval_mismatch",
+                f"The pending request of run '{run_id}' is not the one this "
+                "decision names (tool_name / args_digest); read it again.",
+            )
         raise HTTPException(
             status_code=404,
             detail=f"Run '{run_id}' not found or has no pending approval.",
         )
     logger.info(
-        "approval_decision_recorded run=%s approved=%s approver=%s auth=%s",
+        "approval_decision_recorded run=%s approved=%s approver=%s auth=%s bound=%s",
         run_id,
         decision.approved,
         principal.id,
         principal.auth_method,
+        bound,
     )
-    return {"run_id": run_id, "recorded": True, "approved": decision.approved}
+    return {
+        "run_id": run_id,
+        "recorded": True,
+        "approved": decision.approved,
+        "bound": bound,
+    }
 
 
 @router.post(

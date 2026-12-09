@@ -3,6 +3,12 @@ Marketplace Plugin Installer.
 
 Handles the physical installation of plugins from remote sources (Git),
 validation of plugin structures, and dependency management.
+
+``git`` and ``pip`` run with a scrubbed environment: ``pip install <dir>``
+executes the cloned tree's build backend, third-party code that must not see
+the secrets (``SECRET_KEY``, database and LLM credentials) this process exported
+from ``.env``. They keep ``PATH``, ``HOME``, proxy and CA settings and
+``PIP_*`` so installs still work (see :mod:`baselith.core.security.child_env`).
 """
 
 import asyncio
@@ -16,8 +22,14 @@ from urllib.parse import urlparse
 
 from baselith.core.config.plugins import get_plugin_config, plugin_install_root
 from baselith.core.marketplace.models import MarketplacePlugin
+from baselith.core.security.child_env import PACKAGE_INSTALL_ENV, scrubbed_env
 
 logger = logging.getLogger(__name__)
+
+
+def _child_env() -> dict[str, str]:
+    """The environment ``git`` and ``pip`` are started with."""
+    return scrubbed_env(PACKAGE_INSTALL_ENV)
 
 
 class InstallStatus(Enum):
@@ -146,6 +158,7 @@ class PluginInstaller:
                 str(plugin_dest),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env=_child_env(),
             )
             stdout, stderr = await process.communicate()
 
@@ -193,6 +206,7 @@ class PluginInstaller:
                     str(plugin_dest),
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
+                    env=_child_env(),
                 )
                 _dep_stdout, dep_stderr = await dep_process.communicate()
                 if dep_process.returncode != 0:
@@ -298,6 +312,7 @@ class PluginInstaller:
                     plugin_name,
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.DEVNULL,
+                    env=_child_env(),
                 )
                 await proc.wait()
                 await asyncio.to_thread(shutil.rmtree, plugin_dir)

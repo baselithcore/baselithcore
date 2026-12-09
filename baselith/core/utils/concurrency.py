@@ -159,6 +159,122 @@ def shutdown_inference_executor(*, wait: bool = False) -> None:
         executor.shutdown(wait=wait, cancel_futures=not wait)
 
 
+# Blocking tool calls and blocking sandbox waits each get a pool of their own.
+# Both used to run on the interpreter's default executor, the one DNS
+# resolution, audit appends and every other ``to_thread`` in the process also
+# use: eight agents running eight one-second synchronous tools held all its
+# threads for five seconds, and an unrelated ``to_thread`` waited 3.8 s behind
+# them. A pool per kind keeps a slow tool from delaying infrastructure and a
+# slow sandbox from delaying tools. Width: ``ORCHESTRATOR_TOOL_THREADS``,
+# unset = what the default executor had (cpu_count + 4, at most 32) so
+# throughput does not drop, only the interference.
+_tool_executor: ThreadPoolExecutor | None = None
+_sandbox_executor: ThreadPoolExecutor | None = None
+
+
+def _configured_tool_threads() -> int:
+    """Width of each blocking-work pool, read when the pool is first built."""
+    default = min(32, (os.cpu_count() or 1) + 4)
+    try:
+        from baselith.core.config.orchestration import get_orchestration_config
+
+        configured = get_orchestration_config().tool_threads
+    except Exception:  # silent-ok: a broken config layer must not stop tool calls; the default width is the safe answer
+        return default
+    return max(1, int(configured)) if configured else default
+
+
+def get_tool_executor() -> ThreadPoolExecutor:
+    """The process-wide pool synchronous tool calls run on."""
+    global _tool_executor
+    if _tool_executor is None:
+        _tool_executor = ThreadPoolExecutor(
+            max_workers=_configured_tool_threads(),
+            thread_name_prefix="baselith-tool",
+        )
+        atexit.register(shutdown_tool_executors)
+    return _tool_executor
+
+
+def get_sandbox_executor() -> ThreadPoolExecutor:
+    """The process-wide pool blocking sandbox runs (container waits) use."""
+    global _sandbox_executor
+    if _sandbox_executor is None:
+        _sandbox_executor = ThreadPoolExecutor(
+            max_workers=_configured_tool_threads(),
+            thread_name_prefix="baselith-sandbox",
+        )
+        atexit.register(shutdown_tool_executors)
+    return _sandbox_executor
+
+
+async def _run_on[T](
+    executor: ThreadPoolExecutor,
+    fn: Callable[..., T],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> T:
+    """``fn`` on ``executor`` inside a copy of the caller's context.
+
+    ``asyncio.to_thread`` copies the context; ``run_in_executor`` does not, and
+    a worker in an empty context loses the tenant and the acting principal
+    (the next tenant-scoped read resolves to the shared default bucket, or
+    raises under strict isolation). The copy is taken on the calling thread, so
+    the worker sees exactly what the caller had bound, and what the worker
+    binds stays in the worker.
+    """
+    from functools import partial
+
+    loop = asyncio.get_running_loop()
+    context = contextvars.copy_context()
+    call: Callable[[], T] = partial(context.run, partial(fn, *args, **kwargs))
+    return await loop.run_in_executor(executor, call)
+
+
+async def run_tool_call[T](fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
+    """Run a blocking tool callable on the dedicated tool pool.
+
+    Drop-in for ``asyncio.to_thread`` at tool call sites; carries the caller's
+    ``contextvars`` (tenant, principal, budget, span) across the hop.
+
+    Args:
+        fn: The blocking callable.
+        *args: Its positional arguments.
+        **kwargs: Its keyword arguments.
+
+    Returns:
+        Whatever ``fn`` returns.
+    """
+    return await _run_on(get_tool_executor(), fn, args, kwargs)
+
+
+async def run_sandbox_call[T](fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
+    """Run a blocking sandbox call (a container wait) on the sandbox pool.
+
+    Args:
+        fn: The blocking callable.
+        *args: Its positional arguments.
+        **kwargs: Its keyword arguments.
+
+    Returns:
+        Whatever ``fn`` returns.
+    """
+    return await _run_on(get_sandbox_executor(), fn, args, kwargs)
+
+
+def shutdown_tool_executors(*, wait: bool = False) -> None:
+    """Tear both pools down (idempotent). Registered with ``atexit``."""
+    global _tool_executor, _sandbox_executor
+    pools, _tool_executor, _sandbox_executor = (
+        (_tool_executor, _sandbox_executor),
+        None,
+        None,
+    )
+    for pool in pools:
+        if pool is not None:
+            pool.shutdown(wait=wait, cancel_futures=not wait)
+
+
 async def _anext[T](iterator: AsyncIterator[T]) -> T:
     """``__anext__`` as a real coroutine.
 

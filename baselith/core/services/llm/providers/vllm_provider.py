@@ -33,13 +33,13 @@ from __future__ import annotations
 import inspect
 from collections.abc import AsyncIterator
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import SecretStr
 
 from baselith.core.observability.logging import get_logger
 from baselith.core.resilience.circuit_breaker import get_circuit_breaker
 from baselith.core.services.llm._message_types import TextBlock
+from baselith.core.services.llm._vllm_url import VLLM_NO_KEY, normalize_vllm_base_url
 from baselith.core.services.llm.cost_control import estimate_tokens
 from baselith.core.services.llm.errors import map_provider_exception
 from baselith.core.services.llm.exceptions import LLMProviderError, describe_exception
@@ -61,10 +61,6 @@ from baselith.core.services.llm.tool_calling import (
 )
 
 __all__ = ["VLLM_NO_KEY", "VLLMProvider", "normalize_vllm_base_url"]
-
-#: Placeholder key for a server started without ``--api-key``. The SDK refuses
-#: an empty key; vLLM ignores the header entirely when it has none configured.
-VLLM_NO_KEY = "EMPTY"
 
 _BREAKER = "vllm_provider"
 
@@ -149,26 +145,6 @@ def _reasoning_of(delta: Any) -> str | None:
         if isinstance(value, str) and value:
             return value
     return None
-
-
-def normalize_vllm_base_url(url: str) -> str:
-    """The OpenAI-compatible root of a vLLM server.
-
-    Operators paste either the server (``http://gpu:8000``) or the API root
-    (``http://gpu:8000/v1``); the SDK needs the latter, and a missing ``/v1``
-    turns every call into a 404 that reads like a wrong model name.
-
-    Args:
-        url: The configured endpoint.
-
-    Returns:
-        str: The endpoint ending in ``/v1``, without a trailing slash.
-    """
-    parts = urlsplit(url.strip())
-    path = parts.path.rstrip("/")
-    if not path.endswith("/v1"):
-        path = f"{path}/v1"
-    return urlunsplit((parts.scheme, parts.netloc, path, parts.query, ""))
 
 
 class VLLMProvider(VLLMRoutingMixin, OpenAIProvider):

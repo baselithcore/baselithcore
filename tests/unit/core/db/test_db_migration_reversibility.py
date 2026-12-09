@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import importlib.util
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType
 
@@ -33,7 +35,9 @@ ADOPTION_ONLY = "007_adopt_runtime_tables"
 POLICY_REWRITE = "010_system_tenant_rls"
 
 _CREATE_TABLE = re.compile(r"CREATE TABLE IF NOT EXISTS (\w+)")
-_CREATE_INDEX = re.compile(r"CREATE INDEX IF NOT EXISTS (\w+) ON (\w+)")
+_CREATE_INDEX = re.compile(
+    r"CREATE INDEX (?:CONCURRENTLY )?IF NOT EXISTS (\w+) ON (\w+)"
+)
 _CREATE_POLICY = re.compile(r"CREATE POLICY (\w+) ON (\w+)")
 _ENABLE_RLS = re.compile(r"ALTER TABLE (\w+) ENABLE ROW LEVEL SECURITY")
 _ADD_COLUMN = re.compile(r"ALTER TABLE (\w+) ADD COLUMN IF NOT EXISTS (\w+)")
@@ -44,6 +48,20 @@ _DISABLE_RLS = re.compile(r"ALTER TABLE (\w+) DISABLE ROW LEVEL SECURITY")
 _DROP_COLUMN = re.compile(r"ALTER TABLE (\w+) DROP COLUMN IF EXISTS (\w+)")
 
 
+class _OfflineContext:
+    """What ``op.get_context()`` returns in Alembic's offline (``--sql``) mode.
+
+    The helpers inside revisions 017 and 018 degrade to the plain
+    statements there, which is exactly the form this test can vet.
+    """
+
+    as_sql = True
+
+    @contextmanager
+    def autocommit_block(self) -> Iterator[None]:
+        yield
+
+
 class _RecordingOp:
     """Stands in for ``alembic.op``; refuses any operation but ``execute``."""
 
@@ -52,6 +70,9 @@ class _RecordingOp:
 
     def execute(self, statement: str) -> None:
         self.statements.append(" ".join(str(statement).split()))
+
+    def get_context(self) -> _OfflineContext:
+        return _OfflineContext()
 
     def __getattr__(self, name: str):
         raise AssertionError(f"migration used op.{name}, which this test cannot vet")

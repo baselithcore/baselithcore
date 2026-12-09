@@ -65,6 +65,22 @@ def _resolve_backend() -> str:
     return backend
 
 
+def resolved_checkpoint_backend() -> str | None:
+    """The backend the deployment is configured for, without building the store.
+
+    Returns:
+        ``"postgres"``, ``"sqlite"`` or ``"memory"`` (``auto`` resolved the way
+        :func:`get_default_checkpoint_store` resolves it, an unknown name as the
+        memory store it falls back to), or ``None`` with checkpointing off.
+    """
+    from baselith.core.config.orchestration import get_orchestration_config
+
+    if not get_orchestration_config().checkpoint_enabled:
+        return None
+    backend = _resolve_backend()
+    return backend if backend in ("postgres", "sqlite") else "memory"
+
+
 def get_default_checkpoint_store() -> CheckpointStore | None:
     """Return the shared checkpoint store, or None when checkpointing is off.
 

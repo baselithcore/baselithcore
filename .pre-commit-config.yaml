@@ -407,6 +407,23 @@ repos:
         language: system
         pass_filenames: false
         files: ^(\.pre-commit-config\.yaml|pyproject\.toml|\.github/workflows/ci\.yml)$
+      # The ratchet over what the code COSTS, in units that do not move with the
+      # machine: modules imported per entry point, heavy SDKs held by a started
+      # app, and per request the log records, spans, Redis round trips, thread
+      # hops and model calls (benchmarks/baseline.json). A count above its
+      # baseline fails; one below it says to `--tighten`; nothing raises it. It
+      # boots the app in three throwaway interpreters (~4 s, offline, no
+      # Postgres/Redis), so it runs at push, not at commit. It needs the app's
+      # own dependencies, hence `language: system` like config-surface. The CI
+      # `quality_gates` job runs the commit stage only, so this one is a local
+      # gate by design: the scheduled perf-smoke run is the CI-side signal.
+      - id: bench-budget
+        name: bench-budget
+        entry: python scripts/check_bench_budget.py
+        language: system
+        pass_filenames: false
+        stages: [pre-push]
+        files: ^(baselith/|benchmarks/|scripts/check_bench_budget\.py$)
 
       # ---- pre-push: the whole tree, exactly what CI will see -------------
       # `git commit` hands the per-file hooks only what is staged. That is the

@@ -4,16 +4,24 @@ Performance benchmark script for local hotspot measurements.
 
 Measures repeatable, self-contained benchmarks for:
 - cold imports that affect startup latency
+- the first call of the cached getters (config, LLM service, vector store) in a
+  fresh interpreter, next to the warm call - a singleton getter costs nothing
+  after the first call, so a warm-only number measures an ``if x is None``
 - event bus emit hot paths
 - local batch cache operations
 - Redis client/pool factory overhead
-- existing optional service initialization hooks
+
+``--json`` prints machine-readable results on stdout (the human log goes to
+stderr). For request-level numbers and deterministic counts see
+``benchmarks/http_bench.py``.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
+import json
 import logging
 import statistics
 import subprocess
@@ -68,22 +76,40 @@ class BenchmarkResult:
 
     def summary_line(self) -> str:
         return (
-            f"{self.name}: {self.mean * 1000:.2f}ms "
-            f"(median {self.median * 1000:.2f}ms, "
-            f"ops/s {self.ops_per_second:.1f})"
+            f"{self.name}: {_fmt(self.mean)} "
+            f"(median {_fmt(self.median)}, "
+            f"ops/s {self.ops_per_second:,.1f})"
         )
+
+    def as_dict(self) -> dict[str, object]:
+        """Machine-readable form (``--json``)."""
+        return {
+            "name": self.name,
+            "count": self.count,
+            "mean_ms": round(self.mean * 1000, 6),
+            "median_ms": round(self.median * 1000, 6),
+            "min_ms": round(self.minimum * 1000, 6),
+            "max_ms": round(self.maximum * 1000, 6),
+            "stdev_ms": round(self.stdev * 1000, 6),
+            "ops_per_second": round(self.ops_per_second, 1),
+        }
 
     def __repr__(self) -> str:
         return (
             f"{self.name}:\n"
             f"  Count: {self.count}\n"
-            f"  Mean: {self.mean * 1000:.2f}ms\n"
-            f"  Median: {self.median * 1000:.2f}ms\n"
-            f"  Min: {self.minimum * 1000:.2f}ms\n"
-            f"  Max: {self.maximum * 1000:.2f}ms\n"
-            f"  StdDev: {self.stdev * 1000:.2f}ms\n"
+            f"  Mean: {_fmt(self.mean)}\n"
+            f"  Median: {_fmt(self.median)}\n"
+            f"  Min: {_fmt(self.minimum)}\n"
+            f"  Max: {_fmt(self.maximum)}\n"
+            f"  StdDev: {_fmt(self.stdev)}\n"
             f"  Ops/s: {self.ops_per_second:.1f}"
         )
+
+
+def _fmt(seconds: float) -> str:
+    """Milliseconds, or microseconds when the figure would round to 0.00 ms."""
+    return f"{seconds * 1e6:.2f}us" if seconds < 1e-4 else f"{seconds * 1000:.2f}ms"
 
 
 def get_memory_usage() -> dict[str, float | str]:
@@ -158,6 +184,48 @@ def benchmark_subprocess(
         )
 
     return benchmark_function(run_once, name=name, iterations=iterations, warmup=warmup)
+
+
+def benchmark_first_call(
+    module: str, attr: str, *, name: str, iterations: int = 5
+) -> BenchmarkResult:
+    """Time ``module.attr()`` the first time it is called in a fresh interpreter.
+
+    The import happens before the clock starts, so this is the cost of building
+    the thing (a settings class, a provider client), not of importing it. Each
+    sample is its own process: a cached getter has only one cold call.
+    """
+    code = (
+        "import time\n"
+        f"from {module} import {attr} as target\n"
+        "start = time.perf_counter()\n"
+        "target()\n"
+        "print('__COLD__', time.perf_counter() - start)\n"
+    )
+    times: list[float] = []
+    for _ in range(iterations):
+        done = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True, check=False
+        )
+        marked = [ln for ln in done.stdout.splitlines() if ln.startswith("__COLD__")]
+        if done.returncode != 0 or not marked:
+            tail = done.stderr.strip().splitlines()
+            raise RuntimeError(tail[-1] if tail else "no result")
+        times.append(float(marked[-1].split()[1]))
+    return BenchmarkResult(name=name, times=times)
+
+
+def benchmark_warm_call(
+    func: Callable[[], object], *, name: str, iterations: int = 200_000
+) -> BenchmarkResult:
+    """Per-call cost of an already-built singleton getter (one timed batch)."""
+    func()
+    start = time.perf_counter()
+    for _ in range(iterations):
+        func()
+    return BenchmarkResult(
+        name=name, times=[(time.perf_counter() - start) / iterations]
+    )
 
 
 def print_result(result: BenchmarkResult) -> None:
@@ -332,21 +400,31 @@ def run_benchmarks(*, quick: bool = False) -> list[BenchmarkResult]:
         print()
 
     results: list[BenchmarkResult] = []
-    sync_iterations = 25 if quick else 100
-
-    try:
-        from baselith.core.config import get_app_config
-
-        result = benchmark_function(
-            get_app_config,
-            name="config_load",
-            iterations=sync_iterations,
-            warmup=5,
-        )
-        results.append(result)
-        print_result(result)
-    except Exception as exc:
-        print(f"Config benchmark failed: {exc}")
+    getters = [
+        ("config", "baselith.core.config", "get_app_config"),
+        ("llm_service", "baselith.core.services.llm", "get_llm_service"),
+        (
+            "vectorstore_service",
+            "baselith.core.services.vectorstore",
+            "get_vectorstore_service",
+        ),
+    ]
+    for label, module, attr in getters:
+        try:
+            cold = benchmark_first_call(
+                module,
+                attr,
+                name=f"{label}_first_call_cold",
+                iterations=3 if quick else 8,
+            )
+            getter = getattr(__import__(module, fromlist=[attr]), attr)
+            warm = benchmark_warm_call(getter, name=f"{label}_get_warm")
+        except Exception as exc:
+            print(f"{label} getter benchmark skipped: {exc}")
+            continue
+        for result in (cold, warm):
+            results.append(result)
+            print_result(result)
 
     try:
         result = benchmark_subprocess(
@@ -359,34 +437,6 @@ def run_benchmarks(*, quick: bool = False) -> list[BenchmarkResult]:
         print_result(result)
     except Exception as exc:
         print(f"Chat import benchmark skipped: {exc}")
-
-    try:
-        from baselith.core.services.llm import get_llm_service
-
-        result = benchmark_function(
-            get_llm_service,
-            name="llm_service_get",
-            iterations=10 if quick else 50,
-            warmup=2,
-        )
-        results.append(result)
-        print_result(result)
-    except Exception as exc:
-        print(f"LLM service benchmark skipped: {exc}")
-
-    try:
-        from baselith.core.services.vectorstore import get_vectorstore_service
-
-        result = benchmark_function(
-            get_vectorstore_service,
-            name="vectorstore_service_get",
-            iterations=10 if quick else 50,
-            warmup=2,
-        )
-        results.append(result)
-        print_result(result)
-    except Exception as exc:
-        print(f"VectorStore benchmark skipped: {exc}")
 
     results.extend(asyncio.run(run_async_benchmarks(quick)))
 
@@ -420,8 +470,18 @@ def main() -> list[BenchmarkResult]:
         action="store_true",
         help="Run fewer iterations for a fast local sanity check.",
     )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Print machine-readable results on stdout (the human log goes to stderr).",
+    )
     args = parser.parse_args()
-    return run_benchmarks(quick=args.quick)
+    if not args.json:
+        return run_benchmarks(quick=args.quick)
+    with contextlib.redirect_stdout(sys.stderr):
+        results = run_benchmarks(quick=args.quick)
+    print(json.dumps([result.as_dict() for result in results], indent=2))
+    return results
 
 
 if __name__ == "__main__":

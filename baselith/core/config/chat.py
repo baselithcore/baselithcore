@@ -58,6 +58,28 @@ class ChatConfig(AliasedSettings):
         description="Deprecated, no effect: nothing reads it; conversation history is sized by CHAT_MEMORY_MAX_TURNS",
     )
 
+    speculative_retrieval: bool = Field(
+        default=False,
+        description=(
+            "Start the default intent's query embedding and vector search while "
+            "the intent is still being classified, and use the result when the "
+            "intent resolves to retrieval; otherwise the search is cancelled. "
+            "Cuts time to first token by the classifier's latency; costs one "
+            "wasted search per turn that is not a retrieval turn."
+        ),
+    )
+
+    history_trim_step: int = Field(
+        default=1,
+        ge=1,
+        description=(
+            "Turns of conversation history dropped at once when the window "
+            "(CHAT_MEMORY_MAX_TURNS) overflows. 1 slides it one turn per "
+            "request; a larger value keeps the start of the history fixed "
+            "between drops so a provider's prompt cache can read it back."
+        ),
+    )
+
     # If enabled, uses a secondary model to re-score documents for better precision.
     enable_reranking: bool = Field(
         default=True, description="Enable document reranking"

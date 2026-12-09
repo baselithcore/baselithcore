@@ -22,6 +22,9 @@ call and asks again. Occurrences are counted per pass, like the content-
 addressed step keys, so a resumed run replays its approved visits in order and
 pauses at the first one nobody decided.
 
+What the reviewer reads of the arguments (``args_preview``, re-exported here) is
+built by :mod:`baselith.core.orchestration.approval_preview`.
+
 A request with no digest keeps the old contract: it matches by name and
 category. That is what callers that never pass arguments rely on (the HUMAN
 workflow node, plugin gates) and what a run paused by an earlier release holds.
@@ -32,6 +35,8 @@ from __future__ import annotations
 import time
 from typing import Any, Final
 
+from baselith.core.orchestration.approval_preview import MAX_PREVIEW_CHARS, args_preview
+
 __all__ = [
     "MAX_DECIDED",
     "MAX_PREVIEW_CHARS",
@@ -40,13 +45,6 @@ __all__ = [
     "decision_for",
     "new_pending_request",
 ]
-
-#: Characters of the redacted argument preview kept on a pending request.
-MAX_PREVIEW_CHARS: Final = 1000
-#: Longest single string value shown. Cut per value, before the whole preview
-#: is cut: a long benign field that sorts first must not push the recipient or
-#: the amount out of what the reviewer reads.
-_MAX_VALUE_CHARS: Final = 160
 
 #: Earlier bound decisions kept on the slot. A run that needs more than this many
 #: distinct approvals asks again for the oldest one on replay, which is safe.
@@ -77,54 +75,6 @@ class GateVisits:
         occurrence = self._next.get(key, 0)
         self._next[key] = occurrence + 1
         return occurrence
-
-
-def _shorten(value: Any, depth: int = 0) -> Any:
-    """``value`` masked, with every long string cut, so each field stays visible.
-
-    Masked with the hook-view pass before the cut (a credential or address cut
-    first may no longer look like one), and a credential-like key blanks its
-    value: what the reviewer reads is at least as safe as what a hook sees.
-    """
-    from baselith.core.orchestration.hook_redaction import (
-        key_is_sensitive,
-        mask_view_text,
-    )
-
-    if isinstance(value, str):
-        value = mask_view_text(value[: _MAX_VALUE_CHARS * 4])
-        return (
-            value if len(value) <= _MAX_VALUE_CHARS else value[:_MAX_VALUE_CHARS] + "…"
-        )
-    if depth >= 6:
-        return "…"
-    if isinstance(value, dict):
-        return {
-            k: "[REDACTED]" if key_is_sensitive(k) else _shorten(v, depth + 1)
-            for k, v in value.items()
-        }
-    if isinstance(value, (list, tuple)):
-        return [_shorten(v, depth + 1) for v in value[:50]]
-    return value
-
-
-def args_preview(args: Any) -> str | None:
-    """What the reviewer is shown of a call's arguments: redacted, bounded.
-
-    The digest identifies the call; a hash alone asks the reviewer to approve
-    something they cannot read. Credentials and e-mail local parts are masked
-    (the stored preview outlives the call), and the text is cut at
-    :data:`MAX_PREVIEW_CHARS`.
-    """
-    if args is None:
-        return None
-    from baselith.core.orchestration.call_keys import canonical_arguments
-    from baselith.core.orchestration.hook_redaction import mask_view_text
-
-    text = mask_view_text(canonical_arguments(_shorten(args)))
-    if len(text) > MAX_PREVIEW_CHARS:
-        text = text[:MAX_PREVIEW_CHARS] + "…"
-    return text
 
 
 def _same_visit(entry: dict[str, Any], scope: str, occurrence: int | None) -> bool:

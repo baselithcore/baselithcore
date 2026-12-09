@@ -22,6 +22,7 @@ from baselith.core.auth.types import AuthUser
 from baselith.core.context import get_current_tenant_id
 from baselith.core.middleware import require_user
 from baselith.core.observability.logging import get_logger
+from baselith.core.security.cleartext import InsecureCredentialTransportError
 from baselith.core.security.ssrf import SsrfError
 from baselith.core.webhooks.service import get_webhook_service
 from baselith.core.webhooks.signing import reserved_header_names
@@ -134,6 +135,10 @@ async def create_webhook(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Webhook URL is not an allowed destination.",
         ) from e
+    except InsecureCredentialTransportError as e:
+        # The caller's own input (its header names and URL host), so the
+        # message is safe to return; it is a payload error, not a conflict.
+        raise HTTPException(status_code=422, detail=str(e)) from e
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e)) from e
     return CreateWebhookResponse(
@@ -197,7 +202,7 @@ async def list_deliveries(
     # the whole retained window (up to 1000 records) per request did
     # O(window) work to return O(limit) items.
     return paginated(
-        records, page, key="deliveries", serialize=lambda d: d.model_dump()
+        records, page, key="deliveries", serialize=lambda d: d.public_view()
     )
 
 
@@ -218,4 +223,4 @@ async def replay_delivery(request: Request, delivery_id: str) -> dict[str, Any]:
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Delivery or its endpoint not found",
         )
-    return {"status": result.status.value, "delivery": result.model_dump()}
+    return {"status": result.status.value, "delivery": result.public_view()}

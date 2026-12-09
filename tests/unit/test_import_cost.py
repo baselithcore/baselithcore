@@ -42,6 +42,14 @@ BUDGETS: dict[str, tuple[int, int]] = {
     # ``__init__`` made this 870 modules: the prompt compiler, the evaluation
     # package and the guardrail pattern tables rode along with a Redis cache.
     "from baselith.core.optimization.caching import RedisCache": (750, 646),
+    # The four things a process is *started as*. Budgets carry ~15% headroom
+    # over what was measured on 2026-12-09; the exact, zero-headroom counts live
+    # in benchmarks/baseline.json (scripts/check_bench_budget.py).
+    "import baselith.core.api.factory": (1700, 1480),  # every API worker
+    "import baselith.core.cli.__main__": (650, 565),  # every `baselith ...`
+    "import baselith.core.task_queue": (580, 502),  # what producers import
+    "import baselith.core.task_queue.worker": (1140, 990),  # every RQ worker
+    "import baselith.core.config": (400, 349),  # what everything imports first
 }
 
 
@@ -108,3 +116,62 @@ def test_importing_the_facade_touches_no_engine() -> None:
     )
 
     assert result.stdout.strip() == "[]"
+
+
+# --------------------------------------------------------------------------
+# A started app, not just an import: the lifespan loads things too.
+# --------------------------------------------------------------------------
+
+#: Provider SDKs no deployment whose default provider is Ollama may hold after
+#: startup. ``numpy``, ``opentelemetry`` and friends are not here: they are heavy
+#: but not provider-specific; ``benchmarks/baseline.json`` ratchets those.
+FORBIDDEN_AFTER_LIFESPAN = (
+    "openai",
+    "anthropic",
+    "torch",
+    "transformers",
+    "playwright",
+)
+
+
+def _started_app(**extra_env: str) -> dict[str, object]:
+    """Boot the app in a fresh interpreter, infra off, default provider Ollama."""
+    from benchmarks.startup import measure
+
+    return measure("ollama", extra_env=extra_env)
+
+
+def test_an_ollama_deployment_loads_no_other_provider_sdk_at_startup() -> None:
+    """The lifespan (preflight, plugin init, runtime services) is an import path too.
+
+    The module-scope budgets above passed while ``LLM preflight`` imported the
+    vLLM provider, which imported ``openai``: 856 modules and ~100 MB on every
+    boot of a deployment that has never heard of OpenAI. Boot the real app
+    (``POSTGRES_ENABLED=false``, no Redis, ``APP_ENV=development``) and look at
+    what is in memory when it reports ready.
+    """
+    result = _started_app()
+
+    held = [m for m in FORBIDDEN_AFTER_LIFESPAN if m in result["heavy_loaded"]]  # type: ignore[operator]
+    assert not held, (
+        f"an Ollama deployment holds {held} after the lifespan "
+        f"({result['modules_at_ready']} modules, {result['rss_mb']} MiB). A provider "
+        "SDK is imported inside the branch that builds it; find who imported it with "
+        "`python -X importtime` or benchmarks/startup.py."
+    )
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "sentry_sdk.init() auto-enables its OpenAI and Anthropic integrations, which "
+        "import both SDKs on a deployment that uses neither (~2 400 modules, ~90 MiB). "
+        "Disable the LLM-SDK integrations in baselith.core.observability.sentry."
+    ),
+)
+def test_configuring_sentry_does_not_pull_in_provider_sdks() -> None:
+    """Error tracking must not decide which model providers are loaded."""
+    result = _started_app(SENTRY_DSN="https://key@o0.ingest.sentry.io/1")
+
+    held = [m for m in FORBIDDEN_AFTER_LIFESPAN if m in result["heavy_loaded"]]  # type: ignore[operator]
+    assert not held, f"SENTRY_DSN set on an Ollama deployment loaded {held}"

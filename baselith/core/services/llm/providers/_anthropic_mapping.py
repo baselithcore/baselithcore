@@ -9,6 +9,7 @@ side-effect-free functions with no client dependency, so they test standalone.
 from __future__ import annotations
 
 import os
+from itertools import pairwise
 from typing import Any
 
 from baselith.core.services.llm.tool_calling import LLMToolSpec, ToolChoice
@@ -53,6 +54,52 @@ def _build_system_param(system_prompt: str) -> Any:
             }
         ]
     return system_prompt
+
+
+#: ``cache_control`` blocks a request may carry in all (the API allows four).
+#: The system prompt can take one, so the user turn is limited to the rest.
+_MAX_CONTENT_BREAKPOINTS = 3
+
+
+def _build_user_content(prompt: str, *, prefix_chars: int = 0) -> Any:
+    """Return the user turn's ``content``, split at the prompt's cache boundaries.
+
+    A plain ``str`` prompt, and a :class:`~baselith.core.services.llm.prompt_parts.SegmentedPrompt`
+    whose boundaries are not worth a breakpoint, come back as the same plain
+    string they always were. Otherwise the turn becomes text blocks that
+    concatenate to exactly the prompt, with an ephemeral ``cache_control`` on
+    every block that ends a stable prefix.
+
+    A boundary is spent only when the **cumulative** prefix (system prompt plus
+    the text up to it) reaches the cacheable minimum: Anthropic ignores a
+    shorter one, and an ignored breakpoint is a slot a caller could have used.
+    Only the last few eligible boundaries are kept, so the longest prefixes win
+    when a prompt offers more than the request can mark.
+
+    Args:
+        prompt: The user turn.
+        prefix_chars: Size of everything rendered ahead of it (the system
+            prompt).
+
+    Returns:
+        ``str`` or a list of Anthropic text blocks.
+    """
+    marks = getattr(prompt, "breakpoints", ())
+    if not marks or not _PROMPT_CACHE_ENABLED:
+        return str(prompt)
+    eligible = [m for m in marks if prefix_chars + m >= _PROMPT_CACHE_MIN_CHARS]
+    if not eligible:
+        return str(prompt)
+    marked = set(eligible[-_MAX_CONTENT_BREAKPOINTS:])
+    text = str(prompt)
+    edges = (0, *sorted(marked), len(text))
+    blocks: list[dict[str, Any]] = []
+    for start, end in pairwise(edges):
+        block: dict[str, Any] = {"type": "text", "text": text[start:end]}
+        if end in marked:
+            block["cache_control"] = {"type": "ephemeral"}
+        blocks.append(block)
+    return blocks
 
 
 def _to_anthropic_tools(tools: list[LLMToolSpec]) -> list[dict[str, Any]]:
@@ -112,6 +159,7 @@ __all__ = [
     "_PROMPT_CACHE_MIN_CHARS",
     "_apply_tool_cache_control",
     "_build_system_param",
+    "_build_user_content",
     "_to_anthropic_tool_choice",
     "_to_anthropic_tools",
 ]

@@ -98,10 +98,19 @@ async def list_prompts(page: PageParams = Depends(page_params)) -> dict[str, Any
     "/{name}/versions",
     status_code=201,
     response_model=PromptVersionRegistered,
-    responses=problem_responses(401, 422, 503),
+    responses=problem_responses(401, 409, 422, 503),
 )
-async def register_version(name: str, payload: PromptVersionIn) -> dict[str, Any]:
-    """Register (and persist) a new version of ``name``."""
+async def register_version(
+    name: str,
+    payload: PromptVersionIn,
+    actor: str = Depends(verify_credentials),
+) -> dict[str, Any]:
+    """Register (and persist) a new version of ``name``.
+
+    A version is immutable once registered: posting the same ``name`` and
+    ``version`` with different text answers ``409`` (register a new version and
+    promote the label instead). Re-posting identical text is accepted.
+    """
     synchronizer = _require_synchronizer()
     version = PromptVersion(
         name=name,
@@ -111,7 +120,7 @@ async def register_version(name: str, payload: PromptVersionIn) -> dict[str, Any
         labels=set(payload.labels),
         variables=payload.variables,
     )
-    await synchronizer.push_version(version)
+    await synchronizer.push_version(version, actor=actor)
     logger.info(
         "prompt_version_registered",
         extra={"prompt": version.key(), "labels": sorted(version.labels)},
@@ -124,11 +133,16 @@ async def register_version(name: str, payload: PromptVersionIn) -> dict[str, Any
     response_model=PromptLabelPromoted,
     responses=problem_responses(401, 404, 422, 503),
 )
-async def promote_label(name: str, label: str, payload: LabelIn) -> dict[str, Any]:
+async def promote_label(
+    name: str,
+    label: str,
+    payload: LabelIn,
+    actor: str = Depends(verify_credentials),
+) -> dict[str, Any]:
     """Point ``label`` at an existing version of ``name`` (durable promote)."""
     synchronizer = _require_synchronizer()
     try:
-        await synchronizer.push_label(name, label, payload.version)
+        await synchronizer.push_label(name, label, payload.version, actor=actor)
     except PromptNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     logger.info(

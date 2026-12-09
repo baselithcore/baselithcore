@@ -60,6 +60,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     warn_on_suspected_typos()
 
+    # A worker recycled (UVICORN_LIMIT_MAX_REQUESTS) or respawned by the
+    # supervisor leaves its live-gauge metric files behind; its replacement is
+    # the first thing that can tell. No-op without PROMETHEUS_MULTIPROC_DIR.
+    from baselith.core.observability._multiproc import reap_dead_worker_gauges
+
+    reap_dead_worker_gauges()
+
     # Mark the process as draining on the first stop signal, so long-lived
     # streams (SSE, WebSocket) can end themselves instead of being cancelled
     # at the graceful-shutdown timeout. Must run inside the server's signal

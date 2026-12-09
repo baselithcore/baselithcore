@@ -177,3 +177,72 @@ async def test_stream_moderation_fails_open(monkeypatch, output_moderation_on):
     out = [c async for c in moderate_stream(_agen([big, "tail"]))]
 
     assert "".join(out) == big + "tail"
+
+
+class _RecordingModerator(_StubModerator):
+    def __init__(self, flag_on: str | None = None) -> None:
+        super().__init__(flagged=False)
+        self.seen: list[str] = []
+        self._flag_on = flag_on
+
+    async def moderate(self, text: str) -> ModerationVerdict:
+        self.seen.append(text)
+        self.calls += 1
+        flagged = self._flag_on is not None and self._flag_on in text
+        return ModerationVerdict(
+            flagged=flagged, categories={"violence": 0.9}, provider="stub"
+        )
+
+
+@pytest.mark.asyncio
+async def test_stream_moderation_sends_a_bounded_window_not_the_whole_answer(
+    monkeypatch, output_moderation_on
+):
+    """Re-sending everything seen so far made the bytes sent grow with the square
+    of the answer: each check carries the new text plus a bounded overlap."""
+    from baselith.core.orchestration.stream_guard import MODERATION_OVERLAP
+
+    stub = _RecordingModerator()
+    _install(monkeypatch, stub)
+
+    chunks = ["y" * 100] * 100  # a 10 000-character answer
+    out = [c async for c in moderate_stream(_agen(chunks))]
+
+    assert "".join(out) == "".join(chunks)
+    assert stub.calls >= 10
+    biggest = MODERATION_CHECK_INTERVAL + MODERATION_OVERLAP + 100
+    assert max(len(t) for t in stub.seen) <= biggest
+    assert sum(len(t) for t in stub.seen) <= 2.2 * 10_000
+
+
+@pytest.mark.asyncio
+async def test_a_phrase_split_across_two_checks_is_still_seen_whole(
+    monkeypatch, output_moderation_on
+):
+    stub = _RecordingModerator(flag_on="BAD-PHRASE")
+    _install(monkeypatch, stub)
+
+    # The phrase straddles the first checkpoint.
+    head = "x" * (MODERATION_CHECK_INTERVAL - 4) + "BAD-"
+    chunks = [head, "PHRASE", "NEVER-EMITTED" + "z" * MODERATION_CHECK_INTERVAL]
+    out = "".join([c async for c in moderate_stream(_agen(chunks))])
+
+    assert "NEVER-EMITTED" not in out
+    assert "blocked" in out.lower()
+
+
+@pytest.mark.asyncio
+async def test_the_overlap_carries_the_tail_of_what_was_already_checked(
+    monkeypatch, output_moderation_on
+):
+    from baselith.core.orchestration.stream_guard import MODERATION_OVERLAP
+
+    stub = _RecordingModerator()
+    _install(monkeypatch, stub)
+
+    first = "a" * (MODERATION_CHECK_INTERVAL + 10)
+    second = "b" * MODERATION_CHECK_INTERVAL
+    _ = [c async for c in moderate_stream(_agen([first, second]))]
+
+    assert len(stub.seen) == 2
+    assert stub.seen[1].startswith("a" * MODERATION_OVERLAP + "b")

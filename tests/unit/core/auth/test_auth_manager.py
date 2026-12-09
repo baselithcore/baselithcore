@@ -31,6 +31,7 @@ class TestAuthManager:
         ):
             mock_redis = AsyncMock()
             mock_redis.get.return_value = None
+            mock_redis.mget.side_effect = lambda keys: [None] * len(keys)
             mock_redis_factory.return_value = mock_redis
             mock_cache_redis = AsyncMock()
             mock_cache_redis.exists.return_value = False
@@ -116,6 +117,7 @@ class TestJWTHandlerAndAPIKeys:
         with patch("baselith.core.auth.jwt.create_redis_client") as mock_redis_factory:
             mock_redis = AsyncMock()
             mock_redis.get.return_value = None
+            mock_redis.mget.side_effect = lambda keys: [None] * len(keys)
             mock_redis_factory.return_value = mock_redis
 
             handler = JWTHandler(secret_key="secret-with-at-least-thirty-two-chars")
@@ -135,6 +137,7 @@ class TestJWTHandlerAndAPIKeys:
         with patch("baselith.core.auth.jwt.create_redis_client") as mock_redis_factory:
             mock_redis = AsyncMock()
             mock_redis.get.return_value = None
+            mock_redis.mget.side_effect = lambda keys: [None] * len(keys)
             mock_redis_factory.return_value = mock_redis
             handler = JWTHandler(secret_key="secret-with-at-least-thirty-two-chars")
 
@@ -156,6 +159,7 @@ class TestJWTHandlerAndAPIKeys:
         with patch("baselith.core.auth.jwt.create_redis_client") as mock_redis_factory:
             mock_redis = AsyncMock()
             mock_redis.get.return_value = None
+            mock_redis.mget.side_effect = lambda keys: [None] * len(keys)
             mock_redis_factory.return_value = mock_redis
 
             handler = JWTHandler(secret_key="secret-with-at-least-thirty-two-chars")
@@ -190,6 +194,7 @@ class TestJWTHandlerAndAPIKeys:
         with patch("baselith.core.auth.jwt.create_redis_client") as mock_redis_factory:
             mock_redis = AsyncMock()
             mock_redis.get.return_value = None
+            mock_redis.mget.side_effect = lambda keys: [None] * len(keys)
             mock_redis_factory.return_value = mock_redis
 
             handler = JWTHandler(secret_key="secret-with-at-least-thirty-two-chars")
@@ -214,6 +219,7 @@ class TestJWTHandlerAndAPIKeys:
         with patch("baselith.core.auth.jwt.create_redis_client") as mock_redis_factory:
             mock_redis = AsyncMock()
             mock_redis.get.return_value = None
+            mock_redis.mget.side_effect = lambda keys: [None] * len(keys)
             mock_redis_factory.return_value = mock_redis
 
             handler = JWTHandler(
@@ -234,6 +240,7 @@ class TestJWTHandlerAndAPIKeys:
         with patch("baselith.core.auth.jwt.create_redis_client") as mock_redis_factory:
             mock_redis = AsyncMock()
             mock_redis.get.return_value = None
+            mock_redis.mget.side_effect = lambda keys: [None] * len(keys)
             mock_redis_factory.return_value = mock_redis
 
             secret = "secret-with-at-least-thirty-two-chars"
@@ -318,6 +325,7 @@ class TestReservedTenantCannotBeMinted:
         with patch("baselith.core.auth.jwt.create_redis_client") as mock_redis_factory:
             mock_redis = AsyncMock()
             mock_redis.get.return_value = None
+            mock_redis.mget.side_effect = lambda keys: [None] * len(keys)
             mock_redis_factory.return_value = mock_redis
             yield JWTHandler(secret_key="secret-with-at-least-thirty-two-chars")
 
@@ -346,6 +354,7 @@ class TestReservedTenantCannotBeMinted:
         with patch("baselith.core.auth.jwt.create_redis_client") as mock_redis_factory:
             mock_redis = AsyncMock()
             mock_redis.get.return_value = None
+            mock_redis.mget.side_effect = lambda keys: [None] * len(keys)
             mock_redis_factory.return_value = mock_redis
             manager = AuthManager(config=security_config)
 
@@ -369,3 +378,37 @@ class TestReservedTenantCannotBeMinted:
         from baselith.core.context import ReservedTenantError
 
         assert issubclass(ReservedTenantError, ValueError)
+
+
+class TestRevokeTokenReachesFederatedTokens:
+    """``AuthManager.revoke_token`` used to log "Token revoked" for a federated
+    token it had not revoked: only the local JWT blacklist was consulted."""
+
+    async def test_a_configured_oidc_verifier_is_asked_to_deny_the_token(self):
+        from unittest.mock import AsyncMock, MagicMock
+
+        from baselith.core.auth.manager import AuthManager
+
+        manager = AuthManager.__new__(AuthManager)
+        manager._jwt = MagicMock(revoke_token=AsyncMock())
+        manager._oidc = MagicMock(
+            is_configured=True, revoke_token=AsyncMock(return_value=True)
+        )
+
+        await manager.revoke_token("a.federated.token")
+
+        manager._jwt.revoke_token.assert_awaited_once_with("a.federated.token")
+        manager._oidc.revoke_token.assert_awaited_once_with("a.federated.token")
+
+    async def test_an_unconfigured_verifier_is_left_alone(self):
+        from unittest.mock import AsyncMock, MagicMock
+
+        from baselith.core.auth.manager import AuthManager
+
+        manager = AuthManager.__new__(AuthManager)
+        manager._jwt = MagicMock(revoke_token=AsyncMock())
+        manager._oidc = MagicMock(is_configured=False, revoke_token=AsyncMock())
+
+        await manager.revoke_token("a.local.token")
+
+        manager._oidc.revoke_token.assert_not_awaited()

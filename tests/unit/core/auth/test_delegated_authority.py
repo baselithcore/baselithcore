@@ -68,7 +68,10 @@ class TestReservedDelegationClaims:
         from baselith.core.auth.jwt import JWTHandler
 
         with patch("baselith.core.auth.jwt.create_redis_client") as redis_factory:
-            redis_factory.return_value = AsyncMock(get=AsyncMock(return_value=None))
+            redis_factory.return_value = AsyncMock(
+                get=AsyncMock(return_value=None),
+                mget=AsyncMock(side_effect=lambda keys: [None] * len(keys)),
+            )
             return JWTHandler(secret_key="secret-with-at-least-thirty-two-characters!")
 
     def _decode(self, token: str) -> dict:

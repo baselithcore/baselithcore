@@ -51,6 +51,13 @@ _cost_context: contextvars.ContextVar[CostStats | None] = contextvars.ContextVar
 WORK_DONE_SCOPE_KEY = "baselith.work_done"
 
 
+#: What a caller is told when a budget is exceeded. The exception text carries the
+#: configured thresholds ("Token limit exceeded: 12000/10000"); that is operator
+#: information, logged, never sent. Shared by the HTTP ``429`` and the WebSocket
+#: error frame so the two surfaces answer identically.
+BUDGET_EXCEEDED_DETAIL = "Request budget exceeded for this deployment."
+
+
 class BudgetExceededError(Exception):
     """Raised when a budget limit is exceeded."""
 
@@ -240,7 +247,11 @@ class CostControlMiddleware:
 
     Avoids the overhead of ``BaseHTTPMiddleware`` (anyio task wrapping +
     duplicate queues), preserves streaming semantics, and short-circuits
-    non-HTTP scopes.
+    non-HTTP scopes. A long-lived connection has no per-request boundary to
+    open a context at, so the chat WebSocket calls
+    :meth:`CostController.initialize` itself at the start of every turn;
+    without a context :meth:`CostController.track_tokens` and the other
+    ``track_*`` calls are silent no-ops and no ceiling applies.
     """
 
     def __init__(
@@ -300,7 +311,7 @@ class CostControlMiddleware:
                 status_code=429,
                 code="budget_exceeded",
                 title="Quota exceeded",
-                detail="Request budget exceeded for this deployment.",
+                detail=BUDGET_EXCEEDED_DETAIL,
                 error_type=BudgetExceededError.__name__,
                 instance=scope.get("path") or None,
                 headers=_retry_after_headers(budget_error),

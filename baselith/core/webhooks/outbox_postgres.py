@@ -19,7 +19,8 @@ from typing import Any
 
 from psycopg.rows import dict_row
 
-from baselith.core.db.connection import get_async_cursor
+from baselith.core.db.batched_delete import delete_in_batches
+from baselith.core.db.connection import get_async_cursor, system_tenant_scope
 from baselith.core.webhooks.outbox import OutboxEntry, OutboxState
 
 __all__ = ["PostgresOutbox"]
@@ -60,6 +61,19 @@ UPDATE webhook_outbox
 SET locked_until = NULL, last_error = %s,
     next_attempt_at = EXTRACT(EPOCH FROM clock_timestamp()) + %s
 WHERE id = %s
+"""
+
+# Retention (``RETENTION_WEBHOOK_OUTBOX_DAYS``): dead-lettered entries only. A
+# delivered entry is deleted on delivery and a ``pending`` one is work still to
+# do, so neither can match. One bounded batch per statement (the batch size is the
+# final ``LIMIT %s``), on the database clock like every other time test here.
+_PURGE_DEAD = """
+DELETE FROM webhook_outbox WHERE id IN (
+    SELECT id FROM webhook_outbox
+    WHERE status = 'dead'
+      AND created_at < EXTRACT(EPOCH FROM clock_timestamp()) - %s
+    LIMIT %s
+)
 """
 
 
@@ -130,3 +144,17 @@ class PostgresOutbox:
             )
             row = await cur.fetchone()
         return int(row[0]) if row else 0
+
+    async def purge_dead(self, older_than_seconds: float) -> int:
+        """Delete dead-lettered entries created more than ``older_than_seconds`` ago.
+
+        Bounded batches (``RETENTION_DELETE_BATCH_ROWS``), one commit each, as
+        the ``system`` maintenance identity: retention spans tenants.
+
+        Returns:
+            The number of entries deleted.
+        """
+        with system_tenant_scope():
+            return await delete_in_batches(
+                _PURGE_DEAD, (older_than_seconds,), cursor_factory=get_async_cursor
+            )

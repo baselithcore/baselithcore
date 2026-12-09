@@ -9,8 +9,6 @@ from __future__ import annotations
 import time
 from typing import TYPE_CHECKING, Any, cast
 
-import numpy as np
-
 from baselith.core.observability.genai_semconv import provider_attributes
 from baselith.core.observability.logging import get_logger
 from baselith.core.observability.metrics import (
@@ -19,12 +17,14 @@ from baselith.core.observability.metrics import (
 )
 
 if TYPE_CHECKING:
+    import numpy as np
     from sentence_transformers import (  # type: ignore[import-untyped]
         CrossEncoder,
         SentenceTransformer,
     )
 
 from baselith.core.cache import RedisTTLCache, TTLCache, create_redis_client
+from baselith.core.cache.redis_vector import RedisVectorCache
 from baselith.core.cache.single_flight import LayeredSingleFlight, build_single_flight
 from baselith.core.config import (
     get_chat_config,
@@ -194,9 +194,13 @@ class CachedEmbedder:
             try:
                 if cache_backend == "redis" and redis_url:
                     redis_client = create_redis_client(redis_url)
-                    self._cache = RedisTTLCache(
+                    # Vectors as raw float32 bytes (a quarter of the JSON size),
+                    # under a versioned prefix: entries written as JSON by an
+                    # earlier release live under ``...:embed:<dim>`` and are simply
+                    # never read.
+                    self._cache = RedisVectorCache(
                         redis_client,
-                        prefix=f"{redis_prefix}:embed:{model.get_sentence_embedding_dimension()}",
+                        prefix=f"{redis_prefix}:embed:v2:{model.get_sentence_embedding_dimension()}",
                         default_ttl=cache_ttl,
                     )
                 else:
@@ -395,6 +399,9 @@ class CachedEmbedder:
         final_results: np.ndarray | list[Any] = results
 
         if kwargs.get("convert_to_numpy", True):
+            import numpy as np  # imported on first use: it is heavy, and only
+            # the model-backed path needs it
+
             final_results = np.array(results)
 
         if is_single:

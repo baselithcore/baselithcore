@@ -112,17 +112,34 @@ export interface ApprovalPage extends Page {
   pending: PendingApproval[];
 }
 
-/** Reviewer decision; `approver` is a display label only (the server records the authenticated principal). */
+/**
+ * Reviewer decision; `approver` is a display label only (the server records the authenticated principal).
+ *
+ * `tool_name` and `args_digest` bind the decision to the request the reviewer read: echo the values
+ * `GET /approvals` returned under `pending_approval`. When either is sent the server records the decision
+ * only if the run still waits on that request, and answers 409 (`approval_mismatch`) otherwise. Omitting
+ * both is deprecated: the decision then applies to whatever the run holds pending when it arrives.
+ */
 export interface ApprovalDecisionRequest {
   approved: boolean;
   approver?: string;
   reason?: string;
+  /** `pending_approval.tool_name` of the listing (at most 200 characters). */
+  tool_name?: string;
+  /** `pending_approval.args_digest` of the listing (at most 128 characters). */
+  args_digest?: string;
 }
 
 export interface ApprovalDecisionResult {
   run_id: string;
   recorded: boolean;
   approved: boolean;
+  /**
+   * `true` when the server checked the decision against the `tool_name` and/or `args_digest` sent,
+   * `false` when it named neither and so applied to whatever the run held pending (deprecated);
+   * absent from a server that predates the field.
+   */
+  bound?: boolean;
 }
 
 export interface RunResumeResult {

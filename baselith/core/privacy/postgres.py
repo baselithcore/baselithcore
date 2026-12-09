@@ -26,6 +26,7 @@ from uuid import UUID
 from psycopg.rows import dict_row
 
 from baselith.core.context import get_tenant_or_default
+from baselith.core.db.batched_delete import delete_in_batches
 from baselith.core.db.connection import get_async_cursor
 from baselith.core.observability.logging import get_logger
 
@@ -45,6 +46,28 @@ def _row_to_dict(row: dict[str, Any]) -> dict[str, Any]:
     return {key: _jsonable(val) for key, val in row.items()}
 
 
+# Retention deletes, one bounded batch per statement (``delete_in_batches`` binds
+# the batch size as the final ``LIMIT %s``). Rows are picked by primary key so
+# each batch is an index range scan on the timestamp index, and the same rows
+# match on every pass until none remain.
+_PURGE_FEEDBACK = (
+    "DELETE FROM feedback WHERE id IN ("
+    "SELECT f.id FROM feedback AS f JOIN interactions AS i "
+    "ON i.id = f.interaction_id "
+    "WHERE i.timestamp < NOW() - make_interval(secs => %s) LIMIT %s)"
+)
+_PURGE_INTERACTIONS = (
+    "DELETE FROM interactions WHERE id IN ("
+    "SELECT id FROM interactions "
+    "WHERE timestamp < NOW() - make_interval(secs => %s) LIMIT %s)"
+)
+_PURGE_CHAT_FEEDBACK = (
+    "DELETE FROM chat_feedback WHERE id IN ("
+    "SELECT id FROM chat_feedback "
+    "WHERE timestamp < NOW() - make_interval(secs => %s) LIMIT %s)"
+)
+
+
 class PostgresDataProvider:
     """DSR provider over the core relational store (``interactions``/``feedback``).
 
@@ -58,7 +81,9 @@ class PostgresDataProvider:
     async def export(self, subject_id: str) -> dict[str, list[dict[str, Any]]]:
         """Return the subject's interactions and their feedback (right to access)."""
         tenant = get_tenant_or_default()
-        async with get_async_cursor(row_factory=dict_row) as cur:
+        # A subject-access export is a read: the replica serves it when one is
+        # configured. (Erasure reads and writes on the primary, always.)
+        async with get_async_cursor(row_factory=dict_row, read_only=True) as cur:
             await cur.execute(
                 "SELECT id, session_id, user_id, agent_id, input_transcription, "
                 "output_transcription, metadata, timestamp FROM interactions "
@@ -67,7 +92,7 @@ class PostgresDataProvider:
             )
             interactions = [_row_to_dict(r) for r in await cur.fetchall()]
 
-        async with get_async_cursor(row_factory=dict_row) as cur:
+        async with get_async_cursor(row_factory=dict_row, read_only=True) as cur:
             await cur.execute(
                 "SELECT id, interaction_id, score, label, comment, metadata, "
                 "timestamp FROM feedback WHERE tenant_id = %s AND interaction_id IN "
@@ -111,26 +136,19 @@ class PostgresDataProvider:
         scheduler runs without a tenant context. Subject export/erasure stay
         tenant-scoped; only retention is global. Feedback is removed before its
         parent interaction so the foreign key is never violated.
+
+        Every delete runs in bounded batches (``RETENTION_DELETE_BATCH_ROWS``,
+        one commit each): a single ``DELETE`` over a large backlog outlives
+        ``DB_STATEMENT_TIMEOUT_MS``, is cancelled, and leaves the next run to
+        start over from nothing.
         """
         removed = 0
         # Feedback whose parent interaction is expiring (FK-safe ordering).
-        removed += await self._delete(
-            "DELETE FROM feedback WHERE interaction_id IN "
-            "(SELECT id FROM interactions "
-            "WHERE timestamp < NOW() - make_interval(secs => %s))",
-            (older_than_seconds,),
-        )
-        removed += await self._delete(
-            "DELETE FROM interactions "
-            "WHERE timestamp < NOW() - make_interval(secs => %s)",
-            (older_than_seconds,),
-        )
+        removed += await self._delete(_PURGE_FEEDBACK, (older_than_seconds,))
+        removed += await self._delete(_PURGE_INTERACTIONS, (older_than_seconds,))
         # chat_feedback is conversation-keyed (no user_id) → retention only.
         removed += await self._delete(
-            "DELETE FROM chat_feedback "
-            "WHERE timestamp < NOW() - make_interval(secs => %s)",
-            (older_than_seconds,),
-            optional=True,
+            _PURGE_CHAT_FEEDBACK, (older_than_seconds,), optional=True
         )
         return removed
 
@@ -138,16 +156,14 @@ class PostgresDataProvider:
     async def _delete(
         sql: str, params: tuple[Any, ...], *, optional: bool = False
     ) -> int:
-        """Run a parameterised DELETE and return its rowcount.
+        """Run a batched, parameterised DELETE and return the rows removed.
 
         ``optional`` deletes (e.g. ``chat_feedback``, which a deployment may not
         have migrated) swallow errors so they never abort the rest of the sweep;
         core-table deletes propagate so real failures surface to the service.
         """
         try:
-            async with get_async_cursor() as cur:
-                await cur.execute(sql, params)
-                return int(cur.rowcount)
+            return await delete_in_batches(sql, params, cursor_factory=get_async_cursor)
         except Exception as exc:
             if not optional:
                 raise

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from typing import Any
 
-import sentry_sdk
 from pydantic import SecretStr
 
 from baselith.core.config import get_app_config
@@ -84,6 +83,16 @@ def init_sentry() -> None:
     )
 
     if dsn_value:
+        # Imported only here: with no DSN the SDK (~36 ms, ~9 MB per process)
+        # is never needed, so a deployment that does not use Sentry never pays.
+        try:
+            import sentry_sdk
+        except ImportError:
+            logger.warning(
+                "SENTRY_DSN is set but the sentry-sdk package is not installed; "
+                "error tracking is disabled."
+            )
+            return
         try:
             sentry_sdk.init(
                 dsn=dsn_value,

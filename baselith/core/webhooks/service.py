@@ -23,6 +23,7 @@ from pydantic import SecretStr
 
 from baselith.core.config.webhooks import WebhookConfig, get_webhook_config
 from baselith.core.observability.logging import get_logger
+from baselith.core.security.cleartext import assert_credentials_may_travel
 from baselith.core.security.ssrf import SsrfPolicy, assert_url_safe
 from baselith.core.tenancy.guard import tenants_match
 from baselith.core.webhooks.dispatcher import WebhookDispatcher
@@ -71,6 +72,9 @@ class WebhookService:
 
         Raises:
             SsrfError: If the URL is unsafe (and internal is not allowed).
+            InsecureCredentialTransportError: ``headers`` carry a credential
+                (``Authorization``, an API key, a token ...) and ``url`` is
+                plain ``http`` to a host that may be public. A ``ValueError``.
             ValueError: If the tenant's endpoint cap is exceeded, or ``headers``
                 names one the dispatcher reserves (signature, Host, framing).
         """
@@ -81,6 +85,9 @@ class WebhookService:
                 "Webhook headers use reserved names set by the dispatcher: "
                 + ", ".join(reserved)
             )
+        assert_credentials_may_travel(
+            url, headers, internal_allowed=self._config.allow_internal
+        )
         if (
             await self._store.count_endpoints(tenant_id)
             >= self._config.max_endpoints_per_tenant

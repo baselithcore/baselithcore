@@ -17,7 +17,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 
 from baselith.core.api.versioning import V1_PREFIX, api_v1_enabled
 from baselith.core.config import get_app_config
-from baselith.core.middleware import require_admin_or_job
+from baselith.core.middleware.platform_guard import platform_admin_or_job
 from baselith.core.services.bootstrap import bootstrapper
 from baselith.plugins.api_routers.schemas import (
     IndexBootstrapAccepted,
@@ -28,7 +28,9 @@ from baselith.plugins.api_routers.schemas import (
 
 INDEX_BOOTSTRAP_ENABLED = get_app_config().index_bootstrap_enabled
 
-router = APIRouter(tags=["indexing"], dependencies=[Depends(require_admin_or_job)])
+router = APIRouter(
+    tags=["indexing"], dependencies=[Depends(platform_admin_or_job("indexing"))]
+)
 
 
 def index_status_url(root_path: str = "") -> str:

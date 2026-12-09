@@ -233,7 +233,7 @@ class TestRedaction:
 
     def test_redaction_failure_is_marked_unavailable(self, dlq, monkeypatch):
         monkeypatch.setattr(
-            "baselith.core.task_queue.dead_letter.redact_sensitive",
+            "baselith.core.task_queue.dead_letter_calls.redact_sensitive",
             lambda *a, **k: (_ for _ in ()).throw(RuntimeError("redaction down")),
         )
         with _config():

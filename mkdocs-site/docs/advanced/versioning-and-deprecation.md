@@ -32,7 +32,7 @@ change would surprise an operator who only read the commit subject.
 
 Scaled by the [stability tier](api-stability.md) of the package involved: the
 list below describes the `stable` tier, which is what `baselith` and the
-fifteen `stable` packages behind it carry. A `beta` package stages the same change through a
+fifteen `stable` packages (and the module `baselith.core.context`) behind it carry. A `beta` package stages the same change through a
 MINOR, an `experimental` one promises nothing.
 
 - Removing or renaming a public symbol exported from a `core.*` package
@@ -46,25 +46,27 @@ MINOR, an `experimental` one promises nothing.
 Additive changes (new optional params with safe defaults, new routes, new env
 vars, new flags) are **not** breaking.
 
-### Before 1.0: behaviour changes ship in a MINOR
+### A change of default is staged like a removal
 
-The framework is still on major version `0`, where Semantic Versioning (§4)
-makes no stability promise. Until `1.0.0` the project applies the rule above
-with one deliberate relaxation:
+Until `1.0.0` a change that altered behaviour (a default that became safer, a status
+code corrected to the published contract) shipped in a MINOR, with an
+[Upgrade Notes](upgrade-notes.md) entry. That relaxation ended with `1.0.0`: since then
+every row of the table above applies as written, so a default that changes in a way
+that alters behaviour is a **MAJOR**, and it is staged the way a removal is:
 
-- a change that **alters behaviour** — a default that becomes safer, a status
-  code or response shape corrected to the published contract, a metric or
-  span attribute aligned with an external specification — ships in a **MINOR**
-  release, never a PATCH, and always with an [Upgrade Notes](upgrade-notes.md)
-  entry that says what moved and how to restore the old behaviour. Type the
-  commit `feat:` (semantic-release maps `fix:` to a PATCH), or make sure a
-  `feat:` commit ships in the same release;
-- a **removal** (a public symbol, an HTTP route, a configuration variable) is
-  still staged through the deprecation process below and lands no earlier
-  than `1.0`, which is what `@deprecated(..., removed_in="1.0")` records.
+1. **Announce** — in a MINOR, keep the default and make the coming change visible:
+   a `DeprecationWarning` and one log line, emitted only for a deployment that relies
+   on the default (a value set explicitly is a choice and is left alone), plus an
+   Upgrade Notes entry that names the new default and the setting that restores the
+   old one.
+2. **Overlap** — at least one MINOR (at least 90 days for a public API) in which both
+   behaviours can be chosen with one setting.
+3. **Change** — the new default ships in the next MAJOR, with a `BREAKING CHANGE:`
+   footer that references the announcement.
 
-`1.0.0` is reserved for the release that also settles the package layout; from
-then on every row of the table above applies without exception.
+Anything that makes the change safe to take (a durable run keeping the behaviour it
+started under, a log line for what the new default would cut) is additive and ships in
+the announcing MINOR.
 
 ### Enforcement: the public API surface gate
 

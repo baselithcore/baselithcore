@@ -14,6 +14,10 @@ those gaps while keeping the old behaviour one explicit argument away:
   tools left at the default category and every other category run exactly as
   before. ``autonomy_policy=None`` disables the
   guard; an ``AutonomyPolicy`` replaces it with the real approval gate.
+* **the request's policy** — an agent left at the default that runs inside an
+  orchestrated request is governed by the policy, approval channel and
+  checkpoint that request runs under (:func:`ambient_gate_for`), not by this
+  guard: the guard is what protects an agent that finds *no* policy.
 * **default loop budget** — when no budget is ambient, the run gets one built
   from the orchestrator's own defaults (:class:`LoopLimits`), widened so that
   ``max_iterations`` stays the cap that actually governs the loop.
@@ -27,7 +31,11 @@ from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, Final
 
 from baselith.core.observability.logging import get_logger
-from baselith.core.orchestration.budget_context import DEFAULT_LIMITS
+from baselith.core.orchestration.budget_context import (
+    DEFAULT_LIMITS,
+    RequestGate,
+    get_request_gate,
+)
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from baselith.core.orchestration.limits import LoopLimits
@@ -37,9 +45,11 @@ logger = get_logger(__name__)
 
 __all__ = [
     "DEFAULT",
+    "ambient_gate_for",
     "collect_tools",
     "default_loop_limits",
     "destructive_denial",
+    "note_undeclared_category",
     "resolve_loop_limits",
     "shared_loop_limits",
 ]
@@ -141,6 +151,70 @@ def resolve_loop_limits(limits: Any, max_iterations: int) -> LoopLimits | None:
     return limits  # type: ignore[no-any-return]
 
 
+def ambient_gate_for(agent: Any) -> RequestGate | None:
+    """The orchestrated request's approval controls, when they govern ``agent``.
+
+    ``Orchestrator.process`` publishes its autonomy policy, approval channel
+    and checkpoint (:func:`~baselith.core.orchestration.budget_context.activate_request_gate`).
+    An agent a plugin handler builds inside the request carries none of its
+    own, and used to run every tool unasked. It now takes the request's:
+
+    * an agent given its own policy (an ``AutonomyPolicy``, or ``None`` to opt
+      out) governs itself, exactly as before;
+    * an agent left at the default is gated by the request's policy, with the
+      request's channel and checkpoint, so approvals pause or refuse the same
+      way they do for the request's own tools;
+    * with no request, or a request that published no policy, there is nothing
+      to find and the destructive-tool guard stays armed.
+
+    Args:
+        agent: The owning agent.
+
+    Returns:
+        RequestGate | None: The gate to read the controls from, or ``None``.
+    """
+    if not getattr(agent, "_guard_destructive", False):
+        return None
+    if getattr(agent, "_autonomy_policy", None) is not None:
+        return None
+    gate = get_request_gate()
+    if gate is None or gate.autonomy_policy is None:
+        return None
+    return gate
+
+
+#: Tool names already named in an undeclared-category warning (once per process).
+_WARNED_UNDECLARED: set[str] = set()
+_MAX_WARNED_UNDECLARED: Final[int] = 1000
+
+
+def note_undeclared_category(definition: ToolDefinition) -> None:
+    """Say once that the request's policy cannot gate a tool nobody declared.
+
+    A tool left at the default category runs inside a request exactly as it did
+    before the request's policy reached nested agents: refusing plain
+    callables (the quickstart path) would break every existing typed agent. It
+    also means such a tool is *not* held for approval, which an operator should
+    be told, so this logs once per tool name how to have it gated.
+
+    Args:
+        definition: The resolved tool, left at the default category.
+    """
+    if definition.name in _WARNED_UNDECLARED:
+        return
+    if len(_WARNED_UNDECLARED) < _MAX_WARNED_UNDECLARED:
+        _WARNED_UNDECLARED.add(definition.name)
+    logger.warning(
+        "agent_tool_undeclared_category_not_gated",
+        extra={
+            "tool": definition.name,
+            "hint": "the request's autonomy policy gates declared categories only: "
+            "pass ToolDefinition(category=...) with the tool's real category "
+            "('read_only' for a side-effect-free tool) to have it gated",
+        },
+    )
+
+
 def destructive_denial(agent: Any, definition: ToolDefinition) -> str | None:
     """The refusal for a destructive tool under the standalone guard, if any.
 
@@ -151,7 +225,9 @@ def destructive_denial(agent: Any, definition: ToolDefinition) -> str | None:
     plain callable, or a ``ToolDefinition`` left at the default category, is
     never refused here — it runs exactly as it did before the guard existed.
     Inside an orchestrated request (an ``Agent`` a plugin handler builds) the
-    guard stands down too: the host owns approval policy there.
+    guard stands down **only when the request published a policy** the agent
+    is gated by (:func:`ambient_gate_for`); with none to find, it stays armed,
+    so a nested agent is never less guarded than the same agent standalone.
 
     Args:
         agent: The owning agent.
@@ -161,14 +237,13 @@ def destructive_denial(agent: Any, definition: ToolDefinition) -> str | None:
         str | None: Runtime narration for the model, or ``None`` to proceed.
     """
     from baselith.core.orchestration.autonomy import DESTRUCTIVE
-    from baselith.core.orchestration.budget_context import in_orchestrated_request
     from baselith.core.orchestration.tool_output import escape_untrusted_markers
 
     if not getattr(agent, "_guard_destructive", False):
         return None
-    if in_orchestrated_request():
-        return None
     if getattr(agent, "_autonomy_policy", None) is not None:
+        return None
+    if ambient_gate_for(agent) is not None:
         return None
     if not definition.category_declared:
         return None

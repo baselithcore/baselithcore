@@ -138,13 +138,13 @@ def test_deliveries_serialises_only_the_requested_page(service, monkeypatch):
     for i in range(5):
         rec = MagicMock()
         # A complete record: the response model types every delivery field.
-        rec.model_dump.return_value = WebhookDelivery(
+        rec.public_view.return_value = WebhookDelivery(
             id=f"d{i}",
             endpoint_id="whe_1",
             event_id="evt_1",
             event_type="t",
             url=HOOK_URL,
-        ).model_dump()
+        ).public_view()
         records.append(rec)
     monkeypatch.setattr(
         service.store, "list_deliveries", AsyncMock(return_value=records)
@@ -153,7 +153,7 @@ def test_deliveries_serialises_only_the_requested_page(service, monkeypatch):
     first = c.get("/webhooks/deliveries?limit=2").json()
     assert [d["id"] for d in first["deliveries"]] == ["d0", "d1"]
     assert first["has_more"] is True
-    assert sum(r.model_dump.call_count for r in records) == 2
+    assert sum(r.public_view.call_count for r in records) == 2
     second = c.get(f"/webhooks/deliveries?limit=2&cursor={first['next_cursor']}")
     assert [d["id"] for d in second.json()["deliveries"]] == ["d2", "d3"]
 

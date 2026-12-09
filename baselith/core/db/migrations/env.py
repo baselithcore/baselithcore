@@ -72,6 +72,17 @@ def _apply_migration_timeouts(connection: Connection) -> None:
 
 def do_run_migrations(connection: Connection) -> None:
     _apply_migration_timeouts(connection)
+    # The two ``SET`` statements above auto-begin a transaction, and a
+    # connection that is already in one makes Alembic treat it as *external*:
+    # ``begin_transaction()`` then joins it instead of starting its own, and a
+    # migration cannot use ``autocommit_block()`` (there is no transaction of
+    # Alembic's to commit). Both ``SET`` are session-scoped, so ending the
+    # transaction here keeps them and hands Alembic a clean connection. The
+    # chain still runs in one transaction and commits when it ends; only a
+    # migration that opts out through ``autocommit_block()`` commits
+    # earlier, so that a backfill or a concurrent index build does not keep an
+    # ``ACCESS EXCLUSIVE`` lock for its whole duration.
+    connection.commit()
 
     context.configure(
         connection=connection,

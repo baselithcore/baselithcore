@@ -26,36 +26,65 @@ are async and off-load the blocking file I/O to a thread.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import hashlib
 import json
-import os
 import re
-import tempfile
 from pathlib import Path
 from typing import Any
 
-import yaml
-
 from baselith.core.plugins.declarative import split_frontmatter
+from baselith.core.skill_evolution.staging import StagingMixin
 from baselith.core.skill_evolution.types import SKILL_NAME_PATTERN, SkillProposal
+from baselith.core.skill_evolution.writer_io import (
+    atomic_create,
+    atomic_write,
+    render_skill,
+    validate_round_trip,
+)
 
 __all__ = ["ManagedSkillWriter"]
 
 _NAME_RE = re.compile(SKILL_NAME_PATTERN)
 
 
-class ManagedSkillWriter:
-    """Write, version, verify, and roll back managed ``SKILL.md`` skills."""
+class ManagedSkillWriter(StagingMixin):
+    """Write, version, verify, and roll back managed ``SKILL.md`` skills.
 
-    def __init__(self, root: Path) -> None:
+    Candidates produced by the evolution loop are staged, not written: see
+    :mod:`baselith.core.skill_evolution.staging`. :meth:`write` and
+    :meth:`revise` put a version straight into the catalog and are for a caller
+    that has already decided to publish it.
+    """
+
+    def __init__(self, root: Path, *, staging_root: Path | None = None) -> None:
         """Create the writer. The root directory is created lazily on the
         first write, never at construction time.
 
         Args:
             root: Directory that will hold one subdirectory per skill.
+            staging_root: Where candidates wait for the gate. Defaults to
+                ``root.parent / ".<root name>-staging"``, a hidden sibling of
+                ``root`` and so on its filesystem (publishing is one rename)
+                unless ``root`` is itself a mount point; across filesystems a
+                publish falls back to a digest-verified copy. It must not be
+                inside ``root`` (a catalog root is walked, and a candidate must
+                not be listed) nor contain it.
+
+        Raises:
+            ValueError: ``staging_root`` and ``root`` overlap.
         """
         self._root = root
+        staging = (
+            staging_root
+            if staging_root is not None
+            else root.parent / f".{root.name}-staging"
+        )
+        resolved_root, resolved_staging = root.resolve(), staging.resolve()
+        if resolved_root in (resolved_staging, *resolved_staging.parents) or (
+            resolved_staging in resolved_root.parents
+        ):
+            raise ValueError("staging_root must not overlap the managed root")
+        self._staging_root = staging
 
     @property
     def root(self) -> Path:
@@ -144,6 +173,10 @@ class ManagedSkillWriter:
     async def rollback(self, name: str) -> bool:
         """Restore the most recent archived version of skill *name*.
 
+        A first version has no archive, so this does nothing for it and says
+        so; :meth:`withdraw` is the call that also removes a first version
+        that was never accepted.
+
         Returns:
             True when a previous version was restored; False when the skill
             has no archived history.
@@ -200,22 +233,22 @@ class ManagedSkillWriter:
                 "replace it (create-only write)"
             )
         next_version = self._current_version(skill_dir) + 1
-        rendered = _render(proposal, version=next_version)
-        _validate_round_trip(proposal, rendered)
+        rendered = render_skill(proposal, version=next_version)
+        validate_round_trip(proposal, rendered)
 
         skill_dir.mkdir(parents=True, exist_ok=True)
         skill_path = skill_dir / "SKILL.md"
         if replace and skill_path.exists():
             versions_dir = skill_dir / ".versions"
             versions_dir.mkdir(exist_ok=True)
-            _atomic_write(
+            atomic_write(
                 versions_dir / f"{next_version - 1}.md",
                 skill_path.read_text(encoding="utf-8"),
             )
         if replace:
-            _atomic_write(skill_path, rendered)
+            atomic_write(skill_path, rendered)
         else:
-            _atomic_create(skill_path, rendered)
+            atomic_create(skill_path, rendered)
         self._record_hash(skill_dir, rendered)
         return skill_path
 
@@ -264,7 +297,7 @@ class ManagedSkillWriter:
         if archive is None:
             return False
         content = archive.read_text(encoding="utf-8")
-        _atomic_write(skill_dir / "SKILL.md", content)
+        atomic_write(skill_dir / "SKILL.md", content)
         archive.unlink()
         self._record_hash(skill_dir, content)
         return True
@@ -334,76 +367,9 @@ class ManagedSkillWriter:
 
     @staticmethod
     def _write_meta_file(skill_dir: Path, meta: dict[str, Any]) -> None:
-        _atomic_write(
+        atomic_write(
             skill_dir / "meta.json",
             json.dumps(
                 {k: meta.get(k) for k in ("best_score", "content_sha256")}, indent=2
             ),
         )
-
-
-def _atomic_write(path: Path, content: str) -> None:
-    """Write *content* to *path* via temp file + rename (no torn writes)."""
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-        os.replace(tmp, path)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
-        raise
-
-
-def _atomic_create(path: Path, content: str) -> None:
-    """Create *path* with *content*, failing if it already exists.
-
-    The content is written to a temp file and hard-linked into place: the link
-    is atomic and refuses an existing target, so two writers racing to create
-    the same skill cannot both succeed, and a reader never sees a torn file.
-    """
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-        try:
-            os.link(tmp, path)
-        except FileExistsError:
-            raise ValueError(
-                f"managed skill file {path.parent.name!r} already exists; "
-                "refusing to replace it (create-only write)"
-            ) from None
-    finally:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
-
-
-def _render(proposal: SkillProposal, *, version: int) -> str:
-    """Render frontmatter + body for one skill version."""
-    front = yaml.safe_dump(
-        {
-            "name": proposal.name,
-            "description": proposal.description,
-            "version": str(version),
-        },
-        sort_keys=False,
-        allow_unicode=True,
-    ).strip()
-    return f"---\n{front}\n---\n\n{proposal.body.rstrip()}\n"
-
-
-def _validate_round_trip(proposal: SkillProposal, rendered: str) -> None:
-    """Ensure the rendered document parses back to the same card.
-
-    A body opening with ``---`` is rejected outright: this parser survives
-    it (the blank line after the frontmatter disambiguates), but other
-    frontmatter consumers of the same file format may not.
-    """
-    if proposal.body.lstrip().startswith("---"):
-        raise ValueError("skill body must not start with a '---' line")
-    try:
-        front, body = split_frontmatter(rendered)
-    except Exception as exc:
-        raise ValueError(f"rendered skill does not parse: {exc}") from exc
-    if front.get("name") != proposal.name or body.strip() != proposal.body.strip():
-        raise ValueError("rendered skill round-trip mismatch")

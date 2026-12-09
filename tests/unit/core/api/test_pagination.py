@@ -89,3 +89,35 @@ class TestPaginateSequence:
         bad = encode_cursor({"offset": -5})
         with pytest.raises(PaginationError):
             paginate_sequence([1, 2, 3], cursor=bad)
+
+
+class TestPageParamsDependency:
+    """The query-parameter dependency runs on the loop, not in a worker thread."""
+
+    def test_it_is_a_coroutine_function(self):
+        import inspect
+
+        from baselith.core.api.pagination import page_params
+
+        assert inspect.iscoroutinefunction(page_params)
+
+    def test_a_list_endpoint_still_reads_limit_and_cursor_and_validates_them(self):
+        from fastapi import Depends, FastAPI
+        from fastapi.testclient import TestClient
+
+        from baselith.core.api.pagination import MAX_LIMIT, PageParams, page_params
+
+        app = FastAPI()
+
+        @app.get("/items")
+        async def items(page: PageParams = Depends(page_params)) -> dict:
+            return {"limit": page.limit, "cursor": page.cursor}
+
+        client = TestClient(app)
+        assert client.get("/items?limit=7&cursor=abc").json() == {
+            "limit": 7,
+            "cursor": "abc",
+        }
+        assert client.get("/items").json() == {"limit": None, "cursor": None}
+        assert client.get(f"/items?limit={MAX_LIMIT + 1}").status_code == 422
+        assert client.get("/items?limit=0").status_code == 422

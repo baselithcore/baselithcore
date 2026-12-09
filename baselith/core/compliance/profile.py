@@ -93,7 +93,7 @@ def _audit_requirements() -> list[Requirement]:
     from baselith.core.config.audit import MIN_RETENTION_DAYS, get_audit_config
 
     config = get_audit_config()
-    return [
+    requirements = [
         Requirement(
             setting="AUDIT_ENABLED",
             why="AI Act Art. 12 / GDPR Art. 5(2): events must be recorded, "
@@ -118,6 +118,27 @@ def _audit_requirements() -> list[Requirement]:
             actual=config.retention_days,
         ),
     ]
+    if config.enabled:
+        # An unkeyed chain is reproducible by anyone who can write the file, so
+        # it is not evidence against exactly the party who might edit it. The
+        # key itself is never reported, only whether one is in force.
+        keyed = config.hash_chain and config.chain_hmac_key is not None
+        requirements.append(
+            Requirement(
+                setting="AUDIT_CHAIN_HMAC_KEY",
+                why="AI Act Art. 12 / GDPR Art. 5(2): an unkeyed hash chain and its "
+                "truncation checkpoint can be recomputed by whoever can write the "
+                "file, so the trail is not tamper-evident against them.",
+                expected="set (with AUDIT_HASH_CHAIN on)",
+                satisfied=keyed,
+                actual="set"
+                if keyed
+                else "not set"
+                if config.hash_chain
+                else "chain off",
+            )
+        )
+    return requirements
 
 
 def _privacy_requirements() -> list[Requirement]:

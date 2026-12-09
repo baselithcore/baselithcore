@@ -13,7 +13,10 @@ from pydantic_settings import NoDecode, SettingsConfigDict
 
 from baselith.core.config._aliased import AliasedSettings
 from baselith.core.config._collections import csv_list
+from baselith.core.config._encryption_keys import check_encryption_keys
+from baselith.core.config._secret_files import FileSecretsMixin
 from baselith.core.config._security_parsers import (
+    blank_is_unset,
     coerce_to_secret_set,
     parse_algorithms,
     parse_encryption_keys,
@@ -26,7 +29,7 @@ from baselith.core.config.overrides import overridable
 logger = logging.getLogger(__name__)
 
 
-class SecurityConfig(AliasedSettings):
+class SecurityConfig(FileSecretsMixin, AliasedSettings):
     """
     Security configuration.
     """
@@ -34,6 +37,11 @@ class SecurityConfig(AliasedSettings):
     model_config = SettingsConfigDict(
         case_sensitive=False,
         extra="ignore",
+        # A validation failure here is raised about a *credential*. Pydantic
+        # would append the offending input dict to the message, which is
+        # printed to stderr and shipped to log aggregators: the refusal for a
+        # placeholder API key would then echo the real SECRET_KEY next to it.
+        hide_input_in_errors=True,
     )
 
     # === Auth & Secrets ===
@@ -120,6 +128,16 @@ class SecurityConfig(AliasedSettings):
             "What to do when the shared API-key revocation denylist is "
             "unreadable: 'closed' (default) rejects the key, 'open' accepts it "
             "on process-local state."
+        ),
+    )
+    api_key_per_key_principal: bool = Field(
+        default=True,
+        alias="API_KEY_PER_KEY_PRINCIPAL",
+        description=(
+            "Give each configured API key its own principal id, '<class>:<12 "
+            "hex of its digest>', so history, quota and audit separate per key. "
+            "False restores one shared id per key class (user-api, admin-api, "
+            "job-service, scoped-api)."
         ),
     )
 
@@ -251,10 +269,11 @@ class SecurityConfig(AliasedSettings):
     admin_pass: SecretStr | None = Field(default=None, alias="ADMIN_PASS")
     admin_pass_hashed: SecretStr | None = Field(default=None, alias="ADMIN_PASS_HASHED")
 
-    # === Secrets backend (resolution of credentials) ===
-    # 'env' (default, current behaviour) or 'file' (Docker/K8s mounted secrets),
-    # plus any backend an installed package declares under the
-    # baselith.secrets_providers entry-point group (or registered in-process).
+    # === Secrets backend (resolution of connector credentials) ===
+    # Where get_secret() reads CONNECTOR credentials: 'env' (default), 'file'
+    # (Docker/K8s mounted secrets) or a backend an installed package declares
+    # under the baselith.secrets_providers entry point. It does NOT supply the
+    # settings in this class — those take <NAME>_FILE (documented in the config reference).
     secrets_backend: str = Field(default="env", alias="SECRETS_BACKEND")
     secrets_dir: str | None = Field(default=None, alias="SECRETS_DIR")
 
@@ -365,15 +384,8 @@ class SecurityConfig(AliasedSettings):
     @field_validator("metrics_password", mode="before")
     @classmethod
     def _empty_metrics_password_is_unset(cls, v: Any) -> Any:
-        """``METRICS_PASSWORD=`` (empty or blank) means *no* scrape credential.
-
-        An empty ``SecretStr`` would otherwise be a valid password — one the
-        route compares in constant time and accepts — so the commented
-        template line, uncommented as-is, would open ``/metrics`` to anyone.
-        """
-        if isinstance(v, str) and not v.strip():
-            return None
-        return v
+        """``METRICS_PASSWORD=`` (blank) means *no* scrape credential."""
+        return blank_is_unset(v)
 
     @field_validator("api_keys_user", "api_keys_admin", "api_keys_job", mode="before")
     @classmethod
@@ -419,15 +431,10 @@ class SecurityConfig(AliasedSettings):
 
     @model_validator(mode="after")
     def _validate_encryption_keys(self) -> "SecurityConfig":
-        """Validate the active key id resolves against the loaded keys."""
-        if self.data_encryption_active_key_id and (
-            self.data_encryption_active_key_id not in self.data_encryption_keys
-        ):
-            raise ValueError(
-                "DATA_ENCRYPTION_ACTIVE_KEY_ID "
-                f"'{self.data_encryption_active_key_id}' is not present in "
-                "DATA_ENCRYPTION_KEYS."
-            )
+        """Resolve the active key id and report weak passphrase keys."""
+        check_encryption_keys(
+            self.data_encryption_keys, self.data_encryption_active_key_id
+        )
         return self
 
     @model_validator(mode="after")

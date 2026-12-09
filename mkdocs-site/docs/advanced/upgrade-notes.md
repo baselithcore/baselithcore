@@ -15,6 +15,998 @@ v0.4.0 module moves, see the [Migration Guide](migration-guide.md).
 
 ---
 
+## Storage and data access: migrations that do not lock, bounded deletes, opt-in retention, grouped audit commits
+
+**What changes.** Operator-visible changes of the data layer's performance pass.
+
+1. **Three migrations, one head change.** `017_checkpoint_history_tenant` no longer
+   holds an `ACCESS EXCLUSIVE` lock on `agent_checkpoint_history` through its backfill
+   and index build: the column is added, the lock released, the backfill runs in
+   2,000-row ranges, and the index is built `CONCURRENTLY` (writers carry on; measured,
+   the lock was held 1.5 s of a 2 s migration on 400,000 rows, now for an instant).
+   `018_live_run_partial_indexes` adds two small partial indexes
+   (`ix_agent_checkpoints_live`, `ix_a2a_tasks_live`) over the runs and tasks that are
+   still live, and `019_checkpoint_data_lz4` sets `lz4` compression on the checkpoint
+   `data` columns where PostgreSQL 14+ built with lz4 allows it (a no-op elsewhere; new
+   values only, nothing rewritten). The head is now `019_checkpoint_data_lz4`. To make
+   this possible `migrations/env.py` ends the transaction its timeout `SET`s start, so
+   Alembic owns the transaction; the migrations run in one transaction otherwise. If a
+   `CREATE INDEX CONCURRENTLY` fails (for instance on `BASELITH_MIGRATION_LOCK_TIMEOUT`
+   behind a long transaction), the next run drops the invalid index it left and rebuilds
+   it. A deployment with `DB_MIGRATIONS_ON_STARTUP=false` runs `baselith db migrate`
+   before rolling pods, as always. Downgrade: `alembic downgrade 017_checkpoint_history_tenant`
+   drops the two indexes and resets the compression.
+2. **Retention deletes are bounded batches.** The privacy sweep, the tenant purge,
+   webhook-delivery, online-evaluation and tool-ledger purges used to be single
+   statements that a large backlog ran past `DB_STATEMENT_TIMEOUT_MS`. They now delete
+   `RETENTION_DELETE_BATCH_ROWS` (5,000) rows per statement, one commit each. The
+   result is the same; a sweep that is cancelled or fails keeps what it deleted.
+3. **Runtime-state retention exists, off.** `RETENTION_CHECKPOINT_DAYS`,
+   `RETENTION_TOOL_LEDGER_DAYS`, `RETENTION_WEBHOOK_DELIVERY_DAYS`,
+   `RETENTION_A2A_TASK_DAYS` and `RETENTION_WEBHOOK_OUTBOX_DAYS` default to `0` (keep
+   forever, as before), and the app now logs a `runtime_state_grows_without_bound`
+   **warning at boot** naming the tables that nothing trims. When set, one daily sweep
+   deletes only terminal rows (never a `running` / `awaiting_approval` run, a live A2A
+   task, a pending delivery or outbox entry, an in-flight ledger row). **One behaviour
+   change for a deployment that already sets `PRIVACY_RETENTION_DAYS`:** the run-state
+   DSR provider is now part of that sweep, so finished runs, their history and
+   completed ledger rows older than that horizon are deleted along with the
+   interactions (a run's query and answer are personal data). Deployments with
+   `PRIVACY_RETENTION_DAYS=0` are unaffected.
+4. **A saturated pool sheds load instead of queueing for 30 s.** `DB_POOL_MAX_WAITING`
+   defaults to `4 x DB_POOL_MAX_SIZE`: the request that would be queued beyond that is
+   answered `503` with `Retry-After` at once (it used to wait `DB_POOL_TIMEOUT` and then
+   fail the same way). `DB_POOL_MAX_WAITING=0` restores the unbounded queue.
+   `DB_POOL_CHECK_SKIP_SECONDS` (default `0`, off) can skip the per-checkout liveness
+   probe for a connection returned in the last second or two.
+5. **Audit events share commits.** The durable audit sink commits the events that arrive
+   together in one transaction (`AUDIT_BATCH_SIZE` 64, `AUDIT_BATCH_LINGER_MS` 0,
+   `AUDIT_QUEUE_SIZE` 10,000). `write` still returns only after the event's batch is
+   committed, the chain and the checkpoint are unchanged, and a full queue makes callers
+   wait (back-pressure) rather than drop evidence. Throughput under concurrent load
+   rose from 3.3k to 20.7k events/s (default `fsync`), 229 to 7.5k with a hard barrier.
+6. **The embedding cache restarts cold once.** With `CACHE_BACKEND=redis` the embedder
+   stores vectors as raw `float32` bytes (a fifth of the size) under
+   `<CACHE_REDIS_PREFIX>:embed:v2:<dim>`; the JSON entries under the old prefix are
+   never read and expire on their TTL, so the first requests after the upgrade
+   re-embed. Cached vectors now come back as `float32` arrays, as freshly computed ones
+   always did.
+7. **Reads that tolerate lag use the replica.** With `DB_REPLICA_URL` set, the operator
+   run listing, feedback analytics, webhook-delivery and online-evaluation listings and
+   the subject-access export are served from it (they were all on the primary even with
+   a replica configured). Approvals, claims, recovery and erasure never are. Unset, nothing changes.
+8. **Crash recovery drains a backlog faster.** A cycle reads the liveness of the
+   resumable runs in one statement, resumes four runs at a time, and starts the next
+   cycle at once while a backlog remains (up to 20 in a row) instead of waiting the full
+   `ORCHESTRATOR_RECOVERY_SWEEP_INTERVAL_SECONDS`.
+9. **Opt-in Qdrant options.** `VECTORSTORE_QDRANT_QUANTIZATION=scalar` (new collections
+   only) and `VECTORSTORE_QDRANT_HNSW_EF`; both default to off.
+
+---
+
+## Smaller changes of the performance pass: the prompt's retrieval cap and the in-progress gauge
+
+1. **The prompt carries at most `CHAT_FINAL_TOP_K` retrieved chunks, reranker or not.**
+   With `CHAT_ENABLE_RERANKING=false` the answer used to be generated from
+   `CHAT_INITIAL_SEARCH_K` chunks (20 by default), about four times the context of the
+   reranked path. The handler now asks the store for `CHAT_FINAL_TOP_K` (5) and cuts to
+   that count, so an unreranked deployment sends a quarter of the retrieved text and
+   its answers may cite fewer sources. `CHAT_INITIAL_SEARCH_K` still sizes the
+   candidate pool when reranking is on. To keep the old context, raise
+   `CHAT_FINAL_TOP_K`.
+2. **`http_requests_in_progress` loses its `pid` label under several workers.**
+   In multiprocess mode the gauge is now a live sum (`livesum`), so a scrape reports
+   one series per `method` for the whole pod and the files of workers that exited are
+   dropped when the next worker starts. A dashboard or alert that grouped by `pid`
+   sees one series instead of one per worker; `sum(http_requests_in_progress)` still
+   gives the same total.
+
+---
+
+## Request path: fewer Redis round trips, with a stated revocation staleness bound
+
+**What changes.** The authenticated request path asks Redis less often. Four of the
+changes are visible to an operator.
+
+1. **A revocation made on another worker takes up to `AUTH_REVOCATION_CACHE_SECONDS`
+   (new, default `5`, maximum `5`) to reach this one.** The API-key denylist answer
+   "not revoked" and a verified OIDC token are now remembered in process for that
+   long, like a verified local JWT always was (that window was a fixed 5 s and now
+   follows the same variable). A revocation on the same worker evicts at once; a failed
+   read is never remembered, so the fail modes are unchanged; nothing is served past a
+   token's `exp`. `AUTH_REVOCATION_CACHE_SECONDS=0` restores "ask Redis on every
+   request". See [Auth › Revocation staleness bound](../core-modules/auth.md#revocation-staleness-bound).
+2. **The audit trail's logger sink writes fields, not a JSON document.** The
+   `audit` logger's INFO line used to carry one pre-rendered JSON string as its
+   message; it now carries the message `audit_event` and one field per attribute
+   (`event_id`, `event_type`, `user_id`, `tenant_id`, `session_id`, `resource`,
+   `action`, `details`, `success`, `ip_address`, and `event_timestamp` for the event's
+   own instant). A log shipper that parsed the `event` field as JSON must read the
+   fields instead. File and database sinks are unchanged. A secret-named field that
+   holds `None` or `""` is no longer rewritten to `[REDACTED]`.
+3. **The rate limiter uses Redis only when it is declared.** With `CACHE_BACKEND` other
+   than `redis`, the limiter counts in the process (it used to dial the cache URL on
+   every check, fail, log, and then count in the process). A deployment that ran
+   `CACHE_BACKEND=local` beside a reachable Redis and relied on the limiter sharing it
+   must set `CACHE_BACKEND=redis`. After a Redis failure the limiter also stops asking
+   for 3 s; under `RATE_LIMIT_FAIL_MODE=closed` that is up to 3 s of extra `503` after
+   Redis comes back.
+4. **Gzip is cheaper and starts later.** Responses are compressed at level 3 (was 6)
+   and only from 1000 bytes (was 500).
+
+Not visible on the wire: the app no longer forces `ORJSONResponse` as the default
+response class (the framework serialises a modelled route's return value straight to
+JSON bytes; OpenAPI is unchanged), `page_params` is an `async` dependency, SSE streams
+use one reader task, and replay guards have awaitable twins.
+
+---
+
+## A bad hand-off setting is refused, a skill is judged before the catalog sees it, MCP tools are pinned, prompt versions are immutable
+
+**What changes.** Four places where text someone else wrote could reach every caller
+unreviewed, or a security setting could quietly mean nothing.
+
+1. **Crew hand-off.** `ORCHESTRATOR_CREW_HANDOFF` set to a value that names no mode
+   (`stict`, `on`, `true`) used to resolve to `raw` with one warning. A `Crew` or an
+   `LLMManagerSelector` built without a `handoff=` of its own now raises
+   `HandoffConfigError` (a `ValueError`) at construction, and the reader raises it again.
+   An unset or blank variable is the default, `raw`, which does not change before 2.0.
+   Under `strict`, a hierarchical crew also scans the manager's delegation brief and
+   review feedback and replaces a flagged paragraph by a marker; `raw` and `protected`
+   are byte-identical to before. The indirect-injection scan now reads HTML tags as it
+   reads markdown: an `<img>`, `<iframe>`, `<script src>`, `<link>`, `<embed>`, `<source>`,
+   `<audio>`, `<video>` or `<object>` whose URL is absolute (or `//host`) and carries a
+   query string, and an `<a>` whose query names `secret=`, `token=`, `conversation=` and the
+   like, are reported as `exfil_link`. Anything that scans external content (tool output,
+   MCP results, hand-offs, scraped pages) flags them.
+2. **Skill evolution** (library-only: nothing in the runtime calls it yet, so this changes
+   what you get when you wire it). The proposer **stages** a generated skill outside the
+   catalog (a hidden sibling of the managed root) and the gate publishes it only on
+   acceptance, by one rename. A rejected, denied or failed candidate is deleted: a first
+   version used to stay on disk, hash-valid and listed to every tenant, and was live for the
+   whole wait. A first version must score at least `min_first_score` (default `0.5`; `0.0`
+   was accepted), a non-finite score is refused, and `evolve()` holds a **new** skill for a
+   person unless you pass an `autonomy_policy`. Pattern text reaches the generator inside the
+   untrusted envelope; a generation carrying an instruction, an exfiltrating link, an HTML
+   comment, a multi-line description or more than 32 KiB is dropped; a revision is bounded
+   in bytes (`max_changed_bytes`, 4 096) as well as lines. `InMemoryPatternStore` is now
+   tenant-aware like the Postgres store. A root added with `register_skill_root` now ranks
+   **after** the plugin roots, so a managed skill can no longer replace a plugin's skill of
+   the same name. A managed root on a different filesystem than the staging root (a mounted
+   volume) publishes through a digest-verified copy instead of failing on the rename, and a
+   candidate waiting for a person is kept for up to seven days instead of being purged after
+   six hours.
+3. **MCP client.** The first `list_tools()` of a server pins each tool's `spec_hash`; a later
+   listing whose hash differs for a pinned tool **withholds** the tool (from `list_tools`
+   and from `call_tool`) until an operator calls `client.approve_tool(name)` or
+   `pool.approve_tool(server, name)`. `call_tool` also refuses a tool the listing withheld
+   (a reviewer's veto, an ambiguous name) and a name no listing named. A tool's
+   `inputSchema` is reduced to an allowlist before the model reads it: unknown and `x-*`
+   keywords dropped, `pattern`, `format`, `$ref`, `type` and property names validated
+   (a name is at most 64 word characters, `-` or `.`; `$filter`, `filter[status]` and
+   `Content Type` are dropped, with a warning when the property was `required`, because the
+   model provider would reject the whole request), `if`/`then`/`else`,
+   `dependentRequired`, `dependentSchemas` and `propertyNames` kept, and depth, nodes,
+   properties and total size capped (32 KiB). A schema over the budget is cut to fit, not
+   emptied.
+4. **Prompt registry.** A version is immutable. `PromptRegistry.register` and
+   `PromptSynchronizer.push_version` raise `PromptConflictError` when `name@version` exists
+   with a different template (the Postgres backend enforces it across replicas: its upsert no
+   longer replaces `template`), and the attempt is audited. Labels pushed with a version are
+   now written to the backend. A refresh that replaces the text behind a labelled version is
+   audited.
+
+**What you will see.**
+
+- **Startup / construction**: `HandoffConfigError: ORCHESTRATOR_CREW_HANDOFF='stict' is not a
+  hand-off mode. Use one of raw, protected, strict ...`.
+- **MCP**: `mcp_tool_spec_changed` at WARNING with the server identity and the tool name (once
+  per change, never the content); `MCPToolError: Tool 'x' is not available from this server`
+  on a call to a withheld tool; `mcp_tool_call_refused`; `mcp_schema_cleaned` (the count of
+  dropped keys), `mcp_schema_over_budget` (WARNING: the schema was cut to fit the byte
+  budget) and `mcp_schema_required_dropped` (WARNING: a required parameter did not survive
+  the allowlist; the server and tool, never the name).
+- **Skill evolution**: `Generated skill '...' dropped: <reason>` (the reason, never the text);
+  an approval request carrying `args_digest` and `args_preview`; `evolve()` returning a
+  rejected decision for a new skill when no approval channel is wired.
+- **Prompts**: `409 conflict` from `POST /prompts/{name}/versions` for a same-version re-post
+  with other text (the identical re-post is still `201`); `self_modify.reject` and
+  `self_modify.apply` records with `action="prompt.content"` carrying checksums;
+  `prompt_content_changed`.
+
+**Action:**
+
+- Fix any `ORCHESTRATOR_CREW_HANDOFF` that is not `raw`, `protected` or `strict`, or unset it.
+- If you wire skill evolution: provide an approval channel (`human_intervention=`), or pass
+  `autonomy_policy=AutonomyPolicy(level=AutonomyLevel.FULLY_AUTONOMOUS)` to opt out of the
+  review of new skills; point a validator that must run the candidate at
+  `writer.staged_path(name)` or an isolated catalog over `writer.staging_root`.
+- For an MCP server whose descriptions legitimately change (a date in a description, a new
+  version), approve the change after reading it: `pool.approve_tool("server", "tool")`. To keep
+  pins across restarts, persist `client.tool_pins.snapshot()` and `restore()` it before the
+  first listing.
+- Register a changed prompt under a new version, then move the label with
+  `POST /prompts/{name}/labels/{label}`. The admin route should pass the admin identity as
+  `actor=`; until it does, the audit record carries the request's user.
+- **Restore paths**: `MCPClient(..., pin_tools=False)` turns pinning off for a client;
+  `ORCHESTRATOR_CREW_HANDOFF` unset restores the default `raw`;
+  `SkillGate(writer, min_first_score=...)` sets the first-version bar; a version written
+  straight into the catalog with `ManagedSkillWriter.write()` is still reviewed by the gate;
+  there is no switch for the schema allowlist, the prompt immutability or the HTML scan.
+
+---
+
+## Token lifecycle: refresh rotation is atomic and bounded, OIDC keys expire and can be revoked, replay guards are shared
+
+**What changes.** Four places where a credential, or the key that verifies it, stayed
+trusted after the reason for trusting it had gone.
+
+1. **Refresh-token rotation.** A refresh token now carries the user's token epoch (`tv`)
+   and the time its lineage began (`family_iat`, both reserved claims), and so does every
+   token a rotation mints. Rotation consumes the presented `jti` with one atomic
+   `SET NX EX` (two concurrent rotations of one token could both succeed before; the loser
+   is now a replay and revokes the family), is never answered from the verify cache,
+   and is refused once the lineage is `JWT_REFRESH_ABSOLUTE_LIFETIME_DAYS` old (new, default
+   `30`, `0` disables). `revoke_user_tokens` therefore ends a stolen refresh token as well,
+   and the access tokens a rotation mints no longer escape later bumps. A refresh token
+   minted before this change has no `tv`: it keeps working until it expires only while the
+   user's epoch has never been bumped. After a bump it is refused when the bump has a recorded
+   time later than its issue time; a bump made before this release has no recorded time, so a
+   token minted before this release is refused for a user bumped before it (one forced re-login
+   for that cohort, never a mass logout).
+   `bump_user_epoch` now also records *when* it ran, and reports failure (`False` from
+   `revoke_user_tokens`) if it cannot.
+2. **OIDC relying party.** The JWKS is refreshed after `OIDC_JWKS_MAX_AGE_SECONDS`
+   (new, default `3600`) instead of living for the process, in the background and while
+   the old set keeps serving, so a slow provider stalls no request; `OIDC_ISSUER`, `OIDC_JWKS_URL`
+   and the discovered `jwks_uri` must be `https` (loopback `http` is the only exemption);
+   the discovery document's `issuer` must equal `OIDC_ISSUER`; discovery and JWKS bodies are
+   capped at 1 MiB; a federated token can be revoked (`OIDCVerifier.revoke_token`,
+   `revoke_user`, and `revoke_user_tokens` through the shared per-user timestamp; a token is
+   denied by its `jti`, else its `uti`, else a digest of its signed header and payload, never
+   by anything the holder can rewrite); a token
+   that carries `at_hash`/`c_hash`, an `id_token` `typ` header or `typ: ID` is refused as an
+   ID token; and with `OIDC_TENANT_CLAIM` set, a token lacking it is refused instead of
+   landing in the `default` tenant.
+3. **HMAC key ring.** `JWT_ACCEPT_LEGACY_SECRET_KEY` (new, default `true`, today's
+   behaviour) decides whether kid-less tokens are still verified against `SECRET_KEY` while
+   `JWT_KEYS` is configured; every HMAC ring entry must now be at least 32 characters.
+4. **Replay guards.** With `CACHE_BACKEND=redis` the TOTP guard and the signed workflow
+   trigger remember used codes and signatures in Redis (atomic `SET NX EX`), so they hold
+   across workers instead of once per process. The in-memory TOTP guard no longer evicts an
+   identity still inside its window to make room, and the trigger's in-memory memory now
+   keeps a signature for `2 x tolerance + 1` seconds (it forgot one stamped up to
+   `tolerance` ahead after `tolerance + 1`).
+
+**What you will see.**
+
+- **Rotation errors**: `Token has been invalidated` for a refresh token older than a bump,
+  `Refresh token has reached its maximum lifetime` (a `TokenExpiredError`) past the cap.
+  A lineage that began more than 30 days ago (a refresh token minted before this change counts
+  from its own issue time) is asked to sign in again at its next refresh.
+- **Startup**: a ring entry under 32 characters raises `ValueError` naming the `kid` (never
+  the value). In production, a ring with `JWT_ACCEPT_LEGACY_SECRET_KEY` still `true` logs
+  `jwt_ring_accepts_legacy_secret_key`.
+- **OIDC**: an `http` issuer or JWKS URL logs `oidc_disabled_insecure_configuration` at
+  ERROR and leaves OIDC unconfigured (local auth is unaffected). Tokens refused for the new
+  reasons log `oidc_id_token_refused`, `oidc_tenant_claim_missing` (naming the claim) or
+  `oidc_token_revoked_locally`; the client always sees the generic `Invalid OIDC token` /
+  `OIDC token has been revoked`. A provider outage when the JWKS is due logs
+  `oidc_jwks_refresh_failed_serving_stale` and keeps the last set serving, for up to 24 h
+  after the last good fetch; beyond that `oidc_jwks_past_ceiling_refusing` is logged and
+  federated tokens are refused until the provider answers. A key the provider withdrew is
+  honoured from the first request after a refresh lands.
+- **OIDC verification now reads the revocation store on every request.** With
+  `CACHE_BACKEND=redis` that is Redis (an unreachable Redis refuses the token, like the local
+  blacklist); otherwise a process-local store and, in production, the
+  `oidc_revocation_store_per_process` warning.
+- **Redis keys**: `baselith:replay:totp-*` and `baselith:replay:workflow-trigger:*` (hashed),
+  `{cache_prefix}:jwt_user_revoked_at:{user_id}` and `{cache_prefix}:oidc_denied:*`.
+
+**Action:**
+
+- Create the lineage's refresh token with `await handler.issue_refresh_token(...)` instead of
+  `create_refresh_token(...)`: the latter still works but leaves the token covered only by the
+  weaker legacy rule, and after a bump a token minted without `tv` before the bump is refused.
+- Replace any `JWT_KEYS` entry shorter than 32 characters (add a strong key, point
+  `JWT_ACTIVE_KID` at it, drop the weak one). Once the tokens minted before the ring have
+  expired, set `JWT_ACCEPT_LEGACY_SECRET_KEY=false` to retire `SECRET_KEY`.
+- Serve the OIDC issuer and JWKS over `https`; make the IdP emit the `OIDC_TENANT_CLAIM`
+  claim for every user, or unset the variable for a single-tenant deployment; present access
+  tokens, not ID tokens (there is no switch for the last two, nor for the https rule).
+- Set `CACHE_BACKEND=redis` where you run more than one worker or replica, so TOTP codes,
+  trigger signatures and federated revocations are single-use fleet-wide.
+- **Restore paths**: `JWT_REFRESH_ABSOLUTE_LIFETIME_DAYS=0` removes the lineage cap;
+  `OIDC_JWKS_MAX_AGE_SECONDS=31536000` makes the cached JWKS effectively process-long
+  again; unsetting `OIDC_TENANT_CLAIM` restores the `default` tenant for every federated
+  identity; `JWT_ACCEPT_LEGACY_SECRET_KEY` already defaults to today's behaviour;
+  `TOTPProvider(guard=InMemoryTOTPGuard())` keeps the TOTP guard per process.
+
+---
+
+## The data layer: checkpoint history is tenant-isolated, audit truncation is detected, erasure reaches run state
+
+**What changes.** Four gaps in how tenant data is isolated, retained and erased.
+
+1. **`agent_checkpoint_history` gets a tenant.** The table holds a full copy of the run
+   state per saved version and had no `tenant_id` column, so no row-level-security
+   policy covered it and the tenant purge never found it. Migration
+   `017_checkpoint_history_tenant` adds the column, an index on `(tenant_id, run_id)`
+   and the same `tenant_isolation` policy as the other tables; the Postgres store
+   writes the tenant on every snapshot. It joins `RLS_PROTECTED_TABLES`.
+2. **The RLS posture check says more, and a check that could not run is remembered.**
+   Besides the existing bypass verdict it now lists tenant tables outside the protected
+   list that no policy covers, policy-bearing tables the role owns without `FORCE`,
+   and the pgvector `vs_<collection>` tables (tenant only in a JSONB payload, which no
+   policy can read). In production with `DB_RLS_ENABLED=true`, a check that could not
+   run because the database was unreachable at boot leaves the pod *unverified* until
+   the first working checkout re-probes and finds the posture sound.
+3. **The audit chain notices truncation.** `verify_chain()` anchored on the first
+   surviving record, so deleting the newest records, or the whole table, still verified
+   (an empty table returned `ok=True, checked=0`). A keyed checkpoint in a second file,
+   `<AUDIT_DB_PATH>.checkpoint`, now records the count, oldest and newest sequence
+   number and head hash; every append and every retention purge keeps it current.
+   Verification is also single-flight and cached while the trail is unchanged. The
+   compliance profiles report `AUDIT_CHAIN_HMAC_KEY` when auditing is on.
+4. **Erasure reaches durable run state.** `POST /privacy/erase` removed only
+   interactions, feedback and the consent log. A `run_state` provider now also erases a
+   subject's checkpoints, their history snapshots and the tool-ledger rows of those
+   runs, and `purge_tenant_data()` returns a result that names the stores it did not read.
+
+**What you will see.**
+
+- **Migration 017** runs at boot (or `baselith db migrate` where
+  `DB_MIGRATIONS_ON_STARTUP=false`). Existing snapshots take their tenant from the parent
+  checkpoint, then from their own document, else `default`; on a very large history
+  table raise `BASELITH_MIGRATION_STATEMENT_TIMEOUT` for the backfill. **Run it before
+  the new code serves** when the runtime role is a least-privilege one with
+  `DB_RLS_ENABLED=true` in production: until the policy exists the startup check refuses
+  ("row-level security is not enabled on agent_checkpoint_history"), like for any
+  protected table. The Helm chart's pre-upgrade Job already orders it that way.
+- **Coverage lines in the log**: `Row-level security does not cover all tenant data: …`
+  at `ERROR` in production, `WARNING` elsewhere. Informational: it never refuses a boot.
+- **Unverified pods** log `Row-level-security posture is UNVERIFIED (…)` at `ERROR` and
+  `GET /health/ready` answers `503` until `Row-level-security posture verified on a live
+  connection` is logged. Nothing is recorded with `DB_RLS_ENABLED=false` or outside
+  production.
+- **A second file next to the audit database**, mode `0600`, created by the first
+  append or the first verification. Its directory must be writable by the audit user.
+  `GET /compliance/audit/verify` (and `ChainVerification.to_dict()`) gain
+  `truncated`, `checkpoint` and `observed`; a trail that lost records, an emptied table
+  or an older backup restored over a live trail now answers `ok: false, truncated: true`
+  with both sets of numbers. A database that predates the checkpoint keeps verifying and
+  has its baseline written on first use; whatever was removed before that is unknowable.
+  A crash between the chain's commit and the checkpoint's no longer reads as truncation
+  (and no longer leaves the count one short for good): the next append or verification
+  re-derives the checkpoint from the chain. A retention purge also writes a small
+  authenticated receipt (table `audit_purge`, created in the chain database on open)
+  that tells a purge whose checkpoint update was lost from the oldest records being
+  deleted by hand, which stays `truncated: true`. One state still reads as a wipe: a
+  purge that removed every record and lost its update; delete the `.checkpoint` file
+  once you have confirmed it.
+- **Profiles**: `BASELITH_COMPLIANCE_PROFILE` evaluates a new `AUDIT_CHAIN_HMAC_KEY`
+  requirement whenever `AUDIT_ENABLED=true`. It reports a gap for an unkeyed chain, and
+  under `BASELITH_COMPLIANCE_PROFILE_STRICT=true` that gap fails the boot.
+- **Erasure reports** list `run_state` under `erased` (or `failed`). The tenant purge's
+  return value is still the `{table: rows}` map (now a `dict` subclass,
+  `TenantPurgeResult`) with `.unreachable`: `{store: reason}` for each store the
+  deployment runs that the purge does not read (SQLite checkpoint file, consent log,
+  request register, audit trail, per-process caches). What is and is not covered:
+  [Privacy › Erasure coverage](../core-modules/privacy.md#erasure-coverage).
+
+**Action.**
+
+- Apply migration 017 before rolling the new code onto a least-privilege runtime role.
+- Where the audit trail is evidence, set `AUDIT_CHAIN_HMAC_KEY` (and
+  `AUDIT_CHAIN_REQUIRE_KEY=true`). An unkeyed checkpoint can be recomputed by anyone who
+  can write the files. Setting a key on an existing chain invalidates its older rows:
+  rotate at a chain boundary, as [Audit trail](../core-modules/audit-trail.md) describes.
+- Keep `<AUDIT_DB_PATH>` and `<AUDIT_DB_PATH>.checkpoint` on one volume and back them up
+  together. After a **deliberate** restore, delete the `.checkpoint` file: the next append
+  or verification writes a fresh baseline from the restored chain.
+- A readiness probe that goes `503` after a database outage on a production RLS
+  deployment is the unverified state: check the log line above, and fix the role
+  (least-privilege, see [Multi-tenancy](multi-tenancy.md#defense-in-depth-row-level-security))
+  rather than reaching for `BASELITH_ALLOW_RLS_BYPASS=true`.
+
+**Restoring the previous behaviour.** Migration 017 is reversible
+(`alembic downgrade 016_webhook_outbox` drops the policy, index and column), but only
+together with the previous release, whose store does not write the column. The audit
+checkpoint is removed by deleting the file (the chain itself is untouched). The coverage
+advice and the unverified state are inert with `DB_RLS_ENABLED=false`. The `run_state`
+provider is additive and has no switch; it exists only while `PRIVACY_ENABLED=true`.
+
+---
+
+## A nested agent follows the request's approval policy; failed-tool text is sealed
+
+**What changes.** Four things in the approval and tool-call path.
+
+1. **A typed `Agent` built inside an orchestrated request is gated by that request's
+   policy.** A plugin handler that built `Agent(tools=[...])` inside
+   `Orchestrator.process` got no policy at all: the standalone destructive-tool guard stood
+   down because the request was "orchestrated", and the agent's gate context carried
+   nothing, so a tool declared `destructive` ran with nobody asked, where the same agent
+   standalone would have refused it. The request now publishes its autonomy policy,
+   approval channel and checkpoint (`activate_request_gate`), and an agent left at the
+   default `autonomy_policy` takes them. With no request, or a request that published no
+   policy, the guard stays armed.
+2. **Workflow `HTTP` writes and `CODE` nodes can be held for approval, opt-in.** A catalog
+   run passed no gate context and these nodes never reached the chokepoint. The new
+   `WORKFLOWS_AUTONOMY_LEVEL` (empty by default) gives a catalog run an approval policy at
+   that level, with its durable checkpoint as the channel.
+3. **A redaction a hook asked for is now stored.** The checkpoint step and the trajectory
+   kept the arguments the model asked for after a pre-hook had them masked; they now hold
+   the masked copy. The step key and the approval digest are unchanged.
+4. **What a failed tool says is sealed as data.** `Error executing '<tool>': <message>`
+   and `Error: tool <tool> failed: <message>` carried the tool's message unbounded and
+   unscanned in the part of the observation the system prompt tells the model to believe.
+
+**What you will see.**
+
+- A nested agent's tool **declared** with a category that needs approval at the request's
+  level (everything but `read_only` at the default `SUPERVISED`) is asked about on the
+  request's channel; with a checkpoint and no channel the run pauses `awaiting_approval`
+  (decide through `/approvals`, then resume); with neither, the model receives an
+  `is_error` result saying approval is required. A tool left at the default category (a
+  plain callable) keeps running, as it did, and `agent_tool_undeclared_category_not_gated`
+  is logged once per tool name: the request's policy gates the categories authors wrote
+  down. An agent given its own `autonomy_policy` (an `AutonomyPolicy`, or an explicit
+  `None`) keeps governing itself.
+- With `WORKFLOWS_AUTONOMY_LEVEL=supervised`, a workflow run holds an `HTTP` node whose
+  method is not `GET`/`HEAD`/`OPTIONS` (`external_side_effect`) and a `CODE` node (`mutating`,
+  or `external_side_effect` when `SANDBOX_ENABLE_NETWORK` is on) as `awaiting_approval`,
+  named `workflow_http` / `workflow_code` in `/approvals`, with the node's own call as the
+  preview (masked by field name; the operator's credential appears by name only). `TOOL`
+  nodes are gated as before. At `semi_autonomous` the sandboxed `CODE` node passes and the
+  `HTTP` write is still held; `fully_autonomous` asks for nothing. With no checkpoint store
+  there is no channel, and the node fails with "no human-approval channel". Such a run is
+  durable, so its node outputs must be JSON-serialisable. A value that is not one of the
+  three levels is read as `supervised`, never as "off".
+- Checkpoint steps and trajectory entries of a call a hook redacted show `[IBAN_REDACTED]`
+  (or the kind's token) where they used to show the value.
+- A failed tool call reads
+  `Error executing 'fetch': <untrusted_tool_output tool="fetch">…</untrusted_tool_output>`:
+  the prefix and the tool name outside, the tool's words inside, bounded to 300 characters
+  (head and tail kept, the cut announced) and scanned like a success. An exception with no
+  message reads `Error executing 'fetch': ValueError`. The failure flag is unchanged. When a
+  ReAct loop runs out of iterations after a failing tool, the fallback answer shows that
+  envelope markup too.
+
+**Action:**
+
+- **Nested agents.** Declare the real category on each tool that does something
+  (`ToolDefinition(category="mutating")`, `"external_side_effect"`, `"destructive"`), so the
+  request's policy gates it; `"read_only"` for the rest. To restore the old behaviour for a deployment,
+  run the orchestrator at a looser level (`Orchestrator(autonomy_policy=AutonomyPolicy(level=AutonomyLevel.FULLY_AUTONOMOUS))`);
+  for one agent, construct it with `autonomy_policy=None` or its own `AutonomyPolicy`.
+- **Workflows.** Nothing, unless you want the gate: set `WORKFLOWS_AUTONOMY_LEVEL`
+  (`supervised` is the one to start with). To go back, unset it. Under the orchestrator's
+  flow handler the same variable also puts `HTTP` writes and `CODE` nodes under the request's
+  own policy.
+- **Stored arguments.** A consumer that read the unmasked value from a checkpoint step or
+  trajectory must read it from its own record; there is no switch back, by design.
+- **Failure text.** A tool that wants the model to read its failure plainly should return a
+  `SkillResult` with a short `message`, or raise with a short one; there is no switch back.
+
+---
+
+## Tool calls get thread pools of their own, a failed branch no longer leaves its siblings running, the scheduler starts runs together
+
+**What changes.** Three behaviours an operator can observe; two settings are new and
+both are off.
+
+1. **Blocking tool calls run on dedicated thread pools.** A synchronous tool of the
+   typed `Agent` or the ReAct loop, a workflow `TOOL` node's callable and a blocking
+   sandbox run each used to take a thread of the interpreter's default executor, the
+   one DNS resolution and audit appends also use (eight agents running eight
+   one-second tools made an unrelated `to_thread` wait 3.8 s). They now run on a
+   tool pool and a sandbox pool, each `ORCHESTRATOR_TOOL_THREADS` wide (new; unset:
+   `cpu_count + 4`, at most 32, what the default executor had), with the caller's
+   tenant and principal copied across the hop. **A workflow `TOOL` node's synchronous
+   callable used to run inline on the event loop**; it now runs on the tool pool, so
+   a callable that needs the loop thread (it touches a loop-bound object) must be a
+   coroutine function.
+2. **A failed `PARALLEL` branch, tool call or `ITERATION` item cancels the others.**
+   `asyncio.gather` left the siblings of a failed unit running after the run was
+   reported failed (still calling tools, spending budget); the siblings are now
+   cancelled and awaited before the failure is reported. A synchronous tool thread
+   already running cannot be interrupted, only abandoned.
+3. **The workflow scheduler starts due runs together.** `run_due` used to run due
+   workflows one after the other and `run_forever` awaited the whole pass. Runs now
+   start as tasks (`start_due`), `run_forever` only starts them, a workflow whose
+   previous scheduled run is still going is not started again (it stays due, once
+   however many fire times passed), and **a full runtime
+   (`WORKFLOWS_MAX_CONCURRENT_RUNS`) defers a run to the next pass instead of
+   recording it as a failure and emitting `on_failure`.** `WorkflowScheduler._run_one`
+   (private) changed signature.
+
+**Opt-in, off by default.** `ORCHESTRATOR_DURABLE_PARALLEL=true` overlaps the branches,
+tool calls and iteration items of a *durable* run; it becomes the default in 2.0, and a
+run recorded under either setting resumes under the other
+([Workflows › concurrent durable fan-out](../core-modules/workflows.md#concurrent-durable-fan-out)).
+`TASK_QUEUE_MAX_QUEUE_DEPTH` and `TASK_QUEUE_MAX_TENANT_INFLIGHT` (both `0`, off) refuse
+an enqueue with `503` / `429` plus `Retry-After`
+([Task Queue › Admission control](../core-modules/task-queue.md#admission-control-task_queue_max_queue_depth-task_queue_max_tenant_inflight)).
+
+**No change of verdict.** The indirect-injection scan skips patterns that cannot match
+and remembers its verdicts, a structured MCP payload scans each distinct string once,
+a tool's argument validator is built once, and the approval preview is built only when a
+person is asked; every one of them gives the answer it gave. The signed workflow trigger
+claims its replay slot in a worker thread instead of on the event loop
+(`TriggerVerifier.verify_async`).
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ORCHESTRATOR_TOOL_THREADS` | unset | Width of each blocking-work pool (tool calls, sandbox runs). |
+| `ORCHESTRATOR_DURABLE_PARALLEL` | `false` | Overlap the independent units of a durable run. |
+| `TASK_QUEUE_MAX_QUEUE_DEPTH` | `0` | Refuse an enqueue while the queue holds this many waiting jobs. `0` disables. |
+| `TASK_QUEUE_MAX_TENANT_INFLIGHT` | `0` | Refuse an enqueue while the tenant has this many jobs queued or running. `0` disables. |
+
+---
+
+## Deployment-wide routes are limited to the platform tenant
+
+**What changes.** An admin token bound to a tenant (`roles: ["admin"]`,
+`tenant_id: "acme"`) passed `require_admin` and `require_admin_or_job` on routes that act
+on the whole deployment, because the gate checked the role only. Those routes now also
+require the credential to belong to the **platform tenant**, which is `default` unless the
+new `PLATFORM_TENANT_ID` names another: plugin management and updates
+(`/api/plugins/*`, including `reload-all` and the metrics reset), the Backstage export
+(`/api/backstage/*`, including `POST /api/backstage/publish`), indexing (`/index/*`,
+`/reindex`) and `GET /status`. The compliance registers and the retention sweep already
+worked this way; they now follow the same setting.
+
+**What you will see.**
+
+- A single-tenant deployment, every API key and every token without a tenant claim are
+  bound to `default`: nothing changes for them.
+- A token bound to another tenant gets `403` on those routes: `plugin management spans
+  every tenant; it is limited to platform-level credentials`. The message names the
+  surface, never a tenant. Each refusal is counted
+  (`security_events_total{reason="platform_only"}`) and logged, and on those routes
+  audited (`AUTH_FAILED`, action `platform_only`). Tenant admins keep managing their own tenant through the
+  tenant-scoped routes; only the deployment-wide ones are closed to them.
+- With `PLATFORM_TENANT_ID` set to a dedicated id (for example `platform`), a token without
+  a tenant claim falls back to `default` and is an ordinary tenant with no platform power;
+  only a credential whose tenant equals the id passes. Configured `API_KEYS_ADMIN` and
+  `API_KEYS_JOB` keys are the operator's own credentials and follow the id, so they keep
+  reaching these routes; `API_KEYS_USER` and scoped keys stay in `default`. The setting is trimmed, must be non-empty and may not be `system`.
+- A multi-tenant deployment (`OIDC_TENANT_CLAIM` set, or `DB_RLS_ENABLED=true`) that keeps
+  `PLATFORM_TENANT_ID=default` gets one warning at startup, never a refusal.
+- An application that replaces `require_admin` / `require_admin_or_job` through
+  `app.dependency_overrides` and binds no principal is trusted to have decided: the tenant
+  check is skipped for it.
+
+**Action:**
+
+- A deployment whose tenant admins drove plugin management, the Backstage export, indexing
+  or `/status` must call them with a platform credential instead.
+- In a multi-tenant deployment set `PLATFORM_TENANT_ID` to a dedicated tenant and issue
+  operator tokens that carry it before relying on tenant isolation of those routes.
+- To restore the previous behaviour for a route you own, depend on `require_admin` /
+  `require_admin_or_job` rather than `platform_admin` / `platform_admin_or_job`; the core
+  routes above have no switch back.
+
+## Production refuses a short plaintext admin password; admin failures have a global ceiling
+
+**What changes.** Two changes to HTTP Basic admin credentials (`/admin`, `/metrics`).
+
+- **A short plaintext `ADMIN_PASS` is refused in production.** `ADMIN_PASS` is compared
+  with no key-derivation function. In production (or any environment the framework cannot
+  classify), `SecurityConfig` now refuses to build when `ADMIN_PASS` is shorter than 16
+  characters and `ADMIN_PASS_HASHED` is not set. A plaintext password of 16 or more
+  characters still starts, with one `ERROR` log recommending `ADMIN_PASS_HASHED`. With a
+  hash set, the hash governs and `ADMIN_PASS` is not checked. Outside production nothing
+  changes.
+- **A global ceiling on admin Basic failures.** The per-source lockout (5 failures lock an
+  address for 15 minutes) gave a guesser with many addresses a fresh budget per address.
+  Failed verifications from every source now also feed one shared window; past 50 in 60
+  seconds (the per-source threshold times 10, not configurable) it trips for one window.
+
+**What you will see.**
+
+- A production start with a short plaintext `ADMIN_PASS` fails with a `ValueError` naming
+  `ADMIN_PASS_HASHED` (never the password).
+- While the ceiling is tripped, a source that has not authenticated as admin within the
+  last 12 hours gets the lockout's `429` (`Account temporarily locked. Try again later.`)
+  before its credential is compared, so even the right password is refused until the
+  window passes. A source that signed in within 12 hours is unaffected and keeps its own
+  per-source lock. The `/metrics` scrape credential shares the check, so a scraper on an
+  address that never signed in as admin is refused too while it is tripped. Correct
+  credentials never move the counter. The trip is one `ERROR` log and
+  `security_events_total{reason="admin_global_ceiling"}`; each refusal counts as
+  `admin_global_throttle`.
+- API keys and bearer tokens never pass through it.
+
+**Action:**
+
+- Set `ADMIN_PASS_HASHED` (Argon2id: `python -c "from argon2 import PasswordHasher;
+  print(PasswordHasher().hash(input()))"`) and remove `ADMIN_PASS`; or lengthen the
+  plaintext password to 16 characters or more. There is no switch to accept a short
+  plaintext password in production: a short password is the thing the refusal exists for.
+- If an operator is told to retry during a distributed attack, they sign in again once the
+  window has passed (a minute); an address that has signed in is remembered for 12 hours.
+  There is no setting to widen the ceiling.
+
+## Each API key is its own principal, field encryption binds and always encrypts, and credentials read `_FILE`
+
+**What changes.** Three corrections to how a credential is identified, stored and supplied.
+
+- **One principal per API key.** A key configured in `API_KEYS_USER`, `_ADMIN`, `_JOB` or
+  `_SCOPED` authenticated as one `user_id` shared by its whole class (`user-api`,
+  `admin-api`, `job-service`, `scoped-api`). It now authenticates as `<class>:<fingerprint>`,
+  for example `user-api:3fa9c0b1d2e4`: the first 12 hex characters of the key's SHA-256
+  digest, the digest the rate limiter already keys on, never the key. Role, tenant and
+  scopes are unchanged, and a key registered at runtime with
+  `register_key(key, user_id="...")` keeps the id it was given. No authorization decision
+  compared those four literals.
+- **`FieldEncryptor.encrypt()` always encrypts.** It returned an input that began with `enc:`
+  unchanged, so a user value such as `enc:hello` was stored in clear and a later read raised
+  `DecryptionError`. The string API also bound no associated data, so a ciphertext copied
+  from another row decrypted for the caller. `encrypt`, `decrypt` and `rewrap` now take an
+  optional `context=` (build one with `field_context(tenant, table, column, row_id)`);
+  a token written with it is labelled `enc:v2:` and only opens when the same context is
+  supplied. Every `enc:v1:` token written by an earlier release still decrypts, and
+  nothing is bound unless the caller passes a context. The only framework caller, the
+  Postgres webhook store, uses the bytes API with its own AAD and is untouched.
+- **`<NAME>_FILE` supplies the framework's own credentials.** `SECRETS_BACKEND` only ever
+  reached connector credentials (`get_secret`); `SecurityConfig` and `StorageConfig` bound
+  `SECRET_KEY`, `DB_PASSWORD` and the rest from the environment, so mounting them as files
+  under `SECRETS_DIR` left them unset. `SECRET_KEY_FILE`, `ADMIN_PASS_FILE`,
+  `ADMIN_PASS_HASHED_FILE`, `API_KEYS_USER_FILE`, `API_KEYS_ADMIN_FILE`,
+  `API_KEYS_JOB_FILE`, `API_KEYS_SCOPED_FILE`, `JWT_SIGNING_KEY_FILE`, `JWT_KEYS_FILE`,
+  `METRICS_PASSWORD_FILE`, `DATA_ENCRYPTION_KEYS_FILE` and `DB_PASSWORD_FILE` now read the
+  value from the named file. The documentation and `.env.example` had said
+  `SECRETS_BACKEND=file` did this; they now say what it does.
+
+**What you will see.**
+
+- **Per-key identity.** Audit rows, `AUDIT | AUTH` lines, conversation-history keys, quota
+  buckets and MCP session owners separate per key. A quota budget that every user key
+  shared (`QUOTAS_ENABLED`) becomes one budget **per key**, so N keys of a class can now
+  spend N times what the class could. A conversation history written under the shared id
+  (`user-api:<conversation_id>`) is orphaned: the same `conversation_id` starts a fresh
+  history under the new id, and the old one expires with its TTL. A SIEM rule or dashboard
+  that matches `user_id = "user-api"` must match the `user-api:` prefix.
+- **Weak encryption keys.** A `DATA_ENCRYPTION_KEYS` entry that is not a base64 32-byte key
+  and is shorter than 32 characters logs `SECURITY: DATA_ENCRYPTION_KEYS entry '<id>' is a
+  passphrase shorter than 32 characters` at `ERROR` in production and `WARNING` elsewhere.
+  It names the id, never the value. Nothing else changes: the key derives and decrypts
+  exactly as before and the configuration still builds.
+- **`_FILE` errors.** A `*_FILE` that names a file the framework will not read stops
+  startup with `SECRET_KEY_FILE=<path>: <reason>` (missing, not a regular file,
+  world-writable, over 64 KiB, not UTF-8, empty). It never falls back to the variable.
+  `X` and `X_FILE` both set logs a warning and uses `X`; an empty `X` counts as unset.
+
+**Action:**
+
+- To keep the shared per-class identity (and with it the old quota buckets and
+  conversation histories), set `API_KEY_PER_KEY_PRINCIPAL=false`; the histories orphaned by
+  the change are readable again.
+- Re-budget quotas if one key per integrator is now the unit you meant; a key that must
+  keep sharing a budget with another should stay on the opt-out.
+- A caller that relied on `encrypt()` being idempotent calls `encrypt_if_plain()` instead.
+  A row stored in clear because its value started with `enc:` has to be repaired by hand;
+  `decrypt` raises on it.
+- To adopt context binding on an existing column, `rewrap(token, context=...)` each row
+  (it re-binds a `v1` token on the way), then pass `require_context=True` when reading.
+  **Rolling the framework back after binding rows** leaves the `enc:v2:` tokens unreadable
+  to the older release (`Unsupported token scheme enc:v2`); unbound writes stay `v1` and
+  roll back freely.
+- To leave a weak key, add a `openssl rand -base64 32` key under a new id, make it
+  `DATA_ENCRYPTION_ACTIVE_KEY_ID`, `rewrap` every token that `needs_rotation`, then drop
+  the old entry ([Security & Encryption](../core-modules/security.md#weak-keys)).
+- To feed the framework from mounted secrets, point the `*_FILE` variables at the files and
+  unset the plain ones. To restore the previous behaviour, set the variables again; an unset
+  `*_FILE` is ignored.
+
+## Production refuses a template credential; the quickstart stays on loopback
+
+**What changes.** Four defaults move toward fail-closed, and the release workflow stops
+trusting a bare tag name.
+
+- **Template placeholders.** `SecurityConfig` raises at construction in production (and in
+  any environment the framework cannot classify) when `SECRET_KEY`, `JWT_KEYS`,
+  `JWT_SIGNING_KEY`, `API_KEYS_USER`/`_ADMIN`/`_JOB`/`_SCOPED`, `ADMIN_PASS`,
+  `ADMIN_PASS_HASHED`, `METRICS_PASSWORD` or `DATA_ENCRYPTION_KEYS` still holds the
+  `__CHANGE_ME__` token (or `changeme`, `change_me`, `todo`, `dummy`). The message names the
+  setting, never the value. Elsewhere it logs a warning, so `cp .env.example .env` keeps
+  working. A failed `SecurityConfig` validation no longer prints its input either, so a real
+  credential next to a bad one stays out of the logs.
+- **Quickstart bind.** `docker-compose.core.yml`, `compose.yaml` and the project template
+  `baselith init` writes publish the API on `127.0.0.1` (`BASELITH_BIND_ADDRESS`, default
+  `127.0.0.1`). They run with `AUTH_REQUIRED=false`; Docker would otherwise publish them on
+  every interface and bypass the host firewall.
+- **Strict plugin integrity in the production assets.** `configs/.env.production` and
+  `values-production.yaml` set `BASELITH_REQUIRE_SIGNED_PLUGINS=true`. Production already
+  refused an unsigned plugin; strict mode also refuses one whose digest matches only a
+  superseded hash surface.
+- **Redis eviction.** Startup reads the cache Redis's `maxmemory-policy` and logs an ERROR in
+  production (INFO elsewhere) when the server caps memory and evicts: revocation tombstones
+  and replay nonces are keys in it. A server that denies `CONFIG GET` is not reported.
+- **Accepted-risk register.** An entry of `.trivyignore.yaml` with a missing or unreadable
+  `expired_at` is treated as expired by `scripts/audit_ignores.py` (it was kept forever).
+- **Request rate limit.** The per-minute bucket follows the credential that authenticated.
+  Before, it was keyed on the `X-API-Key` header whenever one was present, so a holder of a
+  valid key sending `Authorization: ApiKey <key>` plus a different throwaway `X-API-Key` on
+  each request got a new bucket every time; and `Authorization: ApiKey <key>` alone was
+  limited per client address instead of per key. Clients that send only `X-API-Key` keep
+  their bucket.
+- **Release image.** The workflow resolves the tag to one commit that must already be on
+  `main`, builds that commit in every job, and moves `latest` and the major and minor tags
+  only forward.
+
+**Action:**
+
+- A deployment running on the template values stops starting in production: generate real
+  ones (`python -c "import secrets; print(secrets.token_urlsafe(48))"`).
+- To expose the quickstart API to the network, set `BASELITH_BIND_ADDRESS=0.0.0.0` in
+  `configs/.env.docker.core` and put authentication in front first.
+- A marketplace plugin refused under strict mode is re-signed (`python
+  scripts/sign_changed_plugins.py baselith/plugins/<name>`); to restore the previous
+  behaviour set `BASELITH_REQUIRE_SIGNED_PLUGINS=false`.
+- If the startup ERROR names an evicting policy, move to `maxmemory-policy noeviction` (or no
+  `maxmemory`) on that Redis, or give security state a Redis of its own.
+
+## The chat WebSocket is metered like a request
+
+**What changes.** `QuotaMiddleware` and `CostControlMiddleware` only ever saw HTTP, so a
+caller who had spent a daily or monthly quota could keep chatting on `/v1/chat/ws`, every
+turn running with no token, graph-query or hop ceiling. Each turn now takes a quota unit
+(identity and tenant, when `QUOTAS_ENABLED`) and opens a cost context.
+
+**What you will see.**
+
+- With quotas on, a turn over budget answers an `error` frame
+  (`"Quota exceeded for the daily window"`, with `retry_after`) and the socket stays open;
+  a quota store that is down refuses the turn (`"Quota service unavailable"`). The unit is
+  given back when the chat service failed before it streamed, and kept otherwise.
+- A turn that breaches `AGENT_MAX_TOKENS` or a graph limit ends with
+  `"Request budget exceeded for this deployment."`.
+- A frame over 128 K characters closes the socket with code `1009` before it is parsed, and
+  a frame that is not a JSON object (or is binary) costs an `error` frame; both used to be
+  an unhandled error that dropped the connection.
+
+**Action:** a client that kept one socket open past its quota must now handle those
+`error` frames (none is followed by `final`). Nothing changes with quotas off, except the
+cost ceilings now apply.
+
+## `POST /feedback` bounds `sources`
+
+`sources` takes at most 50 references, each within per-field limits (`document_id` and
+`origin` 256 characters, `title` 512, `url`, `path` and any other text field 2048, a
+free-form object at most 32 fields), on the typed branch and on the legacy fallback branch
+alike. A payload over a limit is a `422` (it was accepted and fanned out to one graph write
+per distinct `document_id`); the `422` no longer echoes the submitted values. The graph
+writes themselves run at most 8 at a time. A conforming payload is unaffected.
+
+## A queued agent run keeps its own conversation history
+
+A run submitted to `POST /agent/async` filed its conversation history under
+`anonymous:<conversation_id>`, so two users who sent the same `conversation_id` read and
+appended to one history. It is now keyed by the enqueuing user (the bound agent
+principal's user), the same key that user's `POST /chat` turns use. A history a queued run
+wrote before the upgrade stays under `anonymous:` and is no longer continued.
+
+## Rejection audit rows are budgeted, a failed retention sweep fails, and tool arguments leave the logs
+
+**What changes.** Four small corrections to what a deployment writes down.
+
+**What you will see.**
+
+- **`auth.failed` rows are capped per source.** A request with no credential, and an
+  authenticated principal refused with `403`, used to write one audit row each, without
+  limit. Per client bucket (per credential for a `403`) and window the first
+  `AUTH_FAILURE_LIMIT_PER_MINUTE` rows (five times that for a `403`) are written as
+  before; the rest become one summary row per window, `action` `unauthorized_suppressed` /
+  `invalid_credential_suppressed` / `forbidden_suppressed` with `details.suppressed`, and
+  each is counted in `security_events_total{reason="audit_suppressed"}`. A request with no
+  credential and one whose credential did not verify have separate budgets, a `403` is
+  budgeted per credential (two API keys of one role class do not share one), and a ceiling
+  of ten times the per-source budget bounds the rows per outcome across all sources
+  (`details.scope = "all_sources"`). The budget check does not move
+  `security_events_total{reason="rate_limited"}`. A query that counted `auth.failed`
+  rows to measure attack volume must add `details.suppressed`. The responses are
+  unchanged. See [Middleware › Audit rows are budgeted](../core-modules/middleware.md#audit-rows-are-budgeted).
+- **The retention sweep reaches every tenant and says when it failed.** The scheduler
+  and `POST /privacy/retention/sweep` now run as the `system` tenant (the route after
+  its platform-credential check), so under `DB_RLS_ENABLED=true` they purge every
+  tenant's expired rows instead of none or one tenant's. A provider that raises is a
+  failed sweep: `RetentionReport.failed`, an error-level log, a `privacy.retention`
+  audit event with `success=false`, `mas_privacy_retention_sweeps_total{outcome="failed"}`,
+  and `500` (`code: retention_sweep_failed`) from the route instead of `202` with
+  `purged: 0`. A deployment that has been running RLS with retention enabled may now
+  purge a backlog on its first sweep. The sweep's audit record carries tenant `system`.
+- **Log fields.** `mcp_tool_call` (was an unstructured `MCP tool call: tool=…,
+  arguments={…}` line) carries `tool_name`, `argument_count` and `arguments_digest` (a keyed HMAC,
+  comparable within one process only), no value; the `mcp_client_connecting` record of a stdio server carries `executable`,
+  `arg_count` and `server` instead of `command`; `mcp_tool_output_schema_violation`
+  carries `keyword` and `path` instead of `error`. A log query or alert reading the old
+  fields has to read the new ones.
+- **`TaskQueueConfig` redacts the broker password.** `repr()`, `str()`, `model_dump()` and
+  `model_dump_json()` no longer print `user:password@` of `QUEUE_REDIS_URL` /
+  `TASK_QUEUE_REDIS_URL`; `get_redis_url()` still returns the real URL.
+
+## Work carries the identity it was started under
+
+**What changes.** `baselith.core.auth` exports `AgentPrincipal`, `current_principal`,
+`bind_principal`, `reset_principal` and `principal_from_user`: who acts, through which
+client and with which granted scopes (see [The agent principal](../core-modules/auth.md#the-agent-principal)).
+It is bound by the HTTP and MCP gates, carried in a queued job's metadata, recorded with a
+durable run and bound again when it resumes, and a verified A2A peer becomes its client.
+
+**What you will see.**
+
+- A `tool.invoke` / `tool.blocked` audit record gains `details.client_id` (and, for a
+  delegation, `details.delegated` and `details.on_behalf_of`); its `user_id` comes from the
+  principal when no request bound one (a queued job, a resumed run). `ToolHookEvent` gains
+  `user_id` and `client_id`; an approval request gains `requested_by` and its description
+  names the user and the client. Every one of these is absent when nothing is bound, and a
+  hook that does not read them is unaffected.
+- A job enqueued under a principal carries `meta["principal"]`. It is not `user_id`: that key
+  rebinds the user context, which decides where a `personal` plugin keeps its data. A caller's
+  own `meta` cannot replace it, a record the worker cannot read binds a principal that holds
+  nothing, and a dead-lettered job keeps it, so a replay runs under it again.
+- A durable run started under a delegation resumes under it: it no longer finishes with the
+  owner's whole authority after a restart. A run recorded before this, or started with
+  nothing bound, resumes as it did; a record that cannot be read, or that names another
+  tenant than the checkpoint's, resumes as a principal that holds nothing.
+- `baselith.core.context` is now a recorded **stable** module in the [stability
+  tiers](api-stability.md); nothing about its behaviour changes.
+
+**What does not change.** The core makes no authorization decision on the principal: it is
+evidence, and a consumer that enforces scopes reads it.
+A per-tool required scope, a per-client rate limit and per-peer grants stay for a later
+release and will be announced here first.
+
+## A crew result says whether the manager reviewed a task
+
+`TaskResult` gains `reviewed: bool | None`. In the hierarchical process it is `True` when the
+manager judged the output and `False` when the review could not be obtained or read (the
+manager failed, or answered something that is not the expected JSON) and the task was
+approved by default. Nothing else changes: the review stays fail-open, `review` still reads
+`"approved"` in that case, and the field is `None` outside the hierarchical process.
+
+## Crews: the hand-off default becomes `protected` in 2.0
+
+**Nothing changes in this release.** A crew still pastes each task's output into the
+next task's prompt unchanged, and a group-chat moderator still reads the transcript
+unchanged. From `2.0` the default is `protected`: each output is cut to the
+tool-output budget (8000 characters unless `BASELITH_TOOL_OUTPUT_MAX_CHARS` says
+otherwise, keeping the head and the tail), scanned, and wrapped in the
+untrusted-content envelope that marks it as data. A task that relied on receiving a
+long output whole would receive its head and tail.
+
+A process that never chose logs one warning, and raises one `DeprecationWarning`,
+the first time a hand-off is resolved from the unset setting. To keep today's
+behaviour when the default moves, or to remove the warning now, choose:
+
+```bash
+ORCHESTRATOR_CREW_HANDOFF=raw        # the behaviour of every release so far
+ORCHESTRATOR_CREW_HANDOFF=protected  # the behaviour of 2.0, available now
+```
+
+One crew chooses for itself with `Crew(..., handoff=RAW_HANDOFF)` and one moderator
+with `LLMManagerSelector(..., handoff=RAW_HANDOFF)`; an argument always wins over the
+setting. Under `protected` an output that is cut is logged
+(`handoff_output_truncated`, with the source and the sizes), so a deployment can find
+the crews a smaller budget would affect before the default moves.
+
+**Durable crews.** A step of a durable crew is keyed by a hash of its prompt, so a
+crew that resumed under a different hand-off than it started under used to run every
+task after the first one again, tool effects included. A durable crew now records the
+mode it starts under, as a step of its own (category `crew_handoff`, before its first
+task), and resumes under it, so changing the setting, or the default moving in 2.0,
+never changes a run in flight. A run recorded before this release has no such step; it
+keeps the behaviour it had: the setting if an operator set one (changing an explicit
+setting by hand with such a run in flight still re-runs the tasks after its first), and
+`raw` otherwise. A crew given a `handoff=` argument is never recorded: the argument is
+the developer's decision. A parallel crew hands nothing over and records nothing.
+
+## An approval decision answers the request the reviewer saw, and the reviewer can read it
+
+**What changes.** `POST /approvals/{run_id}/decision` used to record the decision on whatever
+the run held pending when it arrived and to replace one already there, so a retried POST or
+a stale listing could approve a later, different call unseen, and a denial could be turned
+into an approval before the resume. The route now takes the `tool_name` and `args_digest`
+that `GET /approvals` returns under `pending_approval`, always refuses to overwrite a
+decision, and answers **409** when the request does not match or is already decided. Separately,
+the argument preview a reviewer is shown no longer hides data without saying so, and a
+synchronous approval channel is now shown the arguments too.
+
+**What you will see.**
+
+- The two body fields are optional. A client that sends neither keeps working, is recorded as
+  before and gets `"bound": false` in the response (new field; `true` otherwise) plus an
+  `approval_decision_unbound` warning in the server log. **Sending neither is deprecated**:
+  echo the listing's values. The first-party SDKs take them as `decide_approval(...,
+  tool_name=, args_digest=)` and `decideApproval(runId, { approved, tool_name, args_digest })`,
+  and report `bound` on the result.
+- A second decision on one request is a `409` with code `approval_already_decided`; a decision
+  for a request the run no longer holds is a `409` with code `approval_mismatch` and records
+  nothing. A client that retried a decision on purpose now has to treat `approval_already_decided`
+  as "someone answered first".
+- `args_preview` is rebuilt: strings are masked one by one by the name they sit under instead
+  of over the serialised JSON, so a field named exactly `code` (the Tree-of-Thoughts
+  `execute_code` gate) is shown as code instead of `[REDACTED]` unless its value is a
+  credential (a verification code, a long unbroken token). Every other credential name keeps
+  blanking its string whatever it holds, `key`, `pin`, `otp`, `totp`, `sig`, `signature`,
+  `session`, `session_id` and `sid` included, and a mapping or list under one is blanked
+  whole; only a bare number under them or under a count name such as `token_count` is shown.
+  The preview shows no more than the one it replaced, except for that source text and for
+  numbers. A long field keeps its head and tail with
+  `[N of M chars omitted]` between them, so a few long fields no longer push a recipient or a
+  URL out of view, and a container that is cut says how many fields or items are not shown.
+  The text is still at most 1000 characters and the digest is unchanged, so a pause persisted
+  by an earlier release is matched as before.
+- `enforce_approval` passes `args_preview` and `args_digest` in the `context` of a synchronous
+  `human_intervention.request_approval` call, each only when the caller supplied it. A channel
+  adapter has to render them; the description is unchanged. When a requester or a reason is
+  put in front of a stored preview, it is the lead that is shortened, not the arguments.
+
+See [REST API](../api/rest.md) and
+[Orchestration › What the reviewer reads of the arguments](../core-modules/orchestration.md#approval-preview).
+
+## A credential no longer travels over plain http to a public host
+
+**What changes.** The rule the inference client already applied (a bearer token goes over
+`https`, or over `http` only to loopback or a cluster-internal host) now covers the MCP
+Streamable HTTP client, the connector HTTP path and the webhook dispatcher. Each refuses
+before a byte is sent.
+
+**What you will see.**
+
+- An `MCPClient`/`HTTPClientTransport` with `Authorization`-style `headers` or an `auth`
+  provider for an `http://` URL on a dotted public name raises `MCPBlockedError` at
+  construction; a credential an `auth` provider or the 401 hook returns later is refused
+  the same way.
+- Names that point at the local machine (`host.docker.internal`, `host.containers.internal`,
+  `*.localhost`) count as private; a URL that embeds `user:password@`
+  counts as a credential, and a single label that is really a number (`134744072`) as an address.
+- A `ConnectorHttp` request carrying a credential header to an `http://` public host raises
+  `ConnectorEgressError`.
+- `POST /webhooks` with a credential header (`Authorization`, `X-Api-Key`, anything named
+  `*token*`/`*key*`/`*secret*`, a cookie) and a plain-`http` public URL answers `422`. A
+  stored endpoint like that now fails each delivery with `last_error` =
+  `insecure_credential_transport` and sends nothing.
+
+**Action:** move such endpoints to `https`, a cluster-internal name or loopback. There is no
+setting to turn the check off. See
+[credentials in the clear](../core-modules/security.md#credentials-in-the-clear).
+
+## Webhook delivery records and endpoint views show less
+
+`GET /webhooks/deliveries` and the replay route no longer return the SSRF guard's sentence
+(`resolves to a blocked address (10.0.0.5)`) in `last_error`: a blocked dispatch is stored
+as `ssrf_blocked`, and a record an older build wrote is cut back to that code when shown.
+`POST /webhooks` and `GET /webhooks` return each custom header with its value masked as
+`***` (the names stay); delivery still uses the real values. A client that read a header
+value back from the API must keep its own copy.
+
+## Child processes no longer inherit the application's secrets
+
+The marketplace installer's `git clone`, `pip install` and `pip uninstall`, and the
+`run_skill_script` tool, started their child with the full process environment, which holds
+every `.env` secret. They now get an allowlisted environment
+([`scrubbed_env`](../core-modules/security.md#child-process-environment)): installs keep
+`PATH`, `HOME`, proxy and CA variables and `PIP_*`; a skill script gets `PATH`, `HOME`, the
+locale, the temp directory and the interpreter's encoding switches only.
+
+**Action:** a bundled skill script that read a credential from `os.environ` must get it
+another way (a file next to it, an argument). An installer behind a proxy or private CA
+needs nothing: those variables are kept.
+
+## AP2: intents are bounded and a consumed intent stays consumed
+
+Nothing in the runtime calls `verify_chain` or `execute_payment` yet, so this reaches only
+code that does. `sign_intent` and `verify_chain` now refuse an intent that stays valid for
+more than 7 days (`MAX_INTENT_LIFETIME_SECONDS`, the time the replay ledger remembers it)
+and any mandate holding `nan` or `inf`. The ledger key is the signer's key fingerprint plus
+the intent id (an id consumed under the old bare key is not recognised). A configured Redis
+whose client cannot be built now raises `ReplayLedgerUnavailableError` instead of falling
+back to a per-process ledger. See [AP2](../core-modules/ap2.md#intent-lifetime-and-finite-numbers).
+
 ## The AP2 payment chain has its own package
 
 `baselith.core.world_model` held two unrelated things: a predictive simulation, and
@@ -38,15 +1030,16 @@ logging configuration that targets them by name.
 ## Crews can protect the hand-off between tasks
 
 A crew pastes each task's output into the next task's prompt, and a group-chat moderator
-reads the transcript. The default behaviour is unchanged. Set
+reads the transcript. The default behaviour is unchanged (see the entry above for
+when that changes). Set
 `ORCHESTRATOR_CREW_HANDOFF=protected` to bound those outputs, scan them and wrap them in
 the untrusted-content envelope for every crew and moderator in the deployment (a crew's
 `handoff=` argument always wins). Check on your own model that a downstream task still
 follows its description when the previous output is marked as data before you switch a
 planner-and-executor crew over. `ORCHESTRATOR_CREW_HANDOFF=strict` also withholds each
 paragraph the scan flags as an instruction to the model; a legitimate paragraph that
-quotes an injection phrase is withheld too, so try it on your own traffic first. A durable crew resumed after the setting changes replays
-its first task and runs the rest again.
+quotes an injection phrase is withheld too, so try it on your own traffic first. A durable crew started before the entry above
+resumed after an explicit setting changes replays its first task and runs the rest again; one started after it keeps its mode.
 
 ## Skills generated by `skill_evolution` need three sections
 

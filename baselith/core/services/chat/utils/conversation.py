@@ -10,6 +10,13 @@ authenticated user. The history cache is already tenant-scoped
 (``baselith.core.chat.dependencies``), but inside one tenant an id chosen by the client
 — ``"1"``, a replayed id — would otherwise hand one user's conversation to
 another as prompt context.
+
+"The authenticated user" is the bound user context or, where there is none, the
+user of the bound :class:`~baselith.core.auth.principal.AgentPrincipal`. A queued
+agent run has only the latter: its job metadata carries the principal but,
+deliberately, no ``user_id`` (that key would rebind where a ``personal`` plugin
+keeps its data), so keying on the user context alone filed every queued run under
+``anonymous`` and let any two users who sent the same id share one history.
 """
 
 from __future__ import annotations
@@ -17,6 +24,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from typing import Any
 
+from baselith.core.auth.principal import current_principal
 from baselith.core.context import get_current_user_id
 from baselith.core.observability.logging import get_logger
 from baselith.core.services.chat.utils.history import ChatHistoryManager, HistoryTurns
@@ -25,6 +33,23 @@ logger = get_logger(__name__)
 
 HISTORY_TEXT_KEY = "history_text"
 _ANONYMOUS = "anonymous"
+
+
+def _caller_id() -> str:
+    """Who the conversation belongs to: the bound user, else the principal's user.
+
+    The user context wins (it is what a request binds); the principal is the
+    fallback for work that runs without one, a queued job above all. Only an
+    identity that authenticated is ever bound to either, so ``anonymous`` means
+    "no caller", never "a caller who chose the name".
+    """
+    user_id = get_current_user_id()
+    if user_id:
+        return user_id
+    principal = current_principal()
+    if principal is not None and principal.user_id:
+        return principal.user_id
+    return _ANONYMOUS
 
 
 def conversation_key(conversation_id: str | None) -> str | None:
@@ -39,7 +64,7 @@ def conversation_key(conversation_id: str | None) -> str | None:
     """
     if not conversation_id:
         return None
-    return f"{get_current_user_id() or _ANONYMOUS}:{conversation_id}"
+    return f"{_caller_id()}:{conversation_id}"
 
 
 async def load_history(

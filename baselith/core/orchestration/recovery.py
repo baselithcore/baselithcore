@@ -23,74 +23,63 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.checkpoint import (
-    STATUS_FAILED,
-    STATUS_RUNNING,
     CheckpointStore,
 )
-from baselith.core.orchestration.checkpoint_errors import (
-    CheckpointConflictError,
-    CheckpointLeaseHeldError,
+from baselith.core.orchestration.checkpoint_projection import (
+    RunState,
+    project_run_states,
 )
-from baselith.core.orchestration.checkpoint_lease import lease_is_live, was_yielded
-from baselith.core.orchestration.run_completion import notify_resumed_completion
+from baselith.core.orchestration.recovery_resume import resume_eligible, resume_one
+from baselith.core.orchestration.recovery_stale import (
+    StaleSweepReport,
+    last_progress_at,
+    sweep_stale_runs,
+)
 
 logger = get_logger(__name__)
+
+#: Runs one sweep re-enters at the same time. Each resume is a whole agent loop
+#: (LLM and tool calls), so the bound is small: it exists to drain a backlog in
+#: a fraction of the time, not to turn recovery into a load spike.
+DEFAULT_RESUME_CONCURRENCY = 4
+
+#: How many listed runs one cycle projects (one statement). The sweeps used to
+#: load up to 50 and 20 runs one by one; a window this size costs the server about
+#: the same and a single round trip, and it lets the resume pass pick its runs
+#: from further than the head of the list (a few long-silent leased runs at the
+#: front no longer hide everything behind them).
+INSPECT_WINDOW = 100
+
+#: Cycles in a row the loop runs without sleeping while a backlog remains, so a
+#: backlog drains at the speed of the resumes, not one batch per interval, yet a
+#: pathological one cannot monopolise the replica for ever.
+MAX_BURST_CYCLES = 20
 
 
 @dataclass
 class RecoveryReport:
-    """Outcome of one recovery sweep."""
+    """Outcome of one recovery sweep.
+
+    Attributes:
+        resumed: Runs re-entered and finished by this sweep.
+        failed: ``run_id`` to error, for resumes that raised.
+        skipped: Runs listed but left alone (not ``running``, live lease, claimed
+            by another worker, still within the silence guard, or gone).
+        backlog: Runs that were eligible but beyond ``max_runs``, plus runs listed
+            beyond the inspected window: a lower bound on what the next sweep has
+            to do. ``0`` means this sweep saw everything.
+    """
 
     resumed: list[str] = field(default_factory=list)
     failed: dict[str, str] = field(default_factory=dict)
     skipped: list[str] = field(default_factory=list)
-
-
-def last_progress_at(checkpoint: Any) -> float:
-    """When this run last demonstrably moved.
-
-    The newer of ``updated_at`` (bumped on every step save) and the
-    per-attempt loop heartbeat ``plugin_data["loop_last_progress_at"]``. Both
-    sweeps read the same value: "has this run gone quiet?" must not have two
-    answers, or a run could be simultaneously fresh enough to re-enter and
-    silent enough to fail.
-    """
-    heartbeat = 0.0
-    plugin_data = getattr(checkpoint, "plugin_data", None) or {}
-    raw = plugin_data.get("loop_last_progress_at")
-    if isinstance(raw, int | float):
-        heartbeat = float(raw)
-    return max(float(getattr(checkpoint, "updated_at", 0.0) or 0.0), heartbeat)
-
-
-async def _process_as_tenant(orchestrator: Any, checkpoint: Any, run_id: str) -> Any:
-    """Re-enter ``process(..., resume=True)`` bound to the run's tenant.
-
-    The ambient tenant contextvar is set for the duration of the call (so
-    tenant-scoped storage, memory and plugin seams see the right owner) and
-    restored afterwards, success or failure — a sweep resumes many runs and
-    must not leak one run's tenant into the next.
-    """
-    from baselith.core.context import reset_tenant_context, set_tenant_context
-
-    tenant_id = getattr(checkpoint, "tenant_id", None)
-    context: dict[str, Any] = {"tenant_id": tenant_id} if tenant_id else {}
-    token = set_tenant_context(tenant_id) if tenant_id else None
-    try:
-        return await orchestrator.process(
-            checkpoint.query or "",
-            context=context,
-            run_id=run_id,
-            resume=True,
-        )
-    finally:
-        if token is not None:
-            reset_tenant_context(token)
+    backlog: int = 0
 
 
 async def resume_interrupted_runs(
@@ -101,6 +90,9 @@ async def resume_interrupted_runs(
     max_runs: int = 20,
     lock: Any | None = None,
     min_idle_seconds: float | None = None,
+    concurrency: int = DEFAULT_RESUME_CONCURRENCY,
+    run_ids: Sequence[str] | None = None,
+    states: Mapping[str, RunState] | None = None,
 ) -> RecoveryReport:
     """Resume runs left in the ``running`` state by a crash/restart.
 
@@ -122,20 +114,27 @@ async def resume_interrupted_runs(
             its last progress is newer than this. ``None`` (the default)
             applies no silence guard. A leased run ignores it: a live lease
             means skip, an expired one means resume.
+        concurrency: Runs re-entered at the same time (at least 1). The claim on
+            each run's lease is still atomic, so concurrency never lets two
+            executors share a run.
+        run_ids: The resumable page, when the caller already listed it (the
+            recovery cycle lists once for both sweeps); ``None`` lists it.
+        states: Their projection, when the caller already read it.
 
     Returns:
         RecoveryReport listing resumed, failed (run_id → error) and skipped
-        (non-``running``, e.g. awaiting approval) runs.
+        (non-``running``, e.g. awaiting approval) runs, and the backlog left.
 
     Note:
         Two bounds compose here. ``list_resumable`` returns at most one page
         (``DEFAULT_RESUMABLE_LIMIT``), so a crash that left tens of thousands of
-        runs behind never materializes the whole backlog at startup; this sweep
-        then re-enters at most ``max_runs`` of that page. The remainder is
-        picked up by later sweeps — resumed runs leave the resumable set as they
-        complete, so the page advances. The call is deliberately made without an
-        explicit ``limit`` so third-party stores predating the parameter keep
-        working.
+        runs behind never materializes the whole backlog at startup; the sweep
+        reads the liveness of the first :data:`INSPECT_WINDOW` of that page in
+        one statement and re-enters at most ``max_runs`` of the runs that may be
+        re-entered. The remainder is picked up by later sweeps — resumed runs
+        leave the resumable set as they complete, so the page advances. The call
+        is deliberately made without an explicit ``limit`` so third-party stores
+        predating the parameter keep working.
     """
     from baselith.core.db.connection import system_tenant_scope
 
@@ -167,143 +166,47 @@ async def resume_interrupted_runs(
         # that silently never ran. Only the reads are scoped; the resume below
         # still rebinds to the run's own tenant.
         with system_tenant_scope():
-            run_ids = await store.list_resumable(tenant_id)
-        for run_id in run_ids[:max_runs]:
-            with system_tenant_scope():
-                checkpoint = await store.load(run_id)
-            if checkpoint is None or checkpoint.status != STATUS_RUNNING:
+            if run_ids is None:
+                run_ids = await store.list_resumable(tenant_id)
+            window = list(run_ids[:INSPECT_WINDOW])
+            known = dict(states or {})
+            missing = [run_id for run_id in window if run_id not in known]
+            if missing:
+                known.update(await project_run_states(store, missing))
+        now = time.time()
+        eligible: list[str] = []
+        for run_id in window:
+            if resume_eligible(known.get(run_id), min_idle_seconds, now):
+                eligible.append(run_id)
+            else:
                 report.skipped.append(run_id)
-                continue
-            # A live lease means some worker is executing this run right now,
-            # however long its current LLM or tool call has been silent.
-            if lease_is_live(checkpoint):
-                report.skipped.append(run_id)
-                continue
-            # No lease information at all: fall back to the silence guard.
-            # The sweep is periodic, so without it a lease-less run that was
-            # mid-execution would be re-entered and its agent loop run twice.
-            # A run yielded by a draining replica is known to be idle: no wait.
-            unleased = getattr(checkpoint, "lease_expires_at", None) is None
-            if (
-                min_idle_seconds is not None
-                and unleased
-                and not was_yielded(checkpoint)
-            ):
-                silence = time.time() - last_progress_at(checkpoint)
-                if silence < min_idle_seconds:
-                    report.skipped.append(run_id)
-                    logger.debug(
-                        "recovery_skip_active run=%s silence=%.0fs < %.0fs",
-                        run_id,
-                        silence,
-                        min_idle_seconds,
-                    )
-                    continue
-            try:
-                # Re-enter under the run's *own* tenant. Without this the
-                # resumed run inherited whatever ambient tenant the boot sweep
-                # carried, so the orchestrator's tenant-isolation guard either
-                # stamped the wrong tenant onto the context or rejected the
-                # run outright. Both the ambient contextvar (read by storage /
-                # memory / plugin seams) and the explicit context entry are
-                # set, because the guard compares the two.
-                result = await _process_as_tenant(orchestrator, checkpoint, run_id)
+        chosen = eligible[:max_runs]
+        gate = asyncio.Semaphore(max(1, concurrency))
+
+        async def _guarded(run_id: str) -> tuple[str, str | None]:
+            async with gate:
+                return await resume_one(orchestrator, store, run_id, known.get(run_id))
+
+        outcomes = await asyncio.gather(*(_guarded(run_id) for run_id in chosen))
+        for run_id, (outcome, error) in zip(chosen, outcomes, strict=True):
+            if outcome == "resumed":
                 report.resumed.append(run_id)
-                logger.info("recovery_resumed run=%s", run_id)
-                # A queued job's poller and webhook subscribers learn the
-                # outcome as if the job itself had finished the run.
-                await notify_resumed_completion(checkpoint, result)
-            except CheckpointLeaseHeldError:
-                # Another worker claimed it between our read and our claim.
+            elif outcome == "failed":
+                report.failed[run_id] = error or ""
+            else:
                 report.skipped.append(run_id)
-                logger.debug("recovery_skip_claimed run=%s", run_id)
-            except Exception as exc:
-                # One poisoned run must not block the rest of the sweep.
-                report.failed[run_id] = str(exc)
-                logger.warning("recovery_failed run=%s error=%s", run_id, exc)
-        if len(run_ids) > max_runs:
+        report.backlog = (len(eligible) - len(chosen)) + (len(run_ids) - len(window))
+        if report.backlog:
             # ``run_ids`` is one bounded page, so this is a lower bound on the
             # real backlog, not a total.
             logger.info(
                 "recovery_backlog remaining_at_least=%d (max_runs=%d per sweep)",
-                len(run_ids) - max_runs,
+                report.backlog,
                 max_runs,
             )
     finally:
         if lock is not None and held:
             await lock.release()
-    return report
-
-
-@dataclass
-class StaleSweepReport:
-    """Outcome of one stale-run sweep."""
-
-    stale: list[str] = field(default_factory=list)
-    checked: int = 0
-
-
-async def sweep_stale_runs(
-    store: CheckpointStore,
-    *,
-    max_age_seconds: float,
-    tenant_id: str | None = None,
-    max_runs: int = 50,
-    now: float | None = None,
-) -> StaleSweepReport:
-    """Fail ``running`` runs that stopped making progress.
-
-    A liveness probe answers HTTP while an agent loop is wedged; the
-    checkpoint knows better. A run's last progress is the newer of its
-    ``updated_at`` (bumped on every step save) and the per-attempt loop
-    heartbeat ``plugin_data["loop_last_progress_at"]``. A ``running`` run
-    whose last progress is older than ``max_age_seconds`` is marked
-    ``failed`` with an explanatory error, so operators see a wedge instead
-    of an eternally "running" ghost. Runs ``awaiting_approval`` are never
-    swept — they are waiting on a human, not stuck.
-
-    Args:
-        store: The shared checkpoint store.
-        max_age_seconds: Progress-silence threshold.
-        tenant_id: Optional tenant scope.
-        max_runs: Bound per sweep.
-        now: Clock override (tests).
-
-    Returns:
-        StaleSweepReport with the failed run ids and how many were checked.
-    """
-    from baselith.core.db.connection import system_tenant_scope
-
-    report = StaleSweepReport()
-    current = now if now is not None else time.time()
-    # Every store call here is maintenance across all tenants: find interrupted
-    # runs, read them, mark the wedged ones failed. There is no run to inherit a
-    # tenant from, and the write keeps the row's own ``tenant_id`` (the store
-    # scopes by column, not by the session GUC), so the sweep declares itself
-    # the way the tenant purge does.
-    with system_tenant_scope():
-        run_ids = await store.list_resumable(tenant_id)
-        for run_id in run_ids[:max_runs]:
-            checkpoint = await store.load(run_id)
-            if checkpoint is None or checkpoint.status != STATUS_RUNNING:
-                continue
-            report.checked += 1
-            silence = current - last_progress_at(checkpoint)
-            if silence <= max_age_seconds:
-                continue
-            checkpoint.status = STATUS_FAILED
-            checkpoint.error = (
-                f"stale: no progress for {silence:.0f}s "
-                f"(threshold {max_age_seconds:.0f}s)"
-            )
-            try:
-                await store.save(checkpoint)
-            except CheckpointConflictError:
-                # The run moved after we read it: not stale after all.
-                logger.debug("stale_sweep_skip_moved run=%s", run_id)
-                continue
-            report.stale.append(run_id)
-            logger.warning("stale_run_failed run=%s silence=%.0fs", run_id, silence)
     return report
 
 
@@ -316,6 +219,26 @@ def _configured_resume_after_seconds() -> float:
     except Exception:  # pragma: no cover - config must not break recovery
         logger.debug("recovery_resume_after_unavailable", exc_info=True)
         return 300.0
+
+
+async def _list_and_project(
+    store: CheckpointStore, tenant_id: str | None
+) -> tuple[list[str] | None, dict[str, RunState] | None]:
+    """The resumable page and its liveness, read once for both sweeps.
+
+    ``(None, None)`` when the read failed: each sweep then lists for itself and
+    fails (or not) on its own, exactly as when they were independent.
+    """
+    from baselith.core.db.connection import system_tenant_scope
+
+    try:
+        with system_tenant_scope():
+            run_ids = list(await store.list_resumable(tenant_id))
+            states = await project_run_states(store, run_ids[:INSPECT_WINDOW])
+    except Exception as exc:
+        logger.warning("recovery_listing_failed error=%s", exc)
+        return None, None
+    return run_ids, states
 
 
 async def run_recovery_cycle(
@@ -338,6 +261,13 @@ async def run_recovery_cycle(
     Neither sweep can abort the other: a store hiccup during the resume pass
     must not cost the deployment its stale detection, and vice versa.
 
+    **One read for both.** The resumable page is listed once and its liveness
+    (status, lease, last progress) is read once, in a single statement on a store
+    that supports it; both sweeps decide from that projection. They used to list
+    the page twice and load each run once per sweep. The stale sweep still judges
+    a run on its fresh row before failing it, and leaves out the runs the resume
+    pass just re-entered.
+
     Args:
         orchestrator: Object exposing ``process(query, context=..., run_id=...,
             resume=True)``.
@@ -358,6 +288,7 @@ async def run_recovery_cycle(
     stale = StaleSweepReport()
     if resume_after_seconds is None:
         resume_after_seconds = _configured_resume_after_seconds()
+    run_ids, states = await _list_and_project(store, tenant_id)
     try:
         resumed = await resume_interrupted_runs(
             orchestrator,
@@ -365,12 +296,19 @@ async def run_recovery_cycle(
             tenant_id=tenant_id,
             lock=lock,
             min_idle_seconds=resume_after_seconds,
+            run_ids=run_ids,
+            states=states,
         )
     except Exception as exc:
         logger.warning("recovery_resume_sweep_failed error=%s", exc)
     try:
         stale = await sweep_stale_runs(
-            store, max_age_seconds=stale_after_seconds, tenant_id=tenant_id
+            store,
+            max_age_seconds=stale_after_seconds,
+            tenant_id=tenant_id,
+            run_ids=run_ids,
+            states=states,
+            exclude=resumed.resumed,
         )
     except Exception as exc:
         logger.warning("recovery_stale_sweep_failed error=%s", exc)
@@ -387,6 +325,7 @@ async def recovery_sweep_loop(
     tenant_id: str | None = None,
     lock_factory: Any | None = None,
     max_cycles: int | None = None,
+    max_burst_cycles: int = MAX_BURST_CYCLES,
 ) -> None:
     """Run :func:`run_recovery_cycle` on a fixed interval until cancelled.
 
@@ -396,6 +335,14 @@ async def recovery_sweep_loop(
 
     A failing cycle is logged and the loop continues — the whole point is to
     survive the conditions that make sweeps fail.
+
+    **A backlog does not wait for the interval.** A cycle re-enters at most
+    ``max_runs`` runs; when it did resume some and eligible runs remain, the next
+    cycle starts at once instead of after the full interval (300 s by default,
+    which turned a backlog of a few hundred runs into hours). Only a cycle that
+    *resumed* something counts as progress, so runs that keep failing or stay
+    leased fall back to the normal pace, and at most ``max_burst_cycles`` cycles
+    run back to back before the loop sleeps.
 
     Args:
         orchestrator: Object exposing ``process(..., resume=True)``.
@@ -409,6 +356,7 @@ async def recovery_sweep_loop(
             cross-replica lock for each cycle (``None`` disables exclusion).
         max_cycles: Stop after this many cycles instead of running forever
             (tests). ``None`` runs until cancelled.
+        max_burst_cycles: Most cycles run back to back while a backlog remains.
 
     Raises:
         ValueError: ``interval_seconds`` is not positive — an unbounded busy
@@ -417,8 +365,10 @@ async def recovery_sweep_loop(
     if interval_seconds <= 0:
         raise ValueError("interval_seconds must be positive")
     cycle = 0
+    burst = 0
     while max_cycles is None or cycle < max_cycles:
         cycle += 1
+        backlog_drained = True
         lock = None
         if lock_factory is not None:
             try:
@@ -436,21 +386,31 @@ async def recovery_sweep_loop(
             )
             if resumed.resumed or resumed.failed or stale.stale:
                 logger.info(
-                    "recovery_cycle resumed=%d failed=%d stale=%d",
+                    "recovery_cycle resumed=%d failed=%d stale=%d backlog=%d",
                     len(resumed.resumed),
                     len(resumed.failed),
                     len(stale.stale),
+                    resumed.backlog,
                 )
+            backlog_drained = not (resumed.backlog and resumed.resumed)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             logger.warning("recovery_cycle_failed error=%s", exc)
         if max_cycles is not None and cycle >= max_cycles:
             return
+        if not backlog_drained and burst < max_burst_cycles:
+            burst += 1
+            await asyncio.sleep(0)  # yield to the loop, then go again
+            continue
+        burst = 0
         await asyncio.sleep(interval_seconds)
 
 
 __all__ = [
+    "DEFAULT_RESUME_CONCURRENCY",
+    "INSPECT_WINDOW",
+    "MAX_BURST_CYCLES",
     "RecoveryReport",
     "StaleSweepReport",
     "last_progress_at",

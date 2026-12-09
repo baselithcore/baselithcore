@@ -48,6 +48,7 @@ the keys that shape the runtime itself — none of them belongs in the root
 | -------------------------- | ----------------------------------------- | ---------------------------------------------------------- |
 | `BASELITH_CORE_IMAGE`      | `ghcr.io/baselithcore/baselithcore:<ver>` | Base image of the API service                              |
 | `BASELITH_DOCKER_ENV_FILE` | `configs/.env.docker.core`                | Env file Compose reads; also the file `up` persists keys to |
+| `BASELITH_BIND_ADDRESS`    | `127.0.0.1`                               | Host interface the API port is published on; `0.0.0.0` exposes it to the network (this stack runs with `AUTH_REQUIRED=false`) |
 | `BASELITH_HTTP_PORT`       | `8000`                                    | Host port published for the API                            |
 | `BASELITH_POSTGRES_PORT`   | `5432`                                    | Host port published for PostgreSQL, bound to `127.0.0.1`   |
 | `BASELITH_REDIS_PORT`      | `6379`                                    | Host port published for Redis/FalkorDB, bound to `127.0.0.1` |

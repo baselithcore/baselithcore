@@ -253,7 +253,16 @@ with BaselithClient("https://api.example.com", api_key="sk-...") as client:
 with BaselithClient("https://api.example.com", basic_auth=("admin", "pw")) as ops:
     for page in ops.iter_pages(ops.list_approvals):
         for pending in page.items:
-            ops.decide_approval(pending.run_id, approved=True, reason="reviewed")
+            request = pending.pending_approval
+            # Echo the listing's tool_name and args_digest: the decision is then
+            # recorded only if the run still waits on the request the reviewer read.
+            ops.decide_approval(
+                pending.run_id,
+                approved=True,
+                reason="reviewed",
+                tool_name=request.get("tool_name"),
+                args_digest=request.get("args_digest"),
+            )
             ops.resume_run(pending.run_id)
 
     # Structured events (SSE): subscribe before starting/resuming the run
@@ -343,6 +352,14 @@ same RFC 9457 problem document as the Python SDK (`message` = `detail`
 falling back to `title`, `errorType` = `type`); network failures throw
 `ApiConnectionError`; `waitForRun` throws `RunTimeoutError` (with `taskId`,
 `timeoutMs`, `lastStatus`).
+
+`decideApproval` takes the optional `tool_name` and `args_digest` that
+`listApprovals` returned under `pending_approval` (the Python client's
+`decide_approval(..., tool_name=, args_digest=)` is the same): with either, the
+server records the decision only if the run still waits on that request and
+answers `409` otherwise (`code` is `approval_mismatch`, `approval_already_decided`
+or `approval_conflict`; see [REST API](rest.md)). The result's `bound` says
+whether the check ran. Leaving both out still works but is deprecated.
 
 The retry policy matches the Python client: `decideApproval`, `resumeRun` and
 `replayWebhookDelivery` always send an `Idempotency-Key` (`{ idempotencyKey }`

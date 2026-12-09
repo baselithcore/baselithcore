@@ -274,3 +274,55 @@ class TestQdrantProviderUpsert:
             await provider.upsert("test_collection", [{"id": 1, "vector": [0.1]}])
 
         assert "Upsert failed" in str(exc_info.value)
+
+
+class TestQdrantProviderRetrieve:
+    """Tests for QdrantProvider.retrieve method."""
+
+    @patch(
+        "baselith.core.services.vectorstore.providers.qdrant_provider.AsyncQdrantClient"
+    )
+    async def test_retrieve_without_a_tenant_asks_for_the_ids(self, mock_qdrant_client):
+        """Verify an unscoped retrieve passes the ids straight to the client."""
+        mock_client = AsyncMock()
+        mock_client.retrieve.return_value = ["record"]
+        mock_qdrant_client.return_value = mock_client
+
+        from baselith.core.services.vectorstore.providers.qdrant_provider import (
+            QdrantProvider,
+        )
+
+        result = await QdrantProvider().retrieve("docs", [1, "b"])
+
+        assert result == ["record"]
+        assert mock_client.retrieve.call_args[1]["ids"] == [1, "b"]
+        mock_client.scroll.assert_not_called()
+
+    @patch(
+        "baselith.core.services.vectorstore.providers.qdrant_provider.AsyncQdrantClient"
+    )
+    async def test_retrieve_for_a_tenant_filters_on_ids_and_tenant(
+        self, mock_qdrant_client
+    ):
+        """Verify a tenant-scoped retrieve scrolls with both conditions."""
+        mock_client = AsyncMock()
+        mock_client.scroll.return_value = (["record"], None)
+        mock_qdrant_client.return_value = mock_client
+
+        from baselith.core.services.vectorstore.providers.qdrant_provider import (
+            QdrantProvider,
+        )
+
+        ids: list[int | str] = [1, "b"]
+        result = await QdrantProvider().retrieve("docs", ids, tenant_id="acme")
+
+        assert result == ["record"]
+        mock_client.retrieve.assert_not_called()
+        call_kwargs = mock_client.scroll.call_args[1]
+        assert call_kwargs["collection_name"] == "docs"
+        assert call_kwargs["limit"] == 2
+        has_id, tenant = call_kwargs["scroll_filter"].must
+        assert has_id.has_id == [1, "b"]
+        assert has_id.has_id is not ids  # the caller's list is never handed over
+        assert tenant.key == "tenant_id"
+        assert tenant.match.value == "acme"

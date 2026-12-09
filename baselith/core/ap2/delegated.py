@@ -19,6 +19,7 @@ from typing import cast
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+from baselith.core.ap2.mandate_checks import lifetime_problem
 from baselith.core.ap2.mandate_conditions import evaluate_intent_conditions
 from baselith.core.ap2.mandates import (
     _USE_DEFAULT_GUARD,
@@ -98,8 +99,11 @@ class DelegatedPurchaseAgent:
             signed_intent: User-signed :class:`IntentMandate`.
 
         Raises:
-            MandateChainError: Not an ``IntentMandate``, or already expired.
-            MandateSignatureError: The user signature does not verify.
+            MandateChainError: Not an ``IntentMandate``, already expired, or
+                valid for longer than the replay ledger remembers a consumed
+                intent (it could not be kept single-use).
+            MandateSignatureError: The user signature does not verify, or a
+                number in the mandate is not finite.
             DelegationRegistryFullError: The bounded registry is full.
         """
         intent = signed_intent.mandate
@@ -111,6 +115,9 @@ class DelegatedPurchaseAgent:
             raise MandateChainError(
                 f"intent expired at {intent.expires_at}, now {current}"
             )
+        problem = lifetime_problem(intent.issued_at, intent.expires_at, current)
+        if problem:
+            raise MandateChainError(problem)
         if intent.intent_id not in self._intents and (
             len(self._intents) >= self._max_intents
         ):
