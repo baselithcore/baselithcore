@@ -44,6 +44,7 @@ class TokenIssuanceMixin:
     _keyring: JWTKeyRing
     _token_lifetime: int
     _refresh_lifetime: int
+    _refresh_absolute_lifetime: int
     _issuer: str | None
     _audience: str | None
 
@@ -137,6 +138,8 @@ class TokenIssuanceMixin:
         extra_claims: dict[str, Any] | None = None,
         *,
         family: str | None = None,
+        token_epoch: int | None = None,
+        family_started_at: int | None = None,
     ) -> str:
         """Create a refresh token, optionally preserving auth context.
 
@@ -149,17 +152,39 @@ class TokenIssuanceMixin:
                 threads the consumed token's family through so reuse of ANY
                 ancestor revokes the whole lineage. A fresh login leaves it
                 ``None`` and the new token starts its own family (= its jti).
+            token_epoch: The user's current token epoch, embedded as ``tv`` so
+                "sign out everywhere" (``bump_user_epoch``) reaches this token
+                too. Resolving it is async, so call
+                :meth:`~baselith.core.auth.jwt.JWTHandler.issue_refresh_token`
+                instead of passing it by hand. Omitted, the token is covered
+                only by the weaker legacy rule (see
+                :meth:`~baselith.core.auth._token_epoch.TokenEpochMixin.untagged_refresh_allowed`).
+            family_started_at: Unix time the lineage began (the login).
+                Internal — rotation threads it through so the absolute lifetime
+                (``JWT_REFRESH_ABSOLUTE_LIFETIME_DAYS``) is measured from the
+                login, not from the latest rotation. A fresh login leaves it
+                ``None`` and the lineage starts now.
         """
         now = int(time.time())
         token_id = secrets.token_hex(8)
+        started_at = now if family_started_at is None else int(family_started_at)
+        expires_at = now + self._refresh_lifetime
+        if self._refresh_absolute_lifetime > 0:
+            # The token itself never claims more than the lineage may have, so a
+            # verifier that only reads ``exp`` agrees with the rotation check.
+            expires_at = min(expires_at, started_at + self._refresh_absolute_lifetime)
         payload: dict[str, Any] = {
             "sub": user_id,
             "iat": now,
-            "exp": now + self._refresh_lifetime,
+            "exp": expires_at,
             "jti": token_id,
             "type": "refresh",
             "family": family or token_id,
+            "family_iat": started_at,
         }
+        if token_epoch is not None:
+            # Stamped even at 0, for the reason given in ``create_token``.
+            payload["tv"] = token_epoch
         if roles:
             payload["roles"] = [r.value for r in roles]
         if is_reserved_tenant(tenant_id):

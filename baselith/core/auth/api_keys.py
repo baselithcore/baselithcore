@@ -11,12 +11,17 @@ otherwise revocation is process-local.
 from datetime import UTC, datetime
 from typing import Any
 
+from baselith.core.auth.platform import platform_tenant_id
 from baselith.core.auth.types import AuthRole, AuthUser
 from baselith.core.config.security import SecurityConfig, get_security_config
 from baselith.core.observability.logging import get_logger
 from baselith.core.security.digest import credential_digest
 
 logger = get_logger(__name__)
+
+#: Hex characters of a key's digest that go into its principal id: 48 bits,
+#: ample to tell the keys of one deployment apart, far too few to recover a key.
+_FINGERPRINT_CHARS = 12
 
 
 def _redis_denylist_declared() -> bool:
@@ -83,16 +88,50 @@ class APIKeyValidator:
                 note="denylist reads resolve per API_KEY_REVOCATION_FAIL_MODE",
             )
 
+    def _principal_id(self, key_class: str, api_key: str) -> str:
+        """The ``user_id`` a configured key authenticates as.
+
+        Every key of a class used to share one id (``user-api``, ``admin-api``,
+        ``job-service``, ``scoped-api``), so two integrators holding two keys
+        had one conversation history, one quota bucket and one audit identity.
+        The id now carries the first :data:`_FINGERPRINT_CHARS` hex characters
+        of the key's digest — the digest the limiter and the audit budget
+        already key on, never the key — which separates them while staying
+        stable for the same key across restarts and workers.
+        ``API_KEY_PER_KEY_PRINCIPAL=false`` restores the shared class id.
+        """
+        if not self._config.api_key_per_key_principal:
+            return key_class
+        return f"{key_class}:{self._hash_key(api_key)[:_FINGERPRINT_CHARS]}"
+
     def _load_from_config(self) -> None:
         """Load keys from configuration."""
         for key in self._config.api_keys_user:
-            self.register_key(key.get_secret_value(), "user-api", {AuthRole.USER})
-        for key in self._config.api_keys_admin:
+            value = key.get_secret_value()
             self.register_key(
-                key.get_secret_value(), "admin-api", {AuthRole.ADMIN, AuthRole.USER}
+                value, self._principal_id("user-api", value), {AuthRole.USER}
+            )
+        # Admin and job keys are the operator's own credentials: they belong to
+        # the platform tenant, which is ``default`` unless PLATFORM_TENANT_ID
+        # names another (then the deployment-wide surfaces stay reachable by
+        # them, while ``default`` becomes an ordinary tenant).
+        platform_tenant = platform_tenant_id()
+        for key in self._config.api_keys_admin:
+            value = key.get_secret_value()
+            self.register_key(
+                value,
+                self._principal_id("admin-api", value),
+                {AuthRole.ADMIN, AuthRole.USER},
+                tenant_id=platform_tenant,
             )
         for key in self._config.api_keys_job:
-            self.register_key(key.get_secret_value(), "job-service", {AuthRole.SERVICE})
+            value = key.get_secret_value()
+            self.register_key(
+                value,
+                self._principal_id("job-service", value),
+                {AuthRole.SERVICE},
+                tenant_id=platform_tenant,
+            )
         # Least-privilege scoped keys: the SCOPED role grants NO role-derived
         # scopes and is never promoted to job/service, so the key's access is
         # exactly its explicit capability set — nothing more. Lets operators
@@ -100,9 +139,10 @@ class APIKeyValidator:
         # inheriting the broad SERVICE data-plane or reaching control-plane
         # (admin/job) routes.
         for secret_key, scopes in self._config.api_keys_scoped.items():
+            value = secret_key.get_secret_value()
             self.register_key(
-                secret_key.get_secret_value(),
-                "scoped-api",
+                value,
+                self._principal_id("scoped-api", value),
                 roles={AuthRole.SCOPED},
                 scopes=set(scopes),
             )
@@ -114,14 +154,20 @@ class APIKeyValidator:
         roles: set[AuthRole] | None = None,
         expires_at: datetime | None = None,
         scopes: set[str] | None = None,
+        tenant_id: str | None = None,
     ) -> None:
-        """Register an API key, optionally with explicit capability scopes."""
+        """Register an API key, optionally with explicit capability scopes.
+
+        ``tenant_id`` binds the key to a tenant; left unset the key keeps the
+        :class:`AuthUser` default (``default``).
+        """
         hashed = self._hash_key(api_key)
         self._keys[hashed] = AuthUser(
             user_id=user_id,
             roles=roles or {AuthRole.SERVICE},
             expires_at=expires_at,
             scopes=scopes or set(),
+            tenant_id=tenant_id or "default",
         )
 
     async def validate_key(self, api_key: str) -> AuthUser | None:

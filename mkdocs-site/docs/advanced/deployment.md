@@ -846,9 +846,12 @@ variables, so the three entry points behave alike behind one proxy.
   variable is set, so leaving it unset keeps uvicorn's default (no limit).
 
 - **`--ws-max-size`** (`UVICORN_WS_MAX_SIZE`, default 1048576) — the largest
-  single WebSocket message. Uvicorn's own default is 16 MiB, and the chat
-  socket parses a frame in memory before its query-length check runs; the
-  HTTP body cap (`MAX_REQUEST_SIZE_BYTES`) never sees a WebSocket frame.
+  single WebSocket message. Uvicorn's own default is 16 MiB, and the HTTP body
+  cap (`MAX_REQUEST_SIZE_BYTES`) never sees a WebSocket frame. The chat socket
+  also refuses, before parsing it, any frame over 128 K characters (close code
+  1009), so a deployment that starts uvicorn without this flag still never feeds
+  the JSON parser a multi-megabyte frame; this flag is what bounds the bytes read
+  off the wire in the first place.
 
 !!! tip "Worker processes (`WEB_CONCURRENCY`)"
     Size `WEB_CONCURRENCY` to roughly the number of CPU cores available to the
@@ -1341,7 +1344,10 @@ Before going live, verify every point:
 - [ ] `MAX_REQUEST_SIZE_BYTES` set for workload (default 10 MiB; raise only for endpoints that legitimately accept large bodies)
 - [ ] No `BaseHTTPMiddleware` in the stack — pure ASGI only (see [Security › Security Headers](../advanced/security.md#security-headers))
 - [ ] `DB_PASSWORD` set to a strong value with no insecure fallback in compose
+- [ ] No credential still holds the `.env.example` placeholder (`__CHANGE_ME__`): the app refuses to start in production with one
+- [ ] `BASELITH_REQUIRE_SIGNED_PLUGINS=true` (set in `configs/.env.production` and in `values-production.yaml`): a plugin whose digest covers only a superseded hash surface is refused until it is re-signed
 - [ ] Firewall rules configured (only necessary ports open)
+- [ ] The Redis behind `CACHE_REDIS_URL` does not evict (`maxmemory-policy noeviction`, or no `maxmemory`): token revocations, API-key revocation tombstones and replay nonces are keys in it, and an evicted one silently makes a revoked credential valid again. Startup logs an ERROR in production when it reads an evicting policy (it cannot read it where `CONFIG` is denied, as on some managed Redis — then check the setting yourself)
 - [ ] `FORWARDED_ALLOW_IPS` set to the load balancer address (so per-IP rate limiting / admin lockout do not collapse into one bucket behind the proxy)
 - [ ] Jaeger UI (`16686`) bound to `127.0.0.1` — not exposed externally, accessed via SSH tunnel
 
@@ -1368,7 +1374,10 @@ makes the app check the set for a named regulatory posture.
   `AUDIT_LOG_SINK_ENABLED=true` and ship the records through the cluster's log
   pipeline. A per-pod `AUDIT_DB_PATH` on an `emptyDir` dies with the pod; use it
   only on a persistent volume with one writer. Retention defaults to 180 days,
-  the AI Act floor. See [Audit trail](../core-modules/audit-trail.md).
+  the AI Act floor. The chain's **truncation checkpoint** is a second file,
+  `<AUDIT_DB_PATH>.checkpoint`: keep both on the same persistent volume and back
+  them up together, or a restore reads as truncation (which is what it is). See
+  [Audit trail](../core-modules/audit-trail.md).
 - [ ] **MFA**: `MFA_ENABLED` is a flag plus a TOTP provider
   (`AuthManager.mfa`). Nothing in the core enforces a second factor on its own,
   so the login flow you build has to call it. Turning the flag on without that
@@ -1702,7 +1711,11 @@ and
 additionally reports two **advisory** keys that never gate readiness: `redis`
 (the framework falls back to in-memory) and `vectorstore` (recall degrades to
 keyword search). Watch both in dashboards/alerts — an operator should see them
-down even though the pod keeps serving. See
+down even though the pod keeps serving. With `DB_RLS_ENABLED=true` in production
+the endpoint also answers 503 while the row-level-security posture is
+*unverified* — the startup check could not run because the database was down —
+until the first working checkout finds it sound
+([Database](../core-modules/db.md#when-the-check-cannot-run)). See
 [REST API › Readiness Check](../api/rest.md#get-healthready-readiness-check).
 
 ### Prometheus Metrics

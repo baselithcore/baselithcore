@@ -31,6 +31,11 @@ always produced, byte for byte. It is the default, because the prompt a task
 receives is observable behaviour of a stable package; a deployment moves to
 :data:`PROTECTED_HANDOFF` with ``ORCHESTRATOR_CREW_HANDOFF=protected`` or
 per crew with ``Crew(..., handoff=PROTECTED_HANDOFF)``.
+
+A setting that is *set* to something that names no mode (``stict``) is not
+silently read as the default: the component that would have read it refuses to
+be built with :class:`HandoffConfigError`. An unset or blank variable is the
+default, as ever.
 """
 
 from __future__ import annotations
@@ -38,12 +43,12 @@ from __future__ import annotations
 import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Final, Literal
+from typing import TYPE_CHECKING, Final, Literal
 
-from baselith.core.guardrails.indirect import (
-    IndirectFindingKind,
-    IndirectInjectionScanner,
-)
+from pydantic import ValidationError
+
+from baselith.core.agent._handoff_scan import quarantine, withhold
+from baselith.core.exceptions import BaselithError
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.tool_output import (
     DEFAULT_TOOL_OUTPUT_MAX_CHARS,
@@ -53,15 +58,21 @@ from baselith.core.orchestration.tool_output import (
     wrap_untrusted,
 )
 
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from baselith.core.config.orchestration import OrchestrationConfig
+
 logger = get_logger(__name__)
 
 __all__ = [
     "FALLBACK_MODE",
+    "HANDOFF_MODES",
     "PROTECTED_HANDOFF",
     "RAW_HANDOFF",
     "STRICT_HANDOFF",
+    "HandoffConfigError",
     "HandoffPolicy",
     "bound_instruction",
+    "check_handoff_setting",
     "configured_handoff_mode",
     "handoff_for_mode",
     "render_handoff_context",
@@ -72,6 +83,10 @@ __all__ = [
 #: The mode crews use when the setting cannot be read: the one the package
 #: ships as its default.
 FALLBACK_MODE: Final = "raw"
+#: The names ``ORCHESTRATOR_CREW_HANDOFF`` accepts (a test keeps this in step
+#: with the setting's own type).
+HANDOFF_MODES: Final = ("raw", "protected", "strict")
+_SETTING: Final = "ORCHESTRATOR_CREW_HANDOFF"
 #: A whole hand-off block may hold this many per-output budgets before the
 #: oldest outputs are dropped.
 _TOTAL_BUDGET_FACTOR: Final = 4
@@ -83,13 +98,6 @@ _HEADER: Final = "\n\nContext from previous tasks:\n"
 
 OnDirective = Literal["flag", "quarantine", "withhold"]
 _ON_DIRECTIVE: Final = frozenset({"flag", "quarantine", "withhold"})
-#: Finding kinds that carry an instruction or an exfiltration channel. The
-#: others (invisible characters, comments, hidden CSS) are removed by the
-#: sanitiser and say nothing about what the text asks the model to do.
-_ACTIONABLE: Final = frozenset(
-    {IndirectFindingKind.AI_DIRECTIVE, IndirectFindingKind.EXFIL_LINK}
-)
-_SCANNER: Final = IndirectInjectionScanner()
 
 
 @dataclass(frozen=True)
@@ -162,32 +170,106 @@ def handoff_for_mode(mode: str) -> HandoffPolicy:
     return PROTECTED_HANDOFF
 
 
+class HandoffConfigError(BaselithError, ValueError):
+    """``ORCHESTRATOR_CREW_HANDOFF`` is set to a value that names no hand-off mode.
+
+    Raised when a crew or a group-chat moderator that would read the setting is
+    built (and again if one that was built earlier reads it). The setting is a
+    security control: a typo that quietly fell back to ``raw`` left an operator
+    believing outputs were scanned while they were not.
+    """
+
+
+def _unreadable_value(exc: ValidationError) -> str | None:
+    """The value the operator gave the setting, when that is what failed.
+
+    ``None`` when the failure is any other field's, or when the value is blank:
+    a variable passed through as ``VAR=`` is an unset one, not a typo.
+    """
+    for error in exc.errors():
+        location = error.get("loc", ())
+        value = error.get("input")
+        if location[:1] == ("crew_handoff",) and isinstance(value, str):
+            return value if value.strip() else None
+    return None
+
+
+def _orchestration_config() -> OrchestrationConfig:
+    """The orchestration configuration, with a bad hand-off value made explicit.
+
+    Raises:
+        HandoffConfigError: The setting is set to something unreadable.
+    """
+    from baselith.core.config.orchestration import get_orchestration_config
+
+    try:
+        return get_orchestration_config()
+    except ValidationError as exc:
+        value = _unreadable_value(exc)
+        if value is None:
+            raise
+        shown = value if len(value) <= 40 else f"{value[:37]}..."
+        raise HandoffConfigError(
+            f"{_SETTING}={shown!r} is not a hand-off mode. Use one of "
+            f"{', '.join(HANDOFF_MODES)}, or unset it to take the default "
+            f"({FALLBACK_MODE!r}). Refusing to continue: reading it as "
+            f"{FALLBACK_MODE!r} would leave outputs unscanned in a deployment "
+            f"that asked for protection."
+        ) from exc
+
+
+def check_handoff_setting() -> None:
+    """Refuse a hand-off setting that is set and unreadable.
+
+    Called where a crew or a moderator is built without a policy of its own, so
+    a typo stops the deployment at startup instead of surfacing on the first
+    run. An unset or blank variable passes, and so does a configuration layer
+    that cannot be loaded at all: :func:`configured_handoff_mode` reports that
+    one, once, when a mode is actually needed.
+
+    Raises:
+        HandoffConfigError: ``ORCHESTRATOR_CREW_HANDOFF`` is set to a value
+            that is not one of :data:`HANDOFF_MODES`.
+    """
+    try:
+        _orchestration_config()
+    except HandoffConfigError:
+        raise
+    except Exception as exc:
+        logger.debug("handoff_setting_unchecked error=%s", type(exc).__name__)
+
+
 def configured_handoff_mode() -> tuple[str, bool]:
     """The deployment's hand-off mode, and whether an operator set it.
 
     The setting is ``OrchestrationConfig.crew_handoff``
-    (``ORCHESTRATOR_CREW_HANDOFF``), read at call time. A setting that cannot be
-    read gives :data:`FALLBACK_MODE`, once with a warning, and is never
-    reported as set: configuration trouble must not change what a crew sends,
-    and an operator who believes the hand-off is protected must be able to find
-    out that it is not.
+    (``ORCHESTRATOR_CREW_HANDOFF``), read at call time. A configuration layer
+    that cannot be loaded gives :data:`FALLBACK_MODE`, once with a warning, and
+    is never reported as set: trouble elsewhere in the configuration must not
+    change what a crew sends, and an operator who believes the hand-off is
+    protected must be able to find out that it is not. A hand-off setting that
+    is itself set to an unreadable value is different: it is refused.
 
     Returns:
         ``(mode, explicit)``. ``explicit`` is ``False`` when the value is the
         package's own default.
+
+    Raises:
+        HandoffConfigError: ``ORCHESTRATOR_CREW_HANDOFF`` is set to a value
+            that is not one of :data:`HANDOFF_MODES`.
     """
     global _warned_unreadable
     try:
-        from baselith.core.config.orchestration import get_orchestration_config
-
-        config = get_orchestration_config()
+        config = _orchestration_config()
         mode = str(config.crew_handoff)
+    except HandoffConfigError:
+        raise
     except Exception as exc:
         if not _warned_unreadable:
             _warned_unreadable = True
             logger.warning(
-                "ORCHESTRATOR_CREW_HANDOFF could not be read (%s); crews hand "
-                "outputs over as %r",
+                "%s could not be read (%s); crews hand outputs over as %r",
+                _SETTING,
                 exc,
                 FALLBACK_MODE,
             )
@@ -271,99 +353,39 @@ def render_untrusted_block(text: str, *, source: str, policy: HandoffPolicy) -> 
     if policy.scan:
         bounded = sanitize_tool_output(bounded, source=source)
     if policy.on_directive == "quarantine":
-        bounded = _quarantine(bounded, source=source)
+        bounded = quarantine(bounded, source=source)
     elif policy.on_directive == "withhold":
-        bounded = _withhold(bounded, source=source)
+        bounded = withhold(bounded, source=source)
     if policy.envelope:
         return wrap_untrusted(bounded, source=source)
     return bounded
 
 
-def _paragraphs(text: str) -> list[tuple[str, bool]]:
-    """Split ``text`` into ``(chunk, is_paragraph)`` pieces that rejoin to it exactly.
-
-    A paragraph is a maximal run of non-blank lines; the blank lines between
-    paragraphs are kept verbatim as chunks of their own. One pass over the
-    lines, no pattern that can backtrack: the text is another agent's.
-    """
-    chunks: list[tuple[str, bool]] = []
-    current: list[str] = []
-    blanks: list[str] = []
-    for line in text.splitlines(keepends=True):
-        if line.strip():
-            if blanks:
-                chunks.append(("".join(blanks), False))
-                blanks = []
-            current.append(line)
-        else:
-            if current:
-                chunks.append(("".join(current), True))
-                current = []
-            blanks.append(line)
-    if current:
-        chunks.append(("".join(current), True))
-    if blanks:
-        chunks.append(("".join(blanks), False))
-    return chunks
-
-
-def _actionable_kinds(text: str) -> list[str]:
-    """Names of the instruction-or-exfiltration kinds the scanner finds in ``text``."""
-    kinds = _SCANNER.scan(text).kinds() & _ACTIONABLE
-    return sorted(kind.value for kind in kinds)
-
-
-def _quarantine(text: str, *, source: str) -> str:
-    """Replace each paragraph the scan flags with a one-line marker."""
-    out: list[str] = []
-    withheld: set[str] = set()
-    count = 0
-    for chunk, is_paragraph in _paragraphs(text):
-        kinds = _actionable_kinds(chunk) if is_paragraph else []
-        if not kinds:
-            out.append(chunk)
-            continue
-        withheld.update(kinds)
-        count += 1
-        stripped = chunk.rstrip()
-        out.append(
-            f"[… paragraph withheld: it carried an instruction addressed to the "
-            f"model ({', '.join(kinds)}) …]{chunk[len(stripped) :]}"
-        )
-    if count:
-        logger.warning(
-            "handoff_directive_withheld source=%s kinds=%s paragraphs=%d",
-            source,
-            sorted(withheld),
-            count,
-        )
-    return "".join(out)
-
-
-def _withhold(text: str, *, source: str) -> str:
-    """Replace the whole output by a marker when the scan flags any of it."""
-    kinds = _actionable_kinds(text)
-    if not kinds:
-        return text
-    logger.warning(
-        "handoff_directive_withheld source=%s kinds=%s paragraphs=all",
-        source,
-        kinds,
-    )
-    return (
-        "[… output withheld: it carried an instruction addressed to the "
-        f"model ({', '.join(kinds)}) …]"
-    )
-
-
-def bound_instruction(text: str, policy: HandoffPolicy) -> str:
+def bound_instruction(
+    text: str, policy: HandoffPolicy, *, source: str = "crew_manager"
+) -> str:
     """Bound an instruction one agent writes for another (a brief, feedback).
 
     These are the manager's own words to the worker, so they are cut to the
-    per-output budget but neither scanned nor enveloped: marking them as data
-    to ignore would switch off the process they exist to drive.
+    per-output budget but never enveloped: marking them as data to ignore
+    would switch off the process they exist to drive. Under a policy that acts
+    on what the scan finds (``strict``) they are scanned like any other output,
+    because a manager that read a hostile deliverable can copy its instruction
+    into the brief it writes: a paragraph the scan flags is replaced by a
+    marker and the rest is kept, whatever ``on_directive`` says (a brief erased
+    whole would stop the delegation). ``raw`` and ``protected`` return the
+    bounded text unscanned, as they always did.
+
+    Args:
+        text: What the manager wrote.
+        policy: The hand-off in force.
+        source: Where it came from, recorded in the log when a paragraph is
+            withheld (``"crew_manager:brief"``).
     """
-    return truncate_tool_output(text, _output_budget(policy))
+    bounded = truncate_tool_output(text, _output_budget(policy))
+    if policy.on_directive != "flag":
+        return quarantine(bounded, source=source)
+    return bounded
 
 
 def render_handoff_context(

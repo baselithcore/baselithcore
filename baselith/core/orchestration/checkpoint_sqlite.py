@@ -401,6 +401,49 @@ class SQLiteCheckpointStore:
         result: list[dict[str, Any]] = await self._run(_query)
         return result
 
+    async def find_subject_runs(self, subject_id: str, tenant_id: str) -> list[str]:
+        """Run ids the subject started in the tenant (see ``checkpoint_erasure``).
+
+        An unset tenant is the default one, matching :meth:`list_runs`.
+        """
+
+        def _query() -> list[str]:
+            with self._lock:
+                rows = self._conn.execute(
+                    "SELECT run_id FROM checkpoints"
+                    " WHERE COALESCE(tenant_id, 'default') = ? AND ("
+                    "json_extract(data, '$.inputs._principal.user_id') = ?"
+                    " OR json_extract(data, '$.inputs.user_id') = ?)",
+                    (tenant_id, subject_id, subject_id),
+                ).fetchall()
+            return [row["run_id"] for row in rows]
+
+        result: list[str] = await self._run(_query)
+        return result
+
+    async def erase_runs(self, run_ids: list[str], tenant_id: str) -> int:
+        """Delete runs and their history snapshots; returns the runs removed."""
+
+        def _erase() -> int:
+            removed = 0
+            with self._lock:
+                for start in range(0, len(run_ids), 500):
+                    chunk = run_ids[start : start + 500]
+                    marks = ",".join("?" * len(chunk))
+                    self._conn.execute(
+                        f"DELETE FROM checkpoint_history WHERE run_id IN ({marks})",  # noqa: S608  # nosec B608 - placeholders only
+                        chunk,
+                    )
+                    removed += self._conn.execute(
+                        f"DELETE FROM checkpoints WHERE run_id IN ({marks})"  # noqa: S608  # nosec B608 - placeholders only
+                        " AND COALESCE(tenant_id, 'default') = ?",
+                        [*chunk, tenant_id],
+                    ).rowcount
+            return removed
+
+        result: int = await self._run(_erase)
+        return result
+
     async def list_snapshots(self, run_id: str) -> list[dict[str, Any]]:
         """Version-ascending summaries of the run's recorded snapshots."""
 

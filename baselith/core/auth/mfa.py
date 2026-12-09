@@ -37,7 +37,12 @@ from urllib.parse import quote, urlencode
 
 from pydantic import SecretStr
 
-from baselith.core.auth.mfa_guard import InMemoryTOTPGuard, TOTPGuard
+from baselith.core.auth.mfa_guard import (
+    InMemoryTOTPGuard,
+    RedisTOTPGuard,
+    TOTPGuard,
+    build_default_totp_guard,
+)
 
 # Hash algorithms permitted in the OTP HMAC. SHA-1 is the de-facto default for
 # authenticator apps; SHA-256/512 are offered for stricter deployments (the
@@ -371,10 +376,15 @@ class TOTPProvider:
         self.valid_window = valid_window
         self.recovery_code_count = recovery_code_count
         # Replay + brute-force guard (RFC 6238 §5.2 / RFC 4226 §7.3), engaged
-        # whenever verify_code is given an ``identity``. The in-memory default
-        # protects a single process; multi-instance deployments inject a
-        # shared-storage implementation of the TOTPGuard protocol.
-        self.guard: TOTPGuard = guard if guard is not None else InMemoryTOTPGuard()
+        # whenever verify_code is given an ``identity``. Left unset, the guard
+        # is shared across workers through Redis when the deployment's cache
+        # backend is Redis (CACHE_BACKEND=redis) and process-local otherwise;
+        # a caller can inject any implementation of the TOTPGuard protocol.
+        self.guard: TOTPGuard = (
+            guard
+            if guard is not None
+            else build_default_totp_guard(period=period, valid_window=valid_window)
+        )
 
     def enroll(self, account_name: str) -> MFAEnrollment:
         """Start an enrollment: mint a secret and a set of recovery codes."""
@@ -463,6 +473,7 @@ __all__ = [
     "DEFAULT_SECRET_BYTES",
     "InMemoryTOTPGuard",
     "MFAEnrollment",
+    "RedisTOTPGuard",
     "TOTPAlgorithm",
     "TOTPGuard",
     "TOTPProvider",

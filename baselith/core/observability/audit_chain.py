@@ -43,21 +43,34 @@ Even keyed, this is *detection*, not prevention. Anchor the digest externally
 (ship :meth:`SQLiteAuditSink.head_hash` to a WORM store or a separate SIEM)
 when the threat model includes a compromised host.
 
-**Retention and truncation.** Purging by definition removes the chain's oldest
-links — always a contiguous ``seq`` prefix, never a middle link, even when
-timestamps are out of ``seq`` order. Verification therefore treats the earliest
-*surviving* row's stored ``prev_hash`` as a trusted anchor and validates forward
-from there, so a retention sweep does not masquerade as tampering.
+**Truncation.** Links only point backwards, so deleting the newest records (or
+wiping the table) leaves a chain that still verifies. A keyed checkpoint in a
+second file next to the chain (``<db>.checkpoint``, see
+:mod:`baselith.core.observability.audit_checkpoint`) records how many records
+the chain holds and where its head is; ``verify_chain`` fails with
+``truncated: true`` and both sets of numbers when the chain is shorter. It
+protects against casual truncation and against restoring an old backup, not
+against an attacker holding both files and the key. The checkpoint is published
+after the chain commits, so a crash can leave the chain *ahead* of it; the next
+append or verification re-derives it from the chain instead of extending the
+stale numbers, and a chain that is merely ahead is never truncation.
+
+**Retention.** Purging removes the chain's oldest links — always a contiguous
+``seq`` prefix, never a middle link, even when timestamps are out of ``seq``
+order. Verification treats the earliest *surviving* row's ``prev_hash`` as the
+anchor, and the purge updates the checkpoint in the same locked section, so a
+retention sweep is neither tampering nor truncation. The purge also writes an
+authenticated *receipt* (:mod:`baselith.core.observability.audit_purge`) in the
+transaction that deletes, so a purge whose checkpoint update was lost is told
+apart from the oldest records being deleted by hand, which leaves none.
 """
 
 from __future__ import annotations
 
 import asyncio
-import hmac
 import json
 import os
 import sqlite3
-from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import RLock
@@ -67,11 +80,16 @@ from pydantic import SecretStr, ValidationError
 
 from baselith.core.config.audit import get_audit_config
 from baselith.core.observability._audit_models import (
+    AUDIT_COLUMNS,
     AuditQuery,
     ChainVerification,
-    _ChainedRow,
 )
 from baselith.core.observability.audit import AuditEvent
+from baselith.core.observability.audit_checkpoint import (
+    CHECKPOINT_SUFFIX,
+    AuditCheckpointStore,
+    ChainCheckpointer,
+)
 from baselith.core.observability.audit_digest import (
     GENESIS_HASH,
     AuditChainKeyError,
@@ -80,6 +98,12 @@ from baselith.core.observability.audit_digest import (
     require_chain_key_from_env,
     storable_payload,
 )
+from baselith.core.observability.audit_purge import (
+    PURGE_SCHEMA,
+    PurgeReceipt,
+    record_purge,
+)
+from baselith.core.observability.audit_verify import ChainVerifier
 from baselith.core.observability.logging import get_logger
 
 logger = get_logger(__name__)
@@ -110,10 +134,7 @@ CREATE INDEX IF NOT EXISTS idx_audit_user       ON audit_log (user_id);
 CREATE INDEX IF NOT EXISTS idx_audit_tenant     ON audit_log (tenant_id);
 """
 
-_COLUMNS = (
-    "seq, event_id, timestamp, event_type, user_id, tenant_id, session_id, "
-    "resource, action, success, ip_address, details, prev_hash, entry_hash"
-)
+_COLUMNS = AUDIT_COLUMNS
 
 
 class SQLiteAuditSink:
@@ -161,7 +182,39 @@ class SQLiteAuditSink:
         # Every worker process appends to this file: wait for its write lock.
         self._conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS};")
         self._conn.executescript(_SCHEMA)
+        if hash_chain:
+            self._conn.executescript(PURGE_SCHEMA)
         self._lock = RLock()
+        # The second file (see the module docstring), only for a chained trail.
+        self._checkpointer = ChainCheckpointer(
+            self._conn,
+            AuditCheckpointStore(
+                self._path.with_name(self._path.name + CHECKPOINT_SUFFIX),
+                self._hmac_key,
+            )
+            if hash_chain
+            else None,
+            self._head_hash_locked,
+            self._hmac_key,
+        )
+        self._verifier = (
+            ChainVerifier(
+                path=self._path,
+                checkpoint_path=self._path.with_name(
+                    self._path.name + CHECKPOINT_SUFFIX
+                ),
+                key=self._hmac_key,
+                busy_timeout_ms=_BUSY_TIMEOUT_MS,
+            )
+            if hash_chain
+            else None
+        )
+
+    @property
+    def checkpoint_path(self) -> Path | None:
+        """The checkpoint file beside the chain, or ``None`` for an unchained trail."""
+        store = self._checkpointer.store
+        return store.path if store is not None else None
 
     def _resolve_key(self, hmac_key: SecretStr | str | bytes | None) -> bytes | None:
         """Resolve the chain key, enforcing ``AUDIT_CHAIN_REQUIRE_KEY``.
@@ -224,30 +277,31 @@ class SQLiteAuditSink:
         so two writers can never derive the same ``prev_hash``. The in-process
         lock alone covered threads, not processes: every worker opens its own
         sink on the same file, and two of them reading one head forked the
-        chain, which ``verify_chain`` then reported as tampering.
+        chain, which ``verify_chain`` then reported as tampering. The
+        checkpoint's lock is taken first and its row rewritten after the commit
+        (:class:`~baselith.core.observability.audit_checkpoint.ChainCheckpointer`).
         """
         # Hash what a read gives back, not what the caller happened to pass.
         payload = storable_payload(payload)
         payload["details"] = self._bounded_details(payload["details"])
-        with self._lock:
-            # Write lock before the head read: other processes wait for COMMIT.
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                self._insert_locked(payload)
-            except BaseException:
-                self._conn.execute("ROLLBACK")
-                raise
-            self._conn.execute("COMMIT")
+        with self._lock, self._checkpointer.transaction() as txn:
+            seq, entry_hash = self._insert_locked(payload)
+            if txn.before is not None:
+                txn.after = txn.before.after_append(seq, entry_hash)
 
-    def _insert_locked(self, payload: dict[str, Any]) -> None:
-        """Link ``payload`` to the head and insert it; the caller holds the write lock."""
+    def _insert_locked(self, payload: dict[str, Any]) -> tuple[int, str]:
+        """Link ``payload`` to the head and insert it; the caller holds the write lock.
+
+        Returns:
+            ``(seq, entry_hash)`` of the new record.
+        """
         prev_hash = self._head_hash_locked()
         entry_hash = (
             compute_entry_hash(prev_hash, payload, self._hmac_key)
             if self._hash_chain
             else ""
         )
-        self._conn.execute(
+        cursor = self._conn.execute(
             "INSERT INTO audit_log (event_id, timestamp, event_type, user_id, "
             "tenant_id, session_id, resource, action, success, ip_address, "
             "details, prev_hash, entry_hash) "
@@ -268,6 +322,7 @@ class SQLiteAuditSink:
                 entry_hash,
             ),
         )
+        return int(cursor.lastrowid or 0), entry_hash
 
     def _bounded_details(self, details: dict[str, Any]) -> dict[str, Any]:
         """Cap caller-supplied details so one record cannot grow unbounded.
@@ -326,13 +381,15 @@ class SQLiteAuditSink:
     # ----------------------------------------------------------- verification
 
     def verify_chain(self) -> ChainVerification:
-        """Recompute every link and report the first divergence, if any.
+        """Recompute every link, then compare the chain with its checkpoint.
 
-        The earliest surviving row's ``prev_hash`` is taken as the anchor: a
-        retention purge legitimately removes older links and must not be
-        reported as tampering.
+        Reports the first broken link, and ``truncated`` when records are
+        missing that the checkpoint recorded. The earliest surviving row's
+        ``prev_hash`` is the anchor, so a retention purge is never reported as
+        tampering. Single-flight and cached while the trail is unchanged
+        (:class:`~baselith.core.observability.audit_verify.VerificationCache`).
         """
-        if not self._hash_chain:
+        if self._verifier is None:
             return ChainVerification(
                 ok=True,
                 checked=0,
@@ -340,89 +397,7 @@ class SQLiteAuditSink:
                 anchor_hash="",
                 head_hash="",
             )
-        # A connection of its own, read-only: in WAL mode it reads one
-        # consistent snapshot without holding the appenders' lock, and the
-        # rows stream instead of the whole trail being loaded at once.
-        reader = sqlite3.connect(
-            f"{self._path.resolve().as_uri()}?mode=ro",
-            uri=True,
-            timeout=_BUSY_TIMEOUT_MS / 1000,
-        )
-        reader.row_factory = sqlite3.Row
-        try:
-            return self._verify_rows(
-                reader.execute(
-                    f"SELECT {_COLUMNS} FROM audit_log ORDER BY seq ASC"  # noqa: S608  # nosec B608 - fixed columns
-                )
-            )
-        finally:
-            reader.close()
-
-    def _verify_rows(self, rows: Iterable[sqlite3.Row]) -> ChainVerification:
-        """Walk ``rows`` oldest first and report the first broken link."""
-        anchor: str | None = None
-        expected_prev = head = ""
-        checked = 0
-        for row in rows:
-            if anchor is None:
-                anchor = expected_prev = head = str(row["prev_hash"])
-            chained = self._chained_row(row)
-            if chained.prev_hash != expected_prev:
-                return ChainVerification(
-                    ok=False,
-                    checked=checked,
-                    broken_at=chained.seq,
-                    reason="prev_hash does not match the preceding entry_hash",
-                    anchor_hash=anchor,
-                    head_hash=head,
-                )
-            recomputed = compute_entry_hash(
-                chained.prev_hash, chained.payload, self._hmac_key
-            )
-            if not hmac.compare_digest(recomputed, chained.entry_hash):
-                return ChainVerification(
-                    ok=False,
-                    checked=checked,
-                    broken_at=chained.seq,
-                    reason=(
-                        "record content does not match its stored entry_hash "
-                        "(tampering, or the chain was written under a "
-                        "different AUDIT_CHAIN_HMAC_KEY)"
-                    ),
-                    anchor_hash=anchor,
-                    head_hash=head,
-                )
-            expected_prev = chained.entry_hash
-            head = chained.entry_hash
-            checked += 1
-        if anchor is None:
-            return ChainVerification(ok=True, checked=0)
-        return ChainVerification(
-            ok=True, checked=checked, anchor_hash=anchor, head_hash=head
-        )
-
-    @staticmethod
-    def _chained_row(row: sqlite3.Row) -> _ChainedRow:
-        """Rebuild the exact payload that was hashed at write time."""
-        payload = {
-            "event_id": row["event_id"],
-            "timestamp": row["timestamp"],
-            "event_type": row["event_type"],
-            "user_id": row["user_id"],
-            "tenant_id": row["tenant_id"],
-            "session_id": row["session_id"],
-            "resource": row["resource"],
-            "action": row["action"],
-            "details": json.loads(row["details"]),
-            "success": bool(row["success"]),
-            "ip_address": row["ip_address"],
-        }
-        return _ChainedRow(
-            seq=int(row["seq"]),
-            payload=payload,
-            prev_hash=str(row["prev_hash"]),
-            entry_hash=str(row["entry_hash"]),
-        )
+        return self._verifier.verify()
 
     # -------------------------------------------------------------- retention
 
@@ -447,31 +422,52 @@ class SQLiteAuditSink:
         if days <= 0:
             return 0
         cutoff = (datetime.now(UTC) - timedelta(days=days)).isoformat()
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                row = self._conn.execute(
-                    "SELECT MIN(seq) AS boundary FROM audit_log WHERE timestamp >= ?",
-                    (cutoff,),
-                ).fetchone()
-                boundary = row["boundary"] if row is not None else None
-                if boundary is None:
-                    # Every surviving record is expired: the whole trail goes.
-                    cur = self._conn.execute("DELETE FROM audit_log")
-                else:
-                    cur = self._conn.execute(
-                        "DELETE FROM audit_log WHERE seq < ?", (int(boundary),)
+        with self._lock, self._checkpointer.transaction() as txn:
+            row = self._conn.execute(
+                "SELECT MIN(seq) AS boundary FROM audit_log WHERE timestamp >= ?",
+                (cutoff,),
+            ).fetchone()
+            boundary = row["boundary"] if row is not None else None
+            if boundary is None:
+                # Every surviving record is expired: the whole trail goes.
+                cur = self._conn.execute("DELETE FROM audit_log")
+            else:
+                cur = self._conn.execute(
+                    "DELETE FROM audit_log WHERE seq < ?", (int(boundary),)
+                )
+            removed = max(cur.rowcount, 0)
+            # Nothing removed: the checkpoint already says what the chain holds.
+            if txn.before is not None and removed:
+                txn.after = txn.before.after_purge(
+                    removed, None if boundary is None else int(boundary)
+                )
+                if boundary is not None:
+                    self._write_purge_receipt(
+                        txn.before.min_seq, int(boundary), removed
                     )
-                removed = max(cur.rowcount, 0)
-            except BaseException:
-                self._conn.execute("ROLLBACK")
-                raise
-            self._conn.execute("COMMIT")
             return removed
 
+    def _write_purge_receipt(self, from_seq: int, boundary: int, removed: int) -> None:
+        """Leave the evidence that this purge, not a deletion, moved the chain's start.
+
+        Written inside the purge's own transaction, so it commits with the
+        ``DELETE`` or not at all. A purge that took *every* record has no
+        surviving record to anchor one to and leaves none.
+        """
+        row = self._conn.execute(
+            "SELECT prev_hash FROM audit_log WHERE seq = ?", (boundary,)
+        ).fetchone()
+        if row is not None:
+            receipt = PurgeReceipt.issue(
+                from_seq, boundary, removed, str(row["prev_hash"]), self._hmac_key
+            )
+            record_purge(self._conn, receipt)
+
     def close(self) -> None:
-        """Close the underlying connection. Never raises."""
+        """Close the underlying connections. Never raises."""
         with self._lock:
+            if self._checkpointer.store is not None:
+                self._checkpointer.store.close()
             try:
                 self._conn.close()
             except Exception:  # close must never raise

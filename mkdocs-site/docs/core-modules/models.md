@@ -67,6 +67,15 @@ dropped rather than persisted):
 `query` (1–8000), `answer` (1–32000), `feedback` (`positive`|`negative`),
 optional `conversation_id` (≤ 128), `sources`, and `comment`.
 
+`sources` holds at most `MAX_FEEDBACK_SOURCES` (50) references, and each is held
+to per-field limits: `document_id` / `origin` ≤ `MAX_SOURCE_ID_CHARS` (256),
+`title` ≤ `MAX_SOURCE_TITLE_CHARS` (512), `path` / `url` and any other text
+field ≤ `MAX_SOURCE_LOCATOR_CHARS` (2048). A reference sent as a plain object
+(the RAG path's `source` key, for one) is checked by `bound_source_item` against
+the same table, plus at most `MAX_SOURCE_KEYS` (32) fields with names of at most
+`MAX_SOURCE_KEY_CHARS` (128), so the free-form branch of the union is not a way
+around them. A nested value counts by its JSON length.
+
 `MAX_ID_LENGTH` (128) is the shared bound on caller-supplied identifiers; the
 API routers reuse it for the async-run `conversation_id`, the tenant-creation
 `id` and the `/approvals` `tenant_id` filter.
@@ -74,7 +83,8 @@ API routers reuse it for the async-run `conversation_id`, the tenant-creation
 ### `FeedbackDocumentReference`
 
 A source reference cited in an answer (`extra="forbid"`): `document_id`,
-`title`, `path`, `url`, `origin`, `source_type` (`path`|`url`), and `score`.
+`title`, `path`, `url`, `origin`, `source_type` (`path`|`url`), and `score`,
+with the length limits listed under `FeedbackRequest`.
 
 ---
 

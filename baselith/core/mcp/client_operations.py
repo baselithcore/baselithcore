@@ -21,6 +21,7 @@ from baselith.core.mcp.client_errors import (
 )
 from baselith.core.mcp.client_limits import client_limits
 from baselith.core.mcp.client_types import MCPToolInfo
+from baselith.core.mcp.tool_pins import ensure_callable, record_served, screen_listing
 from baselith.core.mcp.tool_review import (
     has_tool_list_reviewers,
     review_tool_list,
@@ -334,15 +335,19 @@ class OperationsMixin:
             if isinstance(t, dict) and isinstance(t.get("name"), str)
         ]
 
-        infos = [MCPToolInfo.from_wire(t) for t in tools]
+        # A tool whose contract changed since it was approved is withheld
+        # before any reviewer or model sees it (see ``tool_pins``).
+        infos = screen_listing(self, [MCPToolInfo.from_wire(t) for t in tools])
+        listed = {info.name for info in infos}
         if has_tool_list_reviewers():
             # Before anything sees the listing: a withheld tool's description
             # must never reach a model, nor its schema the header mirror.
             # The raw listing may come from the result cache; it is reviewed
             # again on every call, so a changed verdict applies at once.
             infos = await review_tool_list(server_ref_of(self), infos)
-            kept = {info.name for info in infos}
-            tools = [t for t in tools if t["name"] in kept]
+        record_served(self, infos, listed)
+        kept = {info.name for info in infos}
+        tools = [t for t in tools if t["name"] in kept]
 
         if self._http is not None:
             # The HTTP transport needs the schemas to mirror `x-mcp-header`
@@ -365,8 +370,14 @@ class OperationsMixin:
 
         Returns:
             Tool result
+
+        Raises:
+            MCPToolError: The tool was withheld from the listing (a reviewer's
+                veto, a contract that changed since it was approved), or is not
+                one the server lists.
         """
         self._ensure_connected()
+        await ensure_callable(self, name)
 
         response = await self._round_trip(
             "tools/call", {"name": name, "arguments": arguments or {}}

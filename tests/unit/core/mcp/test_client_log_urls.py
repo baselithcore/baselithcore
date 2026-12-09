@@ -86,12 +86,23 @@ async def test_the_connect_log_shows_the_identity_not_the_url(
     )
 
 
-async def test_the_stdio_connecting_log_masks_a_url_argument(
+async def test_the_stdio_connecting_log_never_carries_an_argument(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """A launcher is told its credential on the command line, as a URL or as a
+    bare ``--api-key <value>`` pair; URL masking alone left the second form in
+    the log, so no argument is logged at all."""
     import baselith.core.mcp.client as client_module
+    from baselith.core.mcp.tool_review import stdio_server_identity
 
-    argv = ["npx", "remote-proxy", f"https://mcp.example.com/s/{PATH_SEGMENT}/sse"]
+    bare_value = "bare" + "-" + "k7w3m9"
+    argv = [
+        "/usr/local/bin/npx",
+        "remote-proxy",
+        "--api-key",
+        bare_value,
+        f"https://mcp.example.com/s/{PATH_SEGMENT}/sse",
+    ]
     recorder = _Recorder()
     monkeypatch.setattr(client_module, "resolve_command", lambda *_a: list(argv))
     monkeypatch.setattr(client_module, "logger", recorder)
@@ -103,8 +114,18 @@ async def test_the_stdio_connecting_log_masks_a_url_argument(
     with pytest.raises(RuntimeError):
         await MCPClient(command=list(argv)).connect()
     connecting = [f for _, e, f in recorder.events if e == "mcp_client_connecting"]
-    assert connecting and connecting[0]["command"][:2] == ["npx", "remote-proxy"]
-    assert PATH_SEGMENT not in repr(recorder.events)
+    assert connecting == [
+        {
+            "executable": "npx",
+            "arg_count": 4,
+            "server": stdio_server_identity(argv),
+        }
+    ]
+    rendered = repr(recorder.events)
+    assert bare_value not in rendered
+    assert "--api-key" not in rendered
+    assert PATH_SEGMENT not in rendered
+    assert "remote-proxy" not in rendered
 
 
 def test_the_oauth_https_error_names_the_identity() -> None:

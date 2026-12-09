@@ -161,7 +161,8 @@ surveillance authority — and a Python REPL is not a surface those readers have
 
 The registers have no tenant column: there is one set of records per
 deployment. Every `/compliance/*` route is therefore limited to credentials of
-the platform tenant (`default`), on top of the scope. A credential bound to
+the platform tenant (`PLATFORM_TENANT_ID`, `default` unless set; see
+[Platform tenant](../advanced/security.md#platform-tenant)), on top of the scope. A credential bound to
 another tenant gets `403` whatever it holds, `compliance:manage` and the
 `admin` role included — the same rule as the privacy
 [retention sweep](privacy.md#admin-api).

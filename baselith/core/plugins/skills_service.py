@@ -124,11 +124,18 @@ class SkillService:
 
         Fail-soft per plugin: one malformed SKILL.md disables that plugin's
         skills (with a warning), never the whole catalog. On a duplicate
-        skill name the first provider (plugins sorted by name) wins.
+        skill name the first provider wins, and providers are taken in the
+        order of trust: the plugins, sorted by name, then the roots the
+        registry holds for generated skills, then ``extra_roots``. A skill a
+        plugin ships can therefore never be replaced by one that a generator
+        wrote under the same name.
         """
         cards: dict[str, SkillCard] = {}
         loaders: dict[str, DeclarativeSkillLoader] = {}
-        roots = sorted(self._skill_roots().items())
+        provided = self._skill_roots()
+        untrusted = self._registry_extra_labels()
+        roots = sorted((k, v) for k, v in provided.items() if k not in untrusted)
+        roots += sorted((k, v) for k, v in provided.items() if k in untrusted)
         roots += [(label, root) for label, root in self._extra_roots if root.is_dir()]
         for plugin_name, root in roots:
             try:
@@ -339,6 +346,11 @@ class SkillService:
 
     def _skill_roots(self) -> dict[str, Any]:
         return self._registry.get_all_skill_roots()
+
+    def _registry_extra_labels(self) -> frozenset[str]:
+        """Labels of the registry's non-plugin roots (none for a registry without any)."""
+        lookup = getattr(self._registry, "extra_skill_root_labels", None)
+        return frozenset(lookup()) if callable(lookup) else frozenset()
 
     def _notify_activation(self, name: str) -> None:
         """Fire the activation observer; a broken observer never blocks."""

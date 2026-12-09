@@ -12,6 +12,10 @@ identical objects always produce identical signatures.
 
 This module owns the *protocol*. Key management, storage, and execution
 of the purchase live elsewhere.
+
+A consumed intent stays consumed (:mod:`~baselith.core.ap2.mandate_checks`):
+numbers must be finite, an intent may not outlive the replay ledger
+(``mandate_checks.MAX_INTENT_LIFETIME_SECONDS``), and the ledger key names the signer.
 """
 
 from __future__ import annotations
@@ -29,6 +33,13 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PublicKey,
 )
 
+from baselith.core.ap2.mandate_checks import (
+    cart_numbers,
+    intent_numbers,
+    lifetime_problem,
+    non_finite_fields,
+    replay_key,
+)
 from baselith.core.ap2.mandate_conditions import (
     conditions_enforced,
     evaluate_intent_conditions,
@@ -129,8 +140,16 @@ def _canonical_bytes(payload: dict[str, Any]) -> bytes:
     reproduce the same float formatting to compute identical bytes. The
     *comparisons* below are immune to this (they run in integer cents), but
     the wire format keeps floats for backward signature compatibility.
+
+    ``allow_nan=False``: ``NaN`` and ``Infinity`` are not JSON, so a mandate
+    holding one cannot be signed and no signature over such bytes can verify.
+
+    Raises:
+        ValueError: The payload holds a non-finite number.
     """
-    return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode("utf-8")
 
 
 def _usd_to_cents(value: float) -> int:
@@ -157,6 +176,8 @@ class CartItem:
         """Line total in integer cents — the unit all money math runs in."""
         if self.quantity <= 0:
             raise ValueError("quantity must be positive")
+        if non_finite_fields({"unit_price_usd": self.unit_price_usd}):
+            raise ValueError("unit_price_usd must be finite")
         if self.unit_price_usd < 0:
             raise ValueError("unit_price_usd must be non-negative")
         return self.quantity * _usd_to_cents(self.unit_price_usd)
@@ -240,11 +261,24 @@ def sign_intent(
     mandate: IntentMandate,
     private_key: Ed25519PrivateKey,
 ) -> SignedMandate:
-    """Sign an ``IntentMandate`` with the user's private key."""
+    """Sign an ``IntentMandate`` with the user's private key.
+
+    Raises:
+        ValueError: A number is not finite, the price is not positive, the
+            expiry does not follow the issue time, or the intent would stay
+            valid longer than ``MAX_INTENT_LIFETIME_SECONDS`` (the replay
+            ledger could not remember it for that long).
+    """
+    bad = non_finite_fields(intent_numbers(mandate))
+    if bad:
+        raise ValueError("intent numbers must be finite: " + ", ".join(bad))
     if mandate.max_price_usd <= 0:
         raise ValueError("max_price_usd must be positive")
     if mandate.expires_at <= mandate.issued_at:
         raise ValueError("expires_at must be after issued_at")
+    problem = lifetime_problem(mandate.issued_at, mandate.expires_at)
+    if problem:
+        raise ValueError(problem)
     sig = private_key.sign(mandate.to_canonical())
     return SignedMandate(mandate=mandate, signature_hex=sig.hex())
 
@@ -253,6 +287,9 @@ def sign_cart(mandate: CartMandate, private_key: Ed25519PrivateKey) -> SignedMan
     """Sign a ``CartMandate`` with the merchant's private key."""
     if not mandate.items:
         raise ValueError("cart must contain at least one item")
+    bad = non_finite_fields(cart_numbers(mandate))
+    if bad:
+        raise ValueError("cart numbers must be finite: " + ", ".join(bad))
     sig = private_key.sign(mandate.to_canonical())
     return SignedMandate(mandate=mandate, signature_hex=sig.hex())
 
@@ -265,6 +302,8 @@ def verify_signature(signed: SignedMandate, public_key: Ed25519PublicKey) -> Non
         raise MandateSignatureError(
             "signature for mandate failed verification"
         ) from exc
+    except ValueError as exc:  # a non-finite number: no signature can cover it
+        raise MandateSignatureError(str(exc)) from exc
 
 
 class _UseDefaultGuard:
@@ -339,8 +378,13 @@ def verify_chain(
 
     Raises:
         MandateSignatureError: A signature failed verification.
-        MandateChainError: A cart-vs-intent rule was violated.
+        MandateChainError: A cart-vs-intent rule was violated, a number in a
+            mandate is not finite, or the intent stays valid longer than
+            ``MAX_INTENT_LIFETIME_SECONDS`` (more than the replay ledger
+            remembers a consumed intent for).
         MandateReplayError: The intent had already been consumed.
+        ReplayLedgerUnavailableError: The default guard could not be built or
+            the shared ledger cannot be reached (fail-closed).
     """
     if isinstance(replay_guard, _UseDefaultGuard):
         replay_guard = _default_replay_guard()
@@ -350,6 +394,13 @@ def verify_chain(
         raise MandateChainError("signed_intent must wrap an IntentMandate")
     if not isinstance(cart, CartMandate):
         raise MandateChainError("signed_cart must wrap a CartMandate")
+    # Before the signatures: a ``nan`` has no canonical bytes to verify, and
+    # "does not verify" would hide why.
+    bad = non_finite_fields(intent_numbers(intent)) + non_finite_fields(
+        cart_numbers(cart)
+    )
+    if bad:
+        raise MandateChainError("mandate numbers must be finite: " + ", ".join(bad))
     verify_signature(signed_intent, user_public_key)
     verify_signature(signed_cart, merchant_public_key)
     if cart.intent_id != intent.intent_id:
@@ -367,6 +418,11 @@ def verify_chain(
     current = now if now is not None else _now()
     if current >= intent.expires_at:
         raise MandateChainError(f"intent expired at {intent.expires_at}, now {current}")
+    # The ledger remembers a consumed intent for a fixed time; one that could
+    # stay valid longer would be replayable once its entry expired.
+    problem = lifetime_problem(intent.issued_at, intent.expires_at, current)
+    if problem:
+        raise MandateChainError(problem)
     # Cart freshness. The cart is signed *against* the intent, so it cannot
     # legitimately predate it, nor be dated in the future — both indicate a
     # replayed or forged envelope. A tolerance absorbs ordinary clock skew
@@ -407,7 +463,9 @@ def verify_chain(
             raise MandateChainError(
                 "cart violates signed intent conditions: " + "; ".join(violations)
             )
-    if replay_guard is not None and not replay_guard.register_once(intent.intent_id):
+    if replay_guard is not None and not replay_guard.register_once(
+        replay_key(intent.intent_id, user_public_key)
+    ):
         raise MandateReplayError(
             f"intent {intent.intent_id} has already been consumed (replay)"
         )

@@ -206,11 +206,18 @@ class ApprovalPage(Page):
 
 
 class ApprovalDecisionResult(BaseModel):
-    """Acknowledgement of a recorded decision (`POST /approvals/{run_id}/decision`)."""
+    """Acknowledgement of a recorded decision (`POST /approvals/{run_id}/decision`).
+
+    ``bound`` is ``True`` when the server checked the decision against the
+    ``tool_name`` and/or ``args_digest`` the request named, ``False`` when it
+    named neither and so applied to whatever the run held pending (deprecated),
+    and ``None`` when the server predates the field.
+    """
 
     run_id: str
     recorded: bool
     approved: bool
+    bound: bool | None = None
 
     model_config = ConfigDict(extra="allow")
 
@@ -306,13 +313,39 @@ class ApprovalDecisionRequest(BaseModel):
 
     ``approver`` is only a display label: the server records the
     authenticated principal as the reviewer.
+
+    ``tool_name`` and ``args_digest`` bind the decision to the request the
+    reviewer read: echo the values ``GET /approvals`` returned under
+    ``pending_approval``. When either is sent the server records the decision
+    only if the run still waits on that request, and answers ``409``
+    (``approval_mismatch``) otherwise. Omitting both is deprecated: the decision
+    then applies to whatever the run holds pending when it arrives.
     """
 
     approved: bool
     approver: str | None = Field(default=None, max_length=200)
     reason: str | None = Field(default=None, max_length=2000)
+    tool_name: str | None = Field(default=None, max_length=200)
+    args_digest: str | None = Field(default=None, max_length=128)
 
     model_config = ConfigDict(extra="forbid")
+
+
+def _decision_request(
+    approved: bool,
+    reason: str | None,
+    approver: str | None,
+    tool_name: str | None,
+    args_digest: str | None,
+) -> ApprovalDecisionRequest:
+    """The decision a client sends; fields left ``None`` stay out of the body."""
+    return ApprovalDecisionRequest(
+        approved=approved,
+        reason=reason,
+        approver=approver,
+        tool_name=tool_name,
+        args_digest=args_digest,
+    )
 
 
 class WebhookCreateRequest(BaseModel):

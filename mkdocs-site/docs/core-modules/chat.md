@@ -415,6 +415,12 @@ The storage key is `<user_id>:<conversation_id>` (`anonymous` when there is no
 authenticated user), on top of the history cache's tenant namespace. Inside one
 tenant, a client that reuses or guesses another user's `conversation_id` gets a
 separate, empty conversation. A request without `conversation_id` is stateless.
+The user is the bound user context or, where there is none, the user of the bound
+[agent principal](auth.md#the-agent-principal): a queued run
+([`POST /agent/async`](task-queue.md#async-agent-runs-agentasync)) carries the
+principal but no user context, so it keys its history under the user who enqueued
+it — the same conversation that user's `POST /chat` turns use — and never under
+`anonymous`.
 The helpers live in `baselith/core/services/chat/utils/conversation.py`.
 
 History is on when `ChatDependencyConfig.history_enabled` is true; it defaults to

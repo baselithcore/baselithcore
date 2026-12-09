@@ -37,17 +37,31 @@ sensitive value before it touches durable storage.
 ### Token format
 
 ```text
-enc:v1:<key_id>:<urlsafe_b64(nonce(12) || ciphertext || tag)>
+enc:v1:<key_id>:<urlsafe_b64(nonce(12) || ciphertext || tag)>    unbound
+enc:v2:<key_id>:<urlsafe_b64(nonce(12) || ciphertext || tag)>    bound to a context
 ```
 
-The `enc:` prefix makes encryption idempotent (already-encrypted values are
-returned unchanged) and decryption tolerant of plaintext during rollout.
+`v1` is what every earlier release wrote and it keeps decrypting. `v2` differs
+only in the label: it tells `decrypt` that the authenticated data is a
+caller-supplied *context* (see "Binding a value to where it lives" below), which
+must be supplied again. Nothing is bound unless the caller asks, so a deployment
+that never passes `context` keeps writing `v1`.
+
+The `enc:` prefix lets decryption stay tolerant of plaintext during rollout
+(a value that is not a token is returned as is). It is **not** a reason to skip
+encryption: `encrypt()` always encrypts, so a user value that merely starts with
+`enc:` is protected like any other. Earlier releases returned such a value
+unchanged, which stored it in clear and made a later read raise
+`DecryptionError`; a row written that way before the upgrade is still stored as
+plaintext and has to be repaired by hand. Code that really must tolerate a column
+mixing tokens and plaintext calls `encrypt_if_plain()`, which decides by
+authenticating the value, not by its prefix.
 
 ### Configuration
 
 | Env var | Meaning |
 |---|---|
-| `DATA_ENCRYPTION_KEYS` | `id:secret,id2:secret2`. A value without `:` loads under id `default`. A *secret* is either a base64-encoded 32-byte key or a passphrase (stretched with HKDF-SHA256). |
+| `DATA_ENCRYPTION_KEYS` | `id:secret,id2:secret2`. A value without `:` loads under id `default`. A *secret* is either a base64-encoded 32-byte key or a passphrase (stretched with HKDF-SHA256). A passphrase shorter than 32 characters still works but is logged as an `ERROR` (`WARNING` outside production) naming the key id; see "Weak keys" below. |
 | `DATA_ENCRYPTION_ACTIVE_KEY_ID` | Id of the key used for **new** encryptions. Required when more than one key is loaded. |
 
 Generate a strong raw key:
@@ -67,13 +81,51 @@ if enc:
     plain = enc.decrypt(token)         # "user@example.com"
 ```
 
-Optional **associated data (AAD)** binds ciphertext to a context (e.g. tenant
-id), so a token cannot be replayed into another tenant's row:
+### Binding a value to where it lives
+
+Without a binding, a ciphertext copied from one row into another decrypts for
+whoever reads the second row: the key is the same and nothing in the token says
+where it belongs. Pass a `context` and the token only opens where that same
+context is supplied again:
+
+```python
+from baselith.core.security import field_context, get_field_encryptor
+
+enc = get_field_encryptor()
+where = field_context(tenant_id, "users", "ssn", row_id)   # unambiguous encoding
+
+token = enc.encrypt(ssn, context=where)                    # -> enc:v2:...
+enc.decrypt(token, context=where)                          # the value
+enc.decrypt(token, context=field_context(tenant_id, "users", "ssn", other_id))
+# -> DecryptionError: Authentication failed
+enc.decrypt(token)                                         # no context -> DecryptionError
+```
+
+`field_context(*parts)` length-prefixes each part, so `("a:b", "c")` and
+`("a", "b:c")` can never collide the way a hand-joined string can. A `str` or
+`bytes` works too. The context is authenticated, never stored in the token, and
+domain-separated from any raw `aad`.
+
+Adopting it on a column that already holds `v1` tokens is gradual: a `v1` token
+carries no binding, so it still decrypts when a context is passed. Re-bind rows
+with `rewrap` (below), then pass `require_context=True` to `decrypt` so an
+unbound token copied in from elsewhere is refused:
+
+```python
+bound = enc.rewrap(old_token, context=where)               # v1 -> v2, active key
+enc.decrypt(bound, context=where, require_context=True)
+enc.decrypt(old_token, context=where, require_context=True)  # -> DecryptionError
+```
+
+The lower-level **associated data (AAD)** of the bytes API is unchanged and still
+writes `v1`; the webhook store uses it:
 
 ```python
 token = enc.encrypt_bytes(payload, aad=b"tenant-42")
 enc.decrypt_bytes(token, aad=b"tenant-42")   # wrong AAD -> DecryptionError
 ```
+
+`aad` and `context` are mutually exclusive.
 
 ### Key rotation
 
@@ -84,11 +136,43 @@ Keys are versioned and a token embeds the id of the key that produced it.
    `DATA_ENCRYPTION_ACTIVE_KEY_ID=v2`.
 2. Old ciphertext keeps decrypting (its `v1` key is still loaded).
 3. Re-encrypt lazily — `encryptor.needs_rotation(token)` flags ciphertext
-   produced by a non-active key; decrypt then re-encrypt to migrate it.
+   produced by a non-active key, and `encryptor.rewrap(token)` decrypts it with
+   the key it names and encrypts it with the active one. A binding is carried
+   over (`rewrap(token, context=where)`), and `to_context=` moves a row to a new
+   one. A value that is not a token is encrypted, so plaintext rows migrate the
+   same way. A token that does not authenticate raises and writes nothing.
 4. Once nothing reports `needs_rotation`, drop the old key.
 
-Tampering, an unknown key id, or a malformed/unsupported-version token raise
-`DecryptionError`; the message never contains plaintext or key material.
+```python
+for row in rows:
+    if enc.needs_rotation(row.ssn):
+        row.ssn = enc.rewrap(row.ssn, context=field_context(row.tenant_id, "users", "ssn", row.id))
+```
+
+Tampering, an unknown key id, a missing or wrong context, or a
+malformed/unsupported-version token raise `DecryptionError`; the message never
+contains plaintext or key material.
+
+### Weak keys
+
+A passphrase is stretched with HKDF-SHA256 and **no salt**, and a short one is
+cheap to guess. When the configuration is built, every `DATA_ENCRYPTION_KEYS`
+entry that is not a base64 32-byte key and is shorter than 32 characters logs
+`SECURITY: DATA_ENCRYPTION_KEYS entry '<id>' is a passphrase shorter than 32
+characters` — at `ERROR` in production, `WARNING` elsewhere. It names the id,
+never the value, and it changes nothing about how the key derives: ciphertext
+written under it keeps decrypting, and the configuration still builds. Keys of 32
+characters or more, and every raw base64 key, derive exactly as they always did.
+
+To move off a weak key without downtime:
+
+1. Generate a real key: `openssl rand -base64 32`.
+2. Add it next to the old one and make it active, e.g.
+   `DATA_ENCRYPTION_KEYS=weak:<old>,strong:<new>` and
+   `DATA_ENCRYPTION_ACTIVE_KEY_ID=strong`. The warning keeps firing for `weak`
+   until it is removed; that is the reminder.
+3. `rewrap` every stored token (loop above); new writes already use `strong`.
+4. When `needs_rotation` is false for every row, delete the `weak` entry.
 
 ---
 
@@ -176,6 +260,53 @@ Hardening details baked into the factory:
   gap; pass `limits=httpx.Limits(...)` explicitly to opt back into pooling
   when the caller is a single fixed host.
 
+### `baselith.core.security.cleartext` {#credentials-in-the-clear}
+
+The SSRF guard decides *where* a request may go; this module decides whether a
+**credential** may ride on it. One rule, shared by every outbound client that
+attaches one: a bearer token, an API key or a session cookie is sent over
+`https`, or over plain `http` only to a host that cannot be on the public
+internet.
+
+| Symbol | Purpose |
+|---|---|
+| `url_may_carry_credential(url, *, internal_allowed=False) -> bool` | The predicate. `https` always. Plain `http` only to loopback (`localhost`, `127.0.0.0/8`, `::1`), a single-label name (a compose service or a same-namespace Kubernetes Service, `http://tei-embed:8080`) a cluster-local name (`*.svc`, `*.svc.cluster.local`, `*.cluster.local`) or a name that points at the local machine by definition (`host.docker.internal`, `host.containers.internal`, `*.localhost`). Other `.internal`, `.local` or `.home.arpa` names are corporate DNS and are not vouched for. A single label that is really a number (`134744072`, `0x08080808`) is an address in disguise and is refused; a URL that embeds `user:password@` counts as a credential of its own, because `httpx` turns it into an `Authorization: Basic` header after the header check. With `internal_allowed=True` (the caller's egress policy already permits internal targets) a private address literal such as `10.0.0.5` also qualifies; a dotted DNS name never does, because it may resolve anywhere. |
+| `is_credential_header(name) -> bool` | The header vocabulary: what the log redaction treats as a secret (`Authorization`, `Proxy-Authorization`, `X-Api-Key`, `X-Auth-Token`, `Cookie`, anything holding `token`, `secret`, `password`, `session` ...) plus any name holding `key`, `auth` or `cookie` (`Idempotency-Key` excepted: it names a request, not a caller). |
+| `assert_credentials_may_travel(url, headers, *, carries_credentials=False, internal_allowed=False)` | The guard. Raises `InsecureCredentialTransportError` (a `ValueError`, with a stable `code`) when the request is credentialed and the URL may not carry a credential. The message names the header *names* and the host, never a value, a URL's userinfo or its query string. |
+
+Applied at four call sites, none of which has a switch to turn it off:
+
+| Call site | When it refuses | Surfaces as |
+|---|---|---|
+| [MCP Streamable HTTP client](mcp.md#credentials-over-plain-http) | `headers` carry a credential or `auth` is set (at construction); a credential an `auth` provider or the 401 hook returns (per request) | `MCPBlockedError` (also an `SsrfError`) |
+| [Connector HTTP](connectors.md#security-contract) | the merged request (call headers, an injected client's default headers and cookies) carries a credential, or the injected client has `auth` | `ConnectorEgressError`, not counted against the circuit breaker |
+| [Webhook dispatcher](webhooks.md#credential-headers-over-plain-http) | the endpoint's stored headers carry a credential and its URL is plain `http` to a host that may be public | a failed delivery with the fixed code `insecure_credential_transport`; registration answers `422` |
+| Inference client (`RemoteClient`) | an API key is configured for a plain-`http` public URL | `InferenceConfigError`; `ALLOW_INSECURE_KEY=true` is the documented, per-service opt-out |
+
+`baselith.core.services.inference._http.url_may_carry_key` is kept as a thin
+alias of `url_may_carry_credential`; its answers did not change.
+
+### `baselith.core.security.child_env` {#child-process-environment}
+
+The settings loader exports every `.env` secret (`SECRET_KEY`, database and LLM
+credentials, cloud keys) to `os.environ`, so a child process that inherits the
+environment inherits all of them. A child that runs third-party code must not.
+`scrubbed_env(allow=(), *, source=None)` builds the child's environment from an
+**allowlist**: the base names (`PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`,
+`LANGUAGE`, `LC_*`, `TMPDIR`/`TEMP`/`TMP`, `TZ`, `TERM` and the Windows system
+variables) plus the names the caller lists (exact, or a prefix with a trailing
+`*`; compared case-insensitively). Two ready-made lists:
+
+| Constant | Adds |
+|---|---|
+| `PYTHON_IO_ENV` | the interpreter's output-encoding and buffering switches (`PYTHONUTF8`, `PYTHONIOENCODING`, ...) |
+| `PACKAGE_INSTALL_ENV` | what `git` and `pip` need behind a corporate network: `HTTP(S)_PROXY`, `ALL_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`/`SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `GIT_SSL_*` certificate paths, `PIP_*`, compiler variables (`CC`, `CFLAGS`, `LDFLAGS`, `SDKROOT` ...) |
+
+Used by the [stdio MCP spawner](mcp.md#stdio-environment), by
+[skill scripts](skills.md#scripts-run-with-a-scrubbed-environment) and by the
+[marketplace installer](marketplace.md#install-flow-hardening) (`git clone`,
+`pip install`, `pip uninstall`).
+
 ### `baselith.core.security.bounded_body` {#bounded-bodies}
 
 A byte counter on `httpx.Response.aiter_bytes()` does not bound memory for a
@@ -205,6 +336,32 @@ source, the inference HTTP client, the voice providers, and the `web_scraper`
 and `document_sources` web fetchers. The MCP client keeps its stricter
 identity-only rule (`baselith.core.mcp.bounded_http`).
 
+### `baselith.core.security.replay_ledger` {#replay-ledger}
+
+A replay guard that lives in one process guards one process: with several workers
+or replicas a captured request or one-time code is accepted once *per worker*. This
+module is the shared part of the guards that fix that
+([TOTP](mfa.md#replay-guard-brute-force-throttle), the
+[signed workflow trigger](workflow-catalog.md#inbound-trigger)):
+
+- `shared_redis_client()` decides whether the deployment has a shared store, by the
+  rule the A2A nonce ledger and the AP2 replay guard use: `CACHE_BACKEND=redis`
+  **and** a URL (the URL alone is no signal: `CACHE_REDIS_URL` ships with a default
+  while the backend defaults to `local`). It returns the shared-pool synchronous
+  client, or `None` (logged, type name only) when the backend is not Redis or the
+  client cannot be built.
+- `RedisClaimLedger(client, namespace).claim(value, ttl_seconds)` is an atomic
+  `SET key NX EX ttl`: `True` on first use, `False` on a replay, so two workers racing
+  on one value cannot both win. `key_for(namespace, *parts)` hashes the parts into the
+  key, keeping identities and signatures out of the key space.
+- **Fail mode**: `claim` raises `ReplayLedgerUnavailableError` (carrying only the
+  exception type, since a Redis error can echo the credentialed URL) and the guards
+  degrade to their process-local behaviour for that call, with a rate-limited
+  warning (`DegradeNotice`): the protection the deployment had before a shared store
+  was selected is the floor, so a cache outage costs replay scope, never logins or
+  deliveries. Guards that gate a payment fail closed instead
+  ([AP2](ap2.md#replay-protection)).
+
 ### Adopted call sites
 
 Every framework component that fetches an attacker-influenced URL routes
@@ -217,7 +374,7 @@ through `assert_url_safe`/`assert_url_safe_async` or
 | Marketplace registry URL | `baselith.core.marketplace.registry` | Rejected by default; loopback (local testing) or `BASELITH_MARKETPLACE_ALLOW_INTERNAL=true` for a trusted internal registry. |
 | OIDC discovery + JWKS | `baselith.core.auth.oidc` | Always rejected — issuer and the JWKS URI read back from the discovery document (attacker-influenced if the issuer/its DNS is compromised) are both screened before any HTTP call. No opt-out. |
 | A2A client | `baselith.core.a2a.client.A2AClient` | **Environment-aware default** for `A2AClientConfig.allow_internal_endpoints`: allowed outside production (A2A meshes commonly run peer agents on private networks), **denied in production** — the same deny-by-default as the MCP transport and the webhook guard. Setting `A2A_ALLOW_INTERNAL_ENDPOINTS` explicitly (`1`/`true`/`yes`/`on` is truthy, anything else falsy) overrides in both directions, so a private-mesh production deployment opts back in with `A2A_ALLOW_INTERNAL_ENDPOINTS=true`. Production is resolved by the [runtime-environment resolver](config.md#runtime-environment). See [A2A Protocol](a2a.md). |
-| MCP Streamable HTTP transport | `baselith.core.mcp.http_client_transport` | Rejected by default; `MCP_ALLOW_INTERNAL_ENDPOINTS=true` for a local/internal MCP server. See [MCP Integration](mcp.md#ssrf-guard-streamable-http-transport). |
+| MCP Streamable HTTP transport | `baselith.core.mcp.http_client_transport` | Rejected by default; `MCP_ALLOW_INTERNAL_ENDPOINTS=true` for a local/internal MCP server. See [MCP Integration](mcp.md#ssrf-guard-streamable-http-transport); credentials additionally never leave over [plain http to a public host](#credentials-in-the-clear). |
 | Fine-tuning providers | `baselith.core.finetuning.providers.TogetherProvider` | Rejected; hardcoded public SaaS endpoints, so the guard is defense-in-depth with no functional impact. No opt-out. |
 | Plugin exporters (marketplace JWT exchange) | `baselith.core.plugins.exporters.router` | Rejected; always targets `OFFICIAL_MARKETPLACE_URL`. No opt-out. |
 | Browser agent navigation + sub-resources | `baselith.plugins.browser_agent` | Rejected by default; `BASELITH_BROWSER_ALLOW_INTERNAL=true`. See [Runtime hardening controls](../advanced/security.md#ssrf-connection-pinning). |
@@ -285,6 +442,15 @@ from baselith.core.security import get_secret
 password = get_secret("DB_PASSWORD")   # SecretStr | None
 ```
 
+!!! warning "What `SECRETS_BACKEND` supplies"
+    `get_secret()` is how **connector credentials** (`CONNECTOR_<NAME>__<FIELD>`,
+    see [Connectors](connectors.md)) and anything a plugin reads reach the
+    process. It does **not** supply the framework's *own* settings:
+    `SecurityConfig` and `StorageConfig` bind `SECRET_KEY`, `DB_PASSWORD` and the
+    rest from the process environment, so `SECRETS_BACKEND=file` with
+    `SECRET_KEY` only under `SECRETS_DIR` leaves `SECRET_KEY` unset. Those take
+    the `<NAME>_FILE` variables described in "The framework's own credentials" below.
+
 ### File backend & the `_FILE` convention
 
 With `SECRETS_BACKEND=file` and `SECRETS_DIR=/run/secrets`, a lookup for
@@ -303,6 +469,45 @@ supplied through any settings source applies. The provider and the security
 config are both cached for the process: a test that changes `SECRETS_BACKEND`
 must reset both (`reset_secrets_provider()` and
 `baselith.core.config.security._security_config = None`).
+
+### The framework's own credentials: `<NAME>_FILE`
+
+Docker and Kubernetes mount a secret as a file. Name that file in a second
+variable and the setting is read from it:
+
+```bash
+SECRET_KEY_FILE=/run/secrets/secret_key      # supplies SECRET_KEY
+DB_PASSWORD_FILE=/run/secrets/db_password    # supplies DB_PASSWORD
+```
+
+It applies to every credential `SecurityConfig` and `StorageConfig` bind, derived
+from the field types (every `SecretStr`) rather than from a list, so a credential
+added later gets it too:
+
+| Config | Variables |
+|---|---|
+| `SecurityConfig` | `SECRET_KEY_FILE`, `ADMIN_PASS_FILE`, `ADMIN_PASS_HASHED_FILE`, `API_KEYS_USER_FILE`, `API_KEYS_ADMIN_FILE`, `API_KEYS_JOB_FILE`, `API_KEYS_SCOPED_FILE`, `JWT_SIGNING_KEY_FILE`, `JWT_KEYS_FILE`, `METRICS_PASSWORD_FILE`, `DATA_ENCRYPTION_KEYS_FILE` |
+| `StorageConfig` | `DB_PASSWORD_FILE` |
+
+The file holds exactly what the variable would: `API_KEYS_USER_FILE` a
+comma-separated list, `DATA_ENCRYPTION_KEYS_FILE` the `id:secret,...` form,
+`JWT_SIGNING_KEY_FILE` the PEM. Credentials of other config classes (LLM
+provider keys, `SENTRY_DSN`, `AUDIT_CHAIN_HMAC_KEY`, ...) do not read `_FILE`
+yet; a class opts in by listing `FileSecretsMixin`
+(`baselith/core/config/_secret_files.py`) before its settings base.
+
+Rules, each failing closed:
+
+- **The variable wins.** `X` and `X_FILE` both set logs a warning and uses `X`.
+  An empty `X` counts as unset, since Compose and Helm render an absent value as
+  `X=`. A constructor argument beats both.
+- **The file must be safe.** Symlinks are resolved first (Kubernetes mounts
+  secrets as a chain of them); the result must be a regular file, not
+  world-writable, and at most 64 KiB.
+- **One trailing newline is removed** (`echo secret > file`); nothing else.
+- **A file that cannot be used stops startup** with an error naming the setting
+  and the path (`DB_PASSWORD_FILE=/run/secrets/db: world-writable ...`) — never a
+  fallback to `X`, never the content.
 
 ### External backends (Vault, cloud secret managers)
 

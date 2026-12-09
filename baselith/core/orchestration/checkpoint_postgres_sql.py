@@ -38,8 +38,9 @@ from typing import Any
 # once expired, NULL when unowned — in place of the absolute expiry.
 
 _HISTORY_INSERT = """
-INSERT INTO agent_checkpoint_history (run_id, version, status, step, data)
-VALUES (%s, %s, %s, %s, %s)
+INSERT INTO agent_checkpoint_history
+    (run_id, version, status, step, data, tenant_id)
+VALUES (%s, %s, %s, %s, %s, %s)
 ON CONFLICT (run_id, version) DO NOTHING
 """
 
@@ -47,8 +48,9 @@ ON CONFLICT (run_id, version) DO NOTHING
 # server-side, so no full-data payload crosses the wire and the O(n) write
 # property of save_step is preserved.
 _HISTORY_SNAPSHOT_FROM_LIVE = """
-INSERT INTO agent_checkpoint_history (run_id, version, status, step, data)
-SELECT run_id, version, status, COALESCE((data->>'step')::int, 0), data
+INSERT INTO agent_checkpoint_history
+    (run_id, version, status, step, data, tenant_id)
+SELECT run_id, version, status, COALESCE((data->>'step')::int, 0), data, tenant_id
 FROM agent_checkpoints WHERE run_id = %s
 ON CONFLICT (run_id, version) DO NOTHING
 """

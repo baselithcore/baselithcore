@@ -14,7 +14,7 @@ from typing import Any
 from baselith.core.db.connection import get_async_cursor, system_tenant_scope
 from baselith.core.db.ddl import skip_runtime_ddl
 from baselith.core.observability.logging import get_logger
-from baselith.core.prompts.types import PromptVersion
+from baselith.core.prompts.types import PromptConflictError, PromptVersion
 
 logger = get_logger(__name__)
 
@@ -37,15 +37,18 @@ CREATE TABLE IF NOT EXISTS prompt_labels (
 );
 """
 
+# A version is immutable: the update applies only when the stored template is the
+# one offered, so a re-post with other text touches no row (``rowcount`` 0) and
+# is refused. Without the ``WHERE`` it replaced the template under every label.
 _UPSERT_VERSION = """
 INSERT INTO prompt_versions (
     name, version, template, description, variables, metadata, created_at
 ) VALUES (%s, %s, %s, %s, %s, %s, %s)
 ON CONFLICT (name, version) DO UPDATE SET
-    template = EXCLUDED.template,
     description = EXCLUDED.description,
     variables = EXCLUDED.variables,
     metadata = EXCLUDED.metadata
+WHERE prompt_versions.template = EXCLUDED.template
 """
 
 _UPSERT_LABEL = """
@@ -85,7 +88,15 @@ class PostgresPromptBackend:
         logger.info("prompt_store_schema_initialized")
 
     async def upsert_version(self, version: PromptVersion) -> None:
-        """Insert or update one prompt version."""
+        """Insert one prompt version, or re-post one the store already has.
+
+        A version already stored with the same template has its description,
+        variables and metadata refreshed (an idempotent re-post). One stored
+        with a different template is left as it is.
+
+        Raises:
+            PromptConflictError: ``name@version`` exists with a different template.
+        """
         with system_tenant_scope():
             async with get_async_cursor() as cur:
                 await cur.execute(
@@ -100,6 +111,11 @@ class PostgresPromptBackend:
                         version.created_at,
                     ),
                 )
+                if cur.rowcount == 0:
+                    raise PromptConflictError(
+                        f"{version.key()} already exists with different content; "
+                        "register the new text under a new version"
+                    )
 
     async def set_label(self, name: str, label: str, version: str) -> None:
         """Point a label (``prod``, ``canary``, …) at a version."""

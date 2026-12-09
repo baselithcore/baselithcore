@@ -199,7 +199,11 @@ async def enforce_approval(
             arguments never covers another. Without it, a decision matches by
             tool and category as before.
         args_preview: Redacted, bounded text of the arguments the reviewer is
-            shown on the durable request (the digest alone is unreadable).
+            shown (the digest alone is unreadable): on the durable request,
+            and as ``context["args_preview"]`` of a synchronous one (a longer
+            text is cut, head and tail kept and the cut announced). It is
+            what :func:`~baselith.core.orchestration.approval_preview.args_preview`
+            builds, with ``args_digest`` as ``context["args_digest"]``.
         force: Ask for approval even when the matrix would not (a tool hook
             required it). The rest of the gate is unchanged: a recorded
             decision is consumed, a missing channel pauses or refuses.
@@ -215,22 +219,29 @@ async def enforce_approval(
     if not force and not policy.requires_approval(category):
         return
 
-    from baselith.core.orchestration.checkpoint_approval_match import (
+    from baselith.core.orchestration.approval_preview import (
         MAX_PREVIEW_CHARS,
+        compose_preview,
+        cut_with_marker,
+    )
+
+    # The arguments as the reviewer will read them, before a reason or a
+    # requester is put in front: what a synchronous channel is shown, and what
+    # the stored preview is built around. A caller's own text is bounded here,
+    # and its cut announced, like the preview this module's callers build.
+    arguments = (
+        cut_with_marker(args_preview, MAX_PREVIEW_CHARS)
+        if args_preview is not None
+        else None
     )
 
     if reason:
         # Whoever passed it, the reason is one bounded line, and the combined
-        # preview is cut after prefixing, so neither can push the arguments
-        # out of view or fake a second line of what the reviewer reads.
+        # preview is built so that neither it nor the requester can push the
+        # arguments out of view or fake a second line of what the reviewer reads.
         from baselith.core.orchestration.hook_redaction import single_line
 
         reason = single_line(reason, MAX_APPROVAL_REASON_CHARS) or None
-    if reason:
-        combined = f"{reason} | {args_preview}" if args_preview else reason
-        if len(combined) > MAX_PREVIEW_CHARS:
-            combined = combined[:MAX_PREVIEW_CHARS] + "…"
-        args_preview = combined
 
     # Who asks, for the human who is asked: an approval that names only a tool
     # reads the same whether a person's own agent or a third party's agent
@@ -238,11 +249,12 @@ async def enforce_approval(
     from baselith.core.orchestration.hook_identity import requester
 
     who = requester()
-    if who:
-        shown_who = f"[{_describe(who)}]"
-        args_preview = f"{shown_who} {args_preview}" if args_preview else shown_who
-        if len(args_preview) > MAX_PREVIEW_CHARS:
-            args_preview = args_preview[:MAX_PREVIEW_CHARS] + "…"
+    shown_who = f"[{_describe(who)}]" if who else ""
+    if reason or shown_who:
+        # The lead gives way before the arguments do, and a cut is announced.
+        args_preview = compose_preview(shown_who, reason or "", arguments)
+    else:
+        args_preview = arguments
 
     # Passed positionally and only when known, so a duck-typed checkpoint that
     # predates the digest keeps working for callers that supply none.
@@ -282,6 +294,12 @@ async def enforce_approval(
     if reason:
         description = f"{description} Reason: {reason}"
         request_context["reason"] = reason
+    # What the person is asked to approve: the arguments as the call will run
+    # with them (redacted, bounded) and the digest a durable decision binds to.
+    if arguments:
+        request_context["args_preview"] = arguments
+    if args_digest is not None:
+        request_context["args_digest"] = args_digest
     approved = await human_intervention.request_approval(
         description,
         timeout=timeout,

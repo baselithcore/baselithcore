@@ -287,8 +287,15 @@ used by the runtime image: `VECTORSTORE_EMBEDDING_MODEL=BAAI/bge-m3`,
 `DOCUMENTS_PDF_READER=auto` so PDF ingestion uses Docling when the documents
 runtime includes it and falls back to the legacy pypdf/OCR path otherwise.
 
+It also sets `BASELITH_BIND_ADDRESS=127.0.0.1`. The quickstart stack runs with
+`AUTH_REQUIRED=false`, so the API port is published on the loopback interface
+only; set `0.0.0.0` only behind a firewall or after turning authentication on.
+
 Both preserve a credential that is already valid and generate a `DB_PASSWORD`
-and a `SECRET_KEY` only where a placeholder is still in place. Neither downloads
+and a `SECRET_KEY` only where a placeholder is still in place. A placeholder is
+whatever the shipped templates use (`__CHANGE_ME__`, `changeme`, `todo`, ...),
+read by the same predicate the startup posture check uses: in production a
+deployment still on one does not boot. Neither downloads
 the core image nor builds it — `baselith up` does that — and neither starts a
 backing service unless `setup dev` is given `--start-services`.
 

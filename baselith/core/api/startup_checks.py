@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import redis.asyncio as redis
 
+from baselith.core.api._redis_posture import evicting_policy, eviction_warning
 from baselith.core.api._regulatory_startup import (
     check_compliance_profile,
     register_consent_provider,
@@ -59,6 +60,7 @@ def warm_auth_singletons() -> None:
         )
     _warn_unbound_jwt_claims()
     _warn_missing_trusted_hosts()
+    _warn_shared_platform_tenant()
 
 
 def _warn_missing_trusted_hosts() -> None:
@@ -120,6 +122,54 @@ def _warn_missing_trusted_hosts() -> None:
         raise
     except Exception:  # pragma: no cover - advisory only
         logger.debug("Trusted-host check skipped", exc_info=True)
+
+
+def _warn_shared_platform_tenant() -> None:
+    """Warn, once, when a multi-tenant deployment keeps ``default`` as platform tenant.
+
+    Deployment-wide surfaces (plugin management, the Backstage export,
+    indexing, the status page, the compliance registers) are limited to
+    credentials of the platform tenant, ``default`` unless
+    ``PLATFORM_TENANT_ID`` says otherwise. ``default`` is also where API keys
+    and a token with no tenant claim land, so in a deployment that issues
+    tenant-bound tokens (``OIDC_TENANT_CLAIM``) or isolates tenants in the
+    database (``DB_RLS_ENABLED``) it is a tenant like any other, and a
+    claim-less admin token would hold platform power.
+
+    Advisory only: it never refuses to start (a deployment may mean exactly
+    this), and it stays silent for a single-tenant one, which shows neither
+    signal.
+    """
+    try:
+        from baselith.core.auth.platform import platform_tenant_id
+        from baselith.core.config import get_security_config
+        from baselith.core.config.platform_tenant import DEFAULT_PLATFORM_TENANT_ID
+
+        if platform_tenant_id() != DEFAULT_PLATFORM_TENANT_ID:
+            return
+        signals = [
+            name
+            for name, present in (
+                ("OIDC_TENANT_CLAIM", bool(get_security_config().oidc_tenant_claim)),
+                ("DB_RLS_ENABLED", bool(get_storage_config().db_rls_enabled)),
+            )
+            if present
+        ]
+        if not signals:
+            return
+        logger.warning(
+            "🛡️ PLATFORM_TENANT_ID is still '%s' while this deployment looks "
+            "multi-tenant (%s): a token that carries no tenant claim falls back "
+            "to that tenant and so holds platform power over plugin management, "
+            "the Backstage export, indexing, the status page and the compliance "
+            "registers. Set PLATFORM_TENANT_ID to a dedicated tenant id (for "
+            "example 'platform') and issue operator tokens carrying that tenant; "
+            "configured admin and job API keys follow the id.",
+            DEFAULT_PLATFORM_TENANT_ID,
+            ", ".join(signals),
+        )
+    except Exception:  # pragma: no cover - advisory only
+        logger.debug("Platform-tenant posture check skipped", exc_info=True)
 
 
 #: Hostnames the shipped ``.env.example`` allows so a local copy works as-is.
@@ -295,6 +345,10 @@ async def _enforce_rls_posture(postgres_reachable: bool) -> None:
             "Row-level-security posture check skipped (database unreachable); "
             "tenant isolation at the database has not been verified."
         )
+        # Production with RLS on: readiness stays down until a probe succeeds.
+        from baselith.core.db.rls_verification import note_posture_check_skipped
+
+        note_posture_check_skipped("timeout")
 
 
 #: Deadlines for the startup Redis ping. Without them a blackholed Redis (SYN
@@ -368,6 +422,21 @@ async def run_startup_health_checks() -> None:
                 "Startup health check FAILED — Redis unreachable: %s",
                 type(exc).__name__,
             )
+        else:
+            # Revocation and replay state share this Redis (see _redis_posture):
+            # an evicting server can un-revoke a credential without a trace.
+            policy = await evicting_policy(
+                CACHE_REDIS_URL,
+                connect_timeout=STARTUP_REDIS_CONNECT_TIMEOUT_S,
+                socket_timeout=STARTUP_REDIS_SOCKET_TIMEOUT_S,
+                overall_timeout=STARTUP_REDIS_PROBE_TIMEOUT_S,
+            )
+            if policy is not None:
+                # An error where it matters (production); informational in the
+                # dev quickstart, whose Redis is capped and evicting on purpose.
+                (logger.error if is_production else logger.info)(
+                    eviction_warning(policy)
+                )
 
     if POSTGRES_ENABLED:
         # Raises in ``DB_SCHEMA_CHECK=strict`` (the production default) when

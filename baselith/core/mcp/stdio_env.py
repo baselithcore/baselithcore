@@ -15,17 +15,7 @@ import re
 
 from baselith.core.config import get_mcp_config
 from baselith.core.mcp.stdio_binaries import split_list, trusted_bin_dirs
-
-_ENV_ALLOW_EXACT = frozenset(
-    {
-        "PATH", "HOME", "USER", "LOGNAME", "LANG", "LANGUAGE", "TMPDIR", "TEMP",
-        "TMP", "TZ", "TERM",
-        # Windows: a process without these cannot start or find DLLs.
-        "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "USERPROFILE", "APPDATA",
-        "LOCALAPPDATA",
-    }
-)  # fmt: skip
-_ENV_ALLOW_PREFIXES = ("LC_",)
+from baselith.core.security.child_env import scrubbed_env
 
 #: Exact (upper-cased) names a spec may not set.
 _DENIED_EXACT = frozenset(
@@ -117,19 +107,9 @@ def build_child_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     """
     if extra:
         check_spec_env(extra)
-    patterns = _passthrough_patterns()
-    env: dict[str, str] = {}
-    for key, value in os.environ.items():
-        name = key.upper()
-        if (
-            name in _ENV_ALLOW_EXACT
-            or name.startswith(_ENV_ALLOW_PREFIXES)
-            or any(
-                name.startswith(p[:-1]) if p.endswith("*") else name == p
-                for p in patterns
-            )
-        ):
-            env[key] = value
+    # The allowlist itself is shared with every other child process that runs
+    # third-party code (baselith.core.security.child_env).
+    env = scrubbed_env(_passthrough_patterns())
     if extra:
         env.update(extra)
     if os.name != "nt":

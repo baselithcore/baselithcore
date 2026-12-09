@@ -17,7 +17,7 @@ SECRET = "test-secret-with-at-least-thirty-two-chars"
 
 
 class FakeRedis:
-    """Minimal async Redis stand-in backed by a dict (get/setex only)."""
+    """Minimal async Redis stand-in backed by a dict (get/set/setex only)."""
 
     def __init__(self):
         self.store: dict[str, bytes] = {}
@@ -27,6 +27,12 @@ class FakeRedis:
 
     async def setex(self, key, ttl, value):
         self.store[key] = value
+
+    async def set(self, key, value, nx=False, ex=None):
+        if nx and key in self.store:
+            return None
+        self.store[key] = value
+        return True
 
 
 @pytest.fixture

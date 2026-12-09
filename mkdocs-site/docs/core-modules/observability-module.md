@@ -514,6 +514,7 @@ metrics use the `mas_` prefix (defined in `baselith/core/observability/metrics.p
 | `mas_memory_writes_dropped_total` | Counter   | Post-response memory writes dropped because the background backlog (1024) was full |
 | `mas_auth_requests_total`         | Counter   | Auth requests                    |
 | `mas_usage_sink_failures_total`   | Counter   | Billed-turn reports a registered usage sink failed to accept, labelled `sink` (a lost ledger write) |
+| `mas_privacy_retention_sweeps_total` | Counter | Retention sweeps by `outcome`: `ok`, `failed` (a provider raised, expired data may remain) or `error` (the sweep itself raised); alert on anything but `ok` |
 
 This is a representative subset — see `metrics.py` for the full set
 (rerank cache hits/misses, indexing runs, plugin load/call, agent tool
@@ -655,7 +656,10 @@ running loop. Those tasks are flushed at shutdown:
 `await flush_pending_audit_events(timeout=3.0)` waits for the ones still in
 flight, cancels whatever is left after the timeout and returns that count. The
 API lifespan runs it as the critical `audit_events` teardown step, before the
-database pools close.
+database pools close. A component that holds audit rows back (the auth
+middleware's per-window summary of suppressed rejections) registers a callable
+with `register_drain_hook()`; the flush runs those first, so what they hold is
+emitted rather than lost with the process.
 
 The hash-chained SQLite sink behind it is safe to share between processes:
 every uvicorn or task-queue worker opens its own sink on the same file, and each

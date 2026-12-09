@@ -20,6 +20,7 @@ baselith/core/db/
 ├── migration_config.py # Locates the packaged migrations; builds the Alembic Config
 ├── migrations/        # Alembic environment: env.py, script.py.mako, versions/
 ├── rls_posture.py     # Does row-level security actually apply to this role?
+├── rls_verification.py # A posture check that could not run: the debt, and paying it
 ├── rls_policy.py      # Core's tenant_isolation policy for plugin-owned tables
 ├── schema.py          # Schema bootstrap via Alembic migrations
 ├── serializers.py     # Source/row (de)serialization helpers
@@ -189,7 +190,14 @@ system-tenant escape already in the predicate, `online_eval_results`
 (online evaluation verdicts, migration `013_online_eval_results`) and
 `mcp_tasks` (durable MCP task handles, migration `015_mcp_tasks`) and
 `webhook_outbox` (the webhook transactional outbox, migration
-`016_webhook_outbox`), born the same way. See
+`016_webhook_outbox`), born the same way. `agent_checkpoint_history` joins them
+through migration `017_checkpoint_history_tenant`: it keeps a full copy of the run
+state per version and had **no `tenant_id` column**, so no policy could cover it
+and the tenant purge never found it. The migration adds the column (existing
+snapshots take their tenant from the parent checkpoint, then from the snapshot's
+own document, else `default`), an index on `(tenant_id, run_id)` and the same
+policy; `PostgresCheckpointStore` writes the tenant on every snapshot from then
+on. See
 [Multi-Tenancy](../advanced/multi-tenancy.md#defense-in-depth-row-level-security)
 for the two-role deployment that makes those policies effective.
 
@@ -250,6 +258,49 @@ CREATE ROLE baselith_runtime LOGIN PASSWORD '…'
 ```
 
 Migrations keep running as the owner; only the serving processes drop to it.
+
+#### What else the posture reports
+
+The refusal above concerns the tables this repository creates. The same probe
+also reads every **other** table in the search path that carries a `tenant_id`
+column (a plugin store, a table a deployment added) and the pgvector collection
+tables, and `describe_rls_coverage_gaps(posture)` says what the policies do not
+cover:
+
+| Finding | Meaning |
+|---|---|
+| `uncovered_tables` | a `tenant_id` table with RLS off, or on with no policy |
+| `owned_extra_tables` | a table with a policy that this role owns without `FORCE` |
+| `payload_tenant_tables` | pgvector `vs_<collection>` tables |
+
+This is **advice, never a refusal**: it is logged at `ERROR` in production and at
+`WARNING` elsewhere, and does not change when the boot is refused (only the
+bypass reasons above do). The pgvector tables are a documented limit, not a
+fault the check can clear: they hold the tenant only inside the JSONB payload,
+which a row-level policy cannot read, so isolation there is the application's
+tenant filter alone. Migrating them to a tenant column is a separate decision.
+`FORCE ROW LEVEL SECURITY` is still never set by the framework (it would change
+what owner-run migrations and un-tenanted maintenance see); a role that owns its
+tables is reported, and the fix is the least-privilege role above.
+
+#### When the check cannot run
+
+An unreachable database used to cost one warning and let a production pod serve
+with its isolation never asked about. With `DB_RLS_ENABLED=true` in production a
+check that could not run now leaves the process **unverified**
+(`baselith.core.db.rls_verification.rls_unverified()`):
+
+- the first pool checkout that succeeds re-probes on that connection
+  (`reverify_on_checkout`, a bool read otherwise) and clears the state only when
+  the posture is sound, or when `BASELITH_ALLOW_RLS_BYPASS=true` accepts it;
+- a failing re-probe backs off five seconds before trying again; a bypassing role
+  found at that moment is logged at `ERROR` with the boot-refusal sentence and
+  keeps the pod unverified. A checkout is never failed by any of this;
+- `GET /health/ready` answers `503` while `rls_unverified()` is true, so the pod
+  stays out of the Service endpoints until a probe finds the posture sound.
+
+With `DB_RLS_ENABLED` off, or outside production, nothing is recorded and nothing
+changes. The re-probe covers the async pool (the one readiness uses).
 
 ### Who runs the migrations
 
@@ -388,6 +439,14 @@ await insert_feedback(
 # `sources` may be any iterable, a generator included: it is materialized
 # once, serialized into the row, and its `document_id`s bump the graph's
 # per-document feedback counters.
+#
+# Each distinct `document_id` is one blocking graph call, run with a timeout
+# (`graph_feedback_timeout`, default 5 s) and at most
+# `GRAPH_FEEDBACK_CONCURRENCY` (8) in flight at once, so a row citing many
+# documents queues behind that bound instead of occupying that many threads of
+# the shared pool. A failed call is logged and never fails the insert. The API
+# caps `sources` at 50 references before it gets here
+# (`POST /feedback`, see the REST API page).
 
 # List feedback, optionally filtered and limited
 positives = await get_feedbacks("positive", limit=50)

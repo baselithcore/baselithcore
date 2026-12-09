@@ -41,6 +41,7 @@ from baselith.core.orchestration.tool_output import (
     truncate_tool_output,
     wrap_untrusted,
 )
+from baselith.core.reasoning.react_failure import failure_fragment
 
 if TYPE_CHECKING:
     from baselith.core.reasoning.react_types import ToolDefinition
@@ -314,13 +315,15 @@ def render_observation(tool_name: str, result: Any) -> tuple[str, bool]:
         wrapped = _wrap(tool_name, body) if body else ""
         if result.success:
             return wrapped, True
-        detail = result.message or result.error_code or "skill failed"
-        # ``detail`` is the tool's own message and this prefix sits outside the
-        # envelope, so its markers are neutralised before interpolation.
-        prefix = (
-            f"Error executing '{escape_untrusted_markers(tool_name)}': "
-            f"{escape_untrusted_markers(detail)}"
+        # The tool's own message sits after a prefix that is outside the
+        # envelope: its words are bounded, scanned and sealed, the ``Error``
+        # prefix and the tool name stay out.
+        detail = failure_fragment(
+            tool_name,
+            result.message or result.error_code or "",
+            fallback="skill failed",
         )
+        prefix = f"Error executing '{escape_untrusted_markers(tool_name)}': {detail}"
         return (f"{prefix}\n{wrapped}" if wrapped else prefix), False
     return _wrap(tool_name, str(result)), True
 

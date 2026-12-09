@@ -20,6 +20,7 @@ from typing import Any
 
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.tool_output import escape_untrusted_markers
+from baselith.core.reasoning.react_failure import failure_fragment
 from baselith.core.reasoning.react_ledger import ToolLedgerMixin, observation_is_error
 from baselith.core.reasoning.react_tool_gate import (
     ArgumentRewrite,
@@ -51,6 +52,19 @@ def _unknown_tool_message(name: str, tools: dict[str, ToolDefinition]) -> str:
     return (
         f"Error: unknown tool '{escape_untrusted_markers(name)}'. "
         f"Available tools: {list(tools)}"
+    )
+
+
+def _failure_observation(name: str, exc: Exception) -> str:
+    """``Error executing '<tool>': <what it said>``, the tool's words sealed.
+
+    The prefix and the tool name are the runtime's and stay outside the
+    envelope; the exception message is the tool's (an HTTP tool may put the
+    remote response body in it), so it is bounded, scanned and enveloped.
+    """
+    return (
+        f"Error executing '{escape_untrusted_markers(name)}': "
+        f"{failure_fragment(name, str(exc), fallback=type(exc).__name__)}"
     )
 
 
@@ -335,8 +349,9 @@ class ToolExecutionMixin(ToolLedgerMixin):
         """
         name = tool.name
         # This method's error strings are runtime narration and therefore live
-        # OUTSIDE the untrusted envelope. ``safe_name`` and the escaped
-        # exception text below are what keeps that trusted region trusted.
+        # OUTSIDE the untrusted envelope. ``safe_name`` is what keeps that
+        # trusted region trusted; what the tool said about its own failure is
+        # bounded, scanned and sealed by ``_failure_observation``.
         safe_name = escape_untrusted_markers(name)
         started = time.perf_counter()
 
@@ -397,18 +412,10 @@ class ToolExecutionMixin(ToolLedgerMixin):
                     await asyncio.sleep(delay)
                     continue
                 logger.warning("Tool '%s' raised %s: %s", name, type(exc).__name__, exc)
-                return await _finish(
-                    f"Error executing '{safe_name}': "
-                    f"{escape_untrusted_markers(str(exc))}",
-                    False,
-                )
+                return await _finish(_failure_observation(name, exc), False)
             except Exception as exc:
                 logger.warning("Tool '%s' raised %s: %s", name, type(exc).__name__, exc)
-                return await _finish(
-                    f"Error executing '{safe_name}': "
-                    f"{escape_untrusted_markers(str(exc))}",
-                    False,
-                )
+                return await _finish(_failure_observation(name, exc), False)
         # Unreachable: every path in the loop returns.
         return f"Error executing '{safe_name}': exhausted retries"
 

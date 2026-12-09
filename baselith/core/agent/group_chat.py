@@ -29,6 +29,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from baselith.core.agent._handoff import (
     HandoffPolicy,
+    check_handoff_setting,
     render_untrusted_block,
     resolve_handoff,
 )
@@ -116,6 +117,8 @@ class LLMManagerSelector:
             raise TypeError(
                 f"handoff must be a HandoffPolicy or None, not {type(handoff).__name__}"
             )
+        if handoff is None:
+            check_handoff_setting()
         self._llm = llm_service
         self._tail = transcript_tail
         self._handoff = handoff

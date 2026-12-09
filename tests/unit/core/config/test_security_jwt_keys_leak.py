@@ -14,7 +14,8 @@ from pydantic import SecretStr
 from baselith.core.auth._jwt_keys import parse_key_map
 from baselith.core.config.security import SecurityConfig
 
-_RING = "k1=hmac-secret-alpha,k2=hmac-secret-bravo"
+# 32+ characters each: a shorter HMAC ring entry is refused at config build.
+_RING = "k1=hmac-secret-alpha-" + "0" * 16 + ",k2=hmac-secret-bravo-" + "1" * 16
 
 
 def _config() -> SecurityConfig:
@@ -42,6 +43,6 @@ def test_parse_key_map_accepts_secretstr() -> None:
     """The consumer chain (AuthManager -> parse_key_map -> JWTKeyRing) must
     keep working when the config hands over a SecretStr."""
     assert parse_key_map(SecretStr(_RING)) == {
-        "k1": "hmac-secret-alpha",
-        "k2": "hmac-secret-bravo",
+        "k1": "hmac-secret-alpha-" + "0" * 16,
+        "k2": "hmac-secret-bravo-" + "1" * 16,
     }

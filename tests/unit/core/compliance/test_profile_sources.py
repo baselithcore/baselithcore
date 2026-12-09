@@ -112,6 +112,7 @@ class TestCoreAsksForWhatItProvides:
             "AUDIT_ENABLED": "true",
             "AUDIT_DB_PATH": str(tmp_path / "audit.db"),
             "AUDIT_RETENTION_DAYS": "0",
+            "AUDIT_CHAIN_HMAC_KEY": "k" * 32,
             "TRANSPARENCY_ENABLED": "true",
             "COMPLIANCE_ENABLED": "true",
             "COMPLIANCE_REGISTRY_DB_PATH": str(tmp_path / "registry.db"),

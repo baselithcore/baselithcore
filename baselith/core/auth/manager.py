@@ -204,9 +204,9 @@ class AuthManager:
 
         The blunt instrument for the cases where the tokens cannot be
         enumerated: password change after a compromise, account disable,
-        "sign out everywhere". Refresh tokens are revoked separately in their
-        own store; this closes the window in which already-minted access tokens
-        would otherwise keep working until they expired.
+        "sign out everywhere". The bump covers access tokens, refresh tokens
+        stamped with the epoch (mint them with ``manager.jwt.issue_refresh_token``)
+        and federated OIDC tokens issued before it.
 
         Returns:
             ``True`` when the invalidation was recorded. ``False`` means it was
@@ -424,6 +424,8 @@ class AuthManager:
             token: Raw JWT token string
         """
         await self._jwt.revoke_token(token)
+        if self._oidc.is_configured:
+            await self._oidc.revoke_token(token)
         logger.info("AUDIT | AUTH | Token revoked")
 
     def require_auth(self, roles: set[AuthRole] | None = None) -> Callable:

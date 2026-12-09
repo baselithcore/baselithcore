@@ -22,7 +22,9 @@ from baselith.core.middleware._admin_credentials import (
     verify_admin_hash,
 )
 from baselith.core.middleware._admin_lockout import AdminLockoutMixin
+from baselith.core.middleware._audit_budget import AuditBudget, forbidden_source
 from baselith.core.middleware._identity_binding import bind_user_identity
+from baselith.core.middleware._reserved_tenant import refuse_reserved_tenant
 from baselith.core.middleware._security_metrics import SECURITY_EVENTS
 
 # The distributed rate limiter lives in a sibling module (extracted to keep
@@ -78,6 +80,8 @@ class SecurityManager(AdminLockoutMixin):
         # identical Basic-auth requests (Prometheus scrapes, dashboard polls)
         # skip the 100k+ iteration PBKDF2 derivation on every call.
         self._cred_cache = VerifiedCredentialCache()
+        # Bounds the audit rows the 401s and the 403 may write.
+        self._audit_budget = AuditBudget()
 
     def _extract_credentials(self, request: Request) -> tuple[str | None, str | None]:
         """Extract API key and bearer token from request headers."""
@@ -213,14 +217,26 @@ class SecurityManager(AdminLockoutMixin):
                 user_agent,
                 request.url.path,
             )
-            await get_audit_logger().log(
-                AuditEventType.AUTH_FAILED,
-                resource=request.url.path,
-                action="unauthorized",
-                success=False,
+            # The audit row draws on a per-source budget (first events
+            # verbatim, the rest one summary per window; see ``_audit_budget``),
+            # apart for "no credential" and "a credential that did not verify".
+            audit = get_audit_logger()
+            if audit.enabled and await self._audit_budget.admit(
+                self.rate_limiter,
+                self.config,
+                kind="invalid_credential" if auth_header else "unauthorized",
+                source=client_bucket(client_ip),
+                path=request.url.path,
                 ip_address=client_ip,
-                details={"user_agent": user_agent},
-            )
+            ):
+                await audit.log(
+                    AuditEventType.AUTH_FAILED,
+                    resource=request.url.path,
+                    action="unauthorized",
+                    success=False,
+                    ip_address=client_ip,
+                    details={"user_agent": user_agent},
+                )
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail=_GENERIC_AUTH_FAILURE_DETAIL,
@@ -250,15 +266,29 @@ class SecurityManager(AdminLockoutMixin):
                 client_ip,
                 request.url.path,
             )
-            await get_audit_logger().log(
-                AuditEventType.AUTH_FAILED,
-                user_id=user.user_id,
-                resource=request.url.path,
-                action="forbidden",
-                success=False,
+            # Rejected before the per-identity limiter below, so the row is
+            # budgeted per credential (more generously than the anonymous one).
+            audit = get_audit_logger()
+            budget_source, budget_label = forbidden_source(user, auth_header)
+            if audit.enabled and await self._audit_budget.admit(
+                self.rate_limiter,
+                self.config,
+                kind="forbidden",
+                source=budget_source,
+                label=budget_label,
+                path=request.url.path,
                 ip_address=client_ip,
-                details={"roles": sorted(user_roles_str)},
-            )
+                user_id=user.user_id,
+            ):
+                await audit.log(
+                    AuditEventType.AUTH_FAILED,
+                    user_id=user.user_id,
+                    resource=request.url.path,
+                    action="forbidden",
+                    success=False,
+                    ip_address=client_ip,
+                    details={"roles": sorted(user_roles_str)},
+                )
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Permission denied for this role.",
@@ -270,11 +300,13 @@ class SecurityManager(AdminLockoutMixin):
         # tenants and per-tenant limiting/analytics can be layered on later.
         tenant = getattr(user, "tenant_id", None) or "default"
 
+        # Keyed on the credential that AUTHENTICATED, not on a free-to-vary
+        # X-API-Key header beside an Authorization key.
+        scheme, _, presented = (auth_header or "").partition(" ")
         if bearer:
             identifier = f"{tenant}:{role}:jwt:{user.user_id}"
-        elif api_key:
-            api_key_hash = credential_digest(api_key.encode())
-            identifier = f"{tenant}:{role}:api:{api_key_hash}"
+        elif scheme.lower() == "apikey" and presented:
+            identifier = f"{tenant}:{role}:api:{credential_digest(presented.encode())}"
         else:
             client_host = request.client.host if request.client else "unknown"
             identifier = f"{tenant}:{role}:{client_bucket(client_host)}"
@@ -322,47 +354,15 @@ class SecurityManager(AdminLockoutMixin):
 
     @staticmethod
     def _refuse_reserved_tenant(user: Any, client_ip: str, path: str) -> None:
-        """Reject a verified principal that asserts a reserved tenant.
+        """Reject a verified principal that asserts a reserved tenant (403).
 
-        403, matching :class:`baselith.core.middleware.tenant.TenantMiddleware`: the
-        credential may be perfectly valid; what is refused is the identity it
-        asserts. Audited as a security event rather than logged as a validation
-        nit — a principal carrying a reserved claim means someone *issued* it.
+        See :func:`baselith.core.middleware._reserved_tenant.refuse_reserved_tenant`.
 
         Raises:
             HTTPException: Always. The return type is ``None`` only because the
                 call site reads as a guard.
         """
-        from baselith.core.observability.audit import AuditEventType, audit_emit
-
-        SECURITY_EVENTS.labels(reason="reserved_tenant").inc()
-        audit_emit(
-            AuditEventType.AUTH_FAILED,
-            user_id=getattr(user, "user_id", None),
-            tenant_id=getattr(user, "tenant_id", None),
-            resource=f"tenant:{getattr(user, 'tenant_id', None)}",
-            action="reserved_tenant_rejected",
-            success=False,
-            ip_address=client_ip,
-            details={
-                "reason": "principal claimed a framework-reserved tenant id",
-                "path": path,
-            },
-        )
-        logger.warning(
-            "AUDIT | AUTH | reserved_tenant | user=%s tenant=%s ip=%s path=%s",
-            getattr(user, "user_id", None),
-            getattr(user, "tenant_id", None),
-            client_ip,
-            path,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=(
-                "This credential asserts a reserved tenant identifier, which "
-                "belongs to the framework's own maintenance context."
-            ),
-        )
+        refuse_reserved_tenant(user, client_ip, path)
 
     def verify_admin_password(self, candidate: str) -> bool:
         """

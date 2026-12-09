@@ -269,10 +269,23 @@ class TestTheSettingThroughTheRealConfig:
 
         assert resolve_handoff(None).envelope is True
 
-    def test_an_invalid_value_keeps_raw_and_says_so_once(self, monkeypatch, caplog):
+    def test_an_invalid_value_is_refused_not_read_as_raw(self, monkeypatch):
+        monkeypatch.setenv("ORCHESTRATOR_CREW_HANDOFF", "paranoid")
+
+        with pytest.raises(_handoff.HandoffConfigError, match="paranoid"):
+            resolve_handoff(None)
+
+    def test_a_config_layer_that_cannot_load_keeps_raw_and_says_so_once(
+        self, monkeypatch, caplog
+    ):
         import logging
 
-        monkeypatch.setenv("ORCHESTRATOR_CREW_HANDOFF", "paranoid")
+        from baselith.core.config import orchestration as cfg
+
+        def boom():
+            raise RuntimeError("config layer down")
+
+        monkeypatch.setattr(cfg, "get_orchestration_config", boom)
 
         with caplog.at_level(logging.WARNING):
             assert resolve_handoff(None) is RAW_HANDOFF

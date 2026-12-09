@@ -31,6 +31,7 @@ from psycopg.rows import dict_row
 from baselith.core.db.connection import get_async_cursor, system_tenant_scope
 from baselith.core.db.ddl import skip_runtime_ddl
 from baselith.core.observability.logging import get_logger
+from baselith.core.orchestration import checkpoint_erasure as erasure
 from baselith.core.orchestration.checkpoint import (
     DEFAULT_RESUMABLE_LIMIT,
     MAX_RESUMABLE_LIMIT,
@@ -132,8 +133,11 @@ CREATE TABLE IF NOT EXISTS agent_checkpoint_history (
     step INTEGER NOT NULL DEFAULT 0,
     data JSONB NOT NULL,
     created_at TIMESTAMPTZ DEFAULT NOW(),
+    tenant_id TEXT NOT NULL DEFAULT 'default',
     PRIMARY KEY (run_id, version)
 );
+ALTER TABLE agent_checkpoint_history
+    ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'default';
 """
 
 # Above this size the JSON dump is pushed off the event loop: the checkpoint
@@ -242,6 +246,7 @@ class PostgresCheckpointStore:
                         checkpoint.status,
                         checkpoint.step,
                         payload,
+                        checkpoint.tenant_id or "default",
                     ),
                 )
                 await self._trim_history(cur, checkpoint.run_id)
@@ -380,6 +385,14 @@ class PostgresCheckpointStore:
                     "DELETE FROM agent_checkpoint_history WHERE run_id = %s",
                     (run_id,),
                 )
+
+    async def find_subject_runs(self, subject_id: str, tenant_id: str) -> list[str]:
+        """Run ids the subject started in the tenant (see ``checkpoint_erasure``)."""
+        return await erasure.pg_find_subject_runs(subject_id, tenant_id)
+
+    async def erase_runs(self, run_ids: list[str], tenant_id: str) -> int:
+        """Delete runs and their history snapshots; returns the rows removed."""
+        return await erasure.pg_erase_runs(run_ids, tenant_id)
 
     async def list_snapshots(self, run_id: str) -> list[dict[str, Any]]:
         """Version-ascending summaries of the run's recorded snapshots."""

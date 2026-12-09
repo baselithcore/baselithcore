@@ -132,6 +132,10 @@ async def test_a_colliding_name_becomes_a_bounded_revision(tmp_path: Path) -> No
 
     assert proposal is not None and proposal.name == NAME
     assert proposal.description == "Existing description"
+    # Staged: the live skill is untouched until the gate publishes it.
+    assert (await writer.read_body(NAME)) == EXISTING_BODY.rstrip("\n")
+    assert (await writer.read_meta(NAME))["version"] == 1
+    await writer.publish(NAME)
     assert (await writer.read_body(NAME)) == revised
     assert (await writer.read_meta(NAME))["version"] == 2
     assert (tmp_path / NAME / ".versions" / "1.md").exists()
@@ -218,6 +222,7 @@ async def test_two_sections_may_change_together(tmp_path: Path) -> None:
     proposer, writer, _, _ = await _setup(tmp_path, [DRAFT, _revised(edit=touch_two)])
 
     assert await proposer.propose() is not None
+    await writer.publish(NAME)
     assert (await writer.read_meta(NAME))["version"] == 2
 
 
@@ -247,6 +252,7 @@ async def test_a_parent_that_already_lacks_a_section_may_still_be_revised(
     proposer, writer, _, _ = await _setup(tmp_path, [DRAFT, revised], existing=bare)
 
     assert await proposer.propose() is not None
+    await writer.publish(NAME)
     assert "detected encoding" in (await writer.read_body(NAME) or "")
 
 
@@ -270,6 +276,8 @@ async def test_a_new_name_still_takes_the_create_path(tmp_path: Path) -> None:
 
     assert proposal is not None and proposal.name == "a-different-skill"
     assert len(prompts) == 1
+    assert (await writer.read_meta("a-different-skill"))["version"] == 0  # staged
+    await writer.publish("a-different-skill")
     assert (await writer.read_meta("a-different-skill"))["version"] == 1
 
 
@@ -308,6 +316,7 @@ async def test_a_bare_draft_that_collides_is_not_judged_on_its_own_sections(
     )
 
     assert await proposer.propose() is not None
+    await writer.publish(NAME)
     assert (await writer.read_meta(NAME))["version"] == 2
 
 

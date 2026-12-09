@@ -260,7 +260,10 @@ apart, or one whose `tool_use` has no answering `tool_result` at all.
     `Error`. That prefix is one a tool cannot forge: the loop's own narration is
     the only part of an observation *outside* the
     [untrusted-output envelope](orchestration.md#untrusted-output-envelope),
-    while tool-controlled text is sealed inside it with its markers escaped.
+    while tool-controlled text is sealed inside it with its markers escaped —
+    including what a tool says about its own failure
+    (`Error executing 'fetch': <untrusted_tool_output …>…</untrusted_tool_output>`,
+    bounded to 300 characters and scanned; `baselith/core/reasoning/react_failure.py`).
     The idempotency ledger already decided success this way; single-sourcing the
     convention keeps the flag the model sees and the outcome the ledger records
     from disagreeing.
@@ -405,6 +408,10 @@ indirect-injection smuggling at the same chokepoint (on by default;
 [untrusted-output envelope](orchestration.md#untrusted-output-envelope) so the
 model reads it as data rather than instruction — see
 [Guardrails › Indirect Injection Scanning](guardrails.md#indirect-injection-scanning).
+The text of a *failure* gets the same three steps, cut shorter (300 characters,
+head and tail kept, the cut announced), with the `Error executing '<tool>':`
+prefix and the tool name left outside: an exception that carries an HTTP body
+reaches the model as data, not as runtime narration.
 
 **Early escalation on consecutive failures** — after
 `max_consecutive_tool_failures` failed tool observations in a row (default

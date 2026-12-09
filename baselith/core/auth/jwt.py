@@ -15,9 +15,9 @@ from baselith.core.auth._jwt_claims import _RESERVED_CLAIMS as _RESERVED_CLAIMS
 from baselith.core.auth._jwt_claims import (
     _sanitize_extra_claims as _sanitize_extra_claims,
 )
-from baselith.core.auth._jwt_issue import TokenIssuanceMixin
 from baselith.core.auth._jwt_keys import FORBIDDEN_ALGORITHMS, JWTKeyRing
-from baselith.core.auth._token_epoch import TokenEpochMixin
+from baselith.core.auth._jwt_rotation import RefreshRotationMixin
+from baselith.core.auth._token_epoch import revoked_at_prefix
 from baselith.core.auth.types import (
     AuthRole,
     AuthUser,
@@ -26,6 +26,10 @@ from baselith.core.auth.types import (
 )
 from baselith.core.cache.redis_cache import create_redis_client
 from baselith.core.config.cache import get_redis_cache_config
+from baselith.core.config.token_lifecycle import (
+    TokenLifecycleConfig,
+    get_token_lifecycle_config,
+)
 from baselith.core.observability.logging import get_logger
 from baselith.core.security.digest import credential_digest
 from baselith.core.utils.logsafe import sanitize_log_value
@@ -60,14 +64,16 @@ _VERIFY_CACHE_MAX_TTL = 5.0
 _VERIFY_CACHE_MAX_ENTRIES = 8192
 
 
-class JWTHandler(TokenIssuanceMixin, TokenEpochMixin):
+class JWTHandler(RefreshRotationMixin):
     """
     JWT token handler using industry-standard PyJWT library.
 
     Minting (``create_token`` / ``create_refresh_token``) lives in
     :class:`~baselith.core.auth._jwt_issue.TokenIssuanceMixin`; per-user epoch storage
-    in :class:`~baselith.core.auth._token_epoch.TokenEpochMixin`. What remains here is
-    the verification side: decoding, revocation and the verify cache.
+    in :class:`~baselith.core.auth._token_epoch.TokenEpochMixin`; refresh-token
+    rotation in :class:`~baselith.core.auth._jwt_rotation.RefreshRotationMixin`
+    (which builds on both). What remains here is the verification side:
+    decoding, revocation and the verify cache.
     """
 
     def __init__(
@@ -82,7 +88,12 @@ class JWTHandler(TokenIssuanceMixin, TokenEpochMixin):
         keys: dict[str, str | SecretStr] | None = None,
         active_kid: str | None = None,
         signing_key: str | SecretStr | None = None,
+        lifecycle: TokenLifecycleConfig | None = None,
     ) -> None:
+        # Refresh-family lifetime and legacy-key acceptance come from the
+        # deployment's token-lifecycle settings; ``AuthManager`` does not pass
+        # them, so the handler reads them itself.
+        lifecycle = lifecycle or get_token_lifecycle_config()
         # Accept SecretStr so callers can keep the key wrapped (no plaintext in
         # tracebacks/Sentry frames) and unwrap only here at the last moment.
         self._secret_key = (
@@ -99,10 +110,14 @@ class JWTHandler(TokenIssuanceMixin, TokenEpochMixin):
             keys=keys,
             active_kid=active_kid,
             signing_key=signing_key,
+            accept_legacy_secret_key=lifecycle.jwt_accept_legacy_secret_key,
         )
         self._algorithm = algorithm
         self._token_lifetime = token_lifetime
         self._refresh_lifetime = refresh_lifetime
+        # Longest a refresh lineage may be rotated, counted from its login (0 =
+        # unbounded). See baselith.core.auth._jwt_rotation.
+        self._refresh_absolute_lifetime = lifecycle.refresh_absolute_lifetime_seconds
         self._issuer = issuer
         self._audience = audience
         # When True, verify_token rejects tokens missing aud/iss claims even if
@@ -134,33 +149,9 @@ class JWTHandler(TokenIssuanceMixin, TokenEpochMixin):
         # Per-user token epoch (see baselith.core.auth._token_epoch): bumping it
         # invalidates every access token already minted for that user.
         self._epoch_prefix = config.cache_prefix + ":jwt_user_epoch:"
-
-    async def rotate_refresh_token(self, refresh_token: str) -> tuple[str, str]:
-        """
-        Consume a refresh token, revoke it, and return a new (access_token, refresh_token) pair.
-
-        Raises:
-            InvalidTokenError: If token is invalid or not a refresh token
-            TokenExpiredError: If token is expired
-        """
-        user = await self.verify_token(refresh_token, expected_type="refresh")
-
-        await self.revoke_token(refresh_token)
-
-        new_access = self.create_token(
-            user.user_id,
-            user.roles,
-            tenant_id=user.metadata.get("tenant_id"),
-        )
-        new_refresh = self.create_refresh_token(
-            user.user_id,
-            roles=user.roles,
-            tenant_id=user.metadata.get("tenant_id"),
-            # Preserve the lineage: descendants stay revocable as one family.
-            family=user.metadata.get("family"),
-        )
-
-        return new_access, new_refresh
+        # When each user's epoch last moved, for tokens that carry no epoch
+        # (legacy refresh tokens, federated OIDC tokens).
+        self._revoked_at_prefix = revoked_at_prefix(config.cache_prefix)
 
     async def revoke_token(self, token: str) -> None:
         """
@@ -323,19 +314,11 @@ class JWTHandler(TokenIssuanceMixin, TokenEpochMixin):
             # already consumed by rotation — someone (victim or thief) holds
             # a stolen copy (RFC 9700 §4.14.2). Revoke the whole rotation
             # family so the thief's freshly minted descendant dies with it.
-            # TTL = refresh lifetime: no descendant can outlive that window.
             if family and is_refresh:
                 logger.warning(
                     "jwt_refresh_reuse_detected_family_revoked", family=family
                 )
-                try:
-                    await self._redis.setex(
-                        self._family_blacklist_prefix + family,
-                        self._refresh_lifetime,
-                        b"1",
-                    )
-                except Exception:  # pragma: no cover - detection best-effort
-                    logger.error("jwt_family_revocation_failed", family=family)
+                await self._revoke_family(family)
             raise InvalidTokenError("Token has been revoked")
         if family_revoked:
             raise InvalidTokenError("Token family has been revoked")

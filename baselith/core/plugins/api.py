@@ -6,7 +6,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
-from baselith.core.middleware.security import require_admin
+from baselith.core.middleware.platform_guard import platform_admin
 from baselith.core.utils.logsafe import sanitize_log_value
 
 from .app_setup import plugin_restart_required
@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(
     prefix="/api/plugins",
     tags=["Plugin Management"],
-    dependencies=[Depends(require_admin)],
+    dependencies=[Depends(platform_admin("plugin management"))],
 )
 
 

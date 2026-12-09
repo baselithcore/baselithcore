@@ -55,9 +55,14 @@ Later sources win:
 1. field defaults (this page);
 2. the repository `.env`, loaded once at import time;
 3. the process environment;
-4. a secret read through the secrets provider, when the variable names one
-   (`SECRETS_BACKEND=file` plus `SECRETS_DIR` resolves `NAME` from
-   `<SECRETS_DIR>/NAME`, the Docker/Kubernetes convention).
+4. a mounted file named by `<NAME>_FILE`, for a credential of `SecurityConfig` or
+   `StorageConfig` (`SECRET_KEY_FILE=/run/secrets/secret_key` supplies
+   `SECRET_KEY`, the Docker/Kubernetes convention). It applies only while the
+   variable itself is unset or empty, so the process environment still wins.
+
+`SECRETS_BACKEND` / `SECRETS_DIR` choose where connector credentials and plugin
+secrets are read through `get_secret()`; they do not supply the settings on this
+page.
 
 Keep `.env` for local development. In production prefer real environment
 variables for configuration and mounted files for secrets, so credentials never

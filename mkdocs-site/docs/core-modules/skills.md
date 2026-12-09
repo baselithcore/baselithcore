@@ -99,8 +99,11 @@ without the three sections is dropped before anything is written (see
 [Skill Evolution](skill-evolution.md)).
 
 A malformed `SKILL.md` disables that plugin's skills (with a warning) —
-never the whole catalog. On duplicate names the first provider (plugins
-sorted by name) wins and the duplicate is logged.
+never the whole catalog. On duplicate names the first provider wins and the
+duplicate is logged. Providers are taken in the order of trust: the plugins,
+sorted by name, then the roots added with `register_skill_root` (the managed root
+of [Skill Evolution](skill-evolution.md)), then `SkillService(extra_roots=...)`.
+A generated or operator-placed skill therefore never replaces one a plugin ships.
 
 See [baselith/plugins/example-plugin/skills/structured-summary/SKILL.md](https://github.com/baselithcore/baselithcore/blob/main/baselith/plugins/example-plugin/skills/structured-summary/SKILL.md)
 for the reference skill; it carries the three sections above.
@@ -186,6 +189,19 @@ Guarantees, all enforced in `_resolve_script_path` / the runner:
 * **Bounded** — stdout and stderr are each capped at 64KB
   (`MAX_OUTPUT_CHARS`), and the process is **killed** after `timeout_s`
   (default `30.0`).
+
+#### Scripts run with a scrubbed environment {#scripts-run-with-a-scrubbed-environment}
+
+A bundled script is third-party code, and the settings loader exports every
+`.env` secret (`SECRET_KEY`, database and LLM credentials) to the process
+environment. The script therefore does **not** inherit it: it is started with
+[`scrubbed_env(PYTHON_IO_ENV)`](security.md#child-process-environment), i.e.
+`PATH`, `HOME`, `USER`, `LOGNAME`, the locale (`LANG`, `LANGUAGE`, `LC_*`), the
+temp directory, `TZ`, `TERM`, the Windows system variables and the interpreter's
+output-encoding switches (`PYTHONUTF8`, `PYTHONIOENCODING`, ...), and nothing
+else. A `SKILL.md` has no key for declaring more, so a script that needs a value
+reads it from its own files or from its arguments. A script that used to read a
+credential from the process environment now finds it missing.
 
 `make_run_skill_script_tool(loader)` packages this as a `run_skill_script`
 `ToolDefinition` for tool registries (the callable returns a JSON report as

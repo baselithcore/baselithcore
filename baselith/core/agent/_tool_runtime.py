@@ -274,12 +274,17 @@ async def _run_checkpointed(
         )
         return {"observation": observation, "is_error": is_error}
 
+    # The key stays the model's arguments (a resumed run asks for the same
+    # call again); what is stored is what the tool received, so a value a
+    # pre-hook had masked is not kept in the step or the trajectory.
+    stored = {} if run_arguments is None else {"persisted_args": dict(run_arguments)}
     recorded = await checkpoint.run_step(
         call.name,
         arguments,
         _execute,
         category=definition.category,
         occurrence=occurrence,
+        **stored,
     )
     if isinstance(recorded, dict):
         return str(recorded.get("observation", "")), bool(recorded.get("is_error"))

@@ -27,6 +27,7 @@ from baselith.core.db._tracking import (
     TrackingCursor,
     _track_db_query,
 )
+from baselith.core.db.rls_verification import reverify_on_checkout, rls_unverified
 
 # Re-exported for import compatibility: these used to live in this module and
 # are referenced (and monkeypatched) as ``baselith.core.db.connection.<name>``.
@@ -228,6 +229,11 @@ async def get_async_connection() -> AsyncIterator[AsyncConnection[object]]:
     async with pool.connection(timeout=DB_POOL_TIMEOUT) as connection:
         await _async_apply_timezone(connection)
         async with bind_tenant_async(connection):
+            # A bool read, unless production RLS is owed a posture check that
+            # could not run at boot: then this checkout, proof the database now
+            # answers, pays it (see baselith.core.db.rls_verification).
+            if rls_unverified():
+                await reverify_on_checkout(connection)
             yield connection
 
 

@@ -56,8 +56,9 @@ class ExecutionContext:
 
     started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     #: Orchestration context (contract validator, autonomy policy, loop budget,
-    #: tool hooks...) that TOOL nodes push their calls through. ``None`` runs
-    #: the graph ungated, as a standalone executor always did.
+    #: tool hooks...) that TOOL nodes (and, opt-in, HTTP writes and CODE nodes)
+    #: push their calls through. ``None`` runs the graph ungated, as a
+    #: standalone executor always did.
     gate_context: Mapping[str, Any] | None = field(default=None, repr=False)
 
     def set_variable(self, name: str, value: Any) -> None:
@@ -188,7 +189,8 @@ class WorkflowExecutor:
                 tool-call budget, rate limit, hooks, audit) like the Agent and
                 ReAct loops. A node declares its risk with
                 ``config["category"]``; an undeclared or unknown category is
-                treated as ``destructive``.
+                treated as ``destructive``. With ``WORKFLOWS_AUTONOMY_LEVEL``
+                set, HTTP writes and CODE nodes pass it too (``node_gate``).
 
         Returns:
             WorkflowResult with execution details

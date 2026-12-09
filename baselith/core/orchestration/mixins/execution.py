@@ -164,7 +164,9 @@ class ExecutionMixin:
         """
         from baselith.core.orchestration.budget_context import (
             activate_budget,
+            activate_request_gate,
             deactivate_budget,
+            deactivate_request_gate,
         )
         from baselith.core.orchestration.guard_pipeline import (
             guard_input_async,
@@ -188,6 +190,10 @@ class ExecutionMixin:
         budget = LoopBudget(limits=getattr(self, "loop_limits", LoopLimits()))
         context["loop_budget"] = budget
         token = activate_budget(budget)
+        # The request's approval controls, for a typed ``Agent`` a handler
+        # builds without passing them on (read lazily: the policy, the channel
+        # and the checkpoint are added to ``context`` while the request starts).
+        gate_token = activate_request_gate(context)
         guarded: dict[str, Any] | None = None
         prior_checkpoint = context.get("checkpoint")
         identity = RunPrincipalScope()
@@ -209,6 +215,7 @@ class ExecutionMixin:
             identity.release()
             if context.get("checkpoint") is not prior_checkpoint:
                 await end_checkpoint_attempt(context.get("checkpoint"))
+            deactivate_request_gate(gate_token)
             deactivate_budget(token)
             emit_staged_flow_completed(context, guarded)
 

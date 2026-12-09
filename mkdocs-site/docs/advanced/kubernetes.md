@@ -142,6 +142,8 @@ IMAGE=ghcr.io/baselithcore/baselithcore:0.31.0
 #    Pin the identity to the release workflow on main or a release tag. A
 #    pattern that accepts any workflow in the organisation also accepts an
 #    image somebody built from a feature branch.
+#    The workflow itself builds only a commit that is already part of main, so
+#    a tag on a side branch cannot produce a signed image under this identity.
 cosign verify "$IMAGE" \
   --certificate-identity-regexp '^https://github\.com/baselithcore/baselithcore/\.github/workflows/release-image\.yml@refs/(heads/main|tags/v[0-9].*)$' \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
@@ -177,7 +179,11 @@ Two options (the chart never requires plaintext in `values.yaml`):
 Required keys: `SECRET_KEY`, plus any of `DATA_ENCRYPTION_KEYS`, `DB_PASSWORD`,
 `ANTHROPIC_API_KEY`, etc. See
 [Security & Encryption](../core-modules/security.md) for the encryption keys
-and the `file` secrets backend (mount K8s secrets and set `SECRETS_BACKEND=file`).
+and secrets mounted as files: the framework's own credentials (`SECRET_KEY`,
+`DB_PASSWORD`, `API_KEYS_*`, `DATA_ENCRYPTION_KEYS`, ...) read a `<NAME>_FILE`
+variable pointing at the mount (`SECRET_KEY_FILE=/run/secrets/secret_key`), while
+`SECRETS_BACKEND=file` only changes where connector credentials and plugin
+secrets are read from.
 
 The chart deploys no Redis/FalkorDB or Qdrant — it points at yours, and both
 must run authenticated. Put the credentials in the same Secret: the Redis

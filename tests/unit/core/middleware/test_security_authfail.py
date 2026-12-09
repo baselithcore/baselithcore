@@ -63,11 +63,20 @@ class TestAnonymousResolutionThrottle:
                 )
             assert exc.value.status_code == 401
 
-        manager.rate_limiter.check.assert_awaited_once_with(
-            "authfail:203.0.113.9",
-            mock_security_config.auth_failure_limit_per_minute,
-            mock_security_config.rate_limit_window_seconds,
-        )
+        # Charged to the authfail window exactly once. (The audit row's own
+        # budget also draws on the limiter, under a different key.)
+        authfail_calls = [
+            c
+            for c in manager.rate_limiter.check.await_args_list
+            if c.args[0].startswith("authfail:")
+        ]
+        assert [c.args for c in authfail_calls] == [
+            (
+                "authfail:203.0.113.9",
+                mock_security_config.auth_failure_limit_per_minute,
+                mock_security_config.rate_limit_window_seconds,
+            )
+        ]
 
     @pytest.mark.asyncio
     async def test_throttle_trips_before_audit_write(self, mock_security_config):
@@ -114,4 +123,7 @@ class TestAnonymousResolutionThrottle:
                 )
             assert exc.value.status_code == 401
 
-        manager.rate_limiter.check.assert_not_awaited()
+        # No credential, no guess: nothing is charged to the authfail window.
+        # (The audit row's own budget uses a separate key.)
+        keys = [c.args[0] for c in manager.rate_limiter.check.await_args_list]
+        assert not [k for k in keys if k.startswith("authfail:")]

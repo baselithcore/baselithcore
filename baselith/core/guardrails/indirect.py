@@ -30,7 +30,12 @@ from enum import Enum
 from baselith.core.observability.logging import get_logger
 
 from .agent_directives import agent_directive_matches
-from .markup_scan import find_markdown_exfil, html_comment_bodies, strip_html_comments
+from .markup_scan import (
+    find_html_exfil,
+    find_markdown_exfil,
+    html_comment_bodies,
+    strip_html_comments,
+)
 
 logger = get_logger(__name__)
 
@@ -132,12 +137,14 @@ _AI_DIRECTIVE_PATTERNS = [
 ]
 _COMPILED_AI_DIRECTIVES = [re.compile(p, re.IGNORECASE) for p in _AI_DIRECTIVE_PATTERNS]
 
-# Zero-click exfiltration channels (:func:`.markup_scan.find_markdown_exfil`).
-# A markdown *image* whose URL carries a query string is fetched by any
-# renderer without a click, so it is flagged unconditionally; a plain link is
-# flagged only when the query names a sensitive value (secret=, token=,
-# conversation=, ...), because ordinary web pages are full of links with
-# harmless query strings.
+# Zero-click exfiltration channels (:func:`.markup_scan.find_markdown_exfil`
+# and, for the same constructs written as HTML tags,
+# :func:`.markup_scan.find_html_exfil`). A markdown *image* (an ``<img>``, an
+# ``<iframe>``, a ``<script src>``, ...) whose URL carries a query string is
+# fetched by any renderer without a click, so it is flagged unconditionally; a
+# plain link is flagged only when the query names a sensitive value (secret=,
+# token=, conversation=, ...), because ordinary web pages are full of links
+# with harmless query strings.
 
 
 class IndirectInjectionScanner:
@@ -216,6 +223,14 @@ class IndirectInjectionScanner:
                 IndirectFinding(
                     IndirectFindingKind.EXFIL_LINK,
                     f"markdown link/image that exfiltrates data: {exfil[:80]!r}",
+                )
+            )
+        html_exfil = find_html_exfil(content)
+        if html_exfil is not None:
+            findings.append(
+                IndirectFinding(
+                    IndirectFindingKind.EXFIL_LINK,
+                    f"HTML element that exfiltrates data: {html_exfil[:80]!r}",
                 )
             )
         normalized = self._strip_invisibles(content)

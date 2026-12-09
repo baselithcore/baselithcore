@@ -148,7 +148,12 @@ artifacts — prompts, skills, configs — scored per evaluation instance.
   `difflib` diff** (a replaced line counts once; insertions and deletions
   count per line). The prompt *requests* the limit; the code *enforces* it.
   Oversized, empty, or identical outputs are rejected (`None`), never
-  trimmed. `SkillProposer` uses it for its second consumer: revising a managed
+  trimmed. A line count alone lets one line of any length through, so
+  `max_changed_bytes=` bounds the UTF-8 size of the changed blocks from the same
+  diff (the larger side of each; `None`, the default, leaves it unbounded), and
+  `frame_failures=` renders the failure notes into the prompt after they are cut,
+  for a caller whose notes are another party's text and have to be marked as data.
+  `SkillProposer` uses it for its second consumer: revising a managed
   skill that already exists (see
   [Skill Evolution](skill-evolution.md#components)).
 - **`EvolutionEngine`** — the budgeted loop: sample a parent from the

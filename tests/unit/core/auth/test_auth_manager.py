@@ -369,3 +369,37 @@ class TestReservedTenantCannotBeMinted:
         from baselith.core.context import ReservedTenantError
 
         assert issubclass(ReservedTenantError, ValueError)
+
+
+class TestRevokeTokenReachesFederatedTokens:
+    """``AuthManager.revoke_token`` used to log "Token revoked" for a federated
+    token it had not revoked: only the local JWT blacklist was consulted."""
+
+    async def test_a_configured_oidc_verifier_is_asked_to_deny_the_token(self):
+        from unittest.mock import AsyncMock, MagicMock
+
+        from baselith.core.auth.manager import AuthManager
+
+        manager = AuthManager.__new__(AuthManager)
+        manager._jwt = MagicMock(revoke_token=AsyncMock())
+        manager._oidc = MagicMock(
+            is_configured=True, revoke_token=AsyncMock(return_value=True)
+        )
+
+        await manager.revoke_token("a.federated.token")
+
+        manager._jwt.revoke_token.assert_awaited_once_with("a.federated.token")
+        manager._oidc.revoke_token.assert_awaited_once_with("a.federated.token")
+
+    async def test_an_unconfigured_verifier_is_left_alone(self):
+        from unittest.mock import AsyncMock, MagicMock
+
+        from baselith.core.auth.manager import AuthManager
+
+        manager = AuthManager.__new__(AuthManager)
+        manager._jwt = MagicMock(revoke_token=AsyncMock())
+        manager._oidc = MagicMock(is_configured=False, revoke_token=AsyncMock())
+
+        await manager.revoke_token("a.local.token")
+
+        manager._oidc.revoke_token.assert_not_awaited()

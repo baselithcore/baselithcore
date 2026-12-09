@@ -14,6 +14,7 @@ from baselith.core.security.encryption import (
     DecryptionError,
     EncryptionError,
     FieldEncryptor,
+    field_context,
 )
 from baselith.core.security.http import (
     SsrfBlockingTransport,
@@ -101,6 +102,7 @@ __all__ = [
     "assert_url_safe",
     "assert_url_safe_async",
     "create_hardened_async_client",
+    "field_context",
     "get_field_encryptor",
     "get_secret",
     "get_secrets_provider",

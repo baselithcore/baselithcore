@@ -122,3 +122,64 @@ class TestEnforcement:
 
         # Reporting a gap must not have enabled anything behind the operator.
         assert get_audit_config().enabled is False
+
+
+class TestAuditChainKeyRequirement:
+    """An unkeyed hash chain is not tamper-evident, so a profile reports it."""
+
+    def _audit_on(self, monkeypatch, **extra) -> None:
+        monkeypatch.setenv("AUDIT_ENABLED", "true")
+        monkeypatch.setenv("AUDIT_DB_PATH", "/tmp/audit.db")
+        for name, value in extra.items():
+            monkeypatch.setenv(name, value)
+        reset_audit_config()
+
+    def test_an_unkeyed_chain_is_a_gap_when_auditing_is_on(self, monkeypatch):
+        monkeypatch.delenv("AUDIT_CHAIN_HMAC_KEY", raising=False)
+        self._audit_on(monkeypatch)
+        report = evaluate_profile(ComplianceProfile.NIS2)
+        assert "AUDIT_CHAIN_HMAC_KEY" in [g.setting for g in report.gaps]
+
+    def test_a_keyed_chain_satisfies_it(self, monkeypatch):
+        self._audit_on(monkeypatch, AUDIT_CHAIN_HMAC_KEY="k" * 32)
+        report = evaluate_profile(ComplianceProfile.NIS2)
+        assert "AUDIT_CHAIN_HMAC_KEY" not in [g.setting for g in report.gaps]
+
+    def test_every_audit_profile_carries_it(self, monkeypatch):
+        monkeypatch.delenv("AUDIT_CHAIN_HMAC_KEY", raising=False)
+        self._audit_on(monkeypatch)
+        for profile in (
+            ComplianceProfile.GDPR,
+            ComplianceProfile.NIS2,
+            ComplianceProfile.DORA,
+            ComplianceProfile.AI_ACT_LIMITED_RISK,
+            ComplianceProfile.AI_ACT_HIGH_RISK,
+            ComplianceProfile.FULL,
+        ):
+            settings = [r.setting for r in evaluate_profile(profile).requirements]
+            assert "AUDIT_CHAIN_HMAC_KEY" in settings, profile
+
+    def test_the_report_never_carries_the_key(self, monkeypatch):
+        self._audit_on(monkeypatch, AUDIT_CHAIN_HMAC_KEY="s3cret-chain-key-value")
+        rendered = str(evaluate_profile(ComplianceProfile.FULL).to_dict())
+        assert "s3cret-chain-key-value" not in rendered
+
+    def test_it_is_not_asked_when_auditing_is_off(self, monkeypatch):
+        monkeypatch.delenv("AUDIT_ENABLED", raising=False)
+        reset_audit_config()
+        settings = [
+            r.setting for r in evaluate_profile(ComplianceProfile.NIS2).requirements
+        ]
+        assert "AUDIT_CHAIN_HMAC_KEY" not in settings
+        assert "AUDIT_ENABLED" in settings  # the gap that already says it
+
+    def test_a_disabled_chain_cannot_satisfy_it(self, monkeypatch):
+        self._audit_on(
+            monkeypatch, AUDIT_HASH_CHAIN="false", AUDIT_CHAIN_HMAC_KEY="k" * 32
+        )
+        gap = next(
+            g
+            for g in evaluate_profile(ComplianceProfile.NIS2).gaps
+            if g.setting == "AUDIT_CHAIN_HMAC_KEY"
+        )
+        assert gap.actual == "chain off"

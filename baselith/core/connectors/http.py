@@ -8,6 +8,11 @@ It composes pieces core already owns instead of re-implementing them:
 * ``baselith.core.resilience.retry`` around a named ``CircuitBreaker``
   (``connector.<name>``), with ``Retry-After`` honoured through the
   ``retry_after`` attribute of :class:`ConnectorRateLimitedError`;
+* the shared cleartext rule (:mod:`baselith.core.security.cleartext`): a request
+  that carries a credential (an ``Authorization`` or API-key header, ``auth=``,
+  a default header of an injected client) is refused, before it is sent, when
+  its URL is plain ``http`` to a host that may be public; the refusal is a
+  :class:`ConnectorEgressError` and does not count against the breaker;
 * the error hierarchy of :mod:`baselith.core.connectors.errors`, with credentials
   redacted out of every message. Redaction covers the ``secrets`` the client
   was built with, the credentials of the request's own headers (an
@@ -55,6 +60,10 @@ from baselith.core.security.bounded_body import (
     UnsupportedEncodingError,
     aiter_bounded,
     decoded_headers,
+)
+from baselith.core.security.cleartext import (
+    InsecureCredentialTransportError,
+    assert_credentials_may_travel,
 )
 from baselith.core.security.http import (
     SsrfBlockingTransport,
@@ -210,7 +219,7 @@ class ConnectorHttp:
                 name,
                 f"no complete response within the {self._spec.deadline_s}s deadline",
             ) from exc
-        except SsrfError as exc:
+        except (SsrfError, InsecureCredentialTransportError) as exc:
             return ConnectorEgressError(name, redact(str(exc), secrets))
         except _NOT_SENT as exc:
             detail = redact(str(exc).strip() or type(exc).__name__, secrets)
@@ -240,6 +249,15 @@ class ConnectorHttp:
         """
         cap = self._spec.max_response_bytes
         request = self.client.build_request(method, url, **kwargs)
+        # On the merged request, so a default header or cookie of an injected
+        # client counts as much as a per-call one; the client's ``auth`` is
+        # applied by httpx only when the request is sent, so it is looked at
+        # separately.
+        assert_credentials_may_travel(
+            str(request.url),
+            request.headers,
+            carries_credentials=self.client.auth is not None,
+        )
         request.headers["Accept-Encoding"] = BOUNDED_ACCEPT_ENCODING
         response = await self.client.send(request, stream=True)
         body = bytearray()

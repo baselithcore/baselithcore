@@ -11,22 +11,29 @@ automatically when a cache Redis URL is configured.
 Fail-closed by design: if the ledger cannot be reached, verification raises
 rather than allowing the purchase. A replay guard that cannot guarantee
 single-use must not wave a payment through — for commerce, an availability
-blip is cheaper than a double charge.
+blip is cheaper than a double charge. The same holds when Redis is *configured*
+but its client cannot be built: that is an error, never a quiet fallback to a
+per-process ledger.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
+from baselith.core.ap2.mandate_checks import MAX_INTENT_LIFETIME_SECONDS
 from baselith.core.observability.logging import get_logger
 
 logger = get_logger(__name__)
 
-# How long a consumed intent id stays on the ledger. It only has to outlive the
-# intent's own expiry window (``verify_chain`` already rejects an expired
-# intent, so a key that outlives it is redundant, never wrong). Seven days
-# covers any sane window while keeping the keyspace bounded.
-_DEFAULT_LEDGER_TTL_SECONDS = 7 * 24 * 3600
+#: Slack added to the longest intent lifetime when sizing a ledger entry, for
+#: clock drift between the verifier and the Redis server.
+LEDGER_TTL_MARGIN_SECONDS = 3600
+
+# How long a consumed intent id stays on the ledger. It has to outlive the
+# intent's own validity, or the intent becomes replayable the moment its entry
+# expires: ``verify_chain`` refuses an intent that could stay valid longer than
+# ``MAX_INTENT_LIFETIME_SECONDS``, so that plus a margin always covers it.
+_DEFAULT_LEDGER_TTL_SECONDS = MAX_INTENT_LIFETIME_SECONDS + LEDGER_TTL_MARGIN_SECONDS
 
 _KEY_PREFIX = "baselith:ap2:intent:"
 
@@ -49,7 +56,10 @@ class RedisReplayGuard:
         client: A **synchronous** Redis client (``redis.Redis``). Injected so
             the caller owns the connection lifecycle; ``verify_chain`` is a
             sync function, hence the sync client.
-        ttl_seconds: How long a consumed intent id is remembered.
+        ttl_seconds: How long a consumed intent id is remembered. Below
+            ``MAX_INTENT_LIFETIME_SECONDS`` plus the margin, an intent that is
+            still valid can be replayed once its entry has expired; a warning
+            says so.
         key_prefix: Namespace for ledger keys.
     """
 
@@ -62,6 +72,14 @@ class RedisReplayGuard:
     ) -> None:
         self._client = client
         self._ttl_seconds = max(1, ttl_seconds)
+        if self._ttl_seconds < _DEFAULT_LEDGER_TTL_SECONDS:
+            logger.warning(
+                "AP2 replay ledger TTL (%ss) is shorter than the longest intent "
+                "plus margin (%ss): an intent that is still valid can be "
+                "replayed once its ledger entry expires.",
+                self._ttl_seconds,
+                _DEFAULT_LEDGER_TTL_SECONDS,
+            )
         self._key_prefix = key_prefix
 
     def register_once(self, key: str) -> bool:
@@ -94,7 +112,9 @@ def build_default_replay_guard() -> Any:
     Redis-backed when the deployment actually runs on Redis — the only correct
     choice once more than one worker or replica exists; otherwise the
     process-local in-memory guard, with a warning in production because that
-    combination silently weakens replay protection to per-worker scope.
+    combination silently weakens replay protection to per-worker scope. The
+    in-memory guard is also lost on restart: an intent consumed before one is
+    replayable after it until the intent expires.
 
     The selection keys on ``CACHE_BACKEND == "redis"`` *and* a URL, not on the
     URL alone: ``CACHE_REDIS_URL`` ships with a non-empty default
@@ -102,6 +122,13 @@ def build_default_replay_guard() -> Any:
     ``local``, so a URL-only test would pick the Redis guard on a stock config
     with no Redis deployed — and because this guard fails closed, every
     mandate verification would then raise instead of falling back.
+
+    Raises:
+        ReplayLedgerUnavailableError: Redis is the configured cache backend but
+            its client could not be built. The deployment asked for a shared
+            ledger; handing back a per-process one would reduce "once" to
+            "once per worker, until the next restart" without anyone choosing
+            that, so this fails closed like an unreachable ledger does.
     """
     from baselith.core.ap2.mandates import InMemoryReplayGuard
 
@@ -122,11 +149,18 @@ def build_default_replay_guard() -> Any:
 
             return RedisReplayGuard(create_sync_redis_client(redis_url))
         except Exception as exc:
-            logger.warning(
-                "AP2 replay guard: Redis client construction failed (%s); "
-                "falling back to the process-local ledger.",
+            # Type name only: a Redis error message can echo the credentialed URL.
+            logger.error(
+                "AP2 replay guard: Redis is configured (CACHE_BACKEND=redis) but "
+                "its client could not be built (%s); refusing to fall back to a "
+                "per-process ledger.",
                 type(exc).__name__,
             )
+            raise ReplayLedgerUnavailableError(
+                "AP2 replay ledger unavailable: Redis is configured but its "
+                f"client could not be built ({type(exc).__name__}); refusing to "
+                "verify the mandate chain against a per-process ledger"
+            ) from exc
 
     try:
         from baselith.core.config.environment import is_production_env

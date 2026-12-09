@@ -16,7 +16,12 @@ from baselith.core.context import get_current_tenant_id
 from baselith.core.middleware.scope_gate import require_scope
 from baselith.core.middleware.security import require_admin
 from baselith.core.middleware.security import require_user as require_user
-from baselith.core.models.chat import FeedbackDocumentReference, FeedbackRequest
+from baselith.core.models.chat import (
+    MAX_FEEDBACK_SOURCES,
+    FeedbackDocumentReference,
+    FeedbackRequest,
+    bound_source_item,
+)
 from baselith.core.observability import telemetry
 from baselith.core.observability.logging import get_logger
 from baselith.core.observability.metrics import FEEDBACK_RECEIVED_TOTAL
@@ -33,21 +38,55 @@ DEFAULT_FEEDBACK_PAGE_SIZE = 50
 MAX_FEEDBACK_PAGE_SIZE = 200
 
 
+def _invalid_sources(message: str) -> HTTPException:
+    """The ``422`` for a ``sources`` list that is too long or has an oversized field.
+
+    Same envelope as the other validation failure of this route; the message
+    names the limit, never the offending content.
+    """
+    return HTTPException(
+        status_code=422,
+        detail={
+            "message": "Invalid feedback payload",
+            "errors": [{"loc": ["body", "sources"], "msg": message}],
+        },
+    )
+
+
+def _check_source_count(raw_sources: Any) -> None:
+    """Refuse an oversized ``sources`` list before anything iterates it."""
+    items = raw_sources if isinstance(raw_sources, list) else [raw_sources]
+    if len(items) > MAX_FEEDBACK_SOURCES:
+        raise _invalid_sources(
+            f"sources accepts at most {MAX_FEEDBACK_SOURCES} entries"
+        )
+
+
 def _normalize_sources_payload(raw_sources: Any) -> list[dict[str, Any]] | None:
     """
     Format source references for storage and analytics.
+
+    The list and every reference are bounded here as well as on
+    :class:`~baselith.core.models.chat.FeedbackRequest`: this runs for the legacy
+    fallback branch too, which a payload the model refused lands on, and a limit
+    that only the model enforced would not hold for it.
 
     Args:
         raw_sources: Raw input sources payload.
 
     Returns:
         A list of normalized source dictionaries, or None if invalid.
+
+    Raises:
+        HTTPException: 422 when the list is over :data:`MAX_FEEDBACK_SOURCES` or
+            a reference is over its per-field limits.
     """
     if not raw_sources:
         return None
 
     normalized: list[dict[str, Any]] = []
 
+    _check_source_count(raw_sources)
     if isinstance(raw_sources, list):
         items = raw_sources
     else:
@@ -59,6 +98,10 @@ def _normalize_sources_payload(raw_sources: Any) -> list[dict[str, Any]] | None:
             continue
 
         if isinstance(source, dict):
+            try:
+                bound_source_item(source)
+            except ValueError as exc:
+                raise _invalid_sources(str(exc)) from exc
             cleaned = {
                 str(key): value for key, value in source.items() if value is not None
             }
@@ -82,7 +125,12 @@ async def feedback(
     """
     Records a feedback (positive|negative) for a generated response.
     - Data is saved to the PostgreSQL database (configurable via the dedicated environment variables).
+    - `sources` takes at most 50 references, each within its per-field limits
+      (`document_id` 256 characters, `title` 512, `url`/`path` 2048); more is a 422.
     """
+    # Before the model, so a list the route will refuse is never validated item
+    # by item first.
+    _check_source_count(payload.get("sources"))
     try:
         req = FeedbackRequest(**payload)
         sources_payload = _normalize_sources_payload(req.sources)
@@ -101,7 +149,15 @@ async def feedback(
         if feedback_value not in {"positive", "negative"}:
             raise HTTPException(
                 status_code=422,
-                detail={"message": "Invalid feedback payload", "errors": exc.errors()},
+                # No ``input``/``ctx``/``url``: the input is the caller's own
+                # (possibly body-size-limit large) payload, and ``ctx`` can hold
+                # the exception object a custom validator raised.
+                detail={
+                    "message": "Invalid feedback payload",
+                    "errors": exc.errors(
+                        include_url=False, include_context=False, include_input=False
+                    ),
+                },
             ) from exc
         raw_conversation_id = payload.get("conversation_id")
         conversation_id = (

@@ -158,8 +158,14 @@ X-Baselith-Signature: t=<unix_ts>,v1=<hex HMAC-SHA256 over "<ts>.<body>">
   accepted **once** inside that window (409 on a repeat). The signature is
   remembered by its parsed value, so re-spelling the header (an extra part,
   added whitespace, reordered fields, a zero-padded timestamp) is still a
-  repeat. The replay memory is
-  per process.
+  repeat. The replay memory is **shared across workers** when
+  `CACHE_BACKEND=redis`: each signature is claimed with an atomic `SET NX EX`
+  (key hashed, TTL `2 x tolerance + 1`, the whole span in which a signature,
+  possibly stamped `tolerance` ahead, still verifies), so a captured request is
+  accepted once fleet-wide instead of once per worker. Without Redis it is per
+  process. A call Redis cannot answer degrades to the per-process memory for that
+  call (a rate-limited warning says so): a cache outage costs replay scope, never
+  trigger deliveries.
 - **Fail closed.** Without `WORKFLOWS_TRIGGER_SECRET` the endpoint answers 503.
   Bodies over 1 MiB answer 413 before anything is hashed.
 - The body becomes the workflow input: parsed JSON when it parses, otherwise
@@ -238,6 +244,11 @@ installed plugin, so the default executor is narrow:
   vector store.
 - `CODE` nodes are refused unless `WORKFLOWS_CODE_ENABLED=true`, and then run in
   the sandbox, never in the framework process.
+- With `WORKFLOWS_AUTONOMY_LEVEL` set, `HTTP` nodes that write and `CODE` nodes
+  need approval at the run's level, decided through `/approvals` and carried on
+  with a resume (see [Workflows › Node
+  gating](workflows.md#node-types)); unset,
+  nothing is held, as before.
 
 To give catalog workflows more, build the runtime yourself with an
 `executor_factory` that registers the agents and tools you decide on:

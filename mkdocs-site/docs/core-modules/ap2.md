@@ -164,7 +164,15 @@ verify_chain(
 # Second attempt with the same intent_id raises MandateReplayError.
 ```
 
-- **Keyed on `intent_id`**: one signed intent authorizes exactly one purchase.
+- **Keyed on the signer and the `intent_id`**: one signed intent authorizes
+  exactly one purchase. The ledger key is the SHA-256 fingerprint of the user's
+  public key, a colon, then the intent id. A bare id would let a third party who
+  learned it sign a chain of their own under that id with their own key, verify
+  it first and so burn the real user's slot; with the signer in the key the two
+  chains do not collide, and each stays single-use under its own key. An
+  `intent_id` consumed under the old bare key is not recognised under the new
+  one; nothing in the runtime calls `verify_chain` yet, so no ledger holds
+  such entries.
 - **Consumed only after every other check passes**, so a rejected chain never
   burns a legitimate intent.
 - `ReplayGuard` is a `Protocol` (one atomic `register_once(key) -> bool`).
@@ -216,10 +224,27 @@ verify_chain(
 )
 ```
 
-A consumed intent id only has to outlive the intent's own expiry window —
-`verify_chain` already rejects an expired intent, so a longer-lived key is
-redundant, never wrong. The seven-day default covers any sane window while
-keeping the keyspace bounded.
+A consumed intent must stay on the ledger for as long as the intent is valid;
+otherwise it becomes replayable the moment its entry expires. The default TTL is
+`MAX_INTENT_LIFETIME_SECONDS` (seven days) plus a one-hour margin
+(`LEDGER_TTL_MARGIN_SECONDS`) for clock drift between the verifier and Redis,
+and `verify_chain` refuses an intent that could stay valid longer than that (see
+[Intent lifetime and finite numbers](#intent-lifetime-and-finite-numbers)). A
+`ttl_seconds` below that sum is honoured but logs a warning: an intent that is
+still valid can then be replayed once its entry expires.
+
+!!! warning "Redis configured but not buildable is an error, not a fallback"
+    When `CACHE_BACKEND=redis` and its client cannot be built,
+    `build_default_replay_guard()` logs an ERROR (the exception type only; a
+    Redis error text can carry the credentialed URL) and raises
+    `ReplayLedgerUnavailableError`, exactly as an unreachable ledger does. It
+    used to log a warning and hand back the process-local ledger, which turns
+    "once" into "once per worker, until the next restart" without anyone having
+    chosen that. A failed resolution is not memoized, so the next
+    `verify_chain` tries again. Without a configured Redis the in-memory guard
+    is still the default (with the production ERROR above); it is lost on
+    restart, so an intent consumed before a restart can be replayed after it
+    until the intent expires.
 
 !!! warning "Fail-closed: an unreachable ledger refuses the purchase"
     If the Redis round trip raises, `RedisReplayGuard.register_once` raises
@@ -238,6 +263,29 @@ a long-lived process. Eviction does mean a *very* old intent could in principle
 be replayed, a limit mitigated by the intent's own expiry, which `verify_chain`
 enforces independently. `RedisReplayGuard` has no such trade-off: its entries
 expire by TTL.
+
+### Intent lifetime and finite numbers {#intent-lifetime-and-finite-numbers}
+
+Two rules of `baselith.core.ap2.mandate_checks` keep a consumed intent consumed.
+`verify_chain` applies both, `sign_intent`/`sign_cart` refuse to produce what it
+would reject, and `DelegatedPurchaseAgent.register` applies them up front.
+
+- **Bounded lifetime.** An intent may not stay valid for longer than
+  `MAX_INTENT_LIFETIME_SECONDS` (7 days), the time the ledger remembers it. At
+  signing `expires_at - issued_at` is checked (`ValueError`); at verification
+  that signed lifetime *and* the time left from now are (`MandateChainError`),
+  so neither an over-long window nor an `issued_at` dated far in the future
+  can outlive the ledger entry written for it. Intents that last longer than
+  seven days are the only ones this refuses; the check runs before the intent
+  is consumed, so a refused chain burns nothing.
+- **Finite numbers.** `max_price_usd`, `expires_at`, `issued_at`, a cart's
+  `issued_at` and each `unit_price_usd` must be finite numbers. `nan` compared
+  false against every clock, so an intent signed with `expires_at = nan` never
+  expired, and `inf` or `nan` in a price raised an arithmetic error from the
+  money math. The canonical encoding now refuses them (`allow_nan=False`):
+  signing raises `ValueError`, `verify_chain` raises `MandateChainError` naming
+  the field, and a signature over such bytes (a foreign signer that emitted the
+  bare `NaN` token) cannot verify (`MandateSignatureError`).
 
 ### Public API
 

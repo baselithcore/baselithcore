@@ -20,7 +20,12 @@ import orjson
 
 from baselith.core.config.webhooks import WebhookConfig, get_webhook_config
 from baselith.core.observability.logging import get_logger
+from baselith.core.security.cleartext import (
+    InsecureCredentialTransportError,
+    assert_credentials_may_travel,
+)
 from baselith.core.security.ssrf import SsrfError, SsrfPolicy, resolve_pinned_target
+from baselith.core.utils.logsafe import sanitize_log_value
 from baselith.core.webhooks.signing import (
     RESERVED_DELIVERY_HEADERS,
     SIGNATURE_HEADER,
@@ -28,6 +33,8 @@ from baselith.core.webhooks.signing import (
 )
 from baselith.core.webhooks.store import WebhookStore
 from baselith.core.webhooks.types import (
+    ERROR_INSECURE_CREDENTIAL,
+    ERROR_SSRF_BLOCKED,
     DeliveryStatus,
     WebhookDelivery,
     WebhookEndpoint,
@@ -100,6 +107,29 @@ class WebhookDispatcher:
             payload=event.envelope(),
         )
 
+        # A credential in the endpoint's static headers is never sent over
+        # plain http to a host that may be public. Offline and before any DNS:
+        # a record stored before registration enforced this ends here, with a
+        # fixed code and nothing on the wire.
+        try:
+            assert_credentials_may_travel(
+                endpoint.url,
+                self._static_headers(endpoint),
+                internal_allowed=self._config.allow_internal,
+            )
+        except InsecureCredentialTransportError as e:
+            logger.warning(
+                "webhook_delivery_refused_cleartext_credentials",
+                extra={
+                    "endpoint_id": endpoint.id,
+                    "tenant_id": endpoint.tenant_id,
+                    "reason": sanitize_log_value(str(e)),
+                },
+            )
+            return await self._finalize_failure(
+                delivery, error=ERROR_INSECURE_CREDENTIAL
+            )
+
         # SSRF is checked once up front and the connection is PINNED to the
         # verified IP: the address we validate here is the exact address we
         # connect to on every attempt, so a DNS rebind between validation and
@@ -112,7 +142,18 @@ class WebhookDispatcher:
                 SsrfPolicy(allow_internal=self._config.allow_internal),
             )
         except SsrfError as e:
-            return await self._finalize_failure(delivery, error=f"ssrf_blocked: {e}")
+            # The guard says what the host resolved to; that is an oracle for
+            # the internal network, so the record keeps a fixed code and the
+            # reason stays here, in the operator log.
+            logger.warning(
+                "webhook_delivery_blocked_ssrf",
+                extra={
+                    "endpoint_id": endpoint.id,
+                    "tenant_id": endpoint.tenant_id,
+                    "reason": sanitize_log_value(str(e)),
+                },
+            )
+            return await self._finalize_failure(delivery, error=ERROR_SSRF_BLOCKED)
 
         last_error: str | None = None
         for attempt in range(1, self._config.max_attempts + 1):
@@ -139,6 +180,15 @@ class WebhookDispatcher:
 
         return await self._finalize_failure(delivery, error=last_error or "unknown")
 
+    @staticmethod
+    def _static_headers(endpoint: WebhookEndpoint) -> dict[str, str]:
+        """The endpoint's own headers, minus every name the dispatcher owns."""
+        return {
+            k: v
+            for k, v in endpoint.headers.items()
+            if k.lower() not in RESERVED_DELIVERY_HEADERS
+        }
+
     async def _post(
         self,
         endpoint: WebhookEndpoint,
@@ -155,13 +205,8 @@ class WebhookDispatcher:
         # Endpoint-supplied headers go first and are filtered case-insensitively
         # against the reserved set, so a stored record can neither override the
         # signature/Host/framing nor smuggle a second, differently-cased copy.
-        extra = {
-            k: v
-            for k, v in endpoint.headers.items()
-            if k.lower() not in RESERVED_DELIVERY_HEADERS
-        }
         headers = {
-            **extra,
+            **self._static_headers(endpoint),
             "Content-Type": "application/json",
             "User-Agent": "baselith-webhooks/1.0",
             SIGNATURE_HEADER: build_signature_header(

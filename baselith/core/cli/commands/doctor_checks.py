@@ -83,14 +83,13 @@ def is_placeholder_secret(value: object) -> bool:
     """Return true when a configured secret is blank or a template placeholder."""
     if hasattr(value, "get_secret_value"):
         value = value.get_secret_value()
-    if not value:
+    if not value or not str(value).strip():
         return True
-    normalized = str(value).strip().lower()
-    if not normalized:
-        return True
-    if normalized in {"__change_me__", "changeme", "change_me", "todo", "dummy"}:
-        return True
-    return normalized.startswith("__change_me")
+    # Imported here: the predicate lives with the startup posture checks and the
+    # CLI should not pay for the config package on every start.
+    from baselith.core.config._security_posture import is_template_placeholder
+
+    return is_template_placeholder(value)
 
 
 def resolve_local_path(value: str | None, fallback: str) -> Path:

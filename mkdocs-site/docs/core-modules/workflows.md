@@ -16,6 +16,8 @@ baselith/core/workflows/
 ├── nodes_http.py     # HTTP request handler (SSRF-guarded)
 ├── nodes_list.py     # LIST handler (declarative list reshaping)
 ├── nodes_code.py     # CODE handler (sandboxed Python, opt-in)
+├── node_gate.py      # Approval gate of HTTP writes and CODE nodes (opt-in: WORKFLOWS_AUTONOMY_LEVEL)
+├── run_gate.py       # The policy a catalog run carries (gate context, checkpoint need)
 ├── generator.py      # Draft a definition from a description, validated
 ├── generator_reference.py # The node reference shown to the drafting model
 ├── nodes_validation.py # Static per-node configuration checks
@@ -24,7 +26,7 @@ baselith/core/workflows/
 ├── serialization.py  # YAML/JSON loading and export (hardened)
 ├── catalog.py        # WorkflowCatalog — named definitions, directory-backed
 ├── runtime.py        # WorkflowRuntime — limits, history, approval pauses
-├── triggers.py       # Inbound trigger signature verification (single-use, keyed on the parsed signature)
+├── triggers.py       # Inbound trigger signature verification (single-use, keyed on the parsed signature; shared across workers with CACHE_BACKEND=redis)
 ├── service.py        # WorkflowService — catalog + runtime + scheduler + MCP sync
 ├── mcp_tools.py      # Catalog workflows as MCP tools
 ├── adapters.py       # CrewNodeAdapter / ColonyNodeAdapter — multi-agent primitives behind the AGENT-node contract
@@ -176,6 +178,48 @@ to the reviewer.
     the default `SUPERVISED` level and with no approval channel it is refused.
     A standalone `WorkflowExecutor` run with no `gate_context` is ungated, as
     before.
+
+<!-- markdownlint-disable MD046 -->
+<!-- The admonition below has more than one paragraph, so its continuation is
+     indented by four spaces; markdownlint reads that as an indented code
+     block. -->
+
+!!! warning "HTTP writes and CODE nodes: approval is opt-in (`WORKFLOWS_AUTONOMY_LEVEL`)"
+    A catalog run (router, signed trigger, scheduler, MCP tool) carried no
+    gate context, and `HTTP` and `CODE` nodes never reached the chokepoint even
+    when one was passed, so a workflow could POST to a remote system or run a
+    snippet under no policy. Set `WORKFLOWS_AUTONOMY_LEVEL` to
+    `supervised`, `semi_autonomous` or `fully_autonomous` and a catalog run
+    carries a policy at that level:
+
+    | Node | Category | Held at `supervised` | Held at `semi_autonomous` |
+    | ---- | -------- | -------------------- | ------------------------- |
+    | `HTTP` with `GET`, `HEAD`, `OPTIONS` | `read_only` | no | no |
+    | `HTTP` with any other method | `external_side_effect` | yes | yes |
+    | `CODE` | `mutating` (`external_side_effect` with `SANDBOX_ENABLE_NETWORK`) | yes | no (yes with sandbox network) |
+    | `TOOL` | its `config["category"]`, else `destructive` | per category | per category |
+
+    The category of an `HTTP` or `CODE` node comes from what it does, never from
+    its `config`, so a definition cannot declare its own write `read_only`.
+    The approval channel is the run's durable checkpoint: the run ends
+    `awaiting_approval` (listed in `/approvals`, request named `workflow_http` or
+    `workflow_code`), and once a reviewer has decided,
+    `WorkflowRuntime.resume` replays the finished nodes and carries on. The
+    reviewer reads the node's own call (method, URL, query, headers, body for an
+    `HTTP` node; the source and inputs for a `CODE` node), masked by field name,
+    with the name of the operator credential it would be sent under and never
+    its value. A decision covers that call only: the next write asks again.
+    With no checkpoint store there is no channel, and the node fails with
+    "no human-approval channel" instead of running. Tool hooks, the audit trail
+    and the rate limit apply as for `TOOL` nodes, a pre-hook's redaction is
+    applied to what is sent or run, and a refusal fails the node, never
+    skips it. A run that could be held is opened under a durable checkpoint,
+    so its node outputs must be JSON-serialisable (as with a `HUMAN` node).
+    Leave it unset (the default) and no workflow changes. Under the
+    orchestrator's flow handler the request's own policy applies to these nodes
+    once the variable is set.
+
+<!-- markdownlint-enable MD046 -->
 
 !!! note "Node fields"
     `TOOL` nodes call the tool with the upstream output; with
@@ -384,6 +428,16 @@ whoever can steer the URL:
 - an entry with no `hosts` or no `headers` is **dropped and logged**, never widened
   to "any host", so a node that uses it fails.
 
+**Approval of a write (opt-in).** With `WORKFLOWS_AUTONOMY_LEVEL` set, a call
+whose method is not `GET`/`HEAD`/`OPTIONS` (category `external_side_effect`) is
+held for approval at `supervised` and `semi_autonomous`, before anything is
+resolved or sent: the reviewer reads the method, URL, query, headers (masked by
+name), body and the *name* of the credential it would be sent under (key
+`sends_as`), never its headers. The order is approval, then egress screening,
+then the credential's host check, then the request, so a call the screen refuses
+can still be asked about first. A `GET` passes the chokepoint as `read_only`
+(hooks, audit and rate limit see it) and is never held. See [Node types](#node-types).
+
 ### TEMPLATE, ASSIGN and ITERATION
 
 - **`TEMPLATE`** renders `config["template"]` and returns the result (typed when
@@ -469,6 +523,12 @@ print(json.dumps({"total": sum(data["numbers"])}))
 Stdout is parsed as JSON when it parses and returned as text otherwise. A
 non-zero exit fails the node with the last 500 characters of stderr. Only
 `python` is supported.
+
+With `WORKFLOWS_AUTONOMY_LEVEL` set the snippet first passes the approval gate
+(category `mutating`, or `external_side_effect` when the sandbox has network;
+see [Node types](#node-types)): at `supervised` the run pauses
+`awaiting_approval` and the reviewer reads the source and inputs. Unset, it
+runs as it always did.
 
 ### Drafting a workflow from a description
 
@@ -928,6 +988,10 @@ orchestrator.register_handler("report_pipeline", WorkflowFlowHandler(wf))
   graph's final output, `metadata` its execution summary (`workflow`,
   `workflow_id`, `nodes_executed`, `duration_ms`). A failed run comes back as
   a structured error result (`error: True`), not an exception.
+- **Gated by the request's policy** — the context is also the node gate's
+  context, so `TOOL` nodes ask for approval under the request's autonomy policy,
+  and, once `WORKFLOWS_AUTONOMY_LEVEL` is set, so do `HTTP` writes and `CODE`
+  nodes (see [Node types](#node-types)).
 - **Approval pauses propagate** — an `ApprovalPendingError` from a
   [`HUMAN` gate](#human-approval-gates-human-nodes) is *not* folded into an
   error result: it passes through the bridge so the orchestrator answers with

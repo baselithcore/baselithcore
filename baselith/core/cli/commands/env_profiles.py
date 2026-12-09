@@ -96,6 +96,10 @@ DOCKER_CORE_DEFAULTS = {
     "CORE_DOCUMENTS_DIR": "/app/documents",
     "CORE_DETERMINISTIC_MODE": "false",
     # Container bind address and port are fixed by docker-compose.core.yml.
+    # Host interface the API port is published on. Loopback by default: this
+    # stack runs with AUTH_REQUIRED=false, so it must not be reachable from the
+    # network unless the operator says so (0.0.0.0).
+    "BASELITH_BIND_ADDRESS": "127.0.0.1",
     "BASELITH_HTTP_PORT": "8000",
     "BASELITH_POSTGRES_PORT": "5432",
     "BASELITH_REDIS_PORT": "6379",

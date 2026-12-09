@@ -317,6 +317,21 @@ binds it from the job metadata, and a run finished by the recovery sweep is
 re-bound to its checkpoint's tenant before the notifier runs — so only that
 tenant's subscribers receive the answer.
 
+A run's conversation history belongs to **the user who enqueued it**. The job
+carries the request's [agent principal](#who-a-job-runs-as) but no `user_id`
+(that key would rebind where a `personal` plugin keeps its data), and the history
+key reads the principal's user when no user context is bound
+(see [Chat › Conversation History](chat.md#conversation-history)). Two users who
+post the same `conversation_id` therefore get two separate conversations, and a
+user's queued turns continue the same conversation as their `POST /chat` turns.
+
+A queued run is **not** under the per-request cost ceilings
+(`AGENT_MAX_TOKENS`, the graph query and hop limits): `CostControlMiddleware`
+opens that context for HTTP requests (and the chat WebSocket does so per turn),
+and a worker opens none, so the `cost_controller.track_*` calls are no-ops
+there. What bounds a queued run is the job timeout and the orchestrator's own
+loop budget.
+
 The `api-routers` plugin exposes it over HTTP (authenticated via
 `require_user`):
 

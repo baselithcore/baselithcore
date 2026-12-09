@@ -42,6 +42,7 @@ from typing import TYPE_CHECKING, Any, Final, cast
 
 from baselith.core.agent._handoff import (
     HandoffPolicy,
+    check_handoff_setting,
     render_handoff_context,
     resolve_handoff,
 )
@@ -246,6 +247,9 @@ class Crew:
         ValueError: Empty task list, unknown ``process``, hierarchical
             process without a ``manager``, or a task without an agent in a
             multi-agent crew.
+        HandoffConfigError: No ``handoff`` was given and
+            ``ORCHESTRATOR_CREW_HANDOFF`` is set to a value that names no mode
+            (a ``ValueError``). An unset variable is the default.
     """
 
     def __init__(
@@ -264,6 +268,8 @@ class Crew:
             raise TypeError(
                 f"handoff must be a HandoffPolicy or None, not {type(handoff).__name__}"
             )
+        if handoff is None:
+            check_handoff_setting()
         if not tasks:
             raise ValueError("Crew needs at least one task.")
         if process not in _PROCESSES:

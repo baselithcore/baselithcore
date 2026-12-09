@@ -1,10 +1,14 @@
 """Shared fixtures for core middleware unit tests."""
 
+from collections.abc import Iterator
 from unittest.mock import MagicMock
 
 import pytest
 
 from baselith.core.config import SecurityConfig
+from baselith.core.middleware import _audit_budget
+from baselith.core.observability import audit as audit_module
+from baselith.core.observability.audit import AuditEvent, AuditLogger
 
 
 @pytest.fixture
@@ -54,3 +58,51 @@ def idem_verified_credentials(monkeypatch):
         return AuthUser(user_id=f"u-{header}", roles={AuthRole.USER})
 
     monkeypatch.setattr(_idempotency_replay, "resolve_user", _resolve)
+
+
+class AuditSink:
+    """An audit sink that keeps what it was given."""
+
+    def __init__(self) -> None:
+        self.events: list[AuditEvent] = []
+
+    async def write(self, event: AuditEvent) -> None:
+        self.events.append(event)
+
+
+@pytest.fixture(autouse=True)
+def _isolated_budgets() -> Iterator[None]:
+    """No aggregate outlives its test: the shutdown drain reaches every live
+    budget, so a leftover one would be emitted into a later test's sink."""
+
+    def _forget() -> None:
+        for budget in list(_audit_budget._LIVE):
+            for burst in budget._bursts.values():
+                burst.handle.cancel()
+            budget._bursts.clear()
+        _audit_budget._LIVE.clear()
+
+    _forget()
+    yield
+    _forget()
+
+
+@pytest.fixture
+def sink() -> Iterator[AuditSink]:
+    """A global audit logger with one recording sink."""
+    recording = AuditSink()
+    audit_logger = AuditLogger([recording])
+    previous = audit_module._audit_logger
+    audit_module.set_audit_logger(audit_logger)
+    try:
+        yield recording
+    finally:
+        audit_module._audit_logger = previous
+
+
+@pytest.fixture(autouse=True)
+def _fresh_quiet_log() -> None:
+    """Warnings throttled to once a minute start every test un-throttled."""
+    from baselith.core.middleware import _quiet_log
+
+    _quiet_log.reset()

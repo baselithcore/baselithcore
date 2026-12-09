@@ -14,6 +14,7 @@ from typing import Any
 
 from baselith.core.observability.audit import AuditEventType, get_audit_logger
 from baselith.core.observability.logging import get_logger
+from baselith.core.privacy._metrics import PRIVACY_RETENTION_SWEEPS_TOTAL
 from baselith.core.privacy.provider import (
     DataProviderRegistry,
     RectificationProvider,
@@ -239,7 +240,18 @@ class DataSubjectService:
         return record
 
     async def purge_expired(self, older_than_seconds: int) -> RetentionReport:
-        """Run a retention sweep across providers that support purging."""
+        """Run a retention sweep across providers that support purging.
+
+        Deployment-wide by nature: it deletes expired rows of every tenant, so
+        the caller must already be entitled to that and, under row-level
+        security, run it inside ``system_tenant_scope`` (the scheduler and the
+        platform-gated route do).
+
+        A provider that raises does not stop the others, but it is never
+        reported as having purged nothing: it lands in
+        :attr:`RetentionReport.failed`, the sweep is logged at error level,
+        audited as unsuccessful and counted as ``failed``.
+        """
         report = RetentionReport(older_than_seconds=older_than_seconds)
         for provider in self._registry.all():
             if not isinstance(provider, RetentionProvider):
@@ -249,22 +261,37 @@ class DataSubjectService:
                     older_than_seconds
                 )
             except Exception as exc:
+                report.failed[provider.name] = type(exc).__name__
                 logger.error(
                     "privacy_purge_provider_failed",
                     extra={"provider": provider.name, "error": str(exc)},
                 )
-        logger.info(
-            "AUDIT | PRIVACY | retention sweep | older_than=%ds purged=%d",
-            older_than_seconds,
-            report.total,
-        )
+        PRIVACY_RETENTION_SWEEPS_TOTAL.labels(
+            outcome="ok" if report.complete else "failed"
+        ).inc()
+        if report.complete:
+            logger.info(
+                "AUDIT | PRIVACY | retention sweep | older_than=%ds purged=%d",
+                older_than_seconds,
+                report.total,
+            )
+        else:
+            logger.error(
+                "AUDIT | PRIVACY | retention sweep FAILED | older_than=%ds "
+                "purged=%d failed=%s (expired data may remain stored)",
+                older_than_seconds,
+                report.total,
+                ",".join(sorted(report.failed)),
+            )
         await get_audit_logger().log(
             AuditEventType.PRIVACY_RETENTION,
             action="retention_sweep",
+            success=report.complete,
             details={
                 "older_than_seconds": older_than_seconds,
                 "purged": dict(report.purged),
                 "total": report.total,
+                "failed": dict(report.failed),
             },
         )
         return report

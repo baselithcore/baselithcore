@@ -86,8 +86,13 @@ async def _authenticate(request: Request, credentials: HTTPBasicCredentials) -> 
     from baselith.core.middleware.security import get_security_manager
 
     client_ip = request.client.host if request.client else "unknown"
-    await get_security_manager().check_admin_lockout(client_bucket(client_ip))
+    manager = get_security_manager()
+    await manager.check_admin_lockout(client_bucket(client_ip))
     if _is_scrape_credential(credentials):
+        # A source that has shown the scrape credential is a known operator
+        # source: while the global admin-failure ceiling is tripped it keeps
+        # being served instead of being refused with everyone else.
+        await manager.remember_admin_source(client_bucket(client_ip))
         return
     if not await authenticate_admin_basic(
         client_ip, credentials.username, credentials.password

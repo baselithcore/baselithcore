@@ -247,6 +247,54 @@ describe('approvals', () => {
     expect(calls[1]!.url).toBe(`${BASE}/v1/approvals/r1/resume`);
     expect(res.result).toEqual({ answer: 'ok' });
   });
+
+  it('binds the decision to the request the reviewer read', async () => {
+    const digest = 'd'.repeat(64);
+    const { client, calls } = recording([
+      () => json({ run_id: 'r1', recorded: true, approved: true, bound: true }),
+    ]);
+    const dec = await client.decideApproval('r1', {
+      approved: true,
+      reason: 'ok',
+      tool_name: 'send_email',
+      args_digest: digest,
+    });
+    expect(calls[0]!.body).toEqual({
+      approved: true,
+      reason: 'ok',
+      tool_name: 'send_email',
+      args_digest: digest,
+    });
+    expect(dec.bound).toBe(true);
+  });
+
+  it('still sends neither field when the binding is omitted', async () => {
+    const { client, calls } = recording([
+      () => json({ run_id: 'r1', recorded: true, approved: true, bound: false }),
+    ]);
+    const dec = await client.decideApproval('r1', { approved: true });
+    expect(calls[0]!.body).toEqual({ approved: true });
+    expect(dec.bound).toBe(false);
+  });
+
+  it('parses an answer from a server that predates `bound`', async () => {
+    const { client } = recording([() => json({ run_id: 'r1', recorded: true, approved: true })]);
+    const dec = await client.decideApproval('r1', { approved: true });
+    expect(dec.bound).toBeUndefined();
+    expect(dec.recorded).toBe(true);
+  });
+
+  it.each(['approval_mismatch', 'approval_already_decided', 'approval_conflict'])(
+    'surfaces the 409 code %s',
+    async (code) => {
+      const { client } = recording([
+        () => json({ type: 'about:blank', title: 'Conflict', status: 409, code }, 409),
+      ]);
+      await expect(
+        client.decideApproval('r1', { approved: true, tool_name: 't', args_digest: 'd' })
+      ).rejects.toMatchObject({ statusCode: 409, code });
+    }
+  );
 });
 
 describe('webhooks', () => {

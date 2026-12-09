@@ -46,7 +46,9 @@ from baselith.core.auth.principal import AgentPrincipal, bound_stream
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.budget_context import (
     activate_budget,
+    activate_request_gate,
     deactivate_budget,
+    deactivate_request_gate,
 )
 from baselith.core.orchestration.checkpoint_errors import CheckpointConflictError
 from baselith.core.orchestration.checkpoint_lease import end_checkpoint_attempt
@@ -257,6 +259,12 @@ async def stream_with_loop_controls(
     budget = LoopBudget(limits=getattr(orchestrator, "loop_limits", LoopLimits()))
     context["loop_budget"] = budget
     token = activate_budget(budget)
+    # The streamed request is gated like a processed one: the orchestrator's
+    # policy (this context carries none) plus the channel and checkpoint that
+    # land on the context below.
+    gate_token = activate_request_gate(
+        context, autonomy_policy=getattr(orchestrator, "autonomy_policy", None)
+    )
     start_time = time.time()
     chunks: list[str] = []
     completed = False
@@ -328,13 +336,17 @@ async def stream_with_loop_controls(
             await _close_quietly(stage)
         _unbind(bound)
         await end_checkpoint_attempt(manager)
-        try:
-            deactivate_budget(token)
-        except ValueError:
-            # The generator was closed from another context (a client
-            # disconnect finalised by a different task); the binding died
-            # with the context that set it.
-            pass
+        for restore, binding in (
+            (deactivate_request_gate, gate_token),
+            (deactivate_budget, token),
+        ):
+            try:
+                restore(binding)
+            except ValueError:
+                # The generator was closed from another context (a client
+                # disconnect finalised by a different task); the binding died
+                # with the context that set it.
+                pass
 
     if not completed:
         return

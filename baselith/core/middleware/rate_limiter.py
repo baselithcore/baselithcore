@@ -34,6 +34,7 @@ from fastapi import HTTPException, status
 from baselith.core.cache.redis_cache import create_redis_client
 from baselith.core.config.cache import get_redis_cache_config
 from baselith.core.config.security import get_security_config
+from baselith.core.middleware._quiet_log import warn_at_most_once_a_minute
 from baselith.core.middleware._security_metrics import SECURITY_EVENTS
 from baselith.core.observability.logging import get_logger
 
@@ -211,10 +212,10 @@ class RateLimiter:
             reset = _sliding_retry_after(prev, current, limit, window_seconds, elapsed)
             _raise_rate_limited(_rate_limit_headers(limit, math.ceil(estimate), reset))
 
-    async def _check_fallback(
-        self, identifier: str, limit: int, window_seconds: int
-    ) -> None:
-        """Best-effort local sliding-window fallback when Redis is unavailable."""
+    async def _count_fallback(
+        self, identifier: str, window_seconds: int
+    ) -> tuple[int, int, float]:
+        """Count one event in the local window: ``(previous, current, elapsed)``."""
         async with self._fallback_lock:
             index, elapsed = _window_position(window_seconds)
             count, stored_index, prev = self._fallback.get(identifier, (0, index, 0))
@@ -240,8 +241,33 @@ class RateLimiter:
             # (insertion order) so the map is bounded whatever the churn.
             while len(self._fallback) > self._FALLBACK_MAX_ENTRIES:
                 self._fallback.pop(next(iter(self._fallback)))
+            return prev, count, elapsed
 
-            self._enforce(prev, count, limit, window_seconds, elapsed)
+    async def _check_fallback(
+        self, identifier: str, limit: int, window_seconds: int
+    ) -> None:
+        """Best-effort local sliding-window fallback when Redis is unavailable."""
+        prev, count, elapsed = await self._count_fallback(identifier, window_seconds)
+        self._enforce(prev, count, limit, window_seconds, elapsed)
+
+    async def _count_redis(
+        self, identifier: str, window_seconds: int
+    ) -> tuple[int, int, float]:
+        """Count one event in Redis: ``(previous, current, elapsed)``.
+
+        Raises whatever the client raises; the caller decides what an outage
+        means (a request gate and an audit budget answer it differently).
+        """
+        index, elapsed = _window_position(window_seconds)
+        # ``{...}`` is a Redis Cluster hash tag: both window keys of one
+        # identifier land on the same slot, which a multi-key script requires.
+        base = f"{{{self._prefix}{identifier}}}"
+        keys = [f"{base}:{index}", f"{base}:{index - 1}"]
+        # Single atomic Lua round trip: INCR the current window (EXPIRE on
+        # first hit) and read the previous one, at the same per-request
+        # Redis latency as a plain fixed-window INCR.
+        result = await self._rate_limit_script(keys=keys, args=[window_seconds * 2])
+        return int(result[1]), int(result[0]), elapsed
 
     async def check(
         self, identifier: str, limit: int | None, window_seconds: int
@@ -265,19 +291,8 @@ class RateLimiter:
             await self._check_fallback(identifier, limit, window_seconds)
             return
 
-        index, elapsed = _window_position(window_seconds)
-        # ``{...}`` is a Redis Cluster hash tag: both window keys of one
-        # identifier land on the same slot, which a multi-key script requires.
-        base = f"{{{self._prefix}{identifier}}}"
-        keys = [f"{base}:{index}", f"{base}:{index - 1}"]
-
         try:
-            # Single atomic Lua round trip: INCR the current window (EXPIRE on
-            # first hit) and read the previous one, at the same per-request
-            # Redis latency as a plain fixed-window INCR.
-            result = await self._rate_limit_script(keys=keys, args=[window_seconds * 2])
-            current = int(result[0])
-            prev = int(result[1])
+            prev, current, elapsed = await self._count_redis(identifier, window_seconds)
         except Exception as e:
             logger.warning(
                 "Redis rate limit check failed (%s), fail mode: %s",
@@ -289,6 +304,52 @@ class RateLimiter:
             return
 
         self._enforce(prev, current, limit, window_seconds, elapsed)
+
+    async def charge(self, identifier: str, limit: int, window_seconds: int) -> bool:
+        """Count one event against ``identifier`` and say whether it fits.
+
+        For a caller that needs an *answer* rather than a response: it is what
+        an audit budget asks, where being over the limit means "fold this row
+        into a summary", not "reject this request". So, unlike :meth:`check`:
+
+        * it never raises 429/503 and never moves
+          ``security_events_total{reason="rate_limited"}``, which an operator
+          alerts on as real throttling;
+        * it ignores ``RATE_LIMIT_FAIL_MODE``: with Redis missing or failing it
+          counts in the per-process window (the bound still holds, the answer
+          is still an answer);
+        * an outage is logged at most once a minute, not once per call.
+
+        The window and the counting are :meth:`check`'s, so the two agree about
+        what "over the limit" is.
+
+        Args:
+            identifier: Unique identifier.
+            limit: Events allowed per window; ``0`` or less means unlimited.
+            window_seconds: Window length in seconds.
+
+        Returns:
+            ``True`` while the identifier is within ``limit``, ``False`` once
+            this event is over it.
+        """
+        if limit <= 0:
+            return True
+        counts: tuple[int, int, float] | None = None
+        if self._redis is not None:
+            try:
+                counts = await self._count_redis(identifier, window_seconds)
+            except Exception as e:
+                warn_at_most_once_a_minute(
+                    logger,
+                    "rate_limiter.charge_redis",
+                    "Redis rate limit budget check failed (%s), "
+                    "counting in the per-process window",
+                    type(e).__name__,
+                )
+        if counts is None:
+            counts = await self._count_fallback(identifier, window_seconds)
+        prev, current, elapsed = counts
+        return _sliding_estimate(prev, current, window_seconds, elapsed) <= limit
 
 
 __all__ = ["RateLimiter"]

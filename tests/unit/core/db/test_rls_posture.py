@@ -23,6 +23,16 @@ from baselith.core.db.rls_posture import (
 TABLES = ("interactions", "feedback")
 
 
+@pytest.fixture(autouse=True)
+def _clean_verification_state():
+    """A skipped posture check is process state; no test may leak it."""
+    from baselith.core.db.rls_verification import reset_rls_verification
+
+    reset_rls_verification()
+    yield
+    reset_rls_verification()
+
+
 # --------------------------------------------------------------------------
 # Pure verdict
 # --------------------------------------------------------------------------
@@ -102,11 +112,13 @@ def test_long_table_lists_are_capped() -> None:
 
 
 class _FakeCursor:
-    """Answers the two catalog queries the probe issues, in order."""
+    """Answers the four catalog queries the probe issues, by what they ask."""
 
-    def __init__(self, role_row, table_rows) -> None:
+    def __init__(self, role_row, table_rows, other_rows=(), vector_rows=()) -> None:
         self._role_row = role_row
         self._table_rows = table_rows
+        self._other_rows = list(other_rows)
+        self._vector_rows = list(vector_rows)
         self._last = ""
 
     async def __aenter__(self) -> _FakeCursor:
@@ -122,6 +134,10 @@ class _FakeCursor:
         return self._role_row
 
     async def fetchall(self):
+        if "NOT (c.relname = ANY" in self._last:
+            return self._other_rows
+        if "left(c.relname, 3)" in self._last:
+            return self._vector_rows
         return self._table_rows
 
 

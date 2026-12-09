@@ -80,6 +80,16 @@ class WorkflowsConfig(AliasedSettings):
         default=False, alias="WORKFLOWS_HTTP_ALLOW_INTERNAL"
     )
 
+    # Approval policy of catalog workflow runs: supervised | semi_autonomous |
+    # fully_autonomous. Empty (the default) keeps today's behaviour: no node is
+    # held for approval, because a run carries no policy. When set, a run
+    # carries one at that level, with the run's durable checkpoint as the
+    # approval channel (decide through /approvals, then resume), and HTTP
+    # nodes whose method writes (anything but GET/HEAD/OPTIONS) and CODE
+    # nodes go through the same approval gate TOOL nodes use. A value that is
+    # not one of the three is read as ``supervised``, never as "off".
+    autonomy_level: str = Field(default="", alias="WORKFLOWS_AUTONOMY_LEVEL")
+
 
 _workflows_config: WorkflowsConfig | None = None
 

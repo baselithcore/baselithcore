@@ -38,6 +38,12 @@ ACTIVE_LEARNING_LIMIT = _app_config.active_learning_limit
 ANALYTICS_DEFAULT_DAYS = _app_config.feedback_analytics_default_days
 ANALYTICS_DOC_SCAN_LIMIT = _app_config.feedback_analytics_doc_scan_limit
 
+#: Most graph writes in flight for one feedback row. Each cited document is a
+#: blocking call on the default thread pool shared by every ``asyncio.to_thread``
+#: caller in the process; gathered all at once, a row citing N documents held N
+#: threads (and a hung graph held them for the whole timeout).
+GRAPH_FEEDBACK_CONCURRENCY = 8
+
 
 def _now_iso() -> str:
     """Returns the current timestamp in ISO 8601 format in the configured timezone."""
@@ -110,17 +116,21 @@ async def insert_feedback(
         if doc_ids:
             graph_timeout = float(getattr(_app_config, "graph_feedback_timeout", 5.0))
             doc_ids_list = list(doc_ids)
+            # Bounded fan-out: the gather below schedules every document, but
+            # only GRAPH_FEEDBACK_CONCURRENCY of them hold a worker thread.
+            in_flight = asyncio.Semaphore(max(1, GRAPH_FEEDBACK_CONCURRENCY))
 
             async def _record_with_timeout(doc_id: str) -> None:
-                await asyncio.wait_for(
-                    asyncio.to_thread(
-                        graph_db.record_document_feedback,
-                        doc_id,
-                        feedback,
-                        sanitized_comment,
-                    ),
-                    timeout=graph_timeout,
-                )
+                async with in_flight:
+                    await asyncio.wait_for(
+                        asyncio.to_thread(
+                            graph_db.record_document_feedback,
+                            doc_id,
+                            feedback,
+                            sanitized_comment,
+                        ),
+                        timeout=graph_timeout,
+                    )
 
             results = await asyncio.gather(
                 *[_record_with_timeout(doc_id) for doc_id in doc_ids_list],

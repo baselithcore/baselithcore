@@ -27,6 +27,9 @@ the flag unset the historical logger-only behaviour is byte-for-byte unchanged.
 | [`audit.py`](https://github.com/baselithcore/baselithcore) | Event model (`AuditEvent`, `AuditEventType`), sink protocol, fan-out `AuditLogger`, `audit_emit()` |
 | `audit_chain.py` | `SQLiteAuditSink` — append-only, hash-chained, queryable, purgeable |
 | `_audit_models.py` | `ChainVerification`, `AuditQuery` and the internal row type — re-exported from `audit_chain.py`, so the public import path is unchanged |
+| `audit_checkpoint.py` | The keyed truncation checkpoint in a second file, and the lock order around it |
+| `audit_verify.py` | The chain walk, the comparison with the checkpoint, and the single-flight, cached verification |
+| `audit_purge.py` | The authenticated receipt a retention purge writes with its `DELETE`, which tells a purge whose checkpoint update was lost from the oldest records being deleted by hand |
 | `audit_digest.py` | `compute_entry_hash`, `coerce_chain_key`, `AuditChainKeyError`, `require_chain_key_from_env` — re-exported from `audit_chain.py`, so the public import path is unchanged |
 | `audit_setup.py` | Builds the logger from config; owns the retention sweep |
 | `baselith/core/config/audit.py` | `AuditConfig` / `get_audit_config()` |
@@ -61,7 +64,7 @@ original log line *and* emits a structured event:
 
 | Event type | Source |
 | ---------- | ------ |
-| `auth.failed` | `baselith/core/middleware/security.py` — unauthorized / forbidden |
+| `auth.failed` | `baselith/core/middleware/security.py` — unauthorized / forbidden. Budgeted per source, separately for no credential, a credential that did not verify and a `403` (which is per credential, not per shared role principal), plus a ceiling across sources: past a budget a burst is one `unauthorized_suppressed` / `invalid_credential_suppressed` / `forbidden_suppressed` summary row per window (`details.suppressed`), see [Middleware › Audit rows are budgeted](middleware.md#audit-rows-are-budgeted) |
 | `plugin.load` | `baselith/core/plugins/loader.py` — a plugin finished `initialize()` (`resource` is `plugin:<name>`, `details` carry its version and directory) |
 | `plugin.unload` | `baselith/core/plugins/registry.py` — `unregister()` removed a plugin and ran its `shutdown()` |
 | `privacy.export` / `privacy.erase` / `privacy.rectify` / `privacy.restrict` / `privacy.object` / `privacy.retention` | `baselith/core/privacy/service.py` — one event per data-subject request (`resource` is the subject id; `action` is `export`, `erase`, `rectify`, `restrict`/`release`, `object` or `retention_sweep`) |
@@ -215,7 +218,10 @@ representation rather than being dropped. At shutdown the lifespan awaits the
 writes still in flight (`flush_pending_audit_events(timeout=3.0)`, the
 critical `audit_events` teardown step) before the database pools close; any
 still pending after the timeout are cancelled and reported as
-`audit_flush_incomplete pending=<n>`.
+`audit_flush_incomplete pending=<n>`. The flush first runs the callables
+registered with `register_drain_hook()`, which is how a component that holds
+rows back (the per-window summary of suppressed auth rejections) emits them
+before shutdown.
 
 ## Tamper evidence
 
@@ -250,6 +256,13 @@ It is still CPU-bound over every record: from async code run it with
 `await asyncio.to_thread(sink.verify_chain)`, as `GET /compliance/audit/verify`
 does.
 
+It is also **single-flight and cached**. Concurrent calls share one walk, and an
+unchanged trail is not hashed again: the verdict is reused while the head hash,
+the record count and the size and modification time of the database files are all
+unchanged, and for at most 30 seconds regardless. The file signature is what keeps
+an in-place edit to a middle record (which changes neither head nor count) from
+being served from a verdict that predates it.
+
 !!! warning "An unkeyed chain detects accidents, not attackers"
     Without a key, anyone who can write to the audit database can recompute every
     link and the trail verifies again. Opening a chained sink with no key logs one
@@ -283,6 +296,96 @@ does.
 Even keyed, this is **detection, not prevention**. When the threat model includes
 a compromised host, anchor the digest externally: ship `sink.head_hash()`
 periodically to a WORM store or a separate SIEM, and compare on verification.
+
+### Truncation and the checkpoint
+
+Links only point backwards, so a chain that lost its **newest** records, or all of
+them, still verified: the first surviving row was the anchor and an empty table
+returned `ok=True, checked=0`. A second file beside the database,
+`<AUDIT_DB_PATH>.checkpoint` (one row, mode `0600`), now records what the chain
+should hold, authenticated like the chain itself (HMAC-SHA256 under
+`AUDIT_CHAIN_HMAC_KEY`, plain SHA-256 without):
+
+| Field | Meaning |
+| ----- | ------- |
+| `count` | records the chain held after the last recorded change |
+| `min_seq` / `max_seq` | oldest and newest sequence number |
+| `head_hash` | the newest record's `entry_hash` |
+
+`verify_chain()` compares the chain with it and fails, with `ok: false`,
+`truncated: true` and both sets of numbers (`checkpoint` and `observed` in the
+result), when
+
+- the chain is empty but the checkpoint recorded records (the trail was wiped);
+- the chain ends before the checkpointed `max_seq`, or an older copy of the database
+  was put back over a live one;
+- the oldest record vanished outside a retention purge, or fewer records sit between
+  `min_seq` and `max_seq` than the checkpoint recorded;
+- the record at `max_seq` is not the head the checkpoint holds (the chain was rewritten);
+- the checkpoint itself fails its tag (it was edited, or the key changed).
+
+Every append and every purge keeps it current, so a **legitimate retention purge is
+not truncation**: the purge rewrites `count` and `min_seq` in the same locked section.
+The lock order is checkpoint file first, chain second, so two workers cannot deadlock.
+
+#### A crash between the two commits
+
+The checkpoint is published *after* the chain commits, so a process killed between
+the two, a checkpoint write that fails, or a power cut that costs the checkpoint
+file's last commit (it runs `synchronous=NORMAL`; the chain runs `FULL`) leaves the
+chain **ahead** of its checkpoint. That is never truncation, and it heals:
+
+- **Appends.** The next append (and the next successful verification) does not extend
+  the stale numbers; inside the locked section it re-derives the checkpoint from the
+  chain and moves it forward. It does so only when the stored checkpoint is a
+  verifiable *prefix* of the chain: the record at its `max_seq` carries the recorded
+  `head_hash`, the number of records from its `min_seq` is the recorded `count`, and
+  every newer record links back to that head. Rows added after a deletion cannot hide
+  it: a missing head, fewer records or a record that does not link all leave the stored
+  numbers as they are, and the verification reports them.
+- **Purges.** A purge that committed but lost its checkpoint update leaves the chain
+  starting *later* than the checkpoint says, which is also what deleting the oldest
+  records by hand leaves. The purge therefore writes a **receipt** in the same
+  transaction as its `DELETE` (table `audit_purge` in the chain database: where the
+  chain started, where it starts now, how many records went, the `prev_hash` of the new
+  oldest record, authenticated like the chain). Verification and the next append accept
+  a later start only when authentic receipts account for exactly the records missing
+  and the last one names the record the chain now begins with. A raw deletion has no
+  receipt, an edited or removed receipt fails its tag, and a receipt of an earlier
+  purge names another boundary, so none of them excuses anything.
+
+| Chain against its checkpoint | Verdict |
+| ---------------------------- | ------- |
+| Same state | `ok` |
+| Newer records, the recorded head in place and the newer ones linked to it | `ok`; the checkpoint is moved forward |
+| Starts later, an authentic receipt chain accounts for the missing oldest records | `ok`; the checkpoint is moved forward |
+| Starts later, no receipt (or one that does not fit) | `truncated` |
+| Shorter, or ending before the recorded `max_seq` | `truncated` |
+| Empty while the checkpoint recorded records | `truncated` |
+| Record at `max_seq` is not the recorded head | `ok: false`, "the chain was rewritten" |
+| A record missing from the middle | `ok: false` at the broken link |
+| Checkpoint fails its tag | `ok: false`; never trusted, never overwritten |
+
+!!! warning "What this does and does not defend"
+    It protects against **casual truncation** and against **restoring an old backup**
+    over a live trail. An attacker who can write both files and knows the key can
+    rewrite both consistently, and without `AUDIT_CHAIN_HMAC_KEY` anyone who can write
+    the files can recompute the plain digest. A database written before this existed
+    has no checkpoint: the first append, or the first successful verification, writes
+    one from the chain as it stands, so whatever was removed *before* that moment is
+    unknowable. A purge receipt is only as strong as the chain's key: with no
+    `AUDIT_CHAIN_HMAC_KEY` anyone who can write the database can forge one, exactly as
+    they can forge every other digest in it. A purge that removed **every** record and
+    lost its checkpoint update leaves nothing to anchor a receipt to and reads as a
+    wiped table (`truncated: true`); delete the `.checkpoint` file once you have
+    confirmed it was a purge. Keep the two files together on one volume and back them up
+    together; shipping `head_hash()` off the host is still the only defence against a
+    host the attacker owns.
+
+The compliance profiles (`BASELITH_COMPLIANCE_PROFILE`) now report
+`AUDIT_CHAIN_HMAC_KEY` as a requirement whenever `AUDIT_ENABLED` is on (and
+`AUDIT_HASH_CHAIN` with it). Like every requirement they only **report**; nothing
+is switched on.
 
 ## Retention and truncation
 

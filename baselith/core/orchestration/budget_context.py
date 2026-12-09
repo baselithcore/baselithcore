@@ -23,9 +23,10 @@ one-time warning per process so a missing pricing entry stays visible.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
+from types import MappingProxyType
 from typing import Any, Final
 
 from baselith.core.observability.logging import get_logger
@@ -150,6 +151,82 @@ def in_orchestrated_request() -> bool:
         ``True`` when the ambient budget was bound by the orchestrator.
     """
     return _active_budget.get() is not None and not _standalone_bound.get()
+
+
+class RequestGate:
+    """The approval controls of the orchestrated request now running.
+
+    A read-only, **live** view of the request's orchestration context: the
+    orchestrator adds the autonomy policy, the approval channel and the durable
+    checkpoint to that dict while the request is set up, so the view reads them
+    when asked instead of copying what happened to be there at the start.
+    Nothing here can be written back to the request.
+    """
+
+    __slots__ = ("_context", "_policy")
+
+    def __init__(
+        self, context: Mapping[str, Any], *, autonomy_policy: Any | None = None
+    ) -> None:
+        self._context = MappingProxyType(context)
+        self._policy = autonomy_policy
+
+    @property
+    def autonomy_policy(self) -> Any | None:
+        """The :class:`~baselith.core.orchestration.autonomy.AutonomyPolicy` in force."""
+        policy = self._context.get("autonomy_policy")
+        return policy if policy is not None else self._policy
+
+    @property
+    def human_intervention(self) -> Any | None:
+        """The synchronous approval channel, when the deployment has one."""
+        return self._context.get("human_intervention")
+
+    @property
+    def checkpoint(self) -> Any | None:
+        """The request's durable checkpoint, which turns a missing channel into a pause."""
+        return self._context.get("checkpoint")
+
+
+_request_gate: ContextVar[RequestGate | None] = ContextVar(
+    "baselith_request_gate", default=None
+)
+
+
+def activate_request_gate(
+    context: Mapping[str, Any], *, autonomy_policy: Any | None = None
+) -> Token:
+    """Publish the request's approval controls to everything it calls.
+
+    ``Orchestrator.process`` hands the request's autonomy policy, approval
+    channel and checkpoint to the handlers that receive its context, but a
+    handler that builds a typed ``Agent`` of its own does not pass them on, and
+    the agent used to run its tools under no policy at all. Publishing them
+    through a ``ContextVar``, the way the loop budget is, lets that agent read
+    the policy the request runs under (see
+    :func:`baselith.core.agent._safety.ambient_gate_for`).
+
+    Args:
+        context: The request's orchestration context. It is read lazily, so
+            keys the orchestrator adds later are seen.
+        autonomy_policy: The orchestrator's own policy, for a request whose
+            context does not carry one (a streamed request puts none there).
+            The context's wins when it has one.
+
+    Returns:
+        The token for :func:`deactivate_request_gate`.
+    """
+    return _request_gate.set(RequestGate(context, autonomy_policy=autonomy_policy))
+
+
+def deactivate_request_gate(token: Token) -> None:
+    """Restore the request gate that was ambient before ``token``."""
+    _request_gate.reset(token)
+
+
+def get_request_gate() -> RequestGate | None:
+    """The ambient request gate, or ``None`` outside an orchestrated request."""
+    return _request_gate.get()
 
 
 def charge_llm_cost(

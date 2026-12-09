@@ -36,6 +36,8 @@ Counting observes the outcome rather than guessing at it from the schema.
 
 from __future__ import annotations
 
+from typing import Any
+
 from baselith.core.context import reset_tenant_context, set_tenant_context
 from baselith.core.db import connection as db_connection
 from baselith.core.db.connection import get_async_cursor, system_tenant_scope
@@ -45,6 +47,7 @@ logger = get_logger(__name__)
 
 __all__ = [
     "TenantPurgeBlockedError",
+    "TenantPurgeResult",
     "assert_purge_visible",
     "purge_tenant_data",
     "tenant_scoped_tables",
@@ -71,6 +74,8 @@ class TenantPurgeBlockedError(RuntimeError):
         pending: Tables never attempted, or attempted and deferred by the
             foreign-key fixpoint loop. Re-running the purge after fixing the
             policy is safe: the deletes are idempotent.
+        unreachable: Stores the purge never reads in this deployment, with the
+            reason (see :class:`TenantPurgeResult`).
     """
 
     def __init__(
@@ -79,10 +84,38 @@ class TenantPurgeBlockedError(RuntimeError):
         *,
         purged: dict[str, int] | None = None,
         pending: list[str] | None = None,
+        unreachable: dict[str, str] | None = None,
     ) -> None:
         super().__init__(message)
         self.purged: dict[str, int] = dict(purged or {})
         self.pending: list[str] = list(pending or [])
+        self.unreachable: dict[str, str] = dict(unreachable or {})
+
+
+class TenantPurgeResult(dict[str, int]):
+    """``{table: rows_deleted}``, plus the stores the purge did not reach.
+
+    A plain ``dict`` to every existing caller (it serialises, compares and
+    iterates as the table map always did); ``unreachable`` is the addition:
+    ``{store: reason}`` for each store this deployment runs that the purge does
+    not read (a SQLite checkpoint file, the consent log, the audit trail,
+    per-process caches). An empty map means nothing this module knows of was
+    missed; it is not a claim about stores it has never heard of.
+    """
+
+    unreachable: dict[str, str]
+
+    def __init__(
+        self,
+        deleted: dict[str, int] | None = None,
+        unreachable: dict[str, str] | None = None,
+    ) -> None:
+        super().__init__(deleted or {})
+        self.unreachable = dict(unreachable or {})
+
+    def to_dict(self) -> dict[str, Any]:
+        """Both halves, for a report: ``{"deleted": ..., "unreachable": ...}``."""
+        return {"deleted": dict(self), "unreachable": dict(self.unreachable)}
 
 
 def _rls_enabled() -> bool:
@@ -180,14 +213,34 @@ async def tenant_scoped_tables() -> list[str]:
     return [r[0] for r in rows]
 
 
+def _unreachable_stores() -> dict[str, str]:
+    """:func:`~purge_stores.unreachable_stores`, which must never break an erasure.
+
+    The report is advice about what the purge does not read. If the
+    configuration it is derived from cannot be read, the purge still runs and
+    the report says it could not be made, which is itself the honest answer.
+    """
+    from baselith.core.services.tenant.purge_stores import unreachable_stores
+
+    try:
+        return unreachable_stores()
+    except Exception as exc:
+        logger.warning("Tenant purge could not list its unreached stores: %s", exc)
+        return {
+            "unknown": f"the deployment's stores could not be listed ({type(exc).__name__})"
+        }
+
+
 async def purge_tenant_data(
     tenant_id: str, *, include_stores: bool = True
-) -> dict[str, int]:
+) -> TenantPurgeResult:
     """Delete all rows scoped to ``tenant_id`` across every tenant-scoped table.
 
-    Returns a ``{table: rows_deleted}`` map. Idempotent (a second call deletes
-    nothing). Tenant-scoped data only — the tenant entity row (``auth_tenants``)
-    and membership are owned by the consuming application's tenant lifecycle.
+    Returns a ``{table: rows_deleted}`` map (a :class:`TenantPurgeResult`, which
+    also names in ``.unreachable`` the stores this deployment runs that the purge
+    does not read). Idempotent (a second call deletes nothing). Tenant-scoped
+    data only — the tenant entity row (``auth_tenants``) and membership are
+    owned by the consuming application's tenant lifecycle.
 
     With ``include_stores`` (the default) the tenant's vector points and Redis
     cache keyspace are erased too, after the tables — see
@@ -212,6 +265,7 @@ async def purge_tenant_data(
             policy and re-run: every delete here is idempotent.
     """
     deleted: dict[str, int] = {}
+    unreachable = _unreachable_stores()
     verify = _rls_enabled()
     with system_tenant_scope():
         tables = await tenant_scoped_tables()
@@ -254,6 +308,7 @@ async def purge_tenant_data(
                     # the caller can only say "it failed".
                     exc.purged = dict(deleted)
                     exc.pending = sorted(pending)
+                    exc.unreachable = dict(unreachable)
                     raise
                 pending.discard(table)
                 progress = True
@@ -263,13 +318,20 @@ async def purge_tenant_data(
             tenant_id,
             sorted(pending),
         )
+    if unreachable:
+        logger.warning(
+            "Tenant %s purge does not reach: %s", tenant_id, sorted(unreachable)
+        )
     if include_stores:
-        await _purge_stores(tenant_id, deleted, sorted(pending))
-    return deleted
+        await _purge_stores(tenant_id, deleted, sorted(pending), unreachable)
+    return TenantPurgeResult(deleted, unreachable)
 
 
 async def _purge_stores(
-    tenant_id: str, deleted: dict[str, int], pending: list[str]
+    tenant_id: str,
+    deleted: dict[str, int],
+    pending: list[str],
+    unreachable: dict[str, str],
 ) -> None:
     """Erase the non-relational stores; a vector failure blocks the purge."""
     from baselith.core.services.tenant import purge_stores
@@ -289,4 +351,5 @@ async def _purge_stores(
             "Tenant vectors may remain; re-run once the store is reachable.",
             purged=deleted,
             pending=[*pending, "vectorstore"],
+            unreachable=unreachable,
         )

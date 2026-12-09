@@ -39,10 +39,12 @@ baselith/core/orchestration/
 ├── rate_limit.py            # ToolRateLimiter — sliding-window burst limit
 ├── contract.py              # AgentContract / ContractValidator
 ├── autonomy.py              # AutonomyPolicy / AutonomyUpgradeGate
+├── approval_preview.py      # What a reviewer reads of a call's arguments: masked per leaf, every cut announced
+├── approval_preview_names.py # Which argument names blank their value; only a bare `code` is judged by what it holds
 ├── task_classifier.py       # TaskClassifier (agentic vs deterministic)
 ├── adaptive.py              # AdaptiveController — fast/slow (SwiftSage) path routing
 ├── parallel.py              # ParallelToolExecutor — LLMCompiler-style concurrent tool calls
-├── budget_context.py        # ContextVar-based ambient LoopBudget
+├── budget_context.py        # ContextVar-based ambient LoopBudget + the request's approval controls (RequestGate)
 ├── checkpoint.py            # Durable checkpoint model + CheckpointStore contract + manager
 ├── checkpoint_memory.py     # InMemoryCheckpointStore (re-exported by checkpoint.py)
 ├── checkpoint_postgres.py   # Postgres-backed CheckpointStore
@@ -883,6 +885,25 @@ bills `UNKNOWN_PRICE` at 100 $/M. A single local turn could therefore blow a
 `budget_usd` cap on money nobody spent. A model absent from the table that is
 **not** local is still charged, which is the visibility that policy exists for.
 
+#### The request's approval controls (`RequestGate`)
+
+The same module publishes what *approves* a request, next to what *bounds* it.
+`ExecutionMixin.process` and the streamed path
+(`stream_with_loop_controls`) call `activate_request_gate(context)`, which
+binds a read-only, **live** view of the request's context
+(`get_request_gate()` returns it): the autonomy policy, the approval channel
+(`human_intervention`) and the durable `checkpoint`. It is live because the
+orchestrator adds those keys to the context while the request starts, after the
+gate is bound. A streamed request's context carries no policy, so the
+orchestrator's own is passed alongside (`activate_request_gate(context,
+autonomy_policy=...)`; the context's wins when it has one).
+
+A handler that builds a typed `Agent` of its own does not pass those on. The
+agent now reads them (`baselith.core.agent._safety.ambient_gate_for`), so its
+tools are gated by the policy the request runs under: see [Agent › Inside an
+orchestrated request](agent.md#inside-an-orchestrated-request). Outside a
+request nothing is bound, and an agent keeps the standalone safe defaults.
+
 #### Nested budgets: explicit caps under an ambient budget
 
 `standalone_budget(limits, enforce_own=True)` binds a **child** `LoopBudget`
@@ -1251,6 +1272,17 @@ The typed `Agent` does the same when handed one:
 `await agent.run(prompt, checkpoint=manager)` records each approved tool call
 through `run_step` (see [Durable resume of the typed `Agent`](#durable-resume-of-the-typed-agent)).
 
+**A redaction is persisted, not only applied.** A pre-hook that masks an
+argument (an IBAN, a token) changes what the tool receives; the step and the
+trajectory entry store the same masked copy, passed as
+`run_step(..., persisted_args=...)` by the typed `Agent` and the ReAct loop. The
+step *key* is still derived from the arguments the model asked for, so a resumed
+run, which asks for the same call again, lands on the same step and replays it
+instead of repeating the effect. The approval digest is unchanged: a reviewer's
+decision binds the real post-hook arguments. Not covered: the model's own
+turn, which a durable `Agent` records verbatim for replay and which carries
+whatever the model wrote.
+
 **Step keys are content-addressed, not positional.** A step is keyed
 `v2:<tool>:<args-hash>:<occurrence>`, where *occurrence* counts how many
 identical `(tool, args)` steps the current pass already requested
@@ -1607,15 +1639,11 @@ To find the runs waiting for step 2, use
     are counted per pass, like the content-addressed step keys, so a resumed run
     replays its approved visits in order and stops at the first undecided one.
     The pending request carries `scope`, `occurrence` and `args_preview` — the
-    call's arguments, credentials and e-mail local parts masked, each long
-    string cut to 160 characters and the whole to 1000 — which `GET /approvals`
-    returns, so the reviewer reads what they approve instead of a hash. The
-    preview is masked with the same pass as the tool-hook views (a value
-    under a credential-named key is blanked; see
-    [What a view masks](#what-a-view-masks-and-what-it-does-not)), before the
-    cut, so it is at least as safe as what a hook sees. (A
-    `HUMAN` gate shows the value it would pass on.) A pause persisted by an
-    earlier release has neither key and matches any visit once.
+    call's arguments as the reviewer reads them, masked and bounded (see
+    [What the reviewer reads of the arguments](#approval-preview)), which
+    `GET /approvals` returns, so the reviewer reads what they approve instead
+    of a hash. (A `HUMAN` gate shows the value it would pass on.) A pause
+    persisted by an earlier release has neither key and matches any visit once.
 
 The request tells the reviewer who asks. When the task runs under an
 [agent principal](auth.md#the-agent-principal), the approval context carries
@@ -1636,6 +1664,62 @@ Workflow graphs plug into the exact same contract:
 `awaiting_approval` and raise `ApprovalPendingError` through the executor and
 the flow-handler bridge, so one `/approvals` surface reviews both ReAct tool
 calls and graph gates.
+
+#### What the reviewer reads of the arguments {#approval-preview}
+
+A durable decision is bound to the SHA-256 of the **whole** arguments, and the
+reviewer is shown a preview of them. Whatever the preview hides is approved
+unseen, so it is built to be read, and to say so when it is not the whole
+truth (`approval_preview.py`; `args_preview` is still importable from
+`checkpoint_approval_match`). Building it never changes the digest, which is
+computed by the chokepoint over the real, post-hook arguments.
+
+**Masked value by value, by the name it sits under.** Each string is masked on
+its own with the [view masking pass](#what-a-view-masks-and-what-it-does-not)
+(credential pairs and bearer tokens inside the text, JWTs, prefixed keys,
+e-mail local parts), before any cut, so a credential straddling a cut leaves no
+readable prefix. The pass is **not** run over the serialised JSON: there a
+field named `code` reads as an OAuth `code` pair and `{"code": ...}` came out
+as `{"code":"[REDACTED]"}`, the very source a reviewer is asked to let run. What
+the name of a field does:
+
+| The name | What the preview shows |
+|----------|------------------------|
+| A credential name: a word of `SENSITIVE_KEY_WORDS` (`password`, `secret`, `token`, `authorization`, `cookie`, `credentials`, `jwt`, `api_key`, `private_key`, `ssh_key`, `session_token`…), and the words that are as often a harmless identifier: `key`, `pin`, `otp`, `totp`, `sig`, `signature`, `session`, `session_id`, `sid`, `cache_key`… | **A string is `[REDACTED]` whatever it holds** (a one-word value, a passphrase, a base32 seed, a path, non-ASCII text, a string of any length). **A mapping, list, tuple or set under it is blanked whole**, so no string below it shows whatever the child is named (`{"key": {"v": "x"}}`, `{"session": {"id": "x"}}`). |
+| A **bare number or boolean** under `key`, `pin`, `otp`, `totp`, `sig`, `signature`, `session`, `session_id`, `sid`, or under a name that says it is a count (`token_count`, `token_limit`, `max_tokens`) | Shown. Two exceptions stay blanked: a number of 4 to 10 digits under `pin`, `otp` or `totp` (it is a code), and an integer wider than 64 bits. A number or boolean under any other credential name (`password`, `api_key`, `secret`…) is blanked. |
+| The bare name `code` (exactly that word; `verification_code` is an ordinary name and `auth_code` or `otp_code` are credential names) | The text, masked, **unless the string is a credential rather than source**: a one-line value of 4 to 12 letters, digits and dashes (a verification, one-time or recovery code), a longer unbroken run of letters, digits and dashes that holds a digit, or a single unbroken token of 16 or more that mixes upper case, lower case and digits, is alphanumeric from 24 or is hex from 24. Text on several lines, or with whitespace beside `(`, `=`, `;`, `:` or `{`, is source and is shown. A number of 4 to 10 digits under `code` is blanked. |
+| Any other name | The value, masked as text. |
+
+So `{"code": "import os\n…"}`, `{"pin": 4}`, `{"session_id": 7}` and
+`{"token_count": 512}` read as written, while `{"key": "reports/q3.csv"}`,
+`{"session_id": "chat-7"}`, `{"api_key": "x"}`, `{"pin": "4821"}`,
+`{"totp": "JBSWY3DPEHPK3PXP"}` and `{"code": "482913"}` are blanked. The preview
+therefore shows **no more than the view it replaced**, which blanked every
+`key`, `pin` and `session_id`, with two exceptions: the source text of a field
+named exactly `code` (the Tree-of-Thoughts `execute_code` gate asks a person to
+let that run) and bare numbers. A credential assigned inside a long text
+(`password = 'hunter2'` in a `code` field, a `Bearer` token, an `x-api-key`
+header, an `sk-` key, a JWT, a PEM block, `Authorization: Basic …`, URL
+userinfo) is still masked wherever the text sits, the rest of it staying
+readable.
+
+**Every cut is announced.** The preview is at most `MAX_PREVIEW_CHARS` (`1000`)
+characters. A string that does not fit its share keeps its head **and** its
+tail and says how much lies between: `head…[122 of 200 chars omitted]…tail`.
+The share is the largest one for which the whole text still fits, so a few long
+benign fields no longer push a recipient or a URL out of view. When even that is
+not enough, a container shows its first fields or items and ends with
+`[+276 more fields]` or `[+450 more items]`; nesting deeper than six levels
+shows `[nested value omitted]`; a string beyond the per-preview reading budget
+shows `[N chars omitted]`. Keys that collide after masking are not merged (the
+later one gets `#2`). A reviewer who sees an omission marker over a field that
+matters should refuse: the digest covers what the preview does not show.
+
+**The lead gives way before the arguments do.** With a requester or a reason
+(see below and [`enforce_approval`](#enforcing-the-policy-enforce_approval)) the
+stored text is `[who] reason | arguments`: the lead is cut to what the
+arguments leave, down to 96 characters, and only beyond that is the arguments'
+text cut (head and tail, announced). The whole stays within `MAX_PREVIEW_CHARS`.
 
 #### On by default: `ORCHESTRATOR_CHECKPOINT_ENABLED` and the `/approvals` API
 
@@ -1681,9 +1765,14 @@ and the `/approvals` API. Set it to `false` to run without checkpointing:
 - The `api_routers` plugin mounts the operator-facing **`/approvals` API**
   (admin Basic Auth):
     - `GET /approvals` — runs paused `awaiting_approval` (tool, category,
-      query, tenant).
+      query, tenant). Each entry's `pending_approval` carries `tool_name`,
+      `args_digest` and the `args_preview` the reviewer reads.
     - `POST /approvals/{run_id}/decision` — record
-      `{"approved": true|false, "approver": ..., "reason": ...}`.
+      `{"approved": true|false, "tool_name": ..., "args_digest": ..., "approver": ..., "reason": ...}`.
+      Echo the listing's `tool_name` and `args_digest` so the decision binds to
+      the request the reviewer read ([below](#binding-a-decision)); a
+      second decision on one request answers **409**. The response carries
+      `bound`.
     - `POST /approvals/{run_id}/resume` — re-enter the loop; the gate
       consumes the recorded decision and the run continues or aborts. The
       run's request inputs are restored like on any resume; **409** when
@@ -1748,6 +1837,33 @@ async def decide(store, item: PendingApproval, approved: bool, user_id: str) -> 
     return "already answered" if why == [DECISION_ALREADY_DECIDED] else why[0]
 ```
 
+**The HTTP route binds for you** {#binding-a-decision-http}. `POST
+/approvals/{run_id}/decision` always passes `allow_overwrite=False` and takes
+two optional body fields, named after what `GET /approvals` returns under
+`pending_approval`, which it passes as `expected_tool` and `expected_digest`:
+
+| Body field | Effect |
+|------------|--------|
+| `tool_name` | Records only when the pending request is for this tool. |
+| `args_digest` | Records only when the pending request's `args_digest` is this one. A request bound by name only has no digest and matches none, so for it send `tool_name` alone. |
+
+| Answer | When |
+|--------|------|
+| **200** `{"run_id", "recorded": true, "approved", "bound"}` | Recorded. `bound` is `true` when `tool_name` and/or `args_digest` was sent (the decision was checked against the request), `false` when neither was. |
+| **409**, code `approval_mismatch` | The pending request is not the one the body names: the run moved on to another call (a stale tab, a retried POST, a second reviewer on an old listing). Nothing is recorded; the response does not echo the pending request. Read `GET /approvals` again. |
+| **409**, code `approval_already_decided` | The request already holds a decision. A denial cannot be overwritten by a later approval before the resume (and the other way round). |
+| **409**, code `approval_conflict` | The checkpoint kept changing under the write; read it again. |
+| **404** | The run is unknown or holds no pending approval. |
+
+A client that sends neither field keeps working and is recorded as before,
+except that it can no longer replace an earlier decision; the response says
+`"bound": false` and the server logs `approval_decision_unbound`. **Omitting
+both fields is deprecated**: such a decision lands on whatever the run holds
+pending when it arrives. The identity recorded is the one admin credential every
+reviewer of this router shares (`http_basic_admin`): the record says an
+administrator decided, not which person, so per-person attribution needs
+per-person authentication in front of the router.
+
 **Check and write are one step.** With a binding, or with
 `allow_overwrite=False`, the decision is a compare-and-set on the
 checkpoint's `version`: every shipped store (in-memory, SQLite, and Postgres
@@ -1810,7 +1926,7 @@ frozen dataclass:
 | `scope` | The gate's scope within the run (`""` at the top level). |
 | `requested_at` | When the request was made, as the store recorded it (a Unix timestamp). A request that predates the field takes the checkpoint's `updated_at`. |
 | `args_digest` | SHA-256 of the canonical arguments the request is bound to, or `None` for a request bound by name only. |
-| `args_preview` | The argument preview the pause recorded, if any: credentials and e-mail local parts masked, cut at 1000 characters. |
+| `args_preview` | The argument preview the pause recorded, if any: masked, at most 1000 characters, every cut announced (see [What the reviewer reads of the arguments](#approval-preview)). |
 | `intent` | The run's routed intent, if any. |
 
 What a listing contains and what it leaves out:
@@ -2031,7 +2147,10 @@ Snapshot support is duck-typed like `save_step` (optional
 store also exposes a read-only `history_enabled` property — the flag it was
 built with — so a reader asks that rather than inferring history from the
 presence of `list_snapshots`, which exists (and stays empty) on every store. In Postgres,
-snapshots live in `agent_checkpoint_history` keyed `(run_id, version)`; the
+snapshots live in `agent_checkpoint_history` keyed `(run_id, version)` and carrying
+the run's `tenant_id` under the same `tenant_isolation` policy as the live table
+(migration `017_checkpoint_history_tenant`; the Postgres store writes it on every
+snapshot, the server-side copy takes it from the live row); the
 `save_step` fast-path snapshots the just-patched live row **server-side**
 (`INSERT ... SELECT`), so no full payload crosses the wire and the O(n) write
 property is preserved. `ORCHESTRATOR_CHECKPOINT_HISTORY_LIMIT` (default 200,
@@ -2237,7 +2356,22 @@ require. The chokepoint uses them when a tool hook returned
 | Argument | Default | Effect |
 |----------|---------|--------|
 | `force` | `False` | Ask for approval whatever `policy.requires_approval(category)` says. The rest of the gate is unchanged: a decision already recorded on the checkpoint is consumed, a missing channel pauses the run (with a checkpoint) or refuses it (without). |
-| `reason` | `None` | Why approval is needed, shown to the reviewer. It is made a single line and cut at `MAX_APPROVAL_REASON_CHARS` (`500`) whoever passed it. On a synchronous request it is appended to the description as `Reason: …` and passed as `context["reason"]`; on a durable request it is put in front of the stored argument preview, and the combined preview is cut at `MAX_PREVIEW_CHARS` (`1000`). |
+| `reason` | `None` | Why approval is needed, shown to the reviewer. It is made a single line and cut at `MAX_APPROVAL_REASON_CHARS` (`500`) whoever passed it. On a synchronous request it is appended to the description as `Reason: …` and passed as `context["reason"]`; on a durable request it is put in front of the stored argument preview, and the combined text stays within `MAX_PREVIEW_CHARS` (`1000`): the reason gives way first, down to 96 characters, and only then is the arguments' text cut, head and tail kept and the cut announced. |
+
+Two more arguments carry **what is being approved** to the reviewer:
+
+| Argument | Default | Effect |
+|----------|---------|--------|
+| `args_digest` | `None` | SHA-256 of the call's canonical arguments. Binds a durable request and its decision to this one call; on a synchronous request it is passed as `context["args_digest"]`. |
+| `args_preview` | `None` | The redacted, bounded text of the arguments (see [What the reviewer reads of the arguments](#approval-preview)). On a durable request it is stored; on a **synchronous** request it is passed as `context["args_preview"]`, before any reason or requester is put in front of it, and a text longer than `MAX_PREVIEW_CHARS` is cut with the cut announced. |
+
+A synchronous `human_intervention` channel used to be told the tool, the
+category and the reason only, so a person asked to approve `send_email` saw
+nothing of what would be sent. The two keys are in `context` only when the
+caller supplied them, so a request without arguments is what it always was; a
+channel adapter has to render `context["args_preview"]` itself (the
+description is unchanged). The chokepoint passes the arguments the call will
+run with (after any hook redaction), and the digest of exactly those.
 
 Two core choke points apply the gate automatically:
 
@@ -2696,9 +2830,9 @@ cleans it before it goes anywhere.
   hook wrote cannot pass for the runtime's own. Each reason is masked and
   made a single line; several are joined with `;`. `enforce_approval` caps
   the whole reason at 500 characters (`MAX_APPROVAL_REASON_CHARS`) whoever
-  passed it, and cuts the stored preview (`<reason> | <arguments>`) at
-  `MAX_PREVIEW_CHARS`, so a long reason cannot push the arguments out of
-  the reviewer's sight.
+  passed it, and keeps the stored preview (`<reason> | <arguments>`) within
+  `MAX_PREVIEW_CHARS` by cutting the reason first (down to 96 characters), so
+  a long reason cannot push the arguments out of the reviewer's sight.
 
 #### Argument and result views
 
@@ -2814,7 +2948,10 @@ The views do not use the log pipeline's masking. They use a stricter pass of
 their own (`mask_view_text` and `key_is_sensitive` in `hook_redaction.py`):
 a log line is read by an operator, while a view is handed to plugin code on
 every call of every tenant. The log pipeline itself is unchanged. The same
-pass masks the argument preview a reviewer is shown on an approval request.
+text pass masks each string of the argument preview a reviewer is shown on an
+approval request, one value at a time, with its own name rules for the
+ambiguous names `key`, `pin`, `session_id` and `code` (see
+[What the reviewer reads of the arguments](#approval-preview)).
 
 What the pass does, in order:
 
@@ -3312,15 +3449,21 @@ Wiring the envelope without the rule is decoration.
     wrapper twice on the same path produces nested envelopes, so every loop must
     call it at **one** rendering seam and nowhere else.
 
-!!! warning "Runtime narration stays outside the envelope — and must be escaped"
-    Lines the loop itself writes — `Error executing '<tool>': <exception>`,
+!!! warning "Runtime narration stays outside the envelope — the tool's words do not"
+    Lines the loop itself writes — `Error executing '<tool>': …`,
     `Error: unknown tool '<whatever the model wrote>'` — are deliberately outside
     the envelope: that is the runtime speaking, and a model taught to distrust its
-    own runtime is worse off. Which is exactly why the tool-controlled *fragments*
-    interpolated into them (an exception carrying an HTTP body, a tool name the
-    model invented) must go through `escape_untrusted_markers` first. Unescaped,
-    such a fragment can close the current envelope or open a forged one and write
-    an operator line that appears to come from the runtime.
+    own runtime is worse off. The `Error` prefix and the tool name therefore stay
+    outside. What the *tool* said about its failure does not: an exception
+    carrying an HTTP body, or a failed `SkillResult`'s message, is **bounded** to
+    300 characters (head and tail kept, the cut announced), **scanned** with the
+    same indirect-injection scanner a success goes through, and **sealed in the
+    envelope** (`baselith.core.reasoning.react_failure.failure_fragment`), so
+    `Error executing 'fetch': <untrusted_tool_output tool="fetch">…</untrusted_tool_output>`.
+    A tool name the model invented, which has no envelope, still goes through
+    `escape_untrusted_markers`. An exception raised with no message names its
+    type instead (`Error executing 'fetch': ValueError`). `observation_is_error`
+    reads the prefix, so the failure flag is unchanged.
 
 !!! note "Never unwrap on the way back in"
     `unwrap_untrusted` is for showing a human the last observation — for example

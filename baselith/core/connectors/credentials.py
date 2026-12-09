@@ -6,6 +6,11 @@ goes through :func:`baselith.core.security.secrets.get_secret`, so env vars, ``*
 files, a secrets directory and any registered Vault backend all work, and
 the plugin secret guard still applies. A persistent per-tenant store
 registers itself with :func:`set_credential_resolver`.
+
+This is the one place ``SECRETS_BACKEND`` takes effect: it selects where
+*connector* credentials come from. The framework's own settings (``SECRET_KEY``,
+``DB_PASSWORD``, ...) bind from the environment and read a mounted file through
+their own ``<NAME>_FILE`` variable instead (``baselith.core.config._secret_files``).
 """
 
 from __future__ import annotations

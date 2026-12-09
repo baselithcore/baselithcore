@@ -179,6 +179,14 @@ class ToolLedgerMixin:
         if self._checkpoint is not None:
             payload = {"args": list(args), "kwargs": kwargs}
             step_options: dict[str, Any] = {"category": tool.category}
+            if run_args is not None or run_kwargs is not None:
+                # Keyed on what the model asked for; stored as what the tool
+                # received, so a masked value is not kept in the step or the
+                # trajectory.
+                step_options["persisted_args"] = {
+                    "args": list(args if run_args is None else run_args),
+                    "kwargs": kwargs if run_kwargs is None else run_kwargs,
+                }
             occurrence: int | None = None
             next_occurrence = getattr(self._checkpoint, "next_occurrence", None)
             if callable(next_occurrence):

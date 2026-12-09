@@ -109,6 +109,16 @@ def create_app() -> FastAPI:
             )
 
             assume_production_when_undeclared()
+            # The config was built while the environment still read as
+            # development, so its placeholder check only warned. Now that
+            # production is assumed, a template credential refuses the boot.
+            from baselith.core.config._security_posture import (
+                check_admin_password_posture,
+                check_template_placeholders,
+            )
+
+            check_template_placeholders(_security_config)
+            check_admin_password_posture(_security_config)
             _get_logger(__name__).warning(
                 "AUTH_REQUIRED is on but APP_ENV/ENVIRONMENT is undeclared: "
                 "assuming production posture (signed plugins enforced, "

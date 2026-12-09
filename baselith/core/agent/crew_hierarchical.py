@@ -191,10 +191,8 @@ async def _run_hierarchical_task(
     brief = await _manager_brief(crew.manager, base_prompt, scope, index)
     worker_prompt = base_prompt
     if brief:
-        worker_prompt += (
-            f"\n\nDelegation brief from the crew manager:\n"
-            f"{bound_instruction(brief, policy)}"
-        )
+        brief_text = bound_instruction(brief, policy, source="crew_manager:brief")
+        worker_prompt += f"\n\nDelegation brief from the crew manager:\n{brief_text}"
 
     result = await durable_agent_run(
         task.agent, worker_prompt, scope, role="task", index=index
@@ -206,9 +204,12 @@ async def _run_hierarchical_task(
     if decision.verdict is ReviewVerdict.REVISE:
         # Bounded: exactly one revision round; the second output is accepted
         # without further review.
+        feedback = bound_instruction(
+            decision.feedback, policy, source="crew_manager:feedback"
+        )
         revision_prompt = (
             f"{worker_prompt}\n\nReviewer feedback — address it and produce "
-            f"the final version:\n{bound_instruction(decision.feedback, policy)}"
+            f"the final version:\n{feedback}"
         )
         result = await durable_agent_run(
             task.agent, revision_prompt, scope, role="revision", index=index

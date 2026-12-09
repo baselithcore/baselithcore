@@ -13,6 +13,13 @@ derived from it and the workflow id (:func:`derive_workflow_secret`), so a
 request captured for one workflow is not valid for another, and handing a
 partner the key of one workflow grants nothing else. The key is shown to
 operators with ``baselith workflow trigger-secret <id>``.
+
+Replay memory is shared across workers when the deployment's cache backend is
+Redis (``CACHE_BACKEND=redis``): each signature is claimed with an atomic
+``SET NX EX``, so a captured request is accepted once *fleet-wide* instead of
+once per worker. Without Redis it is process-local, and a call Redis cannot
+answer degrades to the process-local memory (rate-limited warning), which is the
+protection the deployment had before the shared store existed.
 """
 
 from __future__ import annotations
@@ -21,9 +28,16 @@ import hashlib
 import hmac
 import time
 from collections import OrderedDict
+from typing import Final, cast
 
 from pydantic import SecretStr
 
+from baselith.core.security.replay_ledger import (
+    DegradeNotice,
+    RedisClaimLedger,
+    ReplayLedgerUnavailableError,
+    shared_redis_client,
+)
 from baselith.core.webhooks.signing import (
     SIGNATURE_HEADER,
     parse_signature_header,
@@ -41,6 +55,8 @@ __all__ = [
 #: Largest body a trigger accepts (1 MiB).
 MAX_TRIGGER_BODY_BYTES = 1024 * 1024
 _MAX_REMEMBERED = 10_000
+#: "Look the shared ledger up from the deployment's configuration."
+_AUTO: Final = object()
 
 
 def derive_workflow_secret(master: str, workflow_id: str) -> str:
@@ -72,15 +88,31 @@ class TriggerAuthError(PermissionError):
 class TriggerVerifier:
     """Verifies trigger signatures and rejects replays."""
 
-    def __init__(self, secret: SecretStr | None, tolerance_seconds: int) -> None:
+    def __init__(
+        self,
+        secret: SecretStr | None,
+        tolerance_seconds: int,
+        shared_ledger: RedisClaimLedger | None | object = _AUTO,
+    ) -> None:
         """
         Args:
             secret: The shared secret; ``None`` makes every request fail.
             tolerance_seconds: Freshness window of the signed timestamp.
+            shared_ledger: Where replays are remembered across workers. Left
+                unset it is built from the deployment's cache backend (Redis
+                when ``CACHE_BACKEND=redis``); ``None`` keeps the memory
+                process-local.
         """
         self._secret = secret
         self._tolerance = tolerance_seconds
+        # A signature verifies while its timestamp is within ``tolerance`` of
+        # now in either direction, so one stamped ``tolerance`` seconds ahead is
+        # still acceptable ``2 * tolerance`` after it was first seen. Forgetting
+        # it sooner would let a captured future-dated request through twice.
+        self._remember_seconds = 2 * tolerance_seconds + 1
         self._seen: OrderedDict[str, float] = OrderedDict()
+        self._shared = shared_ledger
+        self._degraded = DegradeNotice("Workflow trigger replay guard")
 
     @property
     def configured(self) -> bool:
@@ -114,14 +146,47 @@ class TriggerVerifier:
         # of which matched the remembered string.
         _, signature = parse_signature_header(header)
         key = f"{workflow_id}:{(signature or header).lower()}"
+        if not self._claim(key):
+            raise TriggerAuthError("signature already used", replay=True)
+
+    def _shared_ledger(self) -> RedisClaimLedger | None:
+        """The cross-worker ledger, resolved from the configuration on first use."""
+        if self._shared is _AUTO:
+            client = shared_redis_client()
+            self._shared = (
+                RedisClaimLedger(client, "workflow-trigger") if client else None
+            )
+        return cast("RedisClaimLedger | None", self._shared)
+
+    def _claim(self, key: str) -> bool:
+        """Record ``key`` as used; ``False`` when it already was."""
+        ledger = self._shared_ledger()
+        if ledger is not None:
+            try:
+                if not ledger.claim(key, self._remember_seconds):
+                    return False
+            except ReplayLedgerUnavailableError as exc:
+                self._degraded(exc)
+            else:
+                # First use across the fleet. Remember it here too, so a request
+                # seen while Redis was reachable is still refused if it later is
+                # not.
+                self._remember_locally(key)
+                return True
         now = time.time()
         self._evict(now)
         if key in self._seen:
-            raise TriggerAuthError("signature already used", replay=True)
+            return False
+        self._seen[key] = now
+        return True
+
+    def _remember_locally(self, key: str) -> None:
+        now = time.time()
+        self._evict(now)
         self._seen[key] = now
 
     def _evict(self, now: float) -> None:
-        horizon = now - self._tolerance - 1
+        horizon = now - self._remember_seconds
         while self._seen:
             oldest_key, stamp = next(iter(self._seen.items()))
             if stamp >= horizon and len(self._seen) < _MAX_REMEMBERED:

@@ -5,11 +5,21 @@ Broker endpoint, worker concurrency and retry policy for deferred work.
 
 from typing import Annotated, Any
 
-from pydantic import AliasChoices, Field, field_validator
+from pydantic import AliasChoices, Field, field_serializer, field_validator
 from pydantic_settings import NoDecode, SettingsConfigDict
 
 from baselith.core.config._aliased import AliasedSettings
 from baselith.core.config._collections import csv_list
+
+# The one redaction helper ``StorageConfig`` uses for the very same
+# ``QUEUE_REDIS_URL`` (fail-closed: if redaction itself breaks, the value is
+# withheld rather than printed).
+from baselith.core.config.storage import _redact_url
+
+#: Broker URL fields that may embed ``user:password@``. They stay plain ``str``
+#: (consumers connect with them through :meth:`TaskQueueConfig.get_redis_url`),
+#: so the credential is closed off at the serialization boundary instead.
+_CREDENTIAL_URL_FIELDS = ("redis_url", "queue_redis_url")
 
 
 class TaskQueueConfig(AliasedSettings):
@@ -20,6 +30,12 @@ class TaskQueueConfig(AliasedSettings):
     documented, unprefixed ``QUEUE_REDIS_URL`` — the name used by
     ``StorageConfig.queue_redis_url`` and the shipped ``configs/.env.*`` files —
     so producers and consumers keep resolving the same database.
+
+    A broker URL can embed a Redis password. Like ``StorageConfig`` it stays a
+    plain ``str`` for its consumers (:meth:`get_redis_url` returns the real
+    value), but every serialization surface (``repr``, ``str``,
+    ``model_dump``, ``model_dump_json``) redacts the credential, so a config
+    dump, a log breadcrumb or a Sentry frame cannot carry it.
     """
 
     model_config = SettingsConfigDict(
@@ -27,6 +43,24 @@ class TaskQueueConfig(AliasedSettings):
         case_sensitive=False,
         extra="ignore",
     )
+
+    @field_serializer(*_CREDENTIAL_URL_FIELDS, when_used="always")
+    def _redact_credential_urls(self, value: str | None) -> str | None:
+        """Redact the embedded password from the broker URL on dump."""
+        return _redact_url(value)
+
+    def __repr_args__(self) -> Any:
+        """Redact the broker URL credential in ``repr()`` (and so ``str()``).
+
+        Pydantic builds ``repr`` from the raw field values, so the serializer
+        above does not cover it, and ``repr(config)`` is what ends up in a
+        traceback frame.
+        """
+        for name, value in super().__repr_args__():
+            if name in _CREDENTIAL_URL_FIELDS and isinstance(value, str):
+                yield name, _redact_url(value)
+            else:
+                yield name, value
 
     # TASK_QUEUE_REDIS_URL — the most specific name, so it wins.
     redis_url: str | None = None

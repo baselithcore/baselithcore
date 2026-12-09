@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import ipaddress
 import json
 import ssl
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 import httpx
 
@@ -20,6 +18,7 @@ from baselith.core.security.bounded_body import (
     BodyTooLargeError,
     read_bounded,
 )
+from baselith.core.security.cleartext import url_may_carry_credential
 from baselith.core.services.inference.errors import InferenceConfigError, InferenceError
 
 logger = get_logger(__name__)
@@ -31,10 +30,6 @@ _RETRYABLE_STATUS = frozenset({408, 425, 500, 502, 503, 504})
 #: interactive path only makes the backlog longer.
 _RATE_LIMITED = 429
 
-_LOOPBACK_NAMES = frozenset({"localhost", "localhost.localdomain"})
-#: DNS suffixes that only resolve inside a Kubernetes cluster.
-_CLUSTER_SUFFIXES = (".svc", ".svc.cluster.local", ".cluster.local")
-
 
 def url_may_carry_key(url: str) -> bool:
     """Whether a bearer token may travel to ``url`` over the wire it names.
@@ -45,23 +40,11 @@ def url_may_carry_key(url: str) -> bool:
     cluster-local DNS name (``<svc>.<ns>.svc``, ``...svc.cluster.local``).
     Anything else — a dotted name, a public address — is refused unless the
     operator sets ``allow_insecure_key``.
+
+    The rule itself is :func:`baselith.core.security.cleartext.url_may_carry_credential`,
+    shared with every other client that attaches a credential.
     """
-    parts = urlsplit(url)
-    if parts.scheme == "https":
-        return True
-    if parts.scheme != "http":
-        return False
-    host = (parts.hostname or "").lower().rstrip(".")
-    if not host:
-        return False
-    if host in _LOOPBACK_NAMES or "." not in host:
-        return True
-    if host.endswith(_CLUSTER_SUFFIXES):
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
+    return url_may_carry_credential(url)
 
 
 def tls_context(

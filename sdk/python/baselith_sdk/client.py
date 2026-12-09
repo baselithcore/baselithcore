@@ -43,7 +43,6 @@ from .models import (
     AgentRunRequest,
     AgentRunStatus,
     AgentRunSubmission,
-    ApprovalDecisionRequest,
     ApprovalDecisionResult,
     ApprovalPage,
     ChatRequest,
@@ -59,6 +58,7 @@ from .models import (
     WebhookDeliveryPage,
     WebhookPage,
     WebhookReplay,
+    _decision_request,
 )
 
 
@@ -195,9 +195,16 @@ class BaselithClient(_SyncBase):
         *,
         reason: str | None = None,
         approver: str | None = None,
+        tool_name: str | None = None,
+        args_digest: str | None = None,
         idempotency_key: str | None = None,
     ) -> ApprovalDecisionResult:
         """Record an approve/deny decision; ``approver`` is a display label only.
+
+        Echo ``tool_name`` and ``args_digest`` from :meth:`list_approvals` to bind
+        the decision to the request the reviewer read, or the server answers
+        ``409`` (error ``code``: ``approval_mismatch``, ``approval_already_decided``
+        or ``approval_conflict``). Omitting both is deprecated; ``bound`` reports it.
 
         Auto ``Idempotency-Key``; never re-sent after a timeout or ``5xx``.
         """
@@ -205,9 +212,7 @@ class BaselithClient(_SyncBase):
             "POST",
             "/approvals/{run_id}/decision",
             path_params={"run_id": run_id},
-            json=ApprovalDecisionRequest(
-                approved=approved, reason=reason, approver=approver
-            ),
+            json=_decision_request(approved, reason, approver, tool_name, args_digest),
             **self._unsafe_call(idempotency_key),
         )
         return ApprovalDecisionResult.model_validate(resp.json())
@@ -411,15 +416,15 @@ class AsyncBaselithClient(_AsyncBase):
         *,
         reason: str | None = None,
         approver: str | None = None,
+        tool_name: str | None = None,
+        args_digest: str | None = None,
         idempotency_key: str | None = None,
     ) -> ApprovalDecisionResult:
         resp = await self._request(
             "POST",
             "/approvals/{run_id}/decision",
             path_params={"run_id": run_id},
-            json=ApprovalDecisionRequest(
-                approved=approved, reason=reason, approver=approver
-            ),
+            json=_decision_request(approved, reason, approver, tool_name, args_digest),
             **self._unsafe_call(idempotency_key),
         )
         return ApprovalDecisionResult.model_validate(resp.json())

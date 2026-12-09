@@ -16,6 +16,7 @@ from baselith.core.observability.logging import get_logger
 from .builder import NodeType, WorkflowDefinition, WorkflowNode
 from .conditions import _safe_condition
 from .durable import NODE_CHECKPOINT_KEY
+from .node_gate import tool_category
 
 if TYPE_CHECKING:
     from .executor import ExecutionContext, WorkflowExecutor
@@ -174,11 +175,9 @@ async def _enforce_tool_gate(
     if not gate:
         return args
     # Lazy: ``baselith.core.workflows`` must stay importable without orchestration.
-    from baselith.core.orchestration.autonomy import ALL_CATEGORIES, DESTRUCTIVE
     from baselith.core.orchestration.enforcement import enforce_tool_invocation
 
-    declared = node.config.get("category", DESTRUCTIVE)
-    category = declared if declared in ALL_CATEGORIES else DESTRUCTIVE
+    category = tool_category(node)
     tool_name = node.tool_id or getattr(fn, "__name__", None) or node.id
     rewritten = await enforce_tool_invocation(
         gate, tool_name, category, args=args, accepts_rewrite=True

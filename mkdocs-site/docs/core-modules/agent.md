@@ -102,7 +102,7 @@ result.iterations        # LLM round-trips used
 | `max_identical_calls` | `None` (off) | Brake on a looping model: the first N calls of one tool with identical arguments run, the next is not executed and the model is told to answer with what it has, and a further one ends the run with `RepeatedToolCallError`. |
 | `task_category` | `None` | Cost-aware routing hint (`TaskCategory` value) |
 | `llm_service` | shared service | Injection seam for tests |
-| `autonomy_policy` | standalone guard | Left at its default, tools **explicitly declared** `category="destructive"` are refused (see [Safe defaults for a standalone run](#safe-defaults-for-a-standalone-run)); every other tool runs as before. An `AutonomyPolicy` replaces the guard with the real approval gate: tools whose category needs approval at the active level go through the enforcement chokepoint. `None` is the explicit opt-out — no guard, gate inert. |
+| `autonomy_policy` | the request's policy, else the standalone guard | Left at its default, an agent built **inside an orchestrated request** is gated by the policy, approval channel and checkpoint that request runs under (see [Inside an orchestrated request](#inside-an-orchestrated-request)). With no request to inherit from, tools **explicitly declared** `category="destructive"` are refused (see [Safe defaults for a standalone run](#safe-defaults-for-a-standalone-run)); every other tool runs as before. An `AutonomyPolicy` replaces both with the real approval gate: tools whose category needs approval at the active level go through the enforcement chokepoint. `None` is the explicit opt-out — no guard, gate inert, the request's policy ignored. |
 | `tool_ledger` | process-wide ledger | With a stable `run_id`, every non-`read_only` tool is recorded before it executes and replayed instead of re-executed on a retry of the same run. Defaults to the ledger `ORCHESTRATOR_TOOL_LEDGER` selected (`baselith/core/orchestration/ledger_factory.py`) — durable where the deployment has Postgres; pass one explicitly to override it |
 | `tool_timeout` | `120.0` (`DEFAULT_TOOL_TIMEOUT_SECONDS`) | Per-call wall-clock cap in seconds, shrunk further to whatever an ambient `LoopBudget` has left. `None` removes the cap — the behaviour before this release, where a tool that never returned pinned the agent |
 | `loop_limits` | orchestrator defaults | Caps for a run with no ambient `LoopBudget`: by default the orchestrator's `LoopLimits()` (`budget_usd`, `max_tool_calls`, `ORCHESTRATOR_LOOP_MAX_TOKENS`, `ORCHESTRATOR_LOOP_MAX_SECONDS`) with the iteration cap widened to `max_iterations`. An explicit `LoopLimits` replaces them; `None` disables the default budget. Under an ambient budget the default and `None` reuse it, while an explicit `LoopLimits` is still enforced through a nested child budget that also charges the ambient one (once). |
@@ -201,7 +201,9 @@ whose author wrote `category="destructive"` — on a `ToolDefinition`, a
 connector action or a declarative MCP tool — is not run (a connector
 `ActionSpec` left at its default category counts as undeclared, like a
 `ToolDefinition`). An `Agent` built inside an orchestrated request — by a plugin
-handler, say — is not guarded either: the host owns approval policy there. The model receives an
+handler, say — is gated by that request's own policy instead
+([below](#inside-an-orchestrated-request)); this guard is what remains when the
+request published none. The model receives an
 `is_error` tool result saying the tool needs approval (and naming the opt-in
 for the operator), and `agent_destructive_tool_refused` is logged. Nothing
 else changes:
@@ -217,6 +219,39 @@ else changes:
   a `checkpoint` for durable approval) replaces the guard with the real gate,
   and a host that sets `agent._autonomy_policy` disarms it the same way;
 - `autonomy_policy=None` restores the previous behaviour: no guard, no gate.
+
+### Inside an orchestrated request
+
+`Orchestrator.process` (and `process_stream`) publishes the request's autonomy
+policy, approval channel (`human_intervention`) and checkpoint through
+`baselith.core.orchestration.budget_context.activate_request_gate`, the way it
+publishes the loop budget. An `Agent` left at the default `autonomy_policy` that
+runs inside it reads them, so a plugin handler that builds
+`Agent(tools=[...])` gets the policy its request runs under, not none:
+
+- a tool whose category needs approval at the request's level is **asked about**
+  on the request's channel; with no channel and a checkpoint the run pauses
+  (`ApprovalPendingError`, `awaiting_approval`, decided through `/approvals`);
+  with neither the model receives an `is_error` result saying approval is
+  required;
+- a tool left at the default category (a plain callable, or a `ToolDefinition`
+  with no `category`) is **not** held by the request's policy: refusing those
+  would break every existing typed agent, as the standalone guard above already
+  recognises. It still passes the contract, hooks, budget, rate limit and
+  audit, and `agent_tool_undeclared_category_not_gated` is logged once per tool
+  name. **Declare the category** (`ToolDefinition(category="mutating")`,
+  `"external_side_effect"`, `"destructive"`, or `"read_only"` for a
+  side-effect-free tool) to have the request's policy gate it;
+- an agent given its own `autonomy_policy` (an `AutonomyPolicy`, or an explicit
+  `None`) governs itself as it always did, and the agent's own
+  `_human_intervention` / `_checkpoint` win over the request's;
+- the destructive-tool guard above stays armed whenever the agent finds **no**
+  policy, so a nested agent is never less guarded than the same agent
+  standalone.
+
+To restore the old behaviour for a deployment, run the orchestrator at a looser
+level (`AutonomyPolicy(level=AutonomyLevel.FULLY_AUTONOMOUS)`), or construct
+the specific agent with `autonomy_policy=None`.
 
 **A run with no ambient budget gets one.** Without a `LoopBudget` an
 `Agent.run` was bounded by `max_iterations` alone — no dollar, token or
@@ -525,9 +560,17 @@ measurements below). A deployment chooses once with `ORCHESTRATOR_CREW_HANDOFF=r
 `protected` or `strict` (the value is read case-insensitively); a process that never
 chose logs one warning and raises one `DeprecationWarning` saying so. `Crew(handoff=...)`
 always wins over the setting, and a `handoff` that is not a `HandoffPolicy` is refused
-with a `TypeError` at construction. If the setting cannot be read the crew keeps
-handing outputs over raw and logs one warning, so a misconfiguration is visible rather
-than silent. An output that is cut to its budget is logged
+with a `TypeError` at construction. **A setting that is set to something that names
+no mode (`ORCHESTRATOR_CREW_HANDOFF=stict`) is refused**: a `Crew` or an
+`LLMManagerSelector` built without a policy of its own raises `HandoffConfigError`
+(a `ValueError`) at construction, naming the variable and the three modes, and the
+reader raises it again if a component built earlier asks. It used to resolve to
+`raw` with one warning, which left an operator who typed `strict` believing outputs
+were scanned while they went across unscanned. An unset variable, and one passed
+through blank (`ORCHESTRATOR_CREW_HANDOFF=`), still take the default `raw`; the
+default itself does not change before 2.0. If the configuration layer itself cannot
+be loaded the crew keeps handing outputs over raw and logs one warning, so trouble
+elsewhere in the configuration does not change what a crew sends. An output that is cut to its budget is logged
 (`handoff_output_truncated`, with the source and the sizes).
 
 **A durable run keeps its hand-off.** A durable step is keyed by a hash of its prompt,
@@ -567,7 +610,15 @@ carries an instruction addressed to the model (`ai_directive`) or a zero-click
 exfiltration link (`exfil_link`) is replaced by `[… paragraph withheld: … …]`
 while the others pass unchanged. Text with no such finding is byte-identical to
 the protected rendering. Each withholding is logged with the source and the
-kinds (`handoff_directive_withheld`).
+kinds (`handoff_directive_withheld`). In a `hierarchical` crew the manager's own
+words are scanned the same way under `strict`: the delegation brief and the review
+feedback (sources `crew_manager:brief` and `crew_manager:feedback`) go through the
+same paragraph quarantine before they reach the worker, because a manager that read a
+hostile deliverable can copy its instruction into the brief it writes. The brief is
+never wrapped in the envelope, and a policy that withholds whole outputs
+(`on_directive="withhold"`) still quarantines paragraphs of a brief rather than
+erasing it. `raw` and `protected` leave the brief and the feedback exactly as they
+were: bounded, unscanned.
 
 ```python
 from baselith.core.agent import STRICT_HANDOFF, HandoffPolicy

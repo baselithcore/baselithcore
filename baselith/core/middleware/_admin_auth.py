@@ -81,8 +81,11 @@ async def authenticate_admin_basic(
     """Verify admin Basic-auth credentials under the per-source lockout.
 
     Raises the lockout's ``429`` (or its fail-closed ``503``) when the source
-    is locked out, before or after waiting for a KDF slot. A failure is
-    recorded against the source; a success clears its counter.
+    is locked out, or when the global failure ceiling is tripped and the source
+    has not authenticated as admin recently, before or after waiting for a KDF
+    slot. A failure is recorded against the source and charged to the global
+    ceiling; a success clears the source's counter and remembers it as the
+    operator's.
 
     Args:
         client_ip: The caller's address; bucketed with :func:`client_bucket`.
@@ -105,6 +108,7 @@ async def authenticate_admin_basic(
     )
     if user_ok and manager.admin_credential_cached(password):
         await manager.clear_admin_failures(identifier)
+        await manager.remember_admin_source(identifier)
         return True
 
     async with kdf_slot():
@@ -120,6 +124,7 @@ async def authenticate_admin_basic(
             return False
 
     await manager.clear_admin_failures(identifier)
+    await manager.remember_admin_source(identifier)
     return True
 
 

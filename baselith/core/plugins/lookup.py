@@ -316,6 +316,16 @@ class LookupMixin:
             raise ValueError(f"skill root label '{label}' collides with a plugin")
         self._extra_skill_roots[label] = root
 
+    def extra_skill_root_labels(self) -> frozenset[str]:
+        """Labels of the roots added with :meth:`register_skill_root`.
+
+        A skill root a plugin ships is trusted as the plugin is; an extra root
+        holds generated or operator-placed skills and is trusted less. The skill
+        catalog needs to tell the two apart so that a duplicate name resolves
+        to the plugin's skill.
+        """
+        return frozenset(getattr(self, "_extra_skill_roots", {}))
+
     def get_all_skill_roots(self) -> dict[str, Path]:
         """
         Get the skill root directory of every plugin shipping skills.
@@ -327,22 +337,30 @@ class LookupMixin:
         plus any extra roots added via :meth:`register_skill_root` (only
         those that exist on disk).
 
+        The order is the order of trust, and a consumer that resolves a
+        duplicate skill name must keep it: the plugin roots first, by name,
+        then the extra roots, by label. An extra root (the managed root of
+        ``baselith.core.skill_evolution``, for one) therefore never shadows a
+        skill a plugin ships, whatever its label sorts like.
+
         Returns:
             Dictionary mapping plugin names (or extra-root labels) to
             existing skill directories.
         """
         names = set(self._visible_discoveries()) | set(self._plugins)
-        roots: dict[str, Path] = {}
-        for name in names:
+        plugin_roots: dict[str, Path] = {}
+        for name in sorted(names):
             plugin_dir = self._plugin_directories.get(name)
             if plugin_dir is None:
                 continue
             skills_dir = plugin_dir / "skills"
             if skills_dir.is_dir():
-                roots[name] = skills_dir
-        for label, root in getattr(self, "_extra_skill_roots", {}).items():
-            if label not in roots and root.is_dir():
-                roots[label] = root
+                plugin_roots[name] = skills_dir
+        roots = dict(plugin_roots)
+        extras = getattr(self, "_extra_skill_roots", {})
+        for label in sorted(extras):
+            if label not in roots and extras[label].is_dir():
+                roots[label] = extras[label]
         return roots
 
     def get_frontend_manifest(self) -> dict[str, Any]:

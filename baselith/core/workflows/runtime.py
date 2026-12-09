@@ -34,6 +34,7 @@ from baselith.core.observability.logging import get_logger
 from .builder import NodeType, WorkflowDefinition
 from .catalog import WorkflowCatalog
 from .executor import ExecutionStatus, WorkflowExecutor, WorkflowResult
+from .run_gate import gate_needs_checkpoint, run_gate_kwargs
 
 logger = get_logger(__name__)
 
@@ -101,8 +102,9 @@ class RunRecord:
 def contains_human_gate(workflow: WorkflowDefinition, _depth: int = 0) -> bool:
     """Whether ``workflow`` (or a nested one) has a HUMAN node.
 
-    Only such workflows run under a checkpoint: a durable run needs every node
-    output to be JSON-serializable, a cost the rest do not have to pay.
+    Only such workflows run under a checkpoint (and those whose nodes
+    ``WORKFLOWS_AUTONOMY_LEVEL`` could hold for approval): a durable run needs
+    every node output to be JSON-serializable, a cost the rest do not have to pay.
     """
     for node in workflow.nodes:
         if node.type is NodeType.HUMAN:
@@ -401,8 +403,13 @@ class WorkflowRuntime:
                 # The run continues under the identity it started with.
                 checkpoint = manager.checkpoint
                 identity.rebind(checkpoint.inputs, checkpoint.tenant_id)
+            # With WORKFLOWS_AUTONOMY_LEVEL set the run carries an approval
+            # policy; unset, this adds nothing and the call is what it was.
+            gate = run_gate_kwargs(self._config, workflow, record.run_id, manager)
             result = await asyncio.wait_for(
-                self._factory().execute(workflow, input_data, checkpoint=manager),
+                self._factory().execute(
+                    workflow, input_data, checkpoint=manager, **gate
+                ),
                 timeout=self._config.run_timeout_seconds,
             )
             record.output = result.output
@@ -452,7 +459,9 @@ class WorkflowRuntime:
         record: RunRecord,
         resume: bool,
     ) -> Any | None:
-        if not contains_human_gate(workflow):
+        if not contains_human_gate(workflow) and not gate_needs_checkpoint(
+            self._config, workflow
+        ):
             return None
         store = self._store()
         if store is None:

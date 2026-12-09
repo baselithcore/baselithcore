@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, Response
 
 from baselith.core.config import get_app_config, get_vectorstore_config
 from baselith.core.lifecycle.drain import is_draining
-from baselith.core.middleware import require_admin
+from baselith.core.middleware.platform_guard import platform_admin
 from baselith.core.observability import telemetry
 from baselith.core.observability.health import CachedHealthCheck
 from baselith.core.services.indexing import get_indexing_service
@@ -25,6 +25,9 @@ _vs_config = get_vectorstore_config()
 COLLECTION = _vs_config.collection_name
 
 router = APIRouter(tags=["status"])
+
+# The counters and the index size are the deployment's, not one tenant's.
+_PLATFORM_GATE = platform_admin("the deployment status")
 
 
 @router.get("/health")
@@ -50,6 +53,14 @@ async def _check_database() -> bool:
 
         async with get_async_connection() as conn:
             await conn.execute("SELECT 1")
+        # The checkout above re-probes the row-level-security posture when the
+        # boot-time check could not run (database unreachable). Until that
+        # probe has passed, an instance claiming RLS must not take traffic.
+        from baselith.core.db.rls_verification import rls_unverified
+
+        if rls_unverified():
+            logger.warning("Readiness: row-level security posture not yet verified")
+            return False
         return True
     except Exception as exc:
         logger.warning("Readiness DB check failed: %s", exc)
@@ -228,7 +239,7 @@ async def readiness(response: Response) -> dict[str, object]:
 
 
 @router.get("/status")
-def status(user: str = Depends(require_admin)) -> dict[str, object]:
+def status(user: str = Depends(_PLATFORM_GATE)) -> dict[str, object]:
     """
     Returns the system status:
     - Number of indexed documents

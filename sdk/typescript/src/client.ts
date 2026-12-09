@@ -375,6 +375,15 @@ export class BaselithClient {
 
   /**
    * Record an approve/deny decision; `approver` is a display label only.
+   *
+   * Pass the `tool_name` and `args_digest` that `listApprovals` returned under
+   * `pending_approval` so the decision binds to the request the reviewer read:
+   * the server answers 409 and records nothing when it does not match (the
+   * error's `code` is `approval_mismatch` when the run moved on,
+   * `approval_already_decided` when the request holds a decision,
+   * `approval_conflict` when the checkpoint kept changing). Omitting both still
+   * works but is deprecated; `result.bound` says whether the check ran.
+   *
    * Sent with an `Idempotency-Key` (auto-generated unless given) and never
    * re-sent after a timeout or 5xx — retry with the same key instead.
    */

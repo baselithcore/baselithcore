@@ -12,6 +12,13 @@ is documented in [Chat & RAG](chat.md), in particular
 its durable run (a retried stream replays a completed answer, or resumes an
 interrupted run, through `services/chat/stream_session.py`).
 
+A conversation's history is keyed `<user>:<conversation_id>`
+(`services/chat/utils/conversation.py`). The user is the bound user context or,
+where there is none, the user of the bound
+[agent principal](auth.md#the-agent-principal) — which is all a queued run has —
+so two users who send the same `conversation_id` never share a history, in a
+queued run any more than in a request.
+
 ## Overview
 
 ```mermaid

@@ -51,7 +51,11 @@ baselith/core/config/
 ├── resilience.py         # Circuit breaker, retry, rate limiting, bulkhead
 ├── security.py           # Auth, secrets, CORS, rate limits, headers
 ├── _security_parsers.py  # env-string -> typed credential coercion for security.py
+├── _secret_files.py      # <NAME>_FILE source (FileSecretsMixin) for SecurityConfig and StorageConfig credentials
+├── _encryption_keys.py   # DATA_ENCRYPTION_KEYS ring check: active id resolves, weak passphrases reported
 ├── _security_posture.py  # Startup refuse/warn checks over a finished SecurityConfig
+├── platform_tenant.py    # PlatformConfig (PLATFORM_TENANT_ID: whose credentials hold platform power)
+├── token_lifecycle.py    # TokenLifecycleConfig (JWT_REFRESH_ABSOLUTE_LIFETIME_DAYS, JWT_ACCEPT_LEGACY_SECRET_KEY, OIDC_JWKS_MAX_AGE_SECONDS)
 ├── _collections.py       # csv_list — the parser every NoDecode collection field uses
 ├── observability.py      # ObservabilityConfig (metric cardinality, trace exemplars)
 ├── orchestration.py      # OrchestrationConfig, RouterConfig
@@ -607,7 +611,11 @@ Two opt-in surfaces have their own settings classes, both read through a
   the scheduler switch and interval, the per-run timeout and concurrency cap, the
   run-history size, the HTTP-node credentials (a `SecretStr` holding JSON, each
   credential bound to the hosts it may be sent to),
-  the outbound-HTTP SSRF override and the `CODE`-node switch. See [Workflow
+  the outbound-HTTP SSRF override, the `CODE`-node switch and
+  `WORKFLOWS_AUTONOMY_LEVEL` (empty by default: no workflow node is held for
+  approval; set to `supervised`, `semi_autonomous` or `fully_autonomous` and a
+  catalog run carries that approval policy, so `HTTP` writes and `CODE` nodes
+  ask for approval like `TOOL` nodes). See [Workflow
   Catalog & API](workflow-catalog.md#enabling).
 - `KnowledgeApiConfig` (`baselith/core/config/knowledge.py`, `KNOWLEDGE_` prefix) holds
   the API switch, the collections a client may name besides the default one
@@ -787,6 +795,12 @@ QUEUE_REDIS_URL=redis://localhost:6379/2
     `conninfo` is a plain `@property` rather than a `computed_field` for the
     same reason: as a computed field the assembled DSN — password included —
     would ride along in every dump, defeating the `SecretStr` on `DB_PASSWORD`.
+    `TaskQueueConfig` (`baselith/core/config/task_queue.py`, which loads the
+    same `QUEUE_REDIS_URL` for producers, the worker and the monitor) follows
+    the identical contract for `redis_url` and `queue_redis_url`: `repr()`,
+    `str()`, `model_dump()` and `model_dump_json()` redact the password, while
+    `get_redis_url()` — the accessor the runtime consumers use — returns the
+    real URL.
 
 ```python
 config.cache_redis_url                   # redis://:pw@cache:6379/1  (usable)
@@ -910,6 +924,14 @@ or key's plan can be raised or lowered without redeploying. See
 `SecurityConfig` covers auth, secrets, CORS, rate limiting, and security
 headers. Fields use explicit aliases.
 
+The three token-lifecycle knobs (`JWT_REFRESH_ABSOLUTE_LIFETIME_DAYS`,
+`JWT_ACCEPT_LEGACY_SECRET_KEY`, `OIDC_JWKS_MAX_AGE_SECONDS`) are not on
+`SecurityConfig`, which sits at the 500-line cap: they live in
+`TokenLifecycleConfig`, read with `get_token_lifecycle_config()` from
+`baselith.core.config.token_lifecycle` (and replaceable per scope with
+`override_config`). `JWTHandler` and `OIDCVerifier` read it themselves, so
+`AuthManager` needs no change.
+
 ```python
 from baselith.core.config import get_security_config
 
@@ -936,11 +958,16 @@ JWT_AUDIENCE=
 JWT_STRICT_VALIDATION=                # Reject JWTs missing aud/iss; auto-on with AUTH_REQUIRED
 JWT_ALGORITHM=HS256                  # EdDSA/RS256/ES256 to split signing from verification
 JWT_KEYS=                            # Key ring 'kid=key,...' — SecretStr, redacted like SECRET_KEY
-JWT_ACTIVE_KID=                      # Which ring key signs new tokens
+JWT_ACTIVE_KID=                      # Which ring key signs new tokens (every HMAC ring entry needs 32+ chars)
+JWT_REFRESH_ABSOLUTE_LIFETIME_DAYS=30   # TokenLifecycleConfig: longest one login's refresh lineage may be rotated; 0 = no cap
+JWT_ACCEPT_LEGACY_SECRET_KEY=true       # TokenLifecycleConfig: with a ring, keep verifying kid-less tokens against SECRET_KEY; false retires it
+OIDC_JWKS_MAX_AGE_SECONDS=3600          # TokenLifecycleConfig: re-fetch the cached OIDC JWKS after this long (min 60)
 AUTH_ACCESS_TOKEN_LIFETIME=3600      # Access-token TTL in seconds (alias: AUTH_SESSION_LIFETIME)
 ALLOW_ORIGINS=                       # CORS — empty blocks all cross-origin by default
 TRUSTED_HOSTS=                       # Host allowlist; empty = TrustedHostMiddleware not mounted
 API_KEYS_USER=key1,key2              # Comma-separated, coerced to Set[SecretStr]
+API_KEY_PER_KEY_PRINCIPAL=true       # Each key its own principal (<class>:<12 hex of digest>); false = one shared id per class
+SECRET_KEY_FILE=/run/secrets/secret_key   # Read SECRET_KEY from a mounted file (see below); same for the other credentials
 AUTH_FAILURE_LIMIT_PER_MINUTE=20     # Per-IP budget for *failed* auth (429 over budget); blank disables
 CROSS_ORIGIN_OPENER_POLICY=same-origin-allow-popups   # COOP header; empty omits it
 CROSS_ORIGIN_RESOURCE_POLICY=same-origin              # CORP header; same-site for split subdomains, empty omits
@@ -948,6 +975,38 @@ METRICS_AUTH_REQUIRED=true           # Basic auth on /metrics
 METRICS_USERNAME=metrics             # Scrape-only credential for /metrics
 METRICS_PASSWORD=                    # SecretStr; unset (or empty/blank) = only the admin credential opens /metrics
 ```
+
+**Credentials from files.** Every credential `SecurityConfig` and `StorageConfig`
+bind reads a `<NAME>_FILE` variable naming a file that holds the value:
+`SECRET_KEY_FILE`, `ADMIN_PASS_FILE`, `ADMIN_PASS_HASHED_FILE`,
+`API_KEYS_USER_FILE`, `API_KEYS_ADMIN_FILE`, `API_KEYS_JOB_FILE`,
+`API_KEYS_SCOPED_FILE`, `JWT_SIGNING_KEY_FILE`, `JWT_KEYS_FILE`,
+`METRICS_PASSWORD_FILE`, `DATA_ENCRYPTION_KEYS_FILE` and (`StorageConfig`)
+`DB_PASSWORD_FILE`. It is a settings *source* (`FileSecretsMixin`,
+`baselith/core/config/_secret_files.py`) that runs after constructor arguments
+and before the environment; the set of qualifying fields is derived from the
+types (every `SecretStr`), so a credential added later gets it. The plain
+variable wins when both are set (a warning is logged; an empty one counts as
+unset), the file is resolved through symlinks and must be a regular,
+non-world-writable file of at most 64 KiB, one trailing newline is removed, and
+a file that cannot be used raises `SecretFileError` naming the setting and the
+path — never a fallback, never the content. This is separate from
+`SECRETS_BACKEND` / `SECRETS_DIR`, which choose where `get_secret()` reads
+*connector* credentials; those never reached `SecurityConfig`. Other config
+classes opt in by listing `FileSecretsMixin` before their settings base. See
+[Security & Encryption](security.md).
+
+`API_KEY_PER_KEY_PRINCIPAL` (default `true`) makes each configured API key
+authenticate as `<class>:<first 12 hex characters of its SHA-256 digest>`
+(`user-api:3fa9c0b1d2e4`) instead of one `user_id` per class, so conversation
+history, quota buckets, MCP session owners and audit rows tell two keys apart.
+`false` restores the shared `user-api` / `admin-api` / `job-service` /
+`scoped-api` ids.
+
+A `DATA_ENCRYPTION_KEYS` entry that is a passphrase shorter than 32 characters
+logs an error in production (a warning elsewhere) naming its id, once per
+`SecurityConfig` built; it never changes how the key derives. See
+[Weak keys](security.md#weak-keys).
 
 `METRICS_USERNAME` / `METRICS_PASSWORD` are a **scrape-only** credential: the
 `/metrics` endpoint accepts them, compared in constant time, and no other route
@@ -978,7 +1037,19 @@ See [SecurityHeadersMiddleware](middleware.md#securityheadersmiddleware).
     `SecurityConfig` raises at construction if `AUTH_REQUIRED=true` without a
     `SECRET_KEY`, if `SECRET_KEY` is shorter than 32 characters, if `ADMIN_PASS`
     is an insecure default, or if `ALLOW_ORIGINS` contains `*` while
-    `ADMIN_PASS` is set.
+    `ADMIN_PASS` is set. In **production** (or any environment the framework
+    cannot classify) it also refuses a credential that is still the template
+    placeholder — `__CHANGE_ME__`, `changeme` and the like — in `SECRET_KEY`,
+    `JWT_KEYS`, `JWT_SIGNING_KEY`, `API_KEYS_*`, `ADMIN_PASS*`,
+    `METRICS_PASSWORD` or `DATA_ENCRYPTION_KEYS`; the error names the setting,
+    never the value. Elsewhere it only logs a warning, so the
+    `cp .env.example .env` quickstart keeps working. A failed validation of
+    `SecurityConfig` never echoes its input, so a real credential next to a
+    bad one does not reach the logs. In production a plaintext `ADMIN_PASS`
+    shorter than 16 characters also **refuses to start** unless
+    `ADMIN_PASS_HASHED` is set (it is compared with no key-derivation function,
+    so length is its only defence); one of 16 or more starts and logs a single
+    `ERROR` recommending the hash (`check_admin_password_posture`).
     Two further checks run later, in the app lifespan
     (`baselith.core.api.startup_checks`): production without `JWT_ISSUER`/`JWT_AUDIENCE`
     **refuses to start** when `AUTH_REQUIRED=true` (opt out with
@@ -988,6 +1059,40 @@ See [SecurityHeadersMiddleware](middleware.md#securityheadersmiddleware).
     them, or set `BASELITH_ALLOW_UNVALIDATED_HOST=true` to accept the risk,
     which downgrades the abort to an ERROR log. See
     [Host header validation](../advanced/security.md#host-header-validation).
+
+---
+
+### Platform Config
+
+`PlatformConfig` (`baselith/core/config/platform_tenant.py`) holds one setting:
+which tenant's credentials may operate the deployment-wide surfaces (plugin
+management and updates, the Backstage export, indexing, `GET /status`, the
+compliance registers and the retention sweep). A credential bound to any other
+tenant gets `403` there whatever its role.
+
+```python
+from baselith.core.auth.platform import is_platform_user, platform_tenant_id
+from baselith.core.config.platform_tenant import get_platform_config
+
+get_platform_config().platform_tenant_id   # "default"   (PLATFORM_TENANT_ID)
+platform_tenant_id()                       # same, the accessor routes use
+is_platform_user(user)                     # user.tenant_id == the platform tenant
+```
+
+```env
+PLATFORM_TENANT_ID=default           # a dedicated id (e.g. platform) in a multi-tenant deployment
+```
+
+`default` (the unset value) is where API keys and tokens without a tenant claim
+land, so single-tenant deployments are unaffected. The value is trimmed (a blank value means unset), must be at most 128
+characters, and may not be a framework-reserved tenant (`system`): the last two
+are startup errors. Scoped API keys are always bound to `default`, so with a
+dedicated id they cannot hold a platform scope (`compliance:manage`, the
+retention sweep): use an operator token carrying the platform tenant for those. Startup logs one warning when
+`OIDC_TENANT_CLAIM` or `DB_RLS_ENABLED` marks the deployment multi-tenant while
+the value is still `default`. See
+[Platform tenant](../advanced/security.md#platform-tenant) and
+[Platform-tenant dependencies](middleware.md#platform-tenant-dependencies).
 
 ---
 

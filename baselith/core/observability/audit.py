@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
@@ -24,6 +25,20 @@ logger = get_logger(__name__)
 # running loop; keeping a strong reference prevents the task from being
 # garbage-collected mid-flight (see ``audit_emit``).
 _pending_tasks: set[asyncio.Task[None]] = set()
+
+# Callables of components holding audit rows back (an aggregate awaiting its
+# window); the shutdown flush runs them first so those rows are emitted too.
+_drain_hooks: list[Callable[[], None]] = []
+
+
+def register_drain_hook(hook: Callable[[], None]) -> None:
+    """Have ``hook`` run at the start of :func:`flush_pending_audit_events`.
+
+    Idempotent for the same callable. The hook should emit what it is holding
+    through :func:`audit_emit`; a hook that raises is logged and skipped.
+    """
+    if hook not in _drain_hooks:
+        _drain_hooks.append(hook)
 
 
 class AuditEventType(str, Enum):
@@ -431,7 +446,8 @@ async def flush_pending_audit_events(timeout: float = 3.0) -> int:
 
     A fire-and-forget emission is only a task until its sink write finishes;
     a shutdown that closes the pools first, or simply ends the loop, loses it.
-    The lifespan teardown awaits this before the pools close.
+    The lifespan teardown awaits this before the pools close. Rows a component
+    is holding back (:func:`register_drain_hook`) are emitted first.
 
     Args:
         timeout: Upper bound, in seconds, on the whole wait.
@@ -440,6 +456,11 @@ async def flush_pending_audit_events(timeout: float = 3.0) -> int:
         How many emissions were still unfinished when the wait ended (and
         were cancelled); ``0`` means every pending event reached its sinks.
     """
+    for hook in tuple(_drain_hooks):
+        try:
+            hook()
+        except Exception:
+            logger.warning("audit_drain_hook_failed", exc_info=True)
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
@@ -472,6 +493,7 @@ __all__ = [
     "audit_emit",
     "flush_pending_audit_events",
     "get_audit_logger",
+    "register_drain_hook",
     "reset_audit_logger",
     "set_audit_logger",
 ]

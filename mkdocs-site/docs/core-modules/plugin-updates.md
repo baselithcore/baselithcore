@@ -769,7 +769,7 @@ to its own plugin name.
 
 ## API
 
-Every route requires an administrator.
+Every route requires an administrator **of the platform tenant** (`PLATFORM_TENANT_ID`, default `default`): the plugins and their updates belong to the deployment, not to one tenant, so an admin token bound to another tenant gets `403` (`plugin updates spans every tenant; it is limited to platform-level credentials`). See [Platform tenant](../advanced/security.md#platform-tenant).
 
 | Method | Path | Purpose |
 |---|---|---|

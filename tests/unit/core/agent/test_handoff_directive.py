@@ -16,7 +16,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from baselith.core.agent import _handoff
+from baselith.core.agent import _handoff, _handoff_scan
 from baselith.core.agent._handoff import (
     PROTECTED_HANDOFF,
     RAW_HANDOFF,
@@ -241,7 +241,7 @@ class TestPerformance:
     def test_paragraph_splitting_is_linear(self, text):
         started = time.perf_counter()
 
-        chunks = _handoff._paragraphs(text)
+        chunks = _handoff_scan.paragraphs(text)
 
         assert time.perf_counter() - started < 2.0
         assert "".join(chunk for chunk, _ in chunks) == text
@@ -249,4 +249,4 @@ class TestPerformance:
     def test_splitting_never_loses_or_adds_a_character(self):
         text = "one\ntwo\n\n\nthree\r\n\r\nfour\x0bfive\n"
 
-        assert "".join(c for c, _ in _handoff._paragraphs(text)) == text
+        assert "".join(c for c, _ in _handoff_scan.paragraphs(text)) == text

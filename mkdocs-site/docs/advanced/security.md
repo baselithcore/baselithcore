@@ -115,12 +115,33 @@ Issuer and audience validation defaults from `APP_BASE_URL`, and `JWT_STRICT_VAL
 
 **Refresh-token rotation with family revocation (RFC 9700 §4.14.2).** Every
 refresh token carries a reserved `family` claim chaining it to its rotation
-lineage (a fresh login starts a new family). Rotation consumes and blacklists
-the presented token; if a **blacklisted** refresh token is ever presented
-again — the signature of theft, since someone rotated it first — the whole
+lineage (a fresh login starts a new family). Rotation consumes the presented
+token's `jti` with one atomic `SET NX EX`; if a **consumed** refresh token is ever
+presented again — the signature of theft, since someone rotated it first — or two
+rotations of one token race (the loser is a replay by definition), the whole
 family is revoked, killing the thief's freshly rotated descendant too. Legacy
 refresh tokens without the claim keep rotating (they start a new family on
 first rotation), and access-token verification adds no extra Redis lookups.
+
+Rotation is also bound to the user and bounded in time:
+
+- **"Sign out everywhere" reaches refresh tokens.** A refresh token carries the
+  user's token epoch (`tv`, stamped by `issue_refresh_token`), checked at
+  rotation, and every token a rotation mints carries it too. After
+  `revoke_user_tokens(user)` a stolen refresh token no longer rotates and no access
+  token it minted outlives the next bump. A refresh token minted before this
+  change (no `tv`) keeps working until it expires **only while the user's epoch has
+  never moved**; after a bump it is refused when the bump's recorded time is later than its
+  issue time, and a bump made before this release has no recorded time, so those users
+  re-login once.
+- **A lineage has an end.** `JWT_REFRESH_ABSOLUTE_LIFETIME_DAYS` (default `30`;
+  `0` disables) caps how long one login can be rotated. Each refresh token records
+  the login time (`family_iat`, reserved) and its `exp` never exceeds it plus the
+  cap; rotation past it is refused (`TokenExpiredError`) and the user signs in
+  again.
+- **Roles are carried, not re-read.** The framework owns no user store, so a role
+  change is applied by revoking the user's tokens: the next rotation fails and the
+  login that follows consults your store.
 
 ### API Key
 
@@ -168,6 +189,20 @@ if not user.has_scope("chat:read"):
 that was revoked with `await auth.api_keys.revoke_key(key)` — revocation
 writes a persistent Redis tombstone, so it reaches every worker and survives a
 restart (re-trusting the same value needs an explicit `reinstate_key`).
+
+**Each configured key is its own principal.** A key from `API_KEYS_USER`,
+`_ADMIN`, `_JOB` or `_SCOPED` authenticates as `<class>:<fingerprint>` — for
+example `user-api:3fa9c0b1d2e4`, where the fingerprint is the first 12 hex
+characters of the key's SHA-256 digest (the digest the rate limiter already keys
+on; the key itself never appears). Two integrators holding two keys therefore get
+separate conversation histories (two clients sending `conversation_id: "1"` no
+longer share one), separate quota buckets, separate MCP session ownership and
+distinguishable audit rows. Role, tenant and scopes are exactly what the class
+always granted, and `register_key(key, user_id="...")` keeps the id you pass.
+The id is the same for the same key on every worker and across restarts.
+`API_KEY_PER_KEY_PRINCIPAL=false` restores one shared id per class — for an
+operator who matches on `user-api` in a SIEM or wants one quota budget for the
+whole class. See [Upgrade notes](upgrade-notes.md).
 
 !!! tip "API Key Best Practices"
     - Never show the complete key after creation; the validator only ever
@@ -250,6 +285,74 @@ auth = get_auth_manager()
 async def delete_tenant(tenant_id: str, *, user: AuthUser) -> None:
     ...
 ```
+
+### Platform tenant: deployment-wide surfaces {#platform-tenant}
+
+A role says what a credential may do, not where. An admin token bound to tenant
+`acme` (`roles: ["admin"]`, `tenant_id: "acme"`) is the administrator of `acme`;
+it must not disable a plugin for every tenant, publish the plugin catalog or
+trigger the deployment's one indexing run. The surfaces that act on the **whole
+deployment** are therefore limited to credentials of the **platform tenant**,
+and a credential bound to any other tenant gets `403` there, whatever its role:
+
+| Surface | Routes |
+| ------- | ------ |
+| Plugin management | `/api/plugins/*` (list, details, enable, disable, reload, `reload-all`, metrics and the metrics reset) |
+| Plugin updates | `/api/plugins/updates/*` |
+| Backstage export | `/api/backstage/*`, including `POST /api/backstage/publish` |
+| Indexing | `GET /index/status`, `POST /index/bootstrap`, `POST /reindex` (and their `/v1` twins) |
+| Deployment status | `GET /status` |
+| Compliance registers | `/compliance/*` |
+| Retention sweep | `POST /privacy/retention/sweep` |
+
+The platform tenant is `default` unless `PLATFORM_TENANT_ID` names another.
+`default` is where API keys and tokens that carry no tenant claim land, so a
+single-tenant deployment, and every API key, is a platform credential and sees
+no change. In a **multi-tenant** deployment (`OIDC_TENANT_CLAIM`,
+`DB_RLS_ENABLED`) `default` is also where a claim-less token falls back, so such
+a token would hold platform power: set a dedicated id.
+
+```bash
+PLATFORM_TENANT_ID=platform
+```
+
+With a dedicated id the rule is exact: only a credential whose tenant **equals**
+it is a platform credential. A token without a tenant claim (tenant `default`)
+is an ordinary tenant with no platform power, the framework-reserved `system`
+tenant stays unreachable (the setting refuses it, and a credential asserting it
+is refused as before), and the id is trimmed and must be non-empty. Operators
+sign in with a JWT or OIDC token that carries the platform tenant. Configured
+`API_KEYS_ADMIN` and `API_KEYS_JOB` keys are the operator's own credentials and are
+bound to the platform tenant, so they keep reaching these surfaces; `API_KEYS_USER`
+and scoped keys stay in `default` and gain no platform power.
+
+!!! note "What this does not change"
+    Tenant admins keep managing **their own tenant** through the tenant-scoped
+    routes (their webhooks, feedback, quotas, runs, …); those are not on the
+    list above. Nothing here narrows what a tenant admin can do in their tenant.
+
+The `403` names the surface and never a tenant: `plugin management spans every
+tenant; it is limited to platform-level credentials`. Each refusal is counted
+(`security_events_total{reason="platform_only"}`) and logged as
+`AUDIT | AUTH | platform_only`; on the routes gated by role it is also written to
+the audit trail (`AUTH_FAILED`, action `platform_only`) through the same bounded
+budget as the other `403` rows, so a polling client cannot flood it. The
+compliance and retention routes, which check the principal in the handler, are
+counted and logged but write no audit row.
+
+Code: the predicate is `baselith.core.auth.platform.is_platform_user(user)`; routes
+use `baselith.core.middleware.platform_guard.platform_admin(what)` /
+`platform_admin_or_job(what)` (or the ready-made `require_platform_admin` /
+`require_platform_admin_or_job`), which run the role gate first and then the
+tenant check; a handler that already holds the principal calls
+`require_platform_user(user, what)`. An application that replaces `require_admin`
+through `app.dependency_overrides` (the documented way to test a protected
+route) and binds no principal is trusted to have made the decision; without such
+an override a missing principal is refused.
+
+Startup logs one warning when the deployment looks multi-tenant
+(`OIDC_TENANT_CLAIM` set, or `DB_RLS_ENABLED=true`) while `PLATFORM_TENANT_ID`
+is still `default`. It never refuses to boot.
 
 ### Scope-Based Access
 
@@ -437,7 +540,7 @@ flag a directive hidden there. See
 Agent output is external content too once it crosses to another agent. A crew
 pastes each task's output into the next task's prompt, and a group-chat
 moderator reads the transcript. By default that text goes in unchanged, as it
-always did, until 2.0, when `protected` becomes the default. Set `ORCHESTRATOR_CREW_HANDOFF=protected` (or pass
+always did, until 2.0, when `protected` becomes the default. A value of `ORCHESTRATOR_CREW_HANDOFF` that is not one of `raw`, `protected` or `strict` is refused when a crew is built (`HandoffConfigError`) instead of falling back to `raw`. Set `ORCHESTRATOR_CREW_HANDOFF=protected` (or pass
 `handoff=PROTECTED_HANDOFF` to a crew or a `LLMManagerSelector`) and every output
 is bounded to the tool-output budget, scanned, and wrapped in the same
 untrusted-content envelope tool results get, with the sentence that tells the
@@ -509,9 +612,20 @@ The default guard is resolved lazily by
 when `CACHE_REDIS_URL` is configured, otherwise the process-local
 `InMemoryReplayGuard` — which logs an ERROR in production, because with
 `WEB_CONCURRENCY > 1` each worker keeps its own ledger and the same chain then
-executes once *per worker*. The Redis guard is **fail-closed**: an unreachable
-ledger raises `ReplayLedgerUnavailableError` instead of reporting the intent as
-unused, since for a payment authorization *unknown* must read as *refused*.
+executes once *per worker*, and which a restart empties. The Redis guard is
+**fail-closed**: an unreachable ledger raises `ReplayLedgerUnavailableError`
+instead of reporting the intent as unused, since for a payment authorization
+*unknown* must read as *refused*; so does a Redis that is configured
+(`CACHE_BACKEND=redis`) but whose client cannot be built, which no longer falls
+back to a per-process ledger. The ledger key names the signing key as well as
+the intent id, so a third party who learns an id cannot burn the real user's
+slot. A consumed intent stays on the ledger for as long as the intent can be
+valid: an intent may not stay valid for more than 7 days
+(`mandate_checks.MAX_INTENT_LIFETIME_SECONDS`, refused at signing and at
+verification), and every number in a mandate must be finite (`nan` made an
+`expires_at` that never expires). This code is library-only today (nothing in
+the runtime calls `verify_chain` or `execute_payment`), so the behaviour change
+reaches only intents longer than seven days and non-finite values.
 Mandate signatures are decoded inside the verification boundary too — a non-hex
 `signature_hex` from a peer raises `MandateSignatureError`, not a `500`.
 See [AP2](../core-modules/ap2.md#replay-protection).
@@ -525,7 +639,7 @@ See [AP2](../core-modules/ap2.md#replay-protection).
 | Setting                    | Default      | Notes                                                                                 |
 | -------------------------- | ------------ | ------------------------------------------------------------------------------------- |
 | `SECRET_KEY`               | `None`       | **Required** when `AUTH_REQUIRED=true`. Must be at least 32 chars. Uses `SecretStr`. |
-| `ADMIN_PASS`               | `None`       | Uses `SecretStr`. Rejected at startup if set to `"password"`, `"changeme"`, or `"admin"`. |
+| `ADMIN_PASS`               | `None`       | Uses `SecretStr`. Rejected at startup if set to `"password"`, `"changeme"`, or `"admin"`; in production also if it is the `__CHANGE_ME__` template placeholder, and if it is shorter than 16 characters while `ADMIN_PASS_HASHED` is unset. A plaintext password of 16 or more characters starts, with one `ERROR` log recommending `ADMIN_PASS_HASHED`. See [Admin Account Lockout](#admin-account-lockout). |
 | `ADMIN_PASS_HASHED`        | `None`       | Argon2id (`$argon2id$…`) or PBKDF2-SHA256 (`pbkdf2_sha256$…`) hashed password, told apart by prefix. Preferred over `ADMIN_PASS`. |
 | `API_KEYS_USER` / `API_KEYS_ADMIN` / `API_KEYS_JOB` | `[]` (empty) | Comma-separated keys, wrapped in `SecretStr` so they never appear in `repr()`, logs, or Sentry frames. |
 | `ALLOW_ORIGINS`            | `[]` (empty) | Blocks all cross-origin by default. `["*"]` disables credentials for security. |
@@ -533,7 +647,10 @@ See [AP2](../core-modules/ap2.md#replay-protection).
 | `AUTH_REQUIRED`            | `true`       | Enforced by default. Even when set to `false`, admin/job/service routes still reject anonymous traffic. |
 | `API_KEY_ENABLED`          | `true`       | Master switch for API-key authentication (legacy alias `SECURITY_API_KEY_ENABLED`). `false` rejects every API key. |
 | `API_KEY_REVOCATION_FAIL_MODE` | `closed` | When the shared revocation denylist (Redis) is unreadable: `closed` rejects the key, `open` accepts it on process-local state — which un-revokes keys revoked elsewhere for the outage. |
+| `API_KEY_PER_KEY_PRINCIPAL` | `true` | Authenticate each configured API key as its own principal (`<class>:<12 hex of its digest>`) so history, quota and audit separate per key. `false` restores one shared id per class (`user-api`, `admin-api`, `job-service`, `scoped-api`). |
+| `<NAME>_FILE` | unset | Read a credential from a mounted file: `SECRET_KEY_FILE`, `ADMIN_PASS_FILE`, `ADMIN_PASS_HASHED_FILE`, `API_KEYS_USER_FILE`, `API_KEYS_ADMIN_FILE`, `API_KEYS_JOB_FILE`, `API_KEYS_SCOPED_FILE`, `JWT_SIGNING_KEY_FILE`, `JWT_KEYS_FILE`, `METRICS_PASSWORD_FILE`, `DATA_ENCRYPTION_KEYS_FILE` and `DB_PASSWORD_FILE`. The variable itself wins when both are set; an unusable file stops startup. See [Pluggable Secrets Backend](#pluggable-secrets-backend). |
 | `ADMIN_USER`               | `admin`      | Username for the Basic-auth admin console and `/metrics` (paired with `ADMIN_PASS` / `ADMIN_PASS_HASHED`). |
+| `PLATFORM_TENANT_ID`       | `default`    | Tenant whose credentials may operate the deployment-wide surfaces (plugin management and updates, the Backstage export, indexing, `/status`, the compliance registers, the retention sweep); any other tenant's credential gets `403`. Set a dedicated id in a multi-tenant deployment. Trimmed, non-empty, never `system`. See [Platform tenant](#platform-tenant). |
 | `METRICS_AUTH_REQUIRED`    | `true`       | Require admin Basic auth on `GET /metrics` (and `/v1/metrics`). Disable only when the endpoint is reachable solely from the scrape network or the scraper sends credentials. |
 | `METRICS_USERNAME` / `METRICS_PASSWORD` | `metrics` / `None` | Scrape-only `/metrics` credential, granting no other route. An empty or blank `METRICS_PASSWORD` is **unset**, never an empty password. It shares the admin lockout: a locked-out source gets `429` even with the right password. See [`GET /metrics`](../api/rest.md#get-metrics-prometheus-metrics). |
 | `DB_RLS_TENANT_SCOPE` | `session` | How `DB_RLS_ENABLED` binds `app.tenant_id`: `session` (memoized per pooled connection) or `transaction` (each checkout is one transaction, transaction-local GUC). `DB_RLS_ENABLED=true` with `DB_PREPARED_STATEMENTS=false` and the `session` scope is refused at boot in every environment, because a transaction-mode pooler does not preserve a session GUC. See [Database](../core-modules/db.md#rls-and-connection-poolers). |
@@ -544,6 +661,8 @@ See [AP2](../core-modules/ap2.md#replay-protection).
 | `JWT_AUDIENCE`             | `None`       | Optional `aud` claim for token scoping.                                               |
 | `JWT_STRICT_VALIDATION`    | auto         | Rejects any JWT missing `aud` or `iss`. Enabled automatically once `AUTH_REQUIRED=true` and both claims resolve; set explicitly to override. |
 | `JWT_ALGORITHM`            | `HS256`      | JWS algorithm for access/refresh tokens. `HS256` signs with `SECRET_KEY`; an asymmetric choice (`EdDSA`/`RS256`/`ES256`) also needs `JWT_SIGNING_KEY` and `JWT_KEYS`. |
+| `JWT_REFRESH_ABSOLUTE_LIFETIME_DAYS` | `30` | Longest one login's refresh-token lineage may be rotated, counted from the login; `0` disables the cap. Rotation past it is refused and the user signs in again. See [Auth](../core-modules/auth.md#token-rotation-flow). |
+| `JWT_ACCEPT_LEGACY_SECRET_KEY` | `true`   | With a `JWT_KEYS` ring configured, keep verifying kid-less tokens against `SECRET_KEY` (today's behaviour). Set `false` once the tokens minted before the ring have expired, so a leaked `SECRET_KEY` is retired by rotating through the ring; every kid-less token is then refused. Production logs a warning while a ring is configured and this is still `true`. Every HMAC `JWT_KEYS` entry must be at least 32 characters. |
 | `AUTH_ACCESS_TOKEN_LIFETIME` | `3600`     | Access-token lifetime in seconds, minimum `60` (legacy alias `AUTH_SESSION_LIFETIME`). Refresh tokens keep 7 days. |
 | `SECURITY_HEADERS_ENABLED` | `true`       | Enables CSP, HSTS, Permissions-Policy. Baseline headers are always active.           |
 | `ENABLE_HSTS`              | `true`       | Adds `Strict-Transport-Security` header. Enabled by default. Disable only if TLS is not terminated upstream. |
@@ -557,10 +676,11 @@ See [AP2](../core-modules/ap2.md#replay-protection).
 | `MFA_ISSUER`               | `BaselithCore` | Issuer label shown in the user's authenticator app. |
 | `OIDC_ENABLED`             | `false`      | Verify non-local bearer tokens against an external OpenID Connect provider's JWKS. Opt-in; local JWT/API-key auth is unaffected. |
 | `OIDC_ISSUER` / `OIDC_AUDIENCE` | `None`  | Expected `iss` / `aud` of the provider's tokens. |
-| `OIDC_JWKS_URL`            | `None`       | Explicit JWKS endpoint; unset, it is discovered from `{issuer}/.well-known/openid-configuration`. |
+| `OIDC_JWKS_URL`            | `None`       | Explicit JWKS endpoint; unset, it is discovered from `{issuer}/.well-known/openid-configuration`. The issuer, this URL and the discovered `jwks_uri` must be `https` (plain `http` only for a loopback host), and the discovery document's `issuer` must equal `OIDC_ISSUER`. |
+| `OIDC_JWKS_MAX_AGE_SECONDS` | `3600`      | Longest the cached JWKS is served without a refresh (minimum `60`), so a key the provider withdrew stops verifying without a restart. Past it the old set keeps serving while one background fetch replaces it (a slow provider never stalls a request); if the provider is unreachable each failure is logged at ERROR and the last known set serves up to a 24 h hard ceiling (twice this value if longer), after which tokens are refused. |
 | `OIDC_ALGORITHMS`          | `RS256`      | Comma-separated list of accepted signature algorithms. |
 | `OIDC_USERNAME_CLAIM` / `OIDC_ROLES_CLAIM` / `OIDC_SCOPES_CLAIM` | `sub` / `roles` / `scope` | Claims identity, roles and scopes are read from. |
-| `OIDC_TENANT_CLAIM`        | `None`       | Claim carrying the tenant id, when the IdP issues one. |
+| `OIDC_TENANT_CLAIM`        | `None`       | Claim carrying the tenant id, when the IdP issues one. When set, a token without it is **refused** (generic 401) instead of landing in the `default` tenant. |
 | `OIDC_DEFAULT_ROLE`        | `user`       | Role assigned when no mapped role is present. |
 | `OIDC_ROLE_MAP`            | `{}` (empty) | IdP role → BaselithCore role, as `idp-admins:admin,idp-users:user`. |
 
@@ -582,7 +702,7 @@ default to a non-breaking posture; enable the stricter ones in production.
 | -------- | ------- | ------ |
 | `BASELITH_SANITIZE_EXTERNAL_CONTENT` | **on** | Strip invisibles/bidi/HTML comments from flagged fetched content (tool output, scraped pages). Set `false` for legacy detection-only mode. |
 | `BASELITH_ORCHESTRATOR_GUARDRAILS` | **on** | Input validation (regex, pre-budget) + output PII/harmful-content filtering on every `Orchestrator.process` call. Set `false` to bypass for trusted internal traffic. |
-| `BASELITH_REQUIRE_SIGNED_PLUGINS` | off | Strict mode (all environments): reject plugins lacking a verified `integrity_sha256`. Also demands the **current** hash surface (`V5_MANIFEST`) — a digest computed against any superseded surface is refused until the plugin is re-signed. |
+| `BASELITH_REQUIRE_SIGNED_PLUGINS` | off; **on** in `configs/.env.production` and the Helm production values | Strict mode (all environments): reject plugins lacking a verified `integrity_sha256`. Also demands the **current** hash surface (`V5_MANIFEST`) — a digest computed against any superseded surface is refused until the plugin is re-signed. |
 | `BASELITH_ALLOW_UNSIGNED_IN_PROD` | off | **Production is fail-closed by default** — an unsigned plugin (no `integrity_sha256`) is refused at load. Set this to allow unsigned plugins in production (insecure; logs a CRITICAL). Outside production, unsigned plugins always load. |
 | `BASELITH_SKIP_INTEGRITY_CHECK` | off | Dev-only escape hatch; skips hash verification. **Ignored in production** (and when strict mode is on). |
 | `BASELITH_REQUIRE_PLUGIN_SIGNATURES` | off | Publisher-authenticity gate: refuse any plugin whose `integrity_sha256` is not signed (`signature_ed25519` in the manifest) by a **usable** trusted key — neither revoked nor expired. The hash proves the tree matches the manifest; the Ed25519 signature proves **who** published it. Sign with `scripts/sign_plugin_ed25519.py`. |
@@ -592,6 +712,7 @@ default to a non-breaking posture; enable the stricter ones in production.
 | `BASELITH_ENFORCE_PLUGIN_COMPAT` / `BASELITH_ENFORCE_PLUGIN_CONFIG` | **on** | Admission gates, both fail-closed: a plugin whose declared version bounds / `plugin_dependencies` (COMPAT) or whose config against its own JSON Schema (CONFIG) do not check out is skipped. `false`/`0`/`no`/`off` downgrades to warn-only while a manifest is corrected. |
 | `BASELITH_PLUGIN_PERMISSIONS` | `warn` | How strictly a plugin's declared `permissions:` block is applied: `off` (parsed, never consulted), `warn` (a call outside the declared set is logged once and proceeds), `enforce` (refused). Integrity proves *which code* runs; this decides what it may do. Egress, `tools` and `secrets` are enforced at their chokepoints; `filesystem` is documentation only. A plugin that declared **nothing** is never refused, even under `enforce` — see [Packaging › Permissions](../plugins/packaging.md#permissions). |
 | `BASELITH_WORKFLOW_VERSION_PINNING` | **`enforce`** | A durable workflow run is pinned to the definition it started on (declared version + structural fingerprint). `enforce` fails a resume whose definition changed mid-flight rather than replaying recorded outputs into an edited graph; `warn` logs and continues; `off` records the pin but ignores mismatches. Safe as a default because a run with no pin gets one on first sight and cannot mismatch retroactively. |
+| `WORKFLOWS_AUTONOMY_LEVEL` | empty (off) | Approval policy of catalog workflow runs: `supervised`, `semi_autonomous` or `fully_autonomous`. Empty keeps every workflow as it was (no node is held for approval). Set, a run carries a policy at that level with its durable checkpoint as the approval channel, and `HTTP` nodes that write (any method but `GET`/`HEAD`/`OPTIONS`) and `CODE` nodes ask for approval like `TOOL` nodes do (decide through `/approvals`, then resume). A value that is not one of the three is read as `supervised`, never as "off". |
 | `BASELITH_BROWSER_ALLOW_INTERNAL` | off | Allow the browser agent (navigation + sub-resource requests) to reach loopback/private hosts (trusted local dev only). |
 | `WEBHOOK_ALLOW_INTERNAL` | off | Allow outbound webhook dispatch (`baselith.core.webhooks`) to target loopback/private/link-local hosts. |
 | `A2A_ALLOW_INTERNAL_ENDPOINTS` | **dev on / prod off** | `A2AClientConfig.allow_internal_endpoints` default. Unset, it is environment-aware: allowed in development (meshes commonly run peer agents internally), denied in production (a peer endpoint cannot be steered at cloud metadata/Redis/Postgres). An explicit `true`/`false` overrides in both directions — set `true` to opt a private-mesh production deployment back in. |
@@ -659,7 +780,7 @@ the repository's **Security → Code scanning** tab.
 | Dependency CVEs / SBOM | **Trivy** + **CycloneDX** (in `ci.yml`) | Vulnerability scan and a generated software bill of materials |
 | Dependency updates | Manual, gated by CI | Automated bump PRs are deliberately off: `pip-audit` (on the base install **and** on the locked set with every non-conflicting extra, so torch/transformers/pypdf/playwright are covered) and Trivy block on known vulnerabilities, so a CVE surfaces as a red build rather than a queue of PRs. Version ceilings stay a reviewed decision — `anthropic` is capped `<1.0`, `openai` `<3.0` in `pyproject.toml` |
 | Container image CVEs | **Trivy** (`image_build` in `ci.yml`, `scan` in `release-image.yml`) | The image is built and scanned on every PR that touches its inputs (`Dockerfile`, `.dockerignore`, `pyproject.toml`, `uv.lock`), and again at release **before any tag is created**. Fixable HIGH/CRITICAL blocks; every **fixable** MEDIUM-and-up finding goes to the Security tab under the `container-image` category. Findings with no fixed version are not reported: they cannot be acted on from this repository, and the image's last layer applies Debian's security updates, so a fix is picked up by the next build the day it ships |
-| Image provenance | **cosign** + SLSA (`release-image.yml`) | Keyless-signed images with provenance and SBOM attestations, published on every release. `RELEASE_IMAGE_DISABLED=true` is the kill switch; `workflow_dispatch` cuts one on demand for any tag |
+| Image provenance | **cosign** + SLSA (`release-image.yml`) | Keyless-signed images with provenance and SBOM attestations, published on every release. `RELEASE_IMAGE_DISABLED=true` is the kill switch; `workflow_dispatch` cuts one on demand for a release tag. The tag is resolved once to a commit that must already be part of `main`, every job builds that commit, and `latest` plus the major and minor tags only ever move forward (re-running an older release publishes its exact tag only) |
 
 CodeQL runs in **report mode** — it publishes findings without failing the
 build. Semgrep and Trivy each run **twice**: a report-only pass that feeds the
@@ -969,19 +1090,48 @@ logger.info(f"Using API key: {api_key}")  # NO!
     `conninfo` is a plain `@property`, not a `computed_field` — as a computed
     field the assembled DSN would be dumped with the password in clear,
     defeating the `SecretStr` on `DB_PASSWORD`. `RedisCacheConfig.url`
-    (`baselith/core/config/cache.py`, env `CACHE_REDIS_URL`) follows the identical
-    contract.
+    (`baselith/core/config/cache.py`, env `CACHE_REDIS_URL`) and
+    `TaskQueueConfig.redis_url` / `queue_redis_url`
+    (`baselith/core/config/task_queue.py`, env `TASK_QUEUE_REDIS_URL` /
+    `QUEUE_REDIS_URL`; the runtime reads the real value through
+    `get_redis_url()`) follow the identical contract.
 
 ### Pluggable Secrets Backend
 
-By default secrets resolve from environment variables (unchanged behaviour). For
-production you can switch to mounted Docker/Kubernetes secrets — keeping
-plaintext out of the environment and image layers — without code changes:
+Two mechanisms keep credentials out of the environment, and they cover different
+things.
+
+**`SECRETS_BACKEND` supplies connector credentials** — what `get_secret()` returns,
+which is how `CONNECTOR_<NAME>__<FIELD>` credentials and anything a plugin asks
+for reach the process. By default they resolve from environment variables
+(unchanged behaviour); switch to mounted Docker/Kubernetes secrets without code
+changes:
 
 ```bash
 SECRETS_BACKEND=file
-SECRETS_DIR=/run/secrets        # reads /run/secrets/DB_PASSWORD, honours DB_PASSWORD_FILE
+SECRETS_DIR=/run/secrets        # get_secret("X") reads /run/secrets/X, honours X_FILE
 ```
+
+**`<NAME>_FILE` supplies the framework's own credentials.** `SecurityConfig` and
+`StorageConfig` bind `SECRET_KEY`, `DB_PASSWORD` and the rest from the process
+environment, not through `get_secret()`, so `SECRETS_BACKEND=file` alone leaves
+them unset. Name the mounted file instead:
+
+```bash
+SECRET_KEY_FILE=/run/secrets/secret_key
+DB_PASSWORD_FILE=/run/secrets/db_password
+# also: ADMIN_PASS_FILE, ADMIN_PASS_HASHED_FILE, API_KEYS_{USER,ADMIN,JOB,SCOPED}_FILE,
+#       JWT_SIGNING_KEY_FILE, JWT_KEYS_FILE, METRICS_PASSWORD_FILE, DATA_ENCRYPTION_KEYS_FILE
+```
+
+The plain variable wins when both are set (and a warning is logged); an empty one
+counts as unset. The file is resolved through symlinks (Kubernetes mounts secrets
+as a chain of them) and must be a regular file, not world-writable, at most 64
+KiB; one trailing newline is removed. A file that cannot be used stops startup
+with an error naming the setting and the path, never a fallback and never the
+content. Credentials of other config classes (LLM provider keys, `SENTRY_DSN`)
+do not read `_FILE` yet. Details:
+[Security & Encryption](../core-modules/security.md).
 
 ```python
 from baselith.core.security import get_secret
@@ -1013,6 +1163,21 @@ if enc:
     plain = enc.decrypt(token)
 ```
 
+`encrypt()` always encrypts — a value that merely starts with `enc:` is data, not
+a token. Bind a value to where it lives with `context=` so a ciphertext copied
+into another row or tenant fails instead of being served:
+
+```python
+from baselith.core.security import field_context
+
+where = field_context(tenant_id, "users", "email", row_id)
+token = enc.encrypt("user@example.com", context=where)     # enc:v2:...
+enc.decrypt(token, context=where)
+```
+
+A passphrase key shorter than 32 characters is logged as an error in production
+(naming the key id, never the value); prefer `openssl rand -base64 32`.
+
 ### Secret / Key Rotation
 
 Encryption keys are **versioned**; a token embeds the id of the key that
@@ -1022,12 +1187,18 @@ produced it, so rotation is lossless:
    `DATA_ENCRYPTION_KEYS=v1:<old>,v2:<new>`, `DATA_ENCRYPTION_ACTIVE_KEY_ID=v2`.
 2. Old ciphertext keeps decrypting (the `v1` key stays loaded).
 3. Re-encrypt lazily — `encryptor.needs_rotation(token)` flags ciphertext made
-   by a non-active key; decrypt then re-encrypt to migrate.
+   by a non-active key, and `encryptor.rewrap(token)` moves it to the active one
+   (carrying a `context=` over; `to_context=` rebinds it).
 4. Drop the old key once nothing reports `needs_rotation`.
 
+The same procedure retires a weak passphrase key: add a strong key under a new
+id, make it active, `rewrap`, then remove the weak entry.
+
 For `SECRET_KEY` / JWT signing rotation, roll the env value and force re-login
-(short token TTLs minimise the window). Full details:
-[Security & Encryption](../core-modules/security.md).
+(short token TTLs minimise the window), or rotate through a `JWT_KEYS` ring and
+then set `JWT_ACCEPT_LEGACY_SECRET_KEY=false` (the procedure is in
+[Auth](../core-modules/auth.md#key-rotation-without-logging-everyone-out)). Full
+details: [Security & Encryption](../core-modules/security.md).
 
 ---
 
@@ -1075,6 +1246,26 @@ credential at all is not charged. IPv6 clients are bucketed by their **/64**
 would hand an attacker 2^64 fresh budgets); IPv4-mapped IPv6 addresses count
 as the embedded IPv4 address. The MCP endpoint charges the same bucket.
 
+**Rejections that nothing meters do not write unbounded audit rows.** A request
+with no credential is not charged to the failure window above, and a `403` is
+rejected before the per-identity limiter, so with a durable audit sink
+(`AUDIT_ENABLED`) each used to cost a transaction, an fsync and 180 days of
+retention. Their audit rows now draw on a per-source budget on the same
+limiter, one budget each for a request with no credential, a credential that did
+not verify, and a `403`: the first `AUTH_FAILURE_LIMIT_PER_MINUTE` events per
+client bucket (five times that per **credential** for a `403`, so one holder of
+a shared-role API key cannot spend the others' budget) are recorded verbatim, the
+rest are counted in `security_events_total{reason="audit_suppressed"}` and
+written as one `AUTH_FAILED` summary row per window
+(`action=unauthorized_suppressed` / `invalid_credential_suppressed` /
+`forbidden_suppressed`, `details.suppressed` carrying the count). A ceiling of
+ten times the per-source budget bounds the rows per outcome across all sources,
+so a flood that rotates its address writes no more. The budget check never
+moves `security_events_total{reason="rate_limited"}` (real throttling only), and
+a Redis outage is logged once a minute for it, not once per request. The HTTP
+response is unchanged. See
+[Middleware › Audit rows are budgeted](../core-modules/middleware.md#audit-rows-are-budgeted).
+
 The **in-process fallback** map used while Redis is down is capped at 10 000
 keys, oldest evicted first, so an address-rotating client cannot grow it
 without bound within one window.
@@ -1088,9 +1279,39 @@ before the cost-control middleware could see them.
 
 ---
 
-## Admin Account Lockout
+## Admin Account Lockout {#admin-account-lockout}
 
 After **5 failed** HTTP Basic Auth attempts within **60 seconds**, further attempts are locked out for **15 minutes**. The counter is keyed on the **client IP**, not the (guessable) admin username — so an attacker cannot lock the legitimate admin out by hammering the login. The counter is stored in Redis (in-memory fallback) and cleared on successful login. Each failure is recorded by a single atomic Lua script (increment, arm the window, extend to the lockout TTL at the threshold), so a crash mid-update can never leave a counter without an expiry — which used to mean a permanent lockout for that IP.
+
+**A distributed guesser meets a global ceiling.** The lock above is per source,
+so a guesser with many addresses gets a fresh budget from each. Every *failed*
+admin Basic verification, from any source, is therefore also charged to one
+shared window (Redis, so across replicas; per-process when Redis is down). When
+that window holds more than **50** failures (the per-source threshold of 5
+times 10, derived, not configured) the ceiling trips for one 60-second window.
+While it is tripped:
+
+- a source that **signed in as admin within the last 12 hours** is untouched. It
+  keeps being verified under its own 5-failure lock, so the operator's console,
+  polls and scrapes carry on through an attack;
+- every other source gets the lockout's own `429` (`Account temporarily locked.
+  Try again later.`) **before** its credential is looked at. The refusal costs
+  nothing to give and reveals nothing about the guess: the right password gets
+  the same answer as a wrong one, and it does not say which of the two locks
+  fired.
+
+Correct credentials are never charged, so they cannot trip it. This bounds the
+distributed guesser's total rate to about 50 attempts a minute, down from "5
+per address times the number of addresses". It does **not** protect a password
+weak enough to fall within that rate (use `ADMIN_PASS_HASHED` and a long
+secret), a guesser who shares an address with the operator (the per-source lock's
+job), or the API-key and bearer-token paths, which never come through here. Its
+price: while it is tripped, an operator signing in from an address that has
+never succeeded before is told to try again after the window. The `/metrics`
+scrape credential shares this check, so a scraper on an address that never
+signed in as admin is refused too until the window passes. Trips are logged as
+one `ERROR` and counted (`security_events_total{reason="admin_global_ceiling"}`;
+each refusal as `admin_global_throttle`).
 
 **A concurrent burst cannot race past the threshold.** Lockout check, PBKDF2
 verification and failure accounting run as one sequence
@@ -1133,7 +1354,12 @@ the verified-credential cache and the KDF slot pool apply to both.
 **TOTP step-up (MFA).** `TOTPProvider.verify_code(..., identity=...)` enforces
 single-use codes (an accepted OTP cannot be replayed within the clock-skew
 window, RFC 6238 §5.2) and throttles failed attempts per identity (RFC 4226
-§7.3). See [MFA](../core-modules/mfa.md) for the pluggable guard.
+§7.3). With `CACHE_BACKEND=redis` the guard is shared by every worker (a code used
+on one is refused on all, atomic `SET NX EX`), and the in-memory guard never evicts
+an identity still inside its window under a flood. See
+[MFA](../core-modules/mfa.md) for the pluggable guard. The signed workflow trigger
+shares its replay memory the same way
+([Inbound trigger](../core-modules/workflow-catalog.md#inbound-trigger)).
 
 ---
 
@@ -1252,6 +1478,11 @@ ignored and an IPv6 literal (`[::1]`) can never match.
     `BASELITH_ALLOW_UNVALIDATED_HOST=true`, an auditable escape hatch that
     downgrades the check to an ERROR log. Outside production it is silent.
 
+<!-- markdownlint-disable MD046 -->
+<!-- The admonitions below have more than one paragraph, so their continuation is
+     indented by four spaces; markdownlint reads that as an indented code
+     block. -->
+
 !!! danger "Startup check: an RLS policy that applies to nobody is fail-closed"
     `baselith.core.db.rls_posture.enforce_rls_posture` — run from
     `run_startup_health_checks()` — **refuses to start** the app in production
@@ -1272,6 +1503,41 @@ ignored and an IPv6 literal (`[::1]`) can never match.
     which binds the tenant inside the transaction the pooler pins to one
     backend. `BASELITH_ALLOW_RLS_BYPASS` does not cover it. The pool factory refuses the same combination, so the CLI, the
     task-queue worker and migration Jobs cannot open a pool with it either.
+
+    Two things sit beside the refusal and **never refuse a boot themselves**.
+    The probe also lists tenant tables no policy covers (a plugin store without
+    one, an owned table without `FORCE`) and the pgvector `vs_<collection>`
+    tables, which hold the tenant only in a JSONB payload — logged at `ERROR` in
+    production, `WARNING` elsewhere. And a check that **could not run** (database
+    down at boot) leaves a production pod *unverified*: the first working
+    checkout re-probes, and `GET /health/ready` answers `503` until a probe finds
+    the posture sound. See [Database](../core-modules/db.md#what-else-the-posture-reports).
+
+!!! info "Audit trail: truncation is detected, within stated limits"
+    `verify_chain()` used to anchor on the first surviving record, so deleting the
+    newest records, or the whole table, still verified. A keyed **checkpoint** in a
+    second file beside the database (`<AUDIT_DB_PATH>.checkpoint`, mode `0600`) now
+    records the record count, the oldest and newest sequence numbers and the head
+    hash, and verification fails with `truncated: true` and both sets of numbers
+    when the chain is shorter. It protects against casual truncation and a restored
+    backup, **not** against an attacker who can write both files and holds the key
+    (or, with no `AUDIT_CHAIN_HMAC_KEY`, who needs none). A crash between the chain's
+    commit and the checkpoint's is not truncation and heals on the next write: a chain
+    ahead of its checkpoint is accepted only while the recorded head is still in place,
+    and a purge that lost its checkpoint update is told from deleted oldest records by
+    an authenticated receipt the purge writes with its `DELETE`. The compliance profiles
+    report a missing `AUDIT_CHAIN_HMAC_KEY` whenever auditing is on. See
+    [Audit trail](../core-modules/audit-trail.md#truncation-and-the-checkpoint).
+
+!!! info "Erasure reaches run state, within stated limits"
+    Subject erasure covers `interactions`/`feedback`, the consent log and now the
+    **durable run state** (checkpoints, their history, the tool-call ledger of those
+    runs). It does not reach a run that recorded no user identity, a ledger row
+    whose run is already gone, or the chat-history cache. The tenant purge reports
+    in its result which stores it did not read. Exactly which, and why:
+    [Privacy › Erasure coverage](../core-modules/privacy.md#erasure-coverage).
+
+<!-- markdownlint-enable MD046 -->
 
 ---
 
@@ -1366,7 +1632,7 @@ The framework provides protections for main OWASP vulnerabilities:
 | **A04** | Insecure Design           | Security by design, CSRF middleware, atomic rate limiter, request body size limit         |
 | **A05** | Security Misconfiguration | Secure defaults, startup validation, baseline security headers always active, pure-ASGI middleware only (no `BaseHTTPMiddleware`) |
 | **A06** | Vulnerable Components     | Updated dependencies, `pip-audit` CVE scan in CI, Bandit static analysis; JSON used for all cache serialization |
-| **A07** | Auth Failures             | Atomic rate limiting, per-IP failed-auth throttle, admin account lockout (5 attempts / 15 min lock) |
+| **A07** | Auth Failures             | Atomic rate limiting, per-IP failed-auth throttle, admin account lockout (5 attempts / 15 min lock) plus a global failure ceiling, platform-tenant gate on deployment-wide routes |
 | **A08** | Software Integrity        | Signed packages, checksum verification                                                  |
 | **A09** | Logging Failures          | Structured audit logging; plugin management actions fully audited                       |
 | **A10** | SSRF                      | URL validation, DNS resolution at validation time, IP pinning to prevent DNS rebinding  |
@@ -1429,13 +1695,18 @@ Before go-live, verify every point:
 ### Authentication Verification
 
 - [x] JWT secret key is at least 256 bits long
+- [x] No credential is still a template placeholder (`__CHANGE_ME__`): production refuses to start with one in `SECRET_KEY`, `API_KEYS_*`, `ADMIN_PASS*`, `METRICS_PASSWORD`, `JWT_KEYS`, `JWT_SIGNING_KEY` or `DATA_ENCRYPTION_KEYS`
 - [x] Tokens have reasonable expiration (1-24h)
 - [x] Refresh token implemented for long sessions
 - [x] Failed-auth throttle per source IP left on (`AUTH_FAILURE_LIMIT_PER_MINUTE=20`)
 - [x] Admin Basic-auth lockout after 5 failed attempts in 60 s (15 min lock)
+- [x] Admin Basic-auth failures are also capped across all sources (50 a minute); in production a plaintext `ADMIN_PASS` under 16 characters is refused unless `ADMIN_PASS_HASHED` is set
+- [x] Deployment-wide surfaces (plugin management, Backstage export, indexing, `/status`) refuse a credential bound to a tenant other than `PLATFORM_TENANT_ID`
 - [x] `APP_BASE_URL` set, so `JWT_ISSUER`/`JWT_AUDIENCE` bind tokens to this deployment
 - [x] `JWT_STRICT_VALIDATION` on (automatic when `AUTH_REQUIRED=true` and both claims resolve)
-- [x] `JWT_KEYS` + `JWT_ACTIVE_KID` configured, so the signing key can be rotated without ending every session
+- [x] `JWT_KEYS` + `JWT_ACTIVE_KID` configured, so the signing key can be rotated without ending every session; once the pre-ring tokens have expired, `JWT_ACCEPT_LEGACY_SECRET_KEY=false` so `SECRET_KEY` is no longer a permanent verification key
+- [x] Refresh tokens are issued with `issue_refresh_token` (epoch-stamped) and a lineage cap is in force (`JWT_REFRESH_ABSOLUTE_LIFETIME_DAYS`, default 30)
+- [x] With OIDC on: `CACHE_BACKEND=redis` so federated revocations are shared, an `https` issuer, and `OIDC_TENANT_CLAIM` set whenever the provider issues one
 
 ### Network
 
@@ -1455,7 +1726,7 @@ Before go-live, verify every point:
 
 - [x] No hardcoded secrets in code
 - [x] `.env` in `.gitignore`
-- [x] Secrets manager in production (Vault, AWS SM) — `SECRETS_BACKEND=file` or an installed/registered backend
+- [x] Secrets manager in production (Vault, AWS SM) — `SECRETS_BACKEND=file` or an installed/registered backend supplies *connector* credentials; the framework's own (`SECRET_KEY`, `DB_PASSWORD`, `API_KEYS_*`, ...) come from the environment or `<NAME>_FILE`
 - [x] Encryption at rest for PII/sensitive fields (`DATA_ENCRYPTION_KEYS`; the framework encrypts only webhook secrets itself — your columns call the encryptor)
 - [x] Documented key-rotation procedure
 
@@ -1572,15 +1843,28 @@ Defaults: 25 iterations, 50 tool calls, $0.50 per request.
 
 **What the chokepoint covers.** The core's model-driven executors call it: the
 typed `Agent`, the ReAct loop, `ParallelToolExecutor`, the swarm handler's
-sub-tasks, the sandboxed code a Tree-of-Thoughts thought runs, and workflow
-`TOOL` nodes. A test pins that set by call site. Four kinds of executor do
-not pass it, and none of the controls above apply to them: a vision or
-computer-use loop with its own tool filter, a copilot loop that calls the
-model with its own tool list, workflow `HTTP` and `CODE` nodes (a workflow
-author chose them, not a model), and the platform's own inbound MCP server
-(which refuses a tool whose category needs approval, since MCP has no human
-channel). Treat a loop of those kinds as outside the controls described here;
+sub-tasks, the sandboxed code a Tree-of-Thoughts thought runs, workflow
+`TOOL` nodes and, when `WORKFLOWS_AUTONOMY_LEVEL` is set, workflow `HTTP` writes
+and `CODE` nodes. A test pins that set by call site. A typed `Agent` a plugin
+handler builds inside a request is gated by that request's own policy, approval
+channel and checkpoint, for the tools whose category an author declared (a plain
+callable left at the default category keeps running, and is logged once; a
+plugin that passes its own `autonomy_policy`, or `None`, governs itself). Three kinds of executor do not pass the chokepoint, and
+none of the controls above apply to them: a vision or computer-use loop with
+its own tool filter, a copilot loop that calls the model with its own tool
+list, and the platform's own inbound MCP server (which refuses a tool whose
+category needs approval, since MCP has no human channel); workflow `HTTP` and
+`CODE` nodes are in the same position until `WORKFLOWS_AUTONOMY_LEVEL` is set.
+Treat a loop of those kinds as outside the controls described here;
 see [What is not gated](../architecture/agentic-patterns.md#what-is-not-gated).
+
+**What a failed tool says is data.** The text a tool raises or returns about its
+own failure (an HTTP tool may put the remote response body in its exception)
+reaches the model bounded to 300 characters, scanned for indirect injection and
+sealed in the untrusted envelope; the `Error` prefix and the tool name stay
+outside. **A redaction a pre-hook asked for is stored, not only applied:** the
+checkpoint step and the trajectory hold the masked arguments, while the step key
+and the approval digest keep deriving from the real ones.
 
 **Naming the calls of a host's own loop.** A host that drives its own tool
 loop without a checkpoint can label its calls for the tool hooks with
@@ -1632,9 +1916,34 @@ different call. Passing `expected_tool` and `expected_digest` (what
 `reason_out` collects why nothing was recorded (`no_pending`, `mismatch` or
 `already_decided`). The check and the write are one compare-and-set on the
 checkpoint version, retried on a conflict, so two concurrent decisions cannot
-both be recorded when overwriting is off. The defaults keep the earlier
-behaviour. See
+both be recorded when overwriting is off. The function's defaults keep the
+earlier behaviour. See
 [Orchestration › Binding a decision to the request the reviewer saw](../core-modules/orchestration.md#binding-a-decision).
+
+The `POST /approvals/{run_id}/decision` route always refuses to overwrite and
+takes the listing's `tool_name` and `args_digest` as optional body fields: a
+decision that names a request the run no longer holds answers `409`
+(`approval_mismatch`) and records nothing, a second decision on one request
+answers `409` (`approval_already_decided`), and omitting both fields is
+deprecated (the response says `"bound": false`). Every reviewer of that router
+authenticates with the one admin credential, so the record says an
+administrator decided, not which person; per-person attribution needs
+per-person authentication in front of the router. See
+[REST API › approvals](../api/rest.md).
+
+**What the reviewer is shown of the arguments.** A decision is bound to the
+digest of the whole arguments, so the preview is built to be read and to say
+when it is not complete: strings are masked one by one, by the name they sit
+under (never over serialised JSON, which blanked a field named `code`), a
+string under a credential name (`password`, `api_key`, and also `key`, `pin`,
+`otp`, `totp`, `sig`, `signature`, `session`, `session_id`, `sid`) is blanked
+whatever it holds and a mapping or list under one is blanked whole, only a
+field named exactly `code` is shown unless its value looks like a credential
+(so the source a reviewer is asked to let run stays readable), a bare number is
+shown, a long field keeps its head and tail with
+`[N of M chars omitted]` between them, and a synchronous approval channel gets
+the same preview and the digest in its request `context`. See
+[Orchestration › What the reviewer reads of the arguments](../core-modules/orchestration.md#approval-preview).
 
 ### SSRF: connection pinning
 
@@ -1810,7 +2119,23 @@ cached entry.
 - `API_KEY_ENABLED=false` now actually disables API-key authentication.
 - The feedback endpoint caps all persisted fields (query/answer/comment/
   conversation_id) on both the model and the legacy fallback path, and ignores
-  unexpected fields (`extra="ignore"`) instead of storing them.
+  unexpected fields (`extra="ignore"`) instead of storing them. `sources` is
+  capped at 50 references with per-field limits (a `422` beyond them, on both
+  paths), and the graph writes it fans out to run with bounded concurrency, so one
+  request cannot occupy the thread pool; the `422` no longer echoes the input.
+- **The chat WebSocket is metered per turn.** The quota and cost-control
+  middlewares are HTTP-only, so a caller who had spent a daily or monthly quota
+  could keep chatting on an open socket, every turn without a token or graph
+  ceiling. Each turn now takes a quota unit (identity and tenant; given back
+  when the turn did no work) and opens a cost context; a store that cannot
+  answer refuses the turn. An inbound frame is bounded (128 K characters, close
+  code 1009) before it is parsed, and a frame that is not a JSON object costs an
+  `error` frame instead of the connection. See
+  [WebSocket Chat](../api/rest.md#websocket-chat-ws-v1chatws).
+- **A queued run's chat history belongs to the user who enqueued it.** It used to
+  be filed under `anonymous`, so two users posting the same `conversation_id` to
+  `POST /agent/async` shared one history. See
+  [Async Agent Runs](../core-modules/task-queue.md#async-agent-runs-agentasync).
 
 ### Agent-to-agent (A2A) and A2UI
 
@@ -1831,10 +2156,50 @@ cached entry.
   `baselith.core.api.errors.unhandled_exception_handler` does on the HTTP surface. See
   [A2A › Error disclosure](../core-modules/a2a.md#error-disclosure).
 
+### Credentials in the clear
+
+A bearer token, API key or cookie is sent over `https`, or over plain `http`
+only to loopback, a single-label (compose/same-namespace) name, a
+cluster-local name or a name that points at the local machine
+(`host.docker.internal`, `host.containers.internal`, `*.localhost`). A URL that embeds `user:password@` counts as a credential too. The rule used to guard the inference client alone; the
+MCP Streamable HTTP client, the connector HTTP path and the webhook dispatcher
+now share it
+([`baselith.core.security.cleartext`](../core-modules/security.md#credentials-in-the-clear)),
+and each fails closed before a byte is sent. Webhook endpoints that store a
+credential header for a plain-`http` public URL are refused at registration
+(`422`) and, for older records, at dispatch with the fixed delivery code
+`insecure_credential_transport`. No new setting: the inference client's
+`ALLOW_INSECURE_KEY` stays its own, per-service opt-out.
+
+### Webhook delivery records
+
+A delivery record never carries the SSRF guard's resolution result: a blocked
+dispatch is stored as the fixed code `ssrf_blocked` and the detail goes to the
+operator log, so a `webhooks:write` holder who repoints a public hostname at an
+internal name cannot read from `GET /webhooks/deliveries` whether that name
+exists or what it resolves to. Records stored by an older build are cut back to
+the code when shown. Endpoint `headers` (which may carry the receiver's bearer
+token) are returned with their names and every value masked as `***`. See
+[Webhooks](../core-modules/webhooks.md#ssrf-protection).
+
+### Child process environment
+
+The settings loader exports every `.env` secret to `os.environ`, and a child
+that inherits it inherits them all. Children that run third-party code get an
+allowlisted environment instead
+([`scrubbed_env`](../core-modules/security.md#child-process-environment)): the
+stdio MCP spawner, bundled skill scripts (`PATH`, `HOME`, locale, temp dir and
+interpreter encoding switches only) and the marketplace installer's `git clone`
+and `pip install`/`pip uninstall` (those keep proxy and CA settings and `PIP_*`
+so installs still work). A skill script that read a secret from the process
+environment no longer finds it.
+
 ### Plugin install
 
 The marketplace installer verifies plugin integrity **before** running
-`pip install` (whose build backend executes arbitrary code), and uses
+`pip install` (whose build backend executes arbitrary code), runs `git` and
+`pip` with a [scrubbed environment](#child-process-environment) (no `.env`
+secret reaches the build backend), and uses
 `sys.executable -m pip` for both install and uninstall (no PATH hijack). In
 production an unsigned plugin is **refused by default** (fail-closed); set
 `BASELITH_ALLOW_UNSIGNED_IN_PROD=true` to override, or
@@ -1883,8 +2248,13 @@ await auth.api_keys.revoke_key(leaked_api_key)
 `revoke_user_tokens` wraps `auth.jwt.bump_user_epoch(user_id)`; tokens minted
 through `AuthManager.create_token` carry the epoch (`tv` claim), so any token
 issued before the bump is refused on its next verification. Refresh tokens are
-revoked in their own store — presenting an already-rotated one revokes its
-whole family (see [JWT](#jwt-json-web-token)).
+covered by the same epoch (`issue_refresh_token` stamps it and every rotation
+carries it), so a stolen refresh token stops rotating after the bump — and
+presenting an already-consumed one revokes its whole family (see
+[JWT](#jwt-json-web-token)). For a **federated** (OIDC) identity the same call
+records a timestamp the OIDC verifier refuses older tokens against, provided
+`CACHE_BACKEND=redis`; revoke one federated token with
+`auth.oidc.revoke_token(token)` (see [Auth](../core-modules/auth.md#revoking-a-federated-token)).
 
 **Everyone at once** is a key rotation, not an API call: with a `JWT_KEYS`
 ring, add a new `kid`, point `JWT_ACTIVE_KID` at it, and drop the old entry once

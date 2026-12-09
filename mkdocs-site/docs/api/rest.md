@@ -309,6 +309,28 @@ the run's lease (the run is still executing there); retry once the lease
 expires. A resumed run gets back its persisted inputs (strategy, tool names,
 history) and budget counters.
 
+`POST /approvals/{run_id}/decision` takes `approved` (required) plus
+`tool_name` and `args_digest`: the values `GET /approvals` returned under
+`pending_approval`, echoed so the decision binds to the request the reviewer
+read. A request holds **one** decision. The answers:
+
+| Status | `code` | Meaning |
+| ------ | ------ | ------- |
+| `200` | | Recorded. The body is `{"run_id", "recorded": true, "approved", "bound"}`; `bound` is `true` when `tool_name` and/or `args_digest` was sent and checked, `false` when neither was. |
+| `404` | `not_found` | The run is unknown or holds no pending approval. |
+| `409` | `approval_mismatch` | The pending request is not the one the body names (the run moved on to another call, a stale listing, a retried POST). Nothing is recorded. |
+| `409` | `approval_already_decided` | The request already holds a decision; it is not replaced. |
+| `409` | `approval_conflict` | The checkpoint kept changing under the write; read it again. |
+
+Omitting both `tool_name` and `args_digest` still works but is **deprecated**:
+the decision then applies to whatever the run holds pending when it arrives
+(it still cannot replace an earlier decision), the response says
+`"bound": false`, and the server logs `approval_decision_unbound`. A request
+bound by name only (no `args_digest` in the listing) is bound with `tool_name`
+alone. The reviewer recorded is the shared admin credential
+(`http_basic_admin`), so the audit trail says an administrator decided, not
+which person.
+
 Cursors are **opaque** — do not parse or construct them; the server may change
 the encoding. An invalid cursor returns `400`. Older operator surfaces keep
 their own scheme:
@@ -345,8 +367,9 @@ The framework uses two distinct schemes depending on the surface:
 | Surface | Scheme | Dependency |
 | ------- | ------ | ---------- |
 | Chat (REST + WebSocket), async agent runs, `POST /feedback`, frontend manifest, webhooks / privacy / compliance (plus a capability scope) | API key or Bearer token | `require_user` |
-| Plugin management, `GET /status`, `GET /feedbacks` | API key or Bearer token (`admin` role) | `require_admin` |
-| Indexing, Backstage | API key or Bearer token (`admin` or `job` role) | `require_admin_or_job` |
+| `GET /feedbacks` | API key or Bearer token (`admin` role) | `require_admin` |
+| Plugin management and updates, `GET /status` | API key or Bearer token (`admin` role of the [platform tenant](../advanced/security.md#platform-tenant)) | `platform_admin` |
+| Indexing, Backstage | API key or Bearer token (`admin` or `job` role of the platform tenant) | `platform_admin_or_job` |
 | Admin HTML/analytics/DLQ, `/admin/status`, `/admin/reindex`, tenant admin, prompt catalog, `/runs`, `/approvals`, `/metrics` (while `METRICS_AUTH_REQUIRED=true`, the default) | HTTP Basic Auth | `verify_credentials` |
 
 ### API Key / Bearer token
@@ -571,10 +594,35 @@ turn is metered exactly like one REST request. A rate-limited turn costs an
 `error` frame (with `retry_after` when the limiter supplied one) and the
 connection stays open; a credential that expired or was revoked mid-session
 closes the socket with 4401/4403 at the next turn. This is what keeps a
-long-lived connection from becoming an unmetered channel — the HTTP body-size
-and quota middlewares do not see WebSocket scopes. Cross-site WebSocket
-hijacking is rejected upstream by the CSWSH origin guard
+long-lived connection from becoming an unmetered channel — the HTTP body-size,
+quota and cost-control middlewares do not see WebSocket scopes, so the turn does
+what they do for a request:
+
+- **Quota.** With `QUOTAS_ENABLED`, a turn takes one unit from the caller's
+  identity *and* tenant budgets (the same atomic call `QuotaMiddleware` makes;
+  anonymous callers are not metered, as on HTTP). A turn over budget is refused
+  with an `error` frame (`"Quota exceeded for the daily window"`, or `monthly`)
+  carrying `retry_after` — seconds until the window rolls over, as a string — and
+  the connection stays open. A quota store that cannot answer refuses the turn
+  (`"Quota service unavailable"`, `retry_after` `"5"`) instead of letting it run
+  unmetered. The unit is taken once the frame is known to be a real turn, so a
+  malformed frame burns none, and it is given back when the turn did no work (the
+  chat service failed before it produced a stream); a turn that ran keeps it,
+  however it ends (deadline, disconnect, budget breach).
+- **Cost budget.** Every turn opens a fresh cost context, so the token,
+  graph-query and hop ceilings (`AGENT_MAX_TOKENS`, the graph limits) apply to a
+  socket as they do to a request. A turn that breaches one ends with
+  `{"type": "error", "detail": "Request budget exceeded for this deployment."}`
+  (the same fixed text as the REST `429`; the thresholds stay in the server log)
+  and the connection stays open.
+
+Cross-site WebSocket hijacking is rejected upstream by the CSWSH origin guard
 (`baselith/core/middleware/csrf.py`).
+
+There is no per-identity cap on concurrent sockets: one authenticated caller may
+hold as many connections open as the server's own connection limits allow
+(`UVICORN_LIMIT_CONCURRENCY`), though every turn on each of them is metered as
+above.
 
 **Frames** — the client sends one JSON frame per turn:
 
@@ -588,7 +636,15 @@ and receives typed JSON frames back:
 | ------------ | ------- |
 | `{"type": "chunk", "content": "..."}` | One streamed answer fragment |
 | `{"type": "final"}` | The turn is complete — send the next query |
-| `{"type": "error", "detail": "..."}` | The frame was rejected (missing `query`, over-long query, rate-limited turn — then with `retry_after`), or the turn hit its deadline (`"stream timed out"`, followed by `final`); the connection stays open |
+| `{"type": "error", "detail": "..."}` | The frame was rejected (not a JSON object, a binary frame, missing `query`, over-long query), or the turn was refused (rate-limited, quota exceeded or unavailable — then with `retry_after` — or over its cost budget), or it hit its deadline (`"stream timed out"`, followed by `final`); the connection stays open. Every `error` other than the deadline one ends the turn without a `final` |
+
+An inbound frame is limited to **128 K characters** (`MAX_FRAME_CHARS`), checked
+before the JSON is parsed — a legitimate frame is a query of at most 8000
+characters plus a short `conversation_id`. A larger one closes the socket with
+code **1009** (Message Too Big). The ASGI server's own `--ws-max-size`
+(`UVICORN_WS_MAX_SIZE`, default 1 MiB, see
+[Deployment](../advanced/deployment.md)) still bounds what is *read*; this
+bounds what is *parsed*, whatever the deployment passed.
 
 Each turn's stream runs through the **same size guards as SSE** (4 MB total /
 64 KB per chunk) and the **same wall-clock budget**
@@ -738,8 +794,11 @@ is fine. The plugin-less fallback route behaves the same way.
 ### `GET /status` - System Status
 
 Returns synthetic counters, the active Qdrant collection, and the indexed
-document count. Requires an **admin** API key or Bearer token
-(`require_admin`); HTTP Basic credentials are rejected with `401`.
+document count. Requires an **admin** API key or Bearer token of the
+[platform tenant](../advanced/security.md#platform-tenant)
+(`platform_admin`): an admin bound to another tenant gets `403` (`the
+deployment status spans every tenant; it is limited to platform-level
+credentials`). HTTP Basic credentials are rejected with `401`.
 
 ```bash
 curl -H "X-API-Key: your-admin-api-key" http://localhost:8000/status
@@ -845,7 +904,11 @@ curl -u admin:password "http://localhost:8000/admin/data?days=30&recent_limit=20
 ## Indexing
 
 Document indexing lifecycle (`baselith/plugins/api_routers/routes/index.py`). The whole router
-requires admin or job credentials (`require_admin_or_job`).
+requires admin or job credentials of the
+[platform tenant](../advanced/security.md#platform-tenant)
+(`platform_admin_or_job`): there is one index for the deployment, so a credential
+bound to another tenant gets `403` (`indexing spans every tenant; it is limited
+to platform-level credentials`).
 
 ### `GET /index/status`
 
@@ -900,6 +963,19 @@ token (`require_user`). Accepts a `FeedbackRequest` body (`query`, `answer`,
 `feedback` = `positive`|`negative`, optional `conversation_id`, `sources`,
 `comment`).
 
+`sources` is bounded, on the typed branch and on the legacy fallback branch
+alike (a payload the model refuses, which the route otherwise still accepts with
+its text capped): **at most 50 references**, each within its per-field limits —
+`document_id` and `origin` 256 characters, `title` 512, `url`, `path` and any
+other text field 2048, and a free-form object at most 32 fields with names of at
+most 128 characters. Anything over a limit is a `422` whose `errors` name the
+limit, never the content; a conforming payload is unchanged. The bound matters
+because each distinct `document_id` becomes a graph write
+(`GRAPH_DB_ENABLED`), and those run with a bounded concurrency (8 at a time, the
+module constant `baselith.core.db.feedback.GRAPH_FEEDBACK_CONCURRENCY`, not an
+environment variable) so a request cannot flood the process's thread pool. The `422` of this route no longer echoes the submitted values
+(`input`, `ctx`, `url` are omitted from each error).
+
 ### `GET /feedbacks`
 
 List recorded feedback entries for the caller's tenant, newest first.
@@ -912,8 +988,11 @@ always bounded, an omitted `limit` returns the default page.
 ## Plugin Management API
 
 Hot-reload and lifecycle management for plugins (`baselith/core/plugins/api.py`),
-mounted under the `/api/plugins` prefix. The whole router requires admin
-(`require_admin`).
+mounted under the `/api/plugins` prefix. The whole router requires an admin of
+the [platform tenant](../advanced/security.md#platform-tenant)
+(`platform_admin`): plugins are shared by every tenant, so an admin token bound to
+another tenant gets `403` (`plugin management spans every tenant; it is limited
+to platform-level credentials`) on every route below.
 
 | Method & path                              | Description                                  |
 | ------------------------------------------ | -------------------------------------------- |
@@ -1116,7 +1195,7 @@ can be served by **any** replica, not only the one executing the run — see
 | `409` | Conflict              | Duplicate resource or a job already running |
 | `422` | Unprocessable Entity  | Request validation failed (`code: validation_error`) |
 | `429` | Too Many Requests     | Rate limit exceeded                 |
-| `500` | Internal Server Error | Server error                        |
+| `500` | Internal Server Error | Server error; also `POST /privacy/retention/sweep` when a provider could not purge (`code: retention_sweep_failed`) |
 | `503` | Service Unavailable   | System temporarily unavailable      |
 
 ---

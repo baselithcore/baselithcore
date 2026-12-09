@@ -208,7 +208,7 @@
         "type": "string"
       },
       "ApprovalDecision": {
-        "description": "Reviewer decision payload for a paused run.\n\n``approver`` is **not** the identity. Who decided comes from the\nauthenticated request; a body field is a string the client chose, which\nanswers none of the questions an auditor asks. It is kept only as an\noptional display label recorded beside the real principal.",
+        "description": "Reviewer decision payload for a paused run.\n\n``approver`` is **not** the identity. Who decided comes from the\nauthenticated request; a body field is a string the client chose, which\nanswers none of the questions an auditor asks. It is kept only as an\noptional display label recorded beside the real principal.\n\n``tool_name`` and ``args_digest`` bind the decision to the request the\nreviewer read: echo the values ``GET /approvals`` returned under\n``pending_approval``. When either is sent, the decision is recorded only if\nthe run's pending request still matches it. Omitting both is deprecated:\nthe decision then lands on whatever the run holds pending when it arrives.",
         "properties": {
           "approved": {
             "title": "Approved",
@@ -227,6 +227,19 @@
             "description": "Optional display label. The recorded identity always comes from the authenticated request, never from this field.",
             "title": "Approver"
           },
+          "args_digest": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The arguments the reviewer read (``pending_approval.args_digest`` of the listing). The decision is refused with 409 if the run now waits on a call with other arguments, or on one that carries no digest. Omitting both ``tool_name`` and ``args_digest`` is deprecated.",
+            "title": "Args Digest"
+          },
           "reason": {
             "anyOf": [
               {
@@ -238,6 +251,19 @@
               }
             ],
             "title": "Reason"
+          },
+          "tool_name": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The tool the reviewer read (``pending_approval.tool_name`` of the listing). The decision is refused with 409 if the run now waits on another tool.",
+            "title": "Tool Name"
           }
         },
         "required": [
@@ -253,6 +279,11 @@
             "title": "Approved",
             "type": "boolean"
           },
+          "bound": {
+            "description": "True when the decision was checked against the ``tool_name`` and/or ``args_digest`` the request named; False when it named neither and so applied to whatever the run held pending (deprecated).",
+            "title": "Bound",
+            "type": "boolean"
+          },
           "recorded": {
             "title": "Recorded",
             "type": "boolean"
@@ -265,7 +296,8 @@
         "required": [
           "run_id",
           "recorded",
-          "approved"
+          "approved",
+          "bound"
         ],
         "title": "ApprovalRecorded",
         "type": "object"
@@ -1655,7 +1687,7 @@
           },
           "pending_approval": {
             "additionalProperties": true,
-            "description": "The tool/category awaiting review",
+            "description": "The request awaiting review: ``tool_name``, ``category``, ``args_preview`` and ``args_digest``. Echo ``tool_name`` and ``args_digest`` in the decision so it binds to this request.",
             "title": "Pending Approval",
             "type": "object"
           },
@@ -6217,7 +6249,7 @@
     "/approvals/{run_id}/decision": {
       "post": {
         "deprecated": true,
-        "description": "Record an approve/deny decision on a paused run.\n\nThe decision is consumed by the approval gate on the next resume: the run\ncontinues (approved) or aborts with a denial (denied).\n\nThe reviewer is the **authenticated** admin the Basic Auth dependency\nestablished, not anything the request body claims: an approval is a human\ntaking responsibility for a side effect the policy refused to let the\nagent take alone, and an identity the caller typed is not evidence of who\nthat human was.",
+        "description": "Record an approve/deny decision on a paused run.\n\nThe decision is consumed by the approval gate on the next resume: the run\ncontinues (approved) or aborts with a denial (denied).\n\nThe reviewer is the **authenticated** admin the Basic Auth dependency\nestablished, not anything the request body claims: an approval is a human\ntaking responsibility for a side effect the policy refused to let the\nagent take alone, and an identity the caller typed is not evidence of who\nthat human was. (Every reviewer of this router shares that one admin\ncredential, so the record says *an administrator* decided, not which\nperson; per-person attribution needs per-person authentication in front of\nthe router.)\n\nA request holds **one** decision: a second one on the same request answers\n**409** (``approval_already_decided``) instead of replacing the first, so a\ndenial cannot be overwritten before the resume. With ``tool_name`` and/or\n``args_digest`` the decision is also bound to the request the reviewer read:\none that no longer matches (the run moved on to another call, a stale tab, a\nretried POST) answers **409** (``approval_mismatch``) and records nothing.\n``bound`` in the response says whether such a check was asked for; omitting\nboth fields still works, is deprecated, and is logged.",
         "operationId": "decide_approvals__run_id__decision_post",
         "parameters": [
           {
@@ -6280,6 +6312,21 @@
               }
             },
             "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Conflict"
           },
           "422": {
             "content": {
@@ -7324,7 +7371,7 @@
     "/feedback": {
       "post": {
         "deprecated": true,
-        "description": "Records a feedback (positive|negative) for a generated response.\n- Data is saved to the PostgreSQL database (configurable via the dedicated environment variables).",
+        "description": "Records a feedback (positive|negative) for a generated response.\n- Data is saved to the PostgreSQL database (configurable via the dedicated environment variables).\n- `sources` takes at most 50 references, each within its per-field limits\n  (`document_id` 256 characters, `title` 512, `url`/`path` 2048); more is a 422.",
         "operationId": "feedback_feedback_post",
         "requestBody": {
           "content": {
@@ -8918,7 +8965,7 @@
     "/privacy/retention/sweep": {
       "post": {
         "deprecated": true,
-        "description": "Purge records older than the horizon across retention-aware providers.\n\nThe sweep is deployment-wide \u2014 it deletes expired rows of every tenant \u2014 so\nit is a platform operation: a credential bound to another tenant, whatever\nits scopes, is refused, and a zero horizon (everything) is not accepted.",
+        "description": "Purge records older than the horizon across retention-aware providers.\n\nThe sweep is deployment-wide \u2014 it deletes expired rows of every tenant \u2014 so\nit is a platform operation: a credential bound to another tenant, whatever\nits scopes, is refused, and a zero horizon (everything) is not accepted.\n\nOnly a caller that passed that check runs the sweep as the system tenant\n(the same scope the background scheduler uses): under row-level security\nthe caller's own tenant would reach only its own rows, which is not what\n\"deployment-wide\" promises. A provider that could not purge makes the\nsweep a failure (``500``, code ``retention_sweep_failed``), never a\n``202`` that purged nothing.",
         "operationId": "retention_sweep_privacy_retention_sweep_post",
         "requestBody": {
           "content": {
@@ -8985,6 +9032,21 @@
               }
             },
             "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal Server Error"
           }
         },
         "summary": "Retention Sweep",
@@ -9228,7 +9290,7 @@
     "/prompts/{name}/versions": {
       "post": {
         "deprecated": true,
-        "description": "Register (and persist) a new version of ``name``.",
+        "description": "Register (and persist) a new version of ``name``.\n\nA version is immutable once registered: posting the same ``name`` and\n``version`` with different text answers ``409`` (register a new version and\npromote the label instead). Re-posting identical text is accepted.",
         "operationId": "register_version_prompts__name__versions_post",
         "parameters": [
           {
@@ -9276,6 +9338,21 @@
               }
             },
             "description": "Unauthorized"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Conflict"
           },
           "422": {
             "content": {
@@ -10984,7 +11061,7 @@
     },
     "/v1/approvals/{run_id}/decision": {
       "post": {
-        "description": "Record an approve/deny decision on a paused run.\n\nThe decision is consumed by the approval gate on the next resume: the run\ncontinues (approved) or aborts with a denial (denied).\n\nThe reviewer is the **authenticated** admin the Basic Auth dependency\nestablished, not anything the request body claims: an approval is a human\ntaking responsibility for a side effect the policy refused to let the\nagent take alone, and an identity the caller typed is not evidence of who\nthat human was.",
+        "description": "Record an approve/deny decision on a paused run.\n\nThe decision is consumed by the approval gate on the next resume: the run\ncontinues (approved) or aborts with a denial (denied).\n\nThe reviewer is the **authenticated** admin the Basic Auth dependency\nestablished, not anything the request body claims: an approval is a human\ntaking responsibility for a side effect the policy refused to let the\nagent take alone, and an identity the caller typed is not evidence of who\nthat human was. (Every reviewer of this router shares that one admin\ncredential, so the record says *an administrator* decided, not which\nperson; per-person attribution needs per-person authentication in front of\nthe router.)\n\nA request holds **one** decision: a second one on the same request answers\n**409** (``approval_already_decided``) instead of replacing the first, so a\ndenial cannot be overwritten before the resume. With ``tool_name`` and/or\n``args_digest`` the decision is also bound to the request the reviewer read:\none that no longer matches (the run moved on to another call, a stale tab, a\nretried POST) answers **409** (``approval_mismatch``) and records nothing.\n``bound`` in the response says whether such a check was asked for; omitting\nboth fields still works, is deprecated, and is logged.",
         "operationId": "decide_v1_approvals__run_id__decision_post",
         "parameters": [
           {
@@ -11047,6 +11124,21 @@
               }
             },
             "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Conflict"
           },
           "422": {
             "content": {
@@ -12002,7 +12094,7 @@
     },
     "/v1/feedback": {
       "post": {
-        "description": "Records a feedback (positive|negative) for a generated response.\n- Data is saved to the PostgreSQL database (configurable via the dedicated environment variables).",
+        "description": "Records a feedback (positive|negative) for a generated response.\n- Data is saved to the PostgreSQL database (configurable via the dedicated environment variables).\n- `sources` takes at most 50 references, each within its per-field limits\n  (`document_id` 256 characters, `title` 512, `url`/`path` 2048); more is a 422.",
         "operationId": "feedback_v1_feedback_post",
         "requestBody": {
           "content": {
@@ -13579,7 +13671,7 @@
     },
     "/v1/privacy/retention/sweep": {
       "post": {
-        "description": "Purge records older than the horizon across retention-aware providers.\n\nThe sweep is deployment-wide \u2014 it deletes expired rows of every tenant \u2014 so\nit is a platform operation: a credential bound to another tenant, whatever\nits scopes, is refused, and a zero horizon (everything) is not accepted.",
+        "description": "Purge records older than the horizon across retention-aware providers.\n\nThe sweep is deployment-wide \u2014 it deletes expired rows of every tenant \u2014 so\nit is a platform operation: a credential bound to another tenant, whatever\nits scopes, is refused, and a zero horizon (everything) is not accepted.\n\nOnly a caller that passed that check runs the sweep as the system tenant\n(the same scope the background scheduler uses): under row-level security\nthe caller's own tenant would reach only its own rows, which is not what\n\"deployment-wide\" promises. A provider that could not purge makes the\nsweep a failure (``500``, code ``retention_sweep_failed``), never a\n``202`` that purged nothing.",
         "operationId": "retention_sweep_v1_privacy_retention_sweep_post",
         "requestBody": {
           "content": {
@@ -13646,6 +13738,21 @@
               }
             },
             "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal Server Error"
           }
         },
         "summary": "Retention Sweep",
@@ -13886,7 +13993,7 @@
     },
     "/v1/prompts/{name}/versions": {
       "post": {
-        "description": "Register (and persist) a new version of ``name``.",
+        "description": "Register (and persist) a new version of ``name``.\n\nA version is immutable once registered: posting the same ``name`` and\n``version`` with different text answers ``409`` (register a new version and\npromote the label instead). Re-posting identical text is accepted.",
         "operationId": "register_version_v1_prompts__name__versions_post",
         "parameters": [
           {
@@ -13934,6 +14041,21 @@
               }
             },
             "description": "Unauthorized"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Conflict"
           },
           "422": {
             "content": {

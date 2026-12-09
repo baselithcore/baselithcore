@@ -244,16 +244,23 @@ class CheckpointScope(_ScopeFactory):
         *,
         category: str = "tool",
         occurrence: int | None = None,
+        persisted_args: Any | None = None,
     ) -> Any:
-        """Execute or replay one step under this scope's prefix."""
+        """Execute or replay one step under this scope's prefix.
+
+        ``persisted_args`` is what the step stores as its arguments when that
+        is not what keys it (see ``CheckpointManager.run_step``).
+        """
         if occurrence is None:
             occurrence = self._occurrences.next(tool_name, args)
+        stored = {} if persisted_args is None else {"persisted_args": persisted_args}
         return await self.root.run_step(
             f"{self.path}/{tool_name}",
             args,
             fn,
             category=category,
             occurrence=occurrence,
+            **stored,
         )
 
     def approval_decision(

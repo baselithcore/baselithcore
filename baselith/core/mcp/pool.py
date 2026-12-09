@@ -11,6 +11,8 @@ import asyncio
 from typing import Any
 
 from baselith.core.mcp.client import MCPClient, MCPServerInfo, MCPToolInfo
+from baselith.core.mcp.tool_pins import ToolPins
+from baselith.core.mcp.tool_review import server_ref_of
 from baselith.core.observability.logging import get_logger
 
 logger = get_logger(__name__)
@@ -31,6 +33,10 @@ class MCPConnectionPool:
     def __init__(self) -> None:
         """Initialize connection pool."""
         self._clients: dict[str, MCPClient] = {}
+        # What each server named here advertised when it was first listed; it
+        # outlives the client, so that a server removed and mounted again under
+        # its name is compared with what was approved.
+        self._pins: dict[str, ToolPins] = {}
         self._lock = asyncio.Lock()
 
     async def add_server(self, name: str, server_script: str) -> MCPServerInfo:
@@ -41,6 +47,7 @@ class MCPConnectionPool:
 
             client = MCPClient(server_script, server_name=name)
             info = await client.connect()
+            self._adopt_pins(name, client)
             self._clients[name] = client
 
             return info
@@ -78,9 +85,36 @@ class MCPConnectionPool:
                 # The tool-list reviewers see the server under this name.
                 client.server_name = name
             info = await client.connect(env=env)
+            self._adopt_pins(name, client)
             self._clients[name] = client
 
             return info
+
+    def _adopt_pins(self, name: str, client: MCPClient) -> None:
+        """Give a re-mounted server the pins of the one it replaces.
+
+        Only when it is the same server (same identity): an operator who points
+        the name at another server has changed what is mounted, not had it
+        changed under them, and the new server pins afresh.
+        """
+        identity = server_ref_of(client).identity
+        client.tool_pins.identity = identity
+        earlier = self._pins.get(name)
+        if earlier is not None and earlier.identity == identity:
+            client.tool_pins = earlier
+        else:
+            self._pins[name] = client.tool_pins
+
+    def approve_tool(self, server_name: str, tool_name: str) -> bool:
+        """Accept the changed contract server *server_name* advertises for a tool.
+
+        Returns:
+            ``True`` when a withheld change was approved.
+
+        Raises:
+            KeyError: No server of that name is mounted.
+        """
+        return self.get_client(server_name).approve_tool(tool_name)
 
     async def remove_server(self, name: str) -> None:
         """Disconnect and remove a server."""

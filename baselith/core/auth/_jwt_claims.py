@@ -23,7 +23,9 @@ logger = get_logger(__name__)
 # folds user-influenced data into ``extra_claims`` mint a token asserting an
 # arbitrary tenant. ``family`` IS reserved: it chains a refresh token to its
 # rotation lineage for theft detection, so a caller-supplied value could graft a
-# token onto (or detach it from) another lineage.
+# token onto (or detach it from) another lineage. ``family_iat`` IS reserved for
+# the same reason: it is the lineage's origin time, which the absolute refresh
+# lifetime is measured from, so a caller-supplied value could reset the clock.
 _RESERVED_CLAIMS = frozenset(
     {
         "sub",
@@ -37,6 +39,7 @@ _RESERVED_CLAIMS = frozenset(
         "scopes",
         "type",
         "family",
+        "family_iat",
         "tenant_id",
         "tv",
         # RFC 8693 delegation markers. ``act`` decides re-delegation refusal

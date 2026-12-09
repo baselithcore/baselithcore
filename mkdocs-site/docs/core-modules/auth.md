@@ -32,7 +32,9 @@ each concern can be read (and reviewed) on its own:
 | `baselith.core.auth._jwt_issue` | `TokenIssuanceMixin` — **minting**: assembling the claim set for access and refresh tokens and handing it to the key ring. Never touches Redis. |
 | `baselith.core.auth._jwt_keys` | `JWTKeyRing` — signing/verification key material, `kid` selection, algorithm safety. |
 | `baselith.core.auth._jwt_claims` | The reserved-claim set and the `extra_claims` sanitizer. |
-| `baselith.core.auth._token_epoch` | `TokenEpochMixin` — per-user token epochs for bulk invalidation. |
+| `baselith.core.auth._token_epoch` | `TokenEpochMixin` — per-user token epochs for bulk invalidation, and the bump timestamp that dates them for tokens carrying no epoch. |
+| `baselith.core.auth._jwt_rotation` | `RefreshRotationMixin` — refresh-token **rotation**: atomic single-use consumption, epoch binding and the absolute lifetime. Also `issue_refresh_token`. |
+| `baselith.core.auth.oidc` | `OIDCVerifier` — federated verification (JWKS lifetime, discovery, local revocation); its helpers are `_oidc_claims` (claim → identity mapping), `_oidc_http` (https and size rules), `_oidc_jwks` (the stale-while-revalidate JWKS cache) and `_oidc_revocation` (the deny-list). |
 
 The public surface is unchanged: `create_token`, `create_refresh_token`,
 `verify_token`, `revoke_token` and `rotate_refresh_token` are all methods on
@@ -47,14 +49,28 @@ The public surface is unchanged: `create_token`, `create_refresh_token`,
 When a user authenticates, the system generates a pair of tokens:
 
 - **Access Token**: Short-lived token for API requests. Lifetime is `SecurityConfig.access_token_lifetime` — default `3600` s (1 h), env `AUTH_ACCESS_TOKEN_LIFETIME` (legacy alias `AUTH_SESSION_LIFETIME`), floor 60 s.
-- **Refresh Token**: Long-lived token for obtaining new access tokens — 7 days, the `JWTHandler` constructor default `refresh_lifetime=604800`; `AuthManager` does not pass it through, so there is no settings knob for it. BaselithCore implements **Refresh Token Rotation**, where using a refresh token revokes it and issues a new pair.
+- **Refresh Token**: Long-lived token for obtaining new access tokens — 7 days per token, the `JWTHandler` constructor default `refresh_lifetime=604800`; `AuthManager` does not pass it through, so there is no settings knob for it. A *lineage* of rotated refresh tokens is bounded separately: `JWT_REFRESH_ABSOLUTE_LIFETIME_DAYS` (default `30`, `0` disables) caps how long one login can keep being rotated. BaselithCore implements **Refresh Token Rotation**, where using a refresh token consumes it and issues a new pair.
 
 ### Token Rotation Flow
 
 1. Client sends a valid `refresh_token`.
-2. `AuthManager` verifies and **immediately revokes** (blacklists) the token.
-3. A new `access_token` and `refresh_token` are returned to the client.
-4. If a leaked refresh token is reused, the rotation fails as the token is already blacklisted, protecting the account.
+2. `AuthManager` verifies it (never from the short verify cache), checks the lineage has not reached its absolute lifetime, and checks the token against the user's current [epoch](#invalidating-tokens-you-do-not-hold).
+3. It **consumes** the token's `jti` with one atomic set-if-absent write (`SET NX EX`). Two concurrent rotations of one token cannot both win: the loser is treated as a replay and the whole [family is revoked](#refresh-token-family-revocation).
+4. A new `access_token` and `refresh_token` are returned. Both carry the epoch read in step 2 (`tv`), so a later "sign out everywhere" ends them too, and the refresh token keeps the lineage's login time (`family_iat`).
+5. If a leaked refresh token is reused, the rotation fails as the token is already consumed, protecting the account.
+
+Roles are **carried** across rotation, not re-read: the framework owns no user
+store, so there is nothing here to ask whether a role was withdrawn. Apply a role
+change by calling `revoke_user_tokens`: the next rotation then fails and the user
+signs in again through a login that consults your store. Explicit `scopes` are not
+carried (the refresh token has no field for them; the rotated access token derives
+its scopes from its roles).
+
+Issue the refresh token that starts a lineage with the async
+`await handler.issue_refresh_token(user_id, roles, tenant_id)`, which stamps the
+user's current epoch the way `AuthManager.create_token` does for access tokens. The
+synchronous `create_refresh_token(..., token_epoch=None)` still works, but a token
+minted without an epoch is covered only by the weaker rule below.
 
 ### Token Verification
 
@@ -122,6 +138,31 @@ Rotating a key is three steps, each individually safe:
    `JWT_KEYS=new=<new>`.
 
 Skipping step 1 is exactly what makes a naive rotation log everyone out.
+
+**Retiring `SECRET_KEY` itself.** The three steps rotate the key that *signs*.
+While a ring is configured, a token carrying **no `kid`** (minted before the ring,
+or by a peer on the old config) is still verified against `SECRET_KEY` and every
+ring entry, so a `SECRET_KEY` that leaked keeps minting accepted tokens after you
+have rotated. Retire it as a fourth step:
+
+1. Once the tokens minted before the ring have expired (one access lifetime for
+   access tokens, `JWT_REFRESH_ABSOLUTE_LIFETIME_DAYS` for refresh tokens), set
+   `JWT_ACCEPT_LEGACY_SECRET_KEY=false`. From then on a ring refuses **every**
+   kid-less token (`InvalidTokenError`, logged as `jwt_verification_failed`), and
+   `SECRET_KEY` verifies nothing unless you also list it in `JWT_KEYS`. Replace
+   `SECRET_KEY` with a fresh value afterwards if you wish: it only has to satisfy
+   the 32-character floor.
+
+The default is `true` (today's behaviour). With a ring configured and the flag
+still on, production startup logs a `jwt_ring_accepts_legacy_secret_key` WARNING
+that names the variable. The flag has no effect without a ring, or under an
+asymmetric algorithm (the HMAC secret is never a verification candidate there).
+
+Every HMAC ring entry must be at least **32 characters** — the floor `SECRET_KEY`
+already has, because under HS256 each entry can sign a token this deployment
+accepts. A shorter entry raises `ValueError` when the handler is built (startup),
+naming the `kid` and never the value. Asymmetric rings hold public keys and have
+no such floor.
 
 Tokens minted before a ring was configured carry no `kid`; they are tried
 against every key in turn, so introducing the ring breaks nothing in flight.
@@ -198,9 +239,26 @@ dependency. Three consequences worth knowing:
   otherwise a caller could opt a token out of the invalidation the claim exists
   to enforce.
 
-Tokens minted before epochs existed carry no `tv` and are accepted unchanged:
-rejecting them would sign out every active user on deploy, and their own expiry
-closes the gap within one access-token lifetime.
+**Refresh tokens carry the epoch too**, and so does every token a rotation mints,
+so a stolen refresh token stops rotating after `revoke_user_tokens` and the access
+token it would have minted cannot outlive the next bump.
+
+Tokens minted before epochs existed carry no `tv`:
+
+- an **access** token without one is accepted unchanged: rejecting them would sign
+  out every active user on deploy, and their own expiry closes the gap within one
+  access-token lifetime;
+- a **refresh** token without one lives for days, so it degrades safely instead:
+  while the user's epoch is still the initial value (never bumped) it keeps
+  working until it expires; once the user has been bumped it is refused if it was
+  minted before the bump, judged by its `iat` against the timestamp each bump now
+  records (`{cache_prefix}:jwt_user_revoked_at:{user_id}`). A token minted after
+  the bump by a caller that does not stamp `tv` is not locked out. If the
+  timestamp is missing (a bump that could not record it) the token is refused,
+  and `revoke_user_tokens` reports `False` in that case so the caller retries.
+
+The same timestamp is what ends **federated** (OIDC) sessions: see
+[Revoking a federated token](#revoking-a-federated-token).
 
 ---
 
@@ -280,10 +338,21 @@ claim — the `jti` of the first token in its rotation lineage — and reuse of 
 3. Every descendant in the lineage — including the thief's freshly rotated
    token — is rejected with *"Token family has been revoked"*.
 
+Consumption is atomic: the rotation writes the `jti` with `SET NX EX`, so two
+simultaneous rotations of one token cannot both succeed. Before, the token was
+checked and *then* written, and both callers walked away with a valid descendant
+without reuse detection ever firing. The loser of the race is a replay by
+definition and revokes the family exactly as a late reuse does. A Redis that cannot
+record the consumption fails the rotation (no tokens rather than tokens whose
+single use was never recorded).
+
 `family` is a **reserved claim**: caller-supplied `extra_claims` cannot graft
-a token onto (or detach it from) another lineage. Legacy refresh tokens minted
-before the claim keep rotating and start a fresh family on first rotation.
-Access-token verification performs no family lookups (no added latency).
+a token onto (or detach it from) another lineage. So is `family_iat`, the
+lineage's login time: rotation refuses once `now - family_iat` reaches
+`JWT_REFRESH_ABSOLUTE_LIFETIME_DAYS`, and a new refresh token's `exp` never
+exceeds `family_iat` plus that cap. Legacy refresh tokens minted before the claims
+keep rotating, start a fresh family on first rotation, and are measured from their
+own `iat`. Access-token verification performs no family lookups (no added latency).
 
 ---
 
@@ -749,15 +818,101 @@ graph LR
 ### How verification works
 
 1. The IdP's JWKS endpoint is resolved — either the explicit `OIDC_JWKS_URL`, or
-   discovered from `{OIDC_ISSUER}/.well-known/openid-configuration`.
+   discovered from `{OIDC_ISSUER}/.well-known/openid-configuration`. The
+   discovery document's own `issuer` must equal `OIDC_ISSUER` exactly (OIDC
+   Discovery §4.3), and the `jwks_uri` it names is held to the same rules as a
+   configured URL (below).
 2. The signing key for the token's `kid` is looked up in the cached JWKS
-   (fetched through the SSRF-pinned path, in a worker thread so the event
-   loop never blocks). An unknown `kid` forces a re-fetch at most once per
-   60 s, single-flight across concurrent requests, and a failed fetch backs
-   off for 5 s — the `kid` comes from an unverified header, so without the
-   limit every forged token would cost one outbound call to the IdP.
+   (fetched through the SSRF-pinned path; the lookup runs in a worker thread so
+   the event loop never blocks). The cache is **stale-while-revalidate**: once
+   the set is older than `OIDC_JWKS_MAX_AGE_SECONDS` (default 3600, min 60)
+   every request keeps verifying against it while **one** background thread
+   fetches the replacement. A slow or unreachable provider therefore never
+   stalls a request and never holds a worker thread for its latency; a key the
+   provider withdrew is honoured from the request after the refresh lands (it
+   used to keep verifying until the process restarted). A failed refresh is
+   logged at ERROR (`oidc_jwks_refresh_failed_serving_stale`) and retried after
+   5 s, and the last known set keeps serving (an IdP outage must not sign
+   everyone out) up to a **hard ceiling** of 24 h after the last good fetch
+   (twice `OIDC_JWKS_MAX_AGE_SECONDS` if that is longer). Past it, with the
+   provider still unreachable, tokens are refused (fail closed,
+   `oidc_jwks_past_ceiling_refusing` at ERROR).
+   Callers wait only where they must, and then for **one** fetch shared by all of
+   them, for at most 15 s: the very first fetch, a set past the ceiling, and an
+   unknown `kid` (a key rotation), which forces a re-fetch at most once per
+   60 s — the `kid` comes from an unverified header, so without that limit every
+   forged token would cost one outbound call to the IdP.
 3. The signature (`RS256`/`ES256`), `iss`, `aud`, and `exp` are validated.
-4. Claims are mapped to an `AuthUser` (see below).
+4. A token that identifies itself as an **ID token** is refused (below).
+5. The local deny-list is consulted (below).
+6. Claims are mapped to an `AuthUser` (see below).
+
+### Transport rules
+
+- `OIDC_ISSUER`, `OIDC_JWKS_URL` and the discovered `jwks_uri` must be
+  **`https`**. Over plain `http` anyone on the path can substitute their own keys
+  and mint any identity. The one exemption is a **loopback** host (`localhost`,
+  `127.0.0.0/8`, `::1`) for a provider on the developer's own machine; there is no
+  setting to widen it. A configured URL that fails the rule leaves OIDC
+  **unconfigured** (`is_configured` is `False`, an ERROR names the variable), so
+  tokens fall through to local verification only; local auth is unaffected.
+- Discovery and JWKS bodies are read with a **1 MiB cap on the decoded size**,
+  enforced while the body is inflated (the synchronous twin of
+  [`bounded_body`](security.md#bounded-bodies): `identity`, `gzip` and `deflate`
+  only, `Accept-Encoding: gzip, deflate` is sent, anything else is refused before it
+  is read), so a provider (or anything in front of it) cannot stream, or
+  compress, its way past the cap through a request a forged `kid` can trigger.
+
+### Revoking a federated token
+
+The IdP owns these tokens, but "sign out everywhere", an account disable or a
+leaked access token must take effect here without waiting for `exp`. The verifier
+keeps a local deny-list on the same storage the local JWT blacklist uses:
+
+```python
+await auth.oidc.revoke_token(token)        # this token, until its own exp
+await auth.revoke_user_tokens(user_id)     # every token issued up to now
+await auth.oidc.revoke_user(user_id)       # same stamp, without a local epoch bump
+```
+
+- **Per token**: the entry is keyed on the issuer and an identifier of that token
+  which the holder cannot change without invalidating the signature: its `jti`,
+  else its `uti` (what Entra access tokens carry instead), else a digest of the
+  signed header and payload. It is never derived from the signature segment or the
+  token string: the holder can rewrite those (non-canonical base64url trailing
+  bits, `=` padding, ECDSA's `(r, n-s)` twin signature) and the token still
+  verifies, which would let a revoked token back in with one edited character. The
+  entry lives until `exp`. `revoke_token` verifies the token first, so it cannot be
+  used to blacklist someone else's `jti`.
+- **Per user**: a federated token carries no epoch of ours, so it is judged by
+  *time*: a token whose `iat` is at or before the user's last invalidation (or that
+  has no `iat`) is refused. That timestamp is the very key `revoke_user_tokens`
+  writes, so one call ends local and federated sessions of that identity. It is
+  keyed on the identity claim's value; one verifier trusts one issuer, so the
+  issuer would add nothing to the key.
+- **Storage**: Redis when `CACHE_BACKEND=redis` (shared by every worker, survives a
+  restart); otherwise a process-local store, and production logs
+  `oidc_revocation_store_per_process`. With the process-local store a revocation is
+  not seen by other workers and `revoke_user_tokens` (which writes to Redis) does
+  not reach it: set `CACHE_BACKEND=redis` for federated revocation to be effective.
+- **Fail mode**: an unreachable Redis refuses the token (as the local blacklist
+  does), and `revoke_token`/`revoke_user` return `False` so the caller does not
+  report a revocation that was not recorded.
+
+!!! note "`AuthManager.revoke_token` and OIDC"
+    `AuthManager.revoke_token` still forwards only to the local JWT handler. For a
+    federated token call `auth.oidc.revoke_token(token)` as well.
+
+### ID tokens are not bearer credentials
+
+An ID token is addressed to the *client* to prove who signed in; it is not a
+credential for an API. A token is refused (generic `Invalid OIDC token`, logged as
+`oidc_id_token_refused` with the marker) when it says so itself: it carries
+`at_hash` or `c_hash` (defined only for ID tokens), its `typ` header is an
+`id_token` value, or its `typ` claim is `ID` (Keycloak's label). Only unambiguous
+markers count, because providers disagree on `typ`: a token with no `typ`, with
+`JWT`, or with `at+jwt` (RFC 9068) is accepted as before. There is no switch: send
+the access token.
 
 ### Claim mapping
 
@@ -767,6 +922,14 @@ graph LR
 | `OIDC_ROLES_CLAIM`    | `roles`   | roles (translated via `OIDC_ROLE_MAP`)   |
 | `OIDC_SCOPES_CLAIM`   | `scope`   | capability scopes (space-string or array)|
 | `OIDC_TENANT_CLAIM`   | *(none)*  | `AuthUser.tenant_id`                      |
+
+With `OIDC_TENANT_CLAIM` **unset** every federated identity is in the `default`
+tenant (a single-tenant deployment). With it **set**, a token that does not carry
+the claim — or carries something that is not a plain string or number — is
+**refused** with the generic `Invalid OIDC token` (the log line
+`oidc_tenant_claim_missing` names the claim). Before, it fell back to `default`,
+which is the operator's own tenant: an identity the provider never placed in a
+tenant landed beside the deployment's own data.
 
 IdP group/role strings are translated to BaselithCore [roles](#role-based-access-control-rbac)
 via `OIDC_ROLE_MAP`; unmapped identities receive `OIDC_DEFAULT_ROLE` (`user`).
@@ -810,6 +973,8 @@ This ensures that even if a Redis instance is compromised, the original API keys
 Failed admin login attempts are tracked in Redis. After **5 consecutive failures** within a 60-second window, the account is locked for **15 minutes**. A successful login clears the counter.
 
 This protects against brute-force attacks on the `/admin` interface without requiring an external WAF.
+
+The lock is per source address, so a guesser with many addresses gets a fresh budget from each. Failed verifications from every source are therefore also charged to one **global ceiling** (50 in a minute, derived from the per-source threshold); while it is tripped, a source that has not signed in as admin within the last 12 hours gets the same `429` before its credential is compared. See [Admin Account Lockout](../advanced/security.md#admin-account-lockout) for what it protects and what it does not. In production a plaintext `ADMIN_PASS` shorter than 16 characters is refused at startup unless `ADMIN_PASS_HASHED` is set.
 
 !!! info "Redis-down fallback"
     If Redis is temporarily unavailable, admin lockout state falls back to an **in-memory counter** within the current process. This ensures brute-force protection is maintained even during Redis outages, though the in-memory state is not shared across multiple worker processes.
@@ -888,6 +1053,20 @@ from baselith.core.context import get_current_tenant_id
 tenant = get_current_tenant_id()  # Always correct — set by enforce_auth
 ```
 
+### The platform tenant
+
+Roles say what a credential may do, not where. The tenant on the principal
+decides whether it may reach the surfaces that act on the **whole deployment**
+(plugin management and updates, the Backstage export, indexing, `GET /status`, the
+compliance registers, the retention sweep): only a credential bound to the
+platform tenant may, whatever its role. The predicate is
+`baselith.core.auth.platform.is_platform_user(user)`
+(`user.tenant_id == platform_tenant_id()`), the tenant is `PLATFORM_TENANT_ID`
+(`default` unless set), and the route-side gate is
+`baselith.core.middleware.platform_guard`. API keys and tokens without a tenant
+claim carry `default`, so a multi-tenant deployment sets a dedicated id. See
+[Platform tenant](../advanced/security.md#platform-tenant).
+
 ### Reserved tenant ids cannot be minted
 
 `baselith.core.context.RESERVED_TENANT_IDS` (currently `{"system"}`) names identities the
@@ -934,9 +1113,17 @@ Settings are managed via `SecurityConfig` in `baselith/core/config/security.py`.
 | `OIDC_JWKS_URL`        | `None`  | Explicit JWKS endpoint (else discovered from the issuer)     |
 | `OIDC_ALGORITHMS`      | `RS256` | Accepted signing algorithms (comma-separated)               |
 | `OIDC_ROLE_MAP`        | -       | `idp_role:app_role,...` mapping to BaselithCore roles        |
+| `OIDC_JWKS_MAX_AGE_SECONDS` | `3600` | Longest the cached OIDC JWKS is trusted before it is re-fetched (min 60), see [How verification works](#how-verification-works) |
+| `JWT_REFRESH_ABSOLUTE_LIFETIME_DAYS` | `30` | Longest one login's refresh lineage may be rotated; `0` disables the cap, see [Token Rotation Flow](#token-rotation-flow) |
+| `JWT_ACCEPT_LEGACY_SECRET_KEY` | `true` | With a `JWT_KEYS` ring, keep verifying kid-less tokens against `SECRET_KEY`; `false` retires it, see [Key rotation](#key-rotation-without-logging-everyone-out) |
 
-The refresh-token lifetime has no variable: `AuthManager` constructs
-`JWTHandler` without overriding its `refresh_lifetime=604800` (7 days) default.
+The last three live in `TokenLifecycleConfig`
+(`baselith/core/config/token_lifecycle.py`), not `SecurityConfig`, which sits at the
+file-size cap; they bind the same environment the same way.
+
+The refresh-token lifetime of a *single* token has no variable: `AuthManager`
+constructs `JWTHandler` without overriding its `refresh_lifetime=604800` (7 days)
+default. The lineage cap above is what bounds repeated rotation.
 
 !!! warning "Security"
     Never deploy to production with a `SECRET_KEY` shorter than 32 characters or the default `admin` password. The system will issue a warning at startup if insecure defaults are detected.

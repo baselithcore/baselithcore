@@ -20,7 +20,8 @@ from cryptography.hazmat.primitives.hashes import SHA256
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from pydantic import SecretStr
 
-from baselith.core.security.encryption import FieldEncryptor, _derive_key
+from baselith.core.security.encryption import FieldEncryptor
+from baselith.core.security.key_material import derive_key as _derive_key
 
 _KEY_BYTES = 32
 _TENANT_INFO_PREFIX = b"baselithcore.tenant-encryption.v1:"

@@ -40,9 +40,14 @@ Later sources win:
 1. field defaults (this page);
 2. the repository `.env`, loaded once at import time;
 3. the process environment;
-4. a secret read through the secrets provider, when the variable names one
-   (`SECRETS_BACKEND=file` plus `SECRETS_DIR` resolves `NAME` from
-   `<SECRETS_DIR>/NAME`, the Docker/Kubernetes convention).
+4. a mounted file named by `<NAME>_FILE`, for a credential of `SecurityConfig` or
+   `StorageConfig` (`SECRET_KEY_FILE=/run/secrets/secret_key` supplies
+   `SECRET_KEY`, the Docker/Kubernetes convention). It applies only while the
+   variable itself is unset or empty, so the process environment still wins.
+
+`SECRETS_BACKEND` / `SECRETS_DIR` choose where connector credentials and plugin
+secrets are read through `get_secret()`; they do not supply the settings on this
+page.
 
 Keep `.env` for local development. In production prefer real environment
 variables for configuration and mounted files for secrets, so credentials never
@@ -540,6 +545,14 @@ Declared in `baselith.core.config.orchestration`.
 | `ROUTER_RETRIEVAL_LIMIT` | `int` | `50` | Number of entities to retrieve from vector store (N >> K) |
 | `ROUTER_SCORE_THRESHOLD` | `float` | `0.7` | Minimum similarity score for tool retrieval |
 
+## Platform tenant configuration
+
+Declared in `baselith.core.config.platform_tenant`.
+
+| Variable | Type | Default | Description |
+| --- | --- | --- | --- |
+| `PLATFORM_TENANT_ID` | `str` | `default` | Tenant whose credentials may operate the deployment-wide control plane. A credential bound to any other tenant gets 403 there, whatever its role. The default 'default' is where API keys and tokens without a tenant claim land, which suits a single-tenant deployment. In a multi-tenant one set a dedicated id (for example 'platform'): a claim-less token then falls back to 'default' and is an ordinary tenant with no platform power. Credentials must carry the id (a JWT or OIDC tenant claim equal to it); the framework-reserved 'system' tenant is refused. |
+
 ## One-click plugin update (host installs): the updater's and the console's settings
 
 Declared in `baselith.core.config.plugin_update_apply`.
@@ -800,6 +813,7 @@ Declared in `baselith.core.config.security`.
 | `API_KEYS_SCOPED` :material-key: | `Annotated[dict[SecretStr, set[str]], NoDecode]` | *computed* | Least-privilege scoped API keys: map of key -> set of capability scopes (see baselith.core.auth.scopes). Supplied as "key1=chat:read\|chat:write,key2=webhooks:write" — entries comma-separated, key and scope-list split on the first '=', and scopes within a list pipe-separated (scopes themselves contain ':'). Keys are SecretStr like every other credential field: a repr()/Sentry capture of the config prints '**********', never the key material. NoDecode: keep pydantic-settings from JSON-decoding the raw env string so the validator below receives it verbatim. |
 | `API_KEYS_USER` :material-key: | `Annotated[set[SecretStr], NoDecode]` | *computed* | API Keys (wrapped in SecretStr to prevent accidental leakage via repr/logs/Sentry) |
 | `API_KEY_ENABLED`<br>also accepts `SECURITY_API_KEY_ENABLED` | `bool` | `True` | Master switch for API-key authentication. When false, API keys are rejected entirely. |
+| `API_KEY_PER_KEY_PRINCIPAL` | `bool` | `True` | Give each configured API key its own principal id, '&lt;class>:&lt;12 hex of its digest>', so history, quota and audit separate per key. False restores one shared id per key class (user-api, admin-api, job-service, scoped-api). |
 | `API_KEY_REVOCATION_FAIL_MODE` | `Literal['closed', 'open']` | `closed` | What to do when the shared API-key revocation denylist is unreadable: 'closed' (default) rejects the key, 'open' accepts it on process-local state. |
 | `AUTH_ACCESS_TOKEN_LIFETIME`<br>also accepts `AUTH_SESSION_LIFETIME` | `int` | `3600` | Access-token lifetime in seconds (default 1h; legacy alias AUTH_SESSION_LIFETIME). Refresh tokens keep the JWTHandler default of 7 days. |
 | `AUTH_FAILURE_LIMIT_PER_MINUTE` | `int \| None` | `20` | Per-source-IP budget for *failed* authentication attempts within the rate-limit window. Unlike the per-role limits above (which meter only already-authenticated traffic), this throttles credential brute-force / stuffing on every `require_*` route: once an IP exceeds this many rejected auth attempts it receives 429 instead of an unmetered stream of 401s. Successful auth never touches this counter, so a generous default does not penalise a mistyped token or a NAT'd client. Set to None to disable (not recommended — leaves authenticated routes brute-forceable). |
@@ -841,7 +855,7 @@ Declared in `baselith.core.config.security`.
 | `RATE_LIMIT_JOB_PER_MINUTE` | `int \| None` | *empty* |  |
 | `RATE_LIMIT_USER_PER_MINUTE` | `int \| None` | `60` |  |
 | `RATE_LIMIT_WINDOW_SECONDS` | `int` | `60` |  |
-| `SECRETS_BACKEND` | `str` | `env` | 'env' (default, current behaviour) or 'file' (Docker/K8s mounted secrets), plus any backend an installed package declares under the baselith.secrets_providers entry-point group (or registered in-process). |
+| `SECRETS_BACKEND` | `str` | `env` | Where get_secret() reads CONNECTOR credentials: 'env' (default), 'file' (Docker/K8s mounted secrets) or a backend an installed package declares under the baselith.secrets_providers entry point. It does NOT supply the settings in this class — those take &lt;NAME>_FILE (documented in the config reference). |
 | `SECRETS_DIR` | `str \| None` | *empty* |  |
 | `SECRET_KEY` :material-key: | `SecretStr \| None` | *empty* |  |
 | `SECURITY_HEADERS_ENABLED` | `bool` | `True` |  |
@@ -988,6 +1002,16 @@ Declared in `baselith.core.config.thirdparty`.
 | --- | --- | --- | --- |
 | `THIRDPARTY_REGISTER_DB_PATH` | `str \| None` | *empty* |  |
 
+## Token-lifecycle configuration: refresh-token lifetime, HMAC ring posture, JWKS age
+
+Declared in `baselith.core.config.token_lifecycle`.
+
+| Variable | Type | Default | Description |
+| --- | --- | --- | --- |
+| `JWT_ACCEPT_LEGACY_SECRET_KEY` | `bool` | `True` | With a JWT_KEYS ring configured, keep verifying kid-less tokens against SECRET_KEY (default). Set false once the tokens minted before the ring have expired, so a leaked SECRET_KEY is retired by rotating through the ring. No effect without a ring. |
+| `JWT_REFRESH_ABSOLUTE_LIFETIME_DAYS` | `int` | `30` | Absolute lifetime of a refresh-token family in days, counted from the login that started it; rotation past it is refused and the user signs in again. 0 disables the cap. |
+| `OIDC_JWKS_MAX_AGE_SECONDS` | `int` | `3600` | Maximum age in seconds of the cached OIDC JWKS before it is re-fetched (single flight). If the provider cannot be reached the last known set keeps serving and the fetch is retried shortly. |
+
 ## AI-transparency configuration (EU AI Act Article 50)
 
 Declared in `baselith.core.config.transparency`.
@@ -1060,6 +1084,7 @@ Declared in `baselith.core.config.workflows`.
 
 | Variable | Type | Default | Description |
 | --- | --- | --- | --- |
+| `WORKFLOWS_AUTONOMY_LEVEL` | `str` | *empty* | Approval policy of catalog workflow runs: supervised \| semi_autonomous \| fully_autonomous. Empty (the default) keeps today's behaviour: no node is held for approval, because a run carries no policy. When set, a run carries one at that level, with the run's durable checkpoint as the approval channel (decide through /approvals, then resume), and HTTP nodes whose method writes (anything but GET/HEAD/OPTIONS) and CODE nodes go through the same approval gate TOOL nodes use. A value that is not one of the three is read as `supervised`, never as "off". |
 | `WORKFLOWS_CODE_ENABLED` | `bool` | `False` | Allow CODE nodes, which run a Python snippet in the sandbox (Docker or microVM). Off by default: a definition can be uploaded through the API, so a node that runs code turns "may save a workflow" into "may run code". |
 | `WORKFLOWS_DIR` | `str \| None` | *empty* | Directory of `*.yaml` / `*.yml` / `*.json` definitions loaded at startup. Definitions saved through the API are written back here; without it the catalog is memory-only and an API upload is lost on restart. |
 | `WORKFLOWS_ENABLED` | `bool` | `False` | Master switch: loads the catalog, mounts the /workflows router and registers opted-in workflows as MCP tools. |
@@ -1111,4 +1136,4 @@ baselith config env        # unknown or misspelled variables in the environment
 baselith doctor            # connectivity and configuration diagnostics
 ```
 
-749 settings documented.
+755 settings documented.

@@ -19,6 +19,7 @@ from baselith.core.orchestration.checkpoint import (
     RESUMABLE_STATUSES,
     Checkpoint,
 )
+from baselith.core.orchestration.checkpoint_erasure import subject_run_ids
 from baselith.core.orchestration.checkpoint_errors import (
     CheckpointConflictError,
     CheckpointLeaseHeldError,
@@ -257,6 +258,22 @@ class InMemoryCheckpointStore:
     async def delete(self, run_id: str) -> None:
         self._store.pop(run_id, None)
         self._history.pop(run_id, None)
+
+    async def find_subject_runs(self, subject_id: str, tenant_id: str) -> list[str]:
+        """Run ids the subject started in the tenant (this process only)."""
+        return subject_run_ids(self._store.values(), subject_id, tenant_id)
+
+    async def erase_runs(self, run_ids: list[str], tenant_id: str) -> int:
+        """Delete runs and their snapshots; returns the runs removed."""
+        removed = 0
+        for run_id in run_ids:
+            stored = self._store.get(run_id)
+            if stored is None or (stored.get("tenant_id") or "default") != tenant_id:
+                continue
+            del self._store[run_id]
+            self._history.pop(run_id, None)
+            removed += 1
+        return removed
 
     async def list_snapshots(self, run_id: str) -> list[dict[str, Any]]:
         """Version-ascending summaries of the run's recorded snapshots."""
