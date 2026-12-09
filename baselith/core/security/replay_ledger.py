@@ -18,6 +18,7 @@ trigger deliveries. Guards that gate a *payment* fail closed instead and live in
 
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import Any
 
@@ -134,6 +135,19 @@ class RedisClaimLedger:
             raise ReplayLedgerUnavailableError(type(exc).__name__) from exc
         # redis-py: True on a successful NX write, None when the key existed.
         return bool(created)
+
+    async def aclaim(self, value: str, ttl_seconds: int) -> bool:
+        """:meth:`claim` for an async caller.
+
+        The client is synchronous, so a call made on the event loop would stall
+        every other request for the round trip. This runs the very same atomic
+        ``SET NX EX`` in a worker thread; the decision and the failure mode are
+        :meth:`claim`'s.
+
+        Raises:
+            ReplayLedgerUnavailableError: Redis could not answer.
+        """
+        return await asyncio.to_thread(self.claim, value, ttl_seconds)
 
 
 __all__ = [

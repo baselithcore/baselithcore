@@ -89,7 +89,7 @@ class TestForbiddenBudgetIsPerCredential:
     ) -> None:
         manager = manager_for(mock_security_config)
         manager.rate_limiter = MagicMock(
-            check=AsyncMock(), charge=AsyncMock(return_value=True)
+            check=AsyncMock(), charge_pair=AsyncMock(return_value="admitted")
         )
 
         await hammer(
@@ -99,7 +99,11 @@ class TestForbiddenBudgetIsPerCredential:
             user=user_for(),
         )
 
-        keys = [c.args[0] for c in manager.rate_limiter.charge.await_args_list]
+        keys = [
+            ident
+            for c in manager.rate_limiter.charge_pair.await_args_list
+            for ident in (c.args[0][0], c.args[1][0])
+        ]
         assert keys, "the budget was never consulted"
         assert all(k.startswith("auditbudget") for k in keys)
         assert any(credential_digest(b"s3cret-key") in k for k in keys)

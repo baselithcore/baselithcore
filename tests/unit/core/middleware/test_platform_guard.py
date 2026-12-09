@@ -52,7 +52,7 @@ def auth_as(mock_security_config: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
         redis_factory.return_value = MagicMock()
         manager = SecurityManager(mock_security_config)
     manager.rate_limiter.check = AsyncMock()
-    manager.rate_limiter.charge = AsyncMock(return_value=True)
+    manager.rate_limiter.charge_pair = AsyncMock(return_value="admitted")
     monkeypatch.setattr(security, "_security_manager", manager)
 
     holder: dict[str, AuthUser] = {}
@@ -199,7 +199,7 @@ class TestRefusalIsRecorded:
     ) -> None:
         auth_as(_user("acme"))
         manager = security.get_security_manager()
-        manager.rate_limiter.charge = AsyncMock(return_value=False)
+        manager.rate_limiter.charge_pair = AsyncMock(return_value="first_over")
         client = TestClient(_app(require_platform_admin))
         for _ in range(5):
             assert _get(client).status_code == 403

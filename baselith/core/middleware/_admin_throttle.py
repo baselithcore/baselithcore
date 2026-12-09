@@ -87,15 +87,32 @@ class AdminGlobalThrottle:
         self._tripped_until = 0.0
         self._known: dict[str, float] = {}
 
-    async def tripped(self, limiter: RateLimiter) -> bool:
-        """Whether the ceiling is currently exceeded (this process or any replica)."""
+    @staticmethod
+    def tripped_key(limiter: RateLimiter) -> str:
+        """The shared key whose presence means "the ceiling is tripped"."""
+        return f"{limiter._prefix}{_TRIPPED_KEY}"
+
+    async def tripped(
+        self, limiter: RateLimiter, *, shared: bool | None = None
+    ) -> bool:
+        """Whether the ceiling is currently exceeded (this process or any replica).
+
+        Args:
+            limiter: The rate limiter holding the shared state.
+            shared: The shared answer when the caller already read it together
+                with other keys (:meth:`tripped_key`): ``True`` when the key
+                exists, ``False`` when it does not or could not be read. ``None``
+                (default) reads it here.
+        """
         if time.monotonic() < self._tripped_until:
             return True
+        if shared is not None:
+            return shared
         redis = limiter._redis
         if redis is None:
             return False
         try:
-            return _present(await redis.exists(f"{limiter._prefix}{_TRIPPED_KEY}"))
+            return _present(await redis.exists(self.tripped_key(limiter)))
         except Exception as exc:
             self._outage("read the throttle", exc)
             return False

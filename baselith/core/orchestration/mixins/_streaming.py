@@ -62,10 +62,12 @@ from baselith.core.orchestration.limits import (
 from baselith.core.orchestration.mixins._agent_attribution import dispatch_attribution
 from baselith.core.orchestration.mixins._context_assembly import (
     annotate_modality,
+    consumes_memory_context,
     enforce_tenant_isolation,
     inject_capabilities,
     inject_memory_context,
     rag_only_intent,
+    skip_memory_recall,
 )
 from baselith.core.orchestration.mixins._failure_paths import (
     handle_budget_exceeded,
@@ -74,6 +76,10 @@ from baselith.core.orchestration.mixins._failure_paths import (
 from baselith.core.orchestration.mixins._flow_events import (
     build_flow_completed,
     emit_flow_completed,
+)
+from baselith.core.orchestration.mixins._speculative import (
+    SpeculativeRetrieval,
+    speculative_scope,
 )
 
 logger = get_logger(__name__)
@@ -110,13 +116,40 @@ async def run_stream(
         # A resumed run keeps the intent it was classified with.
         recorded = await store.load(run_id)
         intent = recorded.intent if recorded is not None else None
-    # Classify intent if not provided (rag_only pins the default intent)
+    # Classify intent if not provided (rag_only pins the default intent). The
+    # default intent's search may run meanwhile (CHAT_SPECULATIVE_RETRIEVAL); a
+    # request that already knows its intent has nothing to overlap.
     intent = intent or rag_only_intent(orchestrator, context)
-    if not intent:
-        intent = await orchestrator.classify_intent_async(query)
-    context["intent"] = intent
+    async with speculative_scope(
+        orchestrator, query, context, active=not intent and not resume
+    ) as speculation:
+        if not intent:
+            intent = await orchestrator.classify_intent_async(query)
+        context["intent"] = intent
+        async with aclosing(
+            _stream_resolved(
+                orchestrator, query, context, intent, run_id, resume, speculation
+            )
+        ) as resolved:
+            async for chunk in resolved:
+                yield chunk
 
+
+async def _stream_resolved(
+    orchestrator: Any,
+    query: str,
+    context: dict[str, Any],
+    intent: str,
+    run_id: str | None,
+    resume: bool,
+    speculation: SpeculativeRetrieval | None,
+) -> AsyncGenerator[str, None]:
+    """Dispatch a request whose intent is known (second half of :func:`run_stream`)."""
     handler = orchestrator._stream_handlers.get(intent)
+    if speculation is not None and not speculation.matches(intent, handler):
+        # Not the prefetched handler: stop the search now rather than letting it
+        # run for as long as this answer streams.
+        await speculation.aclose()
     if not handler:
         # No streaming handler: run the full non-streaming pipeline (memory,
         # budget, checkpoint, output guard) and emit its final response as one
@@ -278,14 +311,17 @@ async def stream_with_loop_controls(
         enforce_tenant_isolation(context)
         annotate_modality(context)
         # The checkpoint write overlaps memory recall instead of adding a
-        # round trip ahead of the first token. Both outcomes are collected
+        # round trip ahead of the first token. A handler that does not read
+        # recalled memory (``consumes_memory_context = False``) skips the recall. Both outcomes are collected
         # before either error is raised, so an opened checkpoint is always
         # handed to the cleanup below (its lease released, its failure kept).
         outcomes: list[Any] = await asyncio.gather(
             _open_checkpoint(
                 orchestrator, query, context, intent, budget, run_id, resume
             ),
-            inject_memory_context(orchestrator, query, context, budget),
+            inject_memory_context(orchestrator, query, context, budget)
+            if consumes_memory_context(handler)
+            else skip_memory_recall(),
             return_exceptions=True,
         )
         opened, recalled = outcomes

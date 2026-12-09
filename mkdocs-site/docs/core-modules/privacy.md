@@ -90,6 +90,18 @@ memory). It exports and erases the durable run state of a subject:
   outputs are erased with the run but not exported.
 - A store that cannot erase by subject (a custom one) raises, so the service lists
   the provider under `failed` instead of reporting a clean zero.
+- **Retention** — the provider is also a `RetentionProvider`: when
+  `PRIVACY_RETENTION_DAYS` is set, finished (`completed` / `failed`) runs, their
+  history snapshots and completed tool-ledger rows older than the horizon are
+  deleted with the interactions (the query, tool results and answer a run keeps
+  are personal data, and used to outlive the horizon). A run that is `running` or
+  `awaiting_approval` is never touched, whatever its age. The in-memory and SQLite
+  stores cannot purge and simply keep their runs. **Behaviour change:** a
+  deployment that already sets `PRIVACY_RETENTION_DAYS` now trims its run state
+  too; one that does not is unaffected.
+- **Export reads in bulk** — the runs of a subject are loaded 100 to a statement
+  (`load_many`) instead of one query per run (up to 1,000), and the export reads
+  the replica when `DB_REPLICA_URL` is set (the erasure's lookups never do).
 
 ## Erasure coverage
 
@@ -146,6 +158,45 @@ the scheduler runs that sweep once shortly after startup, then daily
 loop. With `PRIVACY_RETENTION_DAYS=0` (the default) nothing runs — retention is
 opt-in. Deployments preferring external orchestration can instead leave the
 scheduler off and drive `POST /privacy/retention/sweep` from a cron job.
+
+### Every delete is a bounded batch
+
+Each retention delete (`feedback`, `interactions`, `chat_feedback`) runs through
+`baselith.core.db.batched_delete.delete_in_batches`: statements of at most
+`RETENTION_DELETE_BATCH_ROWS` rows (default 5,000), one commit each, until a batch
+comes back short. A single `DELETE` over a large backlog used to run past
+`DB_STATEMENT_TIMEOUT_MS`, get cancelled, and leave the next run to start from
+nothing; now every batch that committed stays committed and a cancelled or failed
+sweep resumes where it stopped. Feedback is still removed before its parent
+interaction.
+
+### Runtime-state retention (`RETENTION_*_DAYS`)
+
+The durable runtime tables only ever grow: a finished checkpoint, an A2A task, a
+webhook delivery or a tool-ledger row stays until someone deletes it. Their
+retention is **opt-in** and independent of the personal-data horizon above: every
+`RETENTION_*_DAYS` defaults to `0` (keep forever, exactly as before), and at boot a
+`runtime_state_grows_without_bound` **warning** names the tables of the subsystems
+the deployment actually runs on Postgres that nothing trims.
+
+| Variable | Deletes | Never deletes |
+| --- | --- | --- |
+| `RETENTION_CHECKPOINT_DAYS` | `completed` / `failed` checkpoints not updated for N days, **with** their history snapshots (one statement) | `running`, `awaiting_approval`, a run whose lease has not run out |
+| `RETENTION_TOOL_LEDGER_DAYS` | `completed` ledger rows older than N days (keep it above the task queue's redelivery window) | `in_flight`, `failed` |
+| `RETENTION_WEBHOOK_DELIVERY_DAYS` | `success` / `failed` delivery records older than N days | `pending` deliveries |
+| `RETENTION_A2A_TASK_DAYS` | `completed` / `canceled` / `failed` / `rejected` tasks not updated for N days | `submitted`, `working`, `input-required`, `auth-required`, `unknown` |
+| `RETENTION_WEBHOOK_OUTBOX_DAYS` | `dead` outbox entries older than N days | `pending` (delivered ones are removed on delivery) |
+| `RETENTION_DELETE_BATCH_ROWS` | rows per `DELETE` statement of **every** sweep above and the privacy and tenant-purge ones (default 5,000) | |
+
+Terminal states are named positively in each statement, so a state added later
+is kept until someone decides it is finished. The same `RetentionScheduler`
+(`baselith.core.privacy.scheduler`) runs both sweeps once a day: it starts when
+either the privacy horizon *or* any `RETENTION_*_DAYS` is set, runs the privacy
+sweep only when its horizon is on, and the runtime sweep
+(`baselith.core.privacy.runtime_retention.sweep_runtime_retention`) as the `system`
+maintenance identity. One failing table is recorded and does not stop the others; a
+backend that cannot purge (memory/SQLite checkpoints, the in-memory webhook
+store) is reported as skipped, not failed.
 
 ### The sweep runs as the system tenant
 
@@ -442,6 +493,12 @@ Every request is audit-logged with the subject id and affected record counts.
 | `PRIVACY_DSR_REQUESTS_DB_PATH` | `None` | Path of the durable request register (`SQLiteDsrRequestStore`, Art. 12(3)); unset keeps the in-memory store, which forgets open requests on restart |
 | `PRIVACY_CONSENT_DB_PATH` | `None` | Path of the durable Art. 7 consent log (`SQLiteConsentStore`); unset keeps the in-memory store |
 | `PRIVACY_AUTOMATED_DECISIONS_DB_PATH` | `None` | Path of the durable Art. 22 register (`SQLiteAutomatedDecisionStore`); unset keeps the in-memory store |
+
+Runtime-state retention has its own variables (`RETENTION_CHECKPOINT_DAYS`,
+`RETENTION_TOOL_LEDGER_DAYS`, `RETENTION_WEBHOOK_DELIVERY_DAYS`,
+`RETENTION_A2A_TASK_DAYS`, `RETENTION_WEBHOOK_OUTBOX_DAYS`, all default `0`, and
+`RETENTION_DELETE_BATCH_ROWS`, default `5000`): see
+[Runtime-state retention](#runtime-state-retention-retention__days).
 
 Each of the three SQLite files is set to `0600` (owner-only) when its store
 opens it, whatever the process umask says.

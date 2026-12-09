@@ -29,6 +29,7 @@ baselith/core/orchestration/
 ├── protocols.py             # FlowHandler / StreamHandler / *Protocol
 ├── limits.py                # LoopBudget / LoopLimits guardrails
 ├── enforcement.py           # enforce_iteration / enforce_tool_invocation chokepoint
+├── durable_fanout.py        # ORCHESTRATOR_DURABLE_PARALLEL: when a durable run's independent steps may overlap, and the pause-draining fan-out
 ├── hooks.py                 # ToolHookRegistry — deterministic pre/post tool hooks
 ├── hook_decisions.py        # ToolHookDenied, RequireApproval, RedactArgs (require_match), PreHookOutcome
 ├── hook_views.py            # Masked, bounded argument/result views and their completeness
@@ -157,7 +158,16 @@ Pre-hooks sit ahead of the approval gate for two reasons: a policy has to
 decide before a person is asked, and the reviewer has to approve the
 arguments that will run, which are the redacted ones. The approval digest and
 preview, and the audit digest, are computed from the arguments after
-redaction.
+redaction. The gate does that work **once and only when it buys something**: the
+arguments are hashed once for the hook event, the approval binding and the audit
+record (a redaction that produced a new copy costs one more hash, for the copy),
+and the reviewer's preview is built only once the matrix (or a hook) says a
+person must be asked, so a call to a `read_only` tool under an autonomy policy
+no longer serialises, masks and cuts its arguments to throw the text away
+(2.2 ms for 8 KB, 4.2 ms for 500 rows, now 0.03 and 0.15 ms).
+`enforce_approval(args_preview=...)` therefore also takes a zero-argument
+callable returning the text, resolved past the matrix; what is shown, what an
+approval is bound to and what the audit records are unchanged.
 
 `enforce_tool_invocation` returns the arguments to execute with when a
 redaction changed them, and `None` otherwise (run with the original
@@ -303,11 +313,15 @@ class Orchestrator(IntentMixin, HandlersMixin, ExecutionMixin):
   (charged when the LLM stream ends) and the `max_seconds` deadline of the LLM
   streaming path apply to `/chat/stream` — plus the tenant-isolation check,
   modality annotation, memory recall (when the orchestrator has a memory
-  manager; in the app, `CHAT_LONG_TERM_MEMORY_ENABLED`) and capability
-  injection. Chunks pass through the streaming output guard
+  manager; in the app, `CHAT_LONG_TERM_MEMORY_ENABLED`; skipped for a handler
+  that sets `consumes_memory_context = False`, see
+  [Memory recall and the handlers that do not read it](#memory-recall-and-the-handlers-that-do-not-read-it))
+  and capability injection. Chunks pass through the streaming output guard
   (`baselith/core/orchestration/stream_guard.py`: holdback redaction, plus opt-in
-  streaming moderation) before they reach the caller. The window is re-filtered
-  once `DEFAULT_FILTER_STRIDE` (64) characters have accumulated past it, not on
+  streaming moderation) before they reach the caller. The first filter pass runs as
+  soon as the buffer is one character longer than the window, so the first byte
+  leaves after about 129 characters; the window is then re-filtered once
+  `DEFAULT_FILTER_STRIDE` (64) characters have accumulated past it, not on
   every chunk — pass `stride=0` to filter per chunk; see
   [Content guard pipeline](#content-guard-pipeline-guard_pipelinepy). With a
   memory manager, the background memory write is scheduled only when the
@@ -385,6 +399,72 @@ current Question is the user's request.
     The stream chunk protocol carries text only, so the streaming RAG handler
     exposes its citations by mutating the orchestration context —
     `context["sources"]` after retrieval — instead of returning them.
+
+**Chunks per prompt.** Retrieval asks the store for `CHAT_FINAL_TOP_K` hits
+(default 5) and keeps no more than that, with re-ranking on or off. With
+re-ranking off the handler used to request `CHAT_INITIAL_SEARCH_K` (20) hits and
+put them all in the prompt, about four times the retrieved context (roughly
+4,000 more input tokens per turn) for no change in the answer: nothing else
+consumed the wider pool. With re-ranking on, the vector store widens its own
+candidate pool before narrowing back to the requested count.
+
+**Cache-friendly prompt layout.** `build_rag_user_prompt` returns a
+`SegmentedPrompt` (`baselith/core/services/llm/prompt_parts.py`): the same string,
+plus the offsets where the history section ends and where its newest turn starts.
+A provider with prompt caching (Anthropic) uses them to reuse the conversation
+prefix between the consecutive requests of one conversation; every other
+provider sees an ordinary string. See
+[LLM Service › Prompt-cache breakpoints](services.md#prompt-cache-breakpoints-on-the-text-path).
+
+### Speculative retrieval (`CHAT_SPECULATIVE_RETRIEVAL`, default `false`)
+
+A streamed turn spends its first moments in series: the classifier decides the
+intent (often an LLM call), and only then does the default handler embed the
+query and search. With `CHAT_SPECULATIVE_RETRIEVAL=true`,
+`speculative_scope` (`baselith/core/orchestration/mixins/_speculative.py`)
+starts the default intent's `prefetch(query, context)` when the request arrives,
+after the input guard so a blocked query is never searched, and the two run in
+parallel. What happens next depends on the intent that comes back:
+
+- it resolves to the prefetched handler: `StandardRagStreamHandler` claims the
+  task through `claim_prefetch` and awaits it instead of searching again. One
+  search per turn, never two;
+- it resolves to anything else, the classifier raises, or the client disconnects
+  or closes the stream: the task is cancelled and awaited, so nothing outlives
+  the request. A handler that has no `prefetch` coroutine never speculates, and
+  a failure to start it never fails the request.
+
+A request that already knows its intent (an explicit `intent`, `rag_only`, a
+resumed run) has no classification to overlap and does not speculate. The
+prefetch runs in the request's context, so the search sees the same tenant it
+would later; a context naming another tenant than the ambient one is not
+prefetched. The price of a wrong guess is one query embedding and one search
+for a turn that did not need them, which is why the switch is off: turn it on
+when most traffic resolves to retrieval and the classifier is a model call.
+The saving is the shorter of the two latencies: with a 300 ms classifier and a
+150 ms search, the first chunk left 150 ms earlier in a synthetic benchmark
+(452 ms to 302 ms, everything else instant).
+
+A handler opts in by exposing `async def prefetch(query, context)` and consuming
+the task with `claim_prefetch(self, query)` in `handle`; the result is whatever
+`prefetch` returns, and `handle` must behave as it did before when
+`claim_prefetch` answers `None`.
+
+### Memory recall and the handlers that do not read it
+
+`inject_memory_context` fills `context["memory_context"]` and
+`context["recent_history"]` before the first token: an embedding, a vector search
+and a context assembly, only when the orchestrator has a memory manager
+(`CHAT_LONG_TERM_MEMORY_ENABLED`). The built-in retrieval handlers
+(`StandardRagHandler`, `StandardRagStreamHandler`) build their prompt from the
+retrieved chunks and the chat history and never read either key, so they declare
+`consumes_memory_context = False` and the streamed path skips the recall for
+them. A handler that says nothing (every plugin handler written before this
+attribute existed) or says `True` gets the recall exactly as before; only an
+explicit `False` opts out. The write after the answer is unchanged: the exchange
+is still remembered for the handlers that do recall. The non-streaming
+`process()` decides the handler only after classification, which it overlaps with
+the recall, so it still recalls.
 
 ### Modality routing (`modality_router.py`)
 
@@ -715,7 +795,8 @@ naive per-chunk filter cannot catch. The retained tail is already-filtered
 text, and re-filtering it with the next chunk is idempotent (redaction
 placeholders never re-match their own pattern), so no span is redacted twice
 or emitted unredacted. Two trade-offs, by design: time-to-first-byte grows by
-one window, and chunk boundaries may shift relative to the handler's output
+one window (the first pass runs one character past it; the stride only paces the
+passes after the first emission, so it adds nothing to the first byte), and chunk boundaries may shift relative to the handler's output
 (the concatenated stream equals the filtered text). The
 `BASELITH_ORCHESTRATOR_GUARDRAILS` kill switch bypasses the streaming guard
 together with the rest of the pipeline.
@@ -738,9 +819,14 @@ filter's output for them too:
 
 With `BASELITH_MODERATION_OUTPUT=true` (and a moderation provider configured),
 `process_stream` composes `moderate_stream(guard_stream(...))`: the
-**accumulated** text is re-moderated every `MODERATION_CHECK_INTERVAL = 512`
+text is re-moderated every `MODERATION_CHECK_INTERVAL = 512`
 newly buffered characters, **before** the chunk that crossed the boundary is
-emitted. A flagged stream stops with the abort marker
+emitted. Each call sends a **sliding window**: those characters plus the last
+`MODERATION_OVERLAP = 512` characters the previous call already covered, so
+the bytes sent grow linearly with the answer rather than with its square, and a
+phrase of up to 512 characters is always inside one window whole. A judgement
+that needs more context than the window holds is not made on the stream; the
+non-streaming path still moderates the whole answer. A flagged stream stops with the abort marker
 `\n[Response blocked by content moderation]` — the flagging chunk and
 everything after it are never delivered, but text already emitted **cannot be
 recalled**; that is inherent to streaming, and the reason output moderation
@@ -1043,6 +1129,32 @@ evaluations) execute in parallel and only their saves queue — two concurrent
 saves of one checkpoint would otherwise race the compare-and-swap on
 `version`.
 
+**Concurrent durable fan-out (`ORCHESTRATOR_DURABLE_PARALLEL`, off by default).** The
+independent units of a *plain* durable run (the branches of a workflow `PARALLEL`
+node, the tool calls of one model turn in the typed `Agent` and the ReAct loop, the
+items of an `ITERATION`) run one after the other. With the setting on they overlap
+(`baselith/core/orchestration/durable_fanout.py`, `baselith/core/utils/fanout.py`):
+
+- replay is unchanged: steps are keyed by content and occurrence, occurrences are
+  drawn up front in emission order, and every step save still queues behind the
+  manager's lock;
+- a checkpoint that holds a step keyed by replay cursor (written before
+  content-addressed keys) keeps the run sequential, since such a step is matched
+  only at the position it was recorded at;
+- a unit that needs an approval is a *pause*, not a failure: the units in flight
+  finish the step they are in (so it is recorded and replays on resume), none
+  starts another and none queued begins; the run is then marked
+  `awaiting_approval` again (`CheckpointScope.restore_pause`), because every step
+  recorded in the meantime had marked it `running`;
+- a unit that fails cancels the others and the call waits for them to stop. This
+  holds without a checkpoint too, where `asyncio.gather` used to leave the siblings
+  of a failed branch running after the run was reported failed;
+- the trajectory's `cursor` of a step is taken when the step starts, in emission
+  order; the list itself is appended in completion order. Nothing replays by cursor.
+
+[Workflows › concurrent durable fan-out](workflows.md#concurrent-durable-fan-out)
+shows what each concern does for a workflow run. It becomes the default in 2.0.
+
 What each runner records (a step is replayed on resume, never re-executed):
 
 | Runner | Recorded step | Granularity on resume |
@@ -1308,7 +1420,15 @@ to `MAX_RESUMABLE_LIMIT` = 5000), never "everything": a crash that left tens of
 thousands of runs `running` must not stream the whole table into one list at
 startup. The Postgres backend orders `running` rows first and then oldest
 first, because pending approvals can stay resumable indefinitely and would
-otherwise fill every page and starve crash recovery.
+otherwise fill every page and starve crash recovery. The Postgres statement
+spells the filter as `status IN ('running', 'awaiting_approval')` (not a bound
+array) so that the planner can use the partial index
+`ix_agent_checkpoints_live` (migration `018_live_run_partial_indexes`): the
+cross-tenant page went from a sequential scan over every finished run (9.2 ms on
+300,000) to a read of the live rows (0.08 ms). Optional bulk methods on the
+Postgres store serve the callers that read many runs: `load_many(run_ids)` (the
+approvals listing and a subject export, one statement per batch instead of a
+50-way gather against a pool of ~20 connections) and `run_states(run_ids)` above.
 
 **How the in-memory store copies state.** `InMemoryCheckpointStore` copies
 state on every `save`, `save_step` and `load`, so a caller holding a returned
@@ -2057,6 +2177,29 @@ minutes, while a crashed holder frees it within one TTL) whenever the cache
 backend is Redis (`CACHE_BACKEND=redis` with a `CACHE_REDIS_URL`); without
 Redis the sweep runs unguarded, which is safe for a single process.
 
+**One read for both sweeps, bounded concurrency, no idle wait while there is a
+backlog.** A cycle lists the resumable page once and reads the *liveness* of its
+first 100 runs (status, lease, last progress) in **one statement**: a store with
+the optional `run_states(run_ids)` method (the Postgres store, one
+`run_id = ANY(...)` query that reads each document once on the server and ships
+none of it) feeds both sweeps from that projection
+(`checkpoint_projection.RunState`); any other store falls back to loading each
+run, as before, and the sweep then reuses that load instead of repeating it. Only
+a run that is actually going to be resumed (the query is what is re-entered) or
+failed is loaded whole, and it is judged again on that fresh row, so a run that
+moved after the projection is neither re-entered nor failed. The stale sweep
+leaves out the runs the resume pass just re-entered. Where the cycle used to list
+the page twice and make up to 70 sequential reads, it now makes two statements.
+The resume pass picks its runs from the whole inspected window, so a few
+long-silent runs with a live lease at the front of the page no longer hide the
+orphans behind them. Resumes run **four at a time** (`concurrency`, each is a whole
+agent loop; the atomic lease claim still gives every run one executor), and
+`recovery_sweep_loop` starts the next cycle **at once** when the last one resumed
+something and eligible runs remain (`RecoveryReport.backlog`), for at most
+`max_burst_cycles` (20) cycles in a row, instead of sleeping the full interval
+(300 s) between batches of 20. Only a cycle that *resumed* something counts as
+progress, so runs that keep failing or stay leased fall back to the normal pace.
+
 Two bounds compose on that startup path, and both matter after a bad crash:
 the store returns at most one page (`DEFAULT_RESUMABLE_LIMIT`, 500) so the
 query cannot become a full-table read at boot, and each sweep then re-enters at
@@ -2084,6 +2227,20 @@ bookkeeping on Postgres and memory and dropped `plugin_data` and the budget
 until the run finished; `test_checkpoint_store_contract.py` now drives the
 three backends through the same steps and a simulated crash and requires the
 identical recovered run.
+
+**Writes that touch several tables are one transaction.** The pool is
+autocommit, so `save` with history on used to commit the live row, the snapshot and
+the trim one by one: a crash between them left a row without its snapshot, and
+`save_step` copied "the row it just wrote" after its row lock was gone. With
+`ORCHESTRATOR_CHECKPOINT_HISTORY_ENABLED` they commit together (`atomic()` in
+`checkpoint_postgres_ops`), the same for `delete` and for erasing a subject's runs
+(one checkout, one transaction); a single-statement save pays for no transaction.
+Terminal runs can be trimmed with `PostgresCheckpointStore.purge_terminal`, which
+the [runtime retention sweep](privacy.md#runtime-state-retention-retention_days)
+calls (`RETENTION_CHECKPOINT_DAYS`, default `0`: keep forever): only `completed` and
+`failed` runs whose lease has run out, with their history, in one statement per
+batch; `list_runs` (the operator listing) is served by the read replica when
+`DB_REPLICA_URL` is set.
 
 #### Stale-run sweep (`sweep_stale_runs`)
 

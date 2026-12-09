@@ -161,6 +161,24 @@ class ScopeHost(_ScopeFactory):
             else:
                 await self.store.save(self.checkpoint)
 
+    async def restore_pause(self) -> None:
+        """Persist ``awaiting_approval`` again if later steps marked the run running.
+
+        A unit of a concurrent fan-out that paused for approval leaves the
+        others to finish their in-flight step, and each recorded step sets the
+        status back to ``running``. Called once they settled, so the run that
+        has a pending approval is also the run that is listed as awaiting it.
+        """
+        from baselith.core.orchestration.checkpoint import (
+            STATUS_AWAITING_APPROVAL,
+            STATUS_RUNNING,
+        )
+
+        state = self.checkpoint
+        if state.pending_approval is not None and state.status == STATUS_RUNNING:
+            state.status = STATUS_AWAITING_APPROVAL
+            await self._persist()
+
 
 class CheckpointScope(_ScopeFactory):
     """A namespaced view of a run's checkpoint manager (see module docstring).
@@ -285,6 +303,9 @@ class CheckpointScope(_ScopeFactory):
 
     async def ensure_lease(self) -> None:
         await self.root.ensure_lease()
+
+    async def restore_pause(self) -> None:
+        await self.root.restore_pause()
 
 
 async def durable_step(

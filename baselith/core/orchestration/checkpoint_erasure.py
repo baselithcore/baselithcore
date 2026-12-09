@@ -106,10 +106,12 @@ async def pg_erase_runs(run_ids: list[str], tenant_id: str) -> int:
     from baselith.core.db.connection import get_async_cursor
 
     removed = 0
-    async with get_async_cursor() as cur:
+    # One checkout and one transaction: the snapshots and their runs go together
+    # or not at all, instead of two commits with a window between them in which a
+    # failure strands runs that no longer have a history (or the reverse).
+    async with get_async_cursor() as cur, cur.connection.transaction():
         await cur.execute(_DELETE_HISTORY, (run_ids,))
         removed += int(cur.rowcount)
-    async with get_async_cursor() as cur:
         await cur.execute(_DELETE_RUNS, (tenant_id, run_ids))
         removed += int(cur.rowcount)
     return removed

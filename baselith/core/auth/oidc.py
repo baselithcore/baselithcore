@@ -67,6 +67,7 @@ from baselith.core.auth._oidc_revocation import (
     OIDCRevocationLedger,
     RevocationStoreError,
 )
+from baselith.core.auth._verify_cache import VerifiedTokenCache
 from baselith.core.auth.types import AuthUser, InvalidTokenError
 from baselith.core.config.security import SecurityConfig, get_security_config
 from baselith.core.config.token_lifecycle import (
@@ -74,6 +75,7 @@ from baselith.core.config.token_lifecycle import (
     get_token_lifecycle_config,
 )
 from baselith.core.observability.logging import get_logger
+from baselith.core.security.digest import credential_digest
 from baselith.core.security.ssrf import assert_url_safe, resolve_pinned_target
 from baselith.core.utils.logsafe import sanitize_log_value
 
@@ -158,9 +160,11 @@ class OIDCVerifier(OIDCJWKSMixin, OIDCClaimsMixin):
         ledger: OIDCRevocationLedger | None = None,
     ) -> None:
         self._config = config or get_security_config()
-        self._jwks_max_age = float(
-            (lifecycle or get_token_lifecycle_config()).oidc_jwks_max_age_seconds
-        )
+        lifecycle = lifecycle or get_token_lifecycle_config()
+        self._jwks_max_age = float(lifecycle.oidc_jwks_max_age_seconds)
+        # A verified token is remembered for at most AUTH_REVOCATION_CACHE_SECONDS
+        # (never past its exp, never after a failure, evicted by a local revoke).
+        self._cache = VerifiedTokenCache(lifecycle.auth_revocation_cache_seconds)
         self._ledger = ledger or OIDCRevocationLedger()
         self._init_jwks_cache()
         self._resolved_jwks_uri: str | None = None
@@ -256,6 +260,11 @@ class OIDCVerifier(OIDCJWKSMixin, OIDCClaimsMixin):
         if not self.is_configured:
             raise InvalidTokenError("OIDC verification is not configured")
 
+        digest = credential_digest(token.encode())
+        if (cached := self._cache.get(digest)) is not None:
+            return cached
+        began = self._cache.begin()
+
         try:
             signing_key = await asyncio.to_thread(self._resolve_signing_key, token)
         except Exception as e:
@@ -281,7 +290,19 @@ class OIDCVerifier(OIDCJWKSMixin, OIDCClaimsMixin):
 
         self._refuse_id_token(token, payload)
         await self._refuse_if_revoked(token, payload)
-        return self._build_user(payload)
+        user = self._build_user(payload)
+        self._cache.put(digest, user, payload["exp"], began)
+        return user
+
+    def invalidate_cache(self) -> None:
+        """Forget every remembered verification (a local revocation just ran).
+
+        Called by :meth:`revoke_user` and by
+        :meth:`AuthManager.revoke_user_tokens`, whose epoch bump ends federated
+        sessions through the shared stamp, so no token verified before it is
+        served from memory afterwards.
+        """
+        self._cache.clear()
 
     async def _refuse_if_revoked(self, token: str, payload: dict[str, Any]) -> None:
         """Consult the local deny-list and the per-user stamp (fail closed)."""
@@ -316,6 +337,11 @@ class OIDCVerifier(OIDCJWKSMixin, OIDCClaimsMixin):
         """
         if not self.is_configured:
             return False
+        digest = credential_digest(token.encode())
+        # Evicted before the write (a request now would otherwise be answered
+        # from memory) and after it (a verification already in flight that read
+        # the store before the entry existed must not store its verdict).
+        self._cache.discard(digest)
         try:
             signing_key = await asyncio.to_thread(self._resolve_signing_key, token)
             payload = self._decode(token, signing_key)
@@ -336,6 +362,8 @@ class OIDCVerifier(OIDCJWKSMixin, OIDCClaimsMixin):
         except RevocationStoreError as exc:
             logger.error("oidc_revoke_token_failed", error=str(exc))
             return False
+        finally:
+            self._cache.discard(digest)
         return True
 
     async def revoke_user(self, user_id: str) -> bool:
@@ -348,9 +376,12 @@ class OIDCVerifier(OIDCJWKSMixin, OIDCClaimsMixin):
         Returns:
             ``False`` when the invalidation was not recorded (store down).
         """
+        self._cache.clear()
         try:
             await self._ledger.revoke_user(user_id)
         except RevocationStoreError as exc:
             logger.error("oidc_revoke_user_failed", error=str(exc))
             return False
+        finally:
+            self._cache.clear()
         return True

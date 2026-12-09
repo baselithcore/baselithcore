@@ -139,7 +139,12 @@ async def test_the_checkpoint_history_table_is_erased_with_the_tenant(
 
     assert result == {"agent_checkpoint_history": 3, "interactions": 3}
     deletes = [sql for sql, _ in statements if sql.startswith("DELETE")]
-    assert 'DELETE FROM "agent_checkpoint_history" WHERE tenant_id = %s' in deletes
+    # One bounded batch per statement, selected by physical address.
+    assert any(
+        sql.startswith('DELETE FROM "agent_checkpoint_history" WHERE tenant_id = %s')
+        and "LIMIT %s" in sql
+        for sql in deletes
+    )
 
 
 async def test_the_result_is_still_the_plain_map_and_carries_what_was_missed(

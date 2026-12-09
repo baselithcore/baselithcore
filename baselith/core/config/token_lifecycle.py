@@ -1,14 +1,17 @@
 """
 Token-lifecycle configuration: refresh-token lifetime, HMAC ring posture, JWKS age.
 
-Three knobs that bound how long a credential - or the key that verifies it -
+Four knobs that bound how long a credential - or the key that verifies it -
 stays trusted after the situation that justified trusting it changed:
 
 * a refresh-token *family* may not be rotated forever;
 * the deployment ``SECRET_KEY`` stops being a permanent verification key once a
   key ring is configured, so rotating through the ring really retires it;
 * an identity provider's signing keys are re-read on a schedule, so a key the
-  provider withdrew stops verifying without a restart.
+  provider withdrew stops verifying without a restart;
+* a verdict that "this credential is not revoked" is remembered in process for
+  at most a few seconds, so a revocation made on another worker is honoured
+  after at most that long.
 
 Kept apart from :mod:`baselith.core.config.security` (which sits at the file-size
 cap) rather than squeezed into it.
@@ -71,6 +74,23 @@ class TokenLifecycleConfig(AliasedSettings):
             "Maximum age in seconds of the cached OIDC JWKS before it is "
             "re-fetched (single flight). If the provider cannot be reached the "
             "last known set keeps serving and the fetch is retried shortly."
+        ),
+    )
+
+    # How long one worker remembers that a credential was NOT revoked: the API-key
+    # denylist, and the verified local-JWT and OIDC token. A revocation made on
+    # the same worker evicts the entry at once; one made on another worker (or
+    # directly in Redis) reaches this one after at most this long. A read that
+    # fails is never remembered, and nothing outlives the token's own ``exp``.
+    auth_revocation_cache_seconds: float = Field(
+        default=5.0,
+        alias="AUTH_REVOCATION_CACHE_SECONDS",
+        ge=0,
+        le=5,
+        description=(
+            "Seconds a worker remembers that an API key / JWT / OIDC token was "
+            "not revoked before it asks Redis again: the staleness bound of a "
+            "cross-worker revocation (0 disables the cache; maximum 5)."
         ),
     )
 

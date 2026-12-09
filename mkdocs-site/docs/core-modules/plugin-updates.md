@@ -96,6 +96,11 @@ metric and events still go out.
 | `apply/policy_runner.py` | The [policy runner](#auto-apply-the-policy-runner) the updater ticks (`PolicyRunner`, `journal_estimate`); its live wiring is `apply/_policy_live.py` |
 | `apply/_store_policy.py` | The run store's policy, proposal and policy journal (`PolicyMixin`, `PolicyRefused`) |
 
+The release verifier imports `packaging`'s requirement parser on first use rather
+than at module load: only a release that carries dependencies ever reaches it, so a
+deployment that never verifies one does not pay its import (a few milliseconds) at
+boot.
+
 ## Trust modes
 
 `PLUGIN_UPDATE_TRUST` chooses what makes a plugin release trusted enough to be

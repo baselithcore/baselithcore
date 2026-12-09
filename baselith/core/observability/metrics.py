@@ -9,10 +9,17 @@ from __future__ import annotations
 
 from prometheus_client import Counter, Gauge, Histogram
 
+from baselith.core.observability._multiproc import ensure_multiprocess_dir
 from baselith.core.observability.metric_context import (
     ExemplarHistogram,
     TenantLabeledCounter,
 )
+
+# Before the first metric exists: prometheus_client opens its mmap file when a
+# metric is created and, with PROMETHEUS_MULTIPROC_DIR pointing at a directory
+# that is not there yet (a fresh container, an unmounted volume), dies with a
+# bare FileNotFoundError. A no-op unless the multiprocess mode is configured.
+ensure_multiprocess_dir()
 
 # === Billing observers ===
 USAGE_SINK_FAILURES_TOTAL = Counter(
@@ -307,10 +314,18 @@ HTTP_REQUEST_DURATION_SECONDS = ExemplarHistogram(
         buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0),
     )
 )
+# ``livesum``: in multiprocess mode the in-flight total is the sum over the
+# workers that are alive. The default (``all``) kept one ``pid``-labelled series
+# per worker that ever ran, so a recycled worker's last value (requests that
+# ended with it) stayed in the exposition for good and the series count grew
+# with every restart. A dead worker's file is dropped by
+# ``baselith.core.observability._multiproc.reap_dead_worker_gauges``. Outside
+# multiprocess mode the mode is ignored.
 HTTP_REQUESTS_IN_PROGRESS = Gauge(
     "http_requests_in_progress",
     "In-flight HTTP requests currently being served.",
     ["method"],
+    multiprocess_mode="livesum",
 )
 
 # === Update notices ===

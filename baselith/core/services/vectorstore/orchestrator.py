@@ -6,6 +6,7 @@ Handles the two-stage retrieval process:
 2. Semantic re-ranking using cross-encoders.
 """
 
+import asyncio
 import hashlib
 import json
 import struct
@@ -100,6 +101,11 @@ def _search_cache_key(
     return f"{collection_name}:{tenant_id}:{retrieval_limit}:{fingerprint}:rr={rerank}"
 
 
+#: Cache writes allowed in flight at once per orchestrator; beyond it a search
+#: awaits its own write rather than queueing another.
+_MAX_PENDING_CACHE_WRITES = 64
+
+
 class SearchOrchestrator:
     """
     Orchestrates search retrieval and re-ranking phases.
@@ -113,6 +119,14 @@ class SearchOrchestrator:
         self.search_cache = search_cache
         self._search_cache_enabled = getattr(self.config, "search_cache_enabled", True)
         self._search_cache_ttl = getattr(self.config, "search_cache_ttl", 300)
+        # Cache writes run after the rows are returned; this is the set of the
+        # ones still in flight (see ``_store_in_cache``).
+        self._cache_writes: set[asyncio.Task[None]] = set()
+        # Rows whose write has not landed yet, by key: a repeat of the same
+        # search is answered from here instead of searching again (read your
+        # own writes).
+        self._pending_entries: dict[str, list[dict[str, Any]]] = {}
+        self._max_pending_cache_writes = _MAX_PENDING_CACHE_WRITES
 
     async def search(
         self,
@@ -153,6 +167,8 @@ class SearchOrchestrator:
 
         if cache_key is not None and self.search_cache is not None:
             cached_results = await self.search_cache.get(cache_key)
+            if cached_results is None:
+                cached_results = self._pending_entries.get(cache_key)
             if cached_results is not None:
                 logger.debug(f"Search cache hit for key {cache_key[:20]}...")
                 return [
@@ -206,13 +222,7 @@ class SearchOrchestrator:
                 and search_results
                 and cache_key
             ):
-                try:
-                    serializable = [sr.model_dump() for sr in search_results]
-                    await self.search_cache.set(
-                        cache_key, serializable, ttl=self._search_cache_ttl
-                    )
-                except Exception as cache_err:
-                    logger.debug(f"Search result caching failed: {cache_err}")
+                await self._store_in_cache(cache_key, search_results)
 
             return search_results
 
@@ -221,3 +231,58 @@ class SearchOrchestrator:
             from baselith.core.services.vectorstore.exceptions import VectorStoreError
 
             raise VectorStoreError(f"Search failed: {e}") from e
+
+    async def _store_in_cache(
+        self, cache_key: str, search_results: Sequence[SearchResult]
+    ) -> None:
+        """Write the rows to the search cache without making the caller wait.
+
+        The caller already holds its answer; with a Redis-backed cache the write
+        is a network round trip it would otherwise sit through on every miss.
+        The write runs as a tracked task (the caller's context, so the cache
+        keeps scoping the entry to the caller's tenant). A burst the cache
+        cannot keep up with is bounded: past
+        ``_max_pending_cache_writes`` in flight, the write is awaited inline, so
+        a slow cache slows requests down instead of growing a queue. A failed
+        write only logs; the cache is best-effort. Until the write lands the
+        rows are readable from ``_pending_entries``, so a repeat of the search
+        in that window is still a cache hit.
+        """
+        try:
+            serializable = [sr.model_dump() for sr in search_results]
+        except Exception as cache_err:
+            logger.debug(f"Search result caching failed: {cache_err}")
+            return
+        if len(self._cache_writes) >= self._max_pending_cache_writes:
+            await self._write_cache_entry(cache_key, serializable)
+            return
+        self._pending_entries[cache_key] = serializable
+        task = asyncio.get_running_loop().create_task(
+            self._write_cache_entry(cache_key, serializable),
+            name="search-cache-write",
+        )
+        self._cache_writes.add(task)
+
+        def _landed(finished: asyncio.Task[None]) -> None:
+            # Also runs when the task is cancelled before it ever started, so a
+            # stale row can never outlive the write that was meant to expire it.
+            self._cache_writes.discard(finished)
+            self._pending_entries.pop(cache_key, None)
+
+        task.add_done_callback(_landed)
+
+    async def _write_cache_entry(
+        self, cache_key: str, serializable: list[dict[str, Any]]
+    ) -> None:
+        try:
+            if self.search_cache is not None:
+                await self.search_cache.set(
+                    cache_key, serializable, ttl=self._search_cache_ttl
+                )
+        except Exception as cache_err:
+            logger.debug(f"Search result caching failed: {cache_err}")
+
+    async def drain_cache_writes(self) -> None:
+        """Wait for the cache writes still in flight (shutdown, tests)."""
+        while self._cache_writes:
+            await asyncio.gather(*tuple(self._cache_writes), return_exceptions=True)

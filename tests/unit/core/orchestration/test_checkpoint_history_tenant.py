@@ -101,16 +101,35 @@ def _migration():
     return module
 
 
+class _OfflineOp:
+    """A recording ``op`` in Alembic's offline mode (the helpers emit plain SQL)."""
+
+    def __init__(self) -> None:
+        self.seen: list[str] = []
+
+    def execute(self, sql: object) -> None:
+        self.seen.append(" ".join(str(sql).split()))
+
+    def get_context(self) -> MagicMock:
+        context = MagicMock(as_sql=True)
+        context.autocommit_block.return_value.__enter__ = lambda *_: self.seen.append(
+            "-- autocommit begin"
+        )
+        context.autocommit_block.return_value.__exit__ = lambda *_: self.seen.append(
+            "-- autocommit end"
+        )
+        return context
+
+
 def _statements(direction: str, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    from baselith.core.db import migration_ops
+
     module = _migration()
-    seen: list[str] = []
-    monkeypatch.setattr(
-        module,
-        "op",
-        MagicMock(execute=lambda sql: seen.append(" ".join(str(sql).split()))),
-    )
+    fake = _OfflineOp()
+    monkeypatch.setattr(module, "op", fake)
+    monkeypatch.setattr(migration_ops, "op", fake)
     getattr(module, direction)()
-    return seen
+    return fake.seen
 
 
 def test_migration_adds_the_column_backfills_it_and_creates_the_policy(
@@ -137,6 +156,32 @@ def test_migration_backfill_only_writes_rows_that_change(
     updates = [s for s in _statements("upgrade", monkeypatch) if s.startswith("UPDATE")]
     assert len(updates) == 2
     assert all("IS DISTINCT FROM" in s for s in updates)
+
+
+def test_migration_does_not_hold_the_column_lock_through_the_backfill(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The ALTER commits before any backfill or index build starts.
+
+    A migration is one transaction and ``ALTER TABLE`` keeps its ACCESS EXCLUSIVE
+    lock to the end of it. The column must be added *outside* the autocommit
+    block (committed when the block opens), and the backfill and the concurrent
+    index build must be *inside* it.
+    """
+    sql = _statements("upgrade", monkeypatch)
+    begin = sql.index("-- autocommit begin")
+    end = sql.index("-- autocommit end")
+    alter = next(i for i, s in enumerate(sql) if "ADD COLUMN" in s)
+    assert alter < begin
+    inside = sql[begin:end]
+    assert sum(s.startswith("UPDATE") for s in inside) == 2
+    index = next(s for s in inside if s.startswith("CREATE INDEX"))
+    assert index.startswith("CREATE INDEX CONCURRENTLY IF NOT EXISTS")
+    assert "ix_checkpoint_history_tenant" in index
+    # Row-level security is switched on only after the data is right.
+    assert min(i for i, s in enumerate(sql) if "ENABLE ROW LEVEL" in s) > end
+    # And nothing before the block builds the index non-concurrently.
+    assert not any(s.startswith("CREATE INDEX") for s in sql[:begin])
 
 
 def test_the_table_is_declared_protected() -> None:

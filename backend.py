@@ -9,7 +9,23 @@ from baselith.core.config.concurrency import share_cpu_threads
 
 share_cpu_threads()
 
+# Multiprocess metrics (PROMETHEUS_MULTIPROC_DIR): create the directory when it
+# is missing and, in the main process only, drop the previous run's files — a
+# worker doing it would erase its siblings'. A no-op unless the variable is set.
+from baselith.core.observability._multiproc import (  # noqa: E402
+    clear_stale_multiprocess_files,
+    ensure_multiprocess_dir,
+)
+
+ensure_multiprocess_dir()
+clear_stale_multiprocess_files()
+
 from baselith.core.api.factory import create_app  # noqa: E402
+from baselith.core.api.server_options import (  # noqa: E402
+    access_log_enabled,
+    resolve_workers,
+    worker_recycling_options,
+)
 from baselith.core.config import get_app_config, get_core_config  # noqa: E402
 from baselith.core.observability.logging import get_logger  # noqa: E402
 
@@ -69,4 +85,11 @@ if __name__ == "__main__":
         limit_concurrency=_optional_int(os.getenv("UVICORN_LIMIT_CONCURRENCY")),
         # Cap on one WebSocket message (uvicorn defaults to 16 MiB).
         ws_max_size=int(os.getenv("UVICORN_WS_MAX_SIZE", "1048576")),
+        # On unless UVICORN_ACCESS_LOG says otherwise (a gateway that already
+        # logs every request makes uvicorn's line a duplicate).
+        access_log=access_log_enabled(),
+        # Opt-in worker recycling (UVICORN_LIMIT_MAX_REQUESTS[_JITTER]); only
+        # honoured with WEB_CONCURRENCY > 1, where a supervisor restarts the
+        # worker. Empty otherwise.
+        **worker_recycling_options(resolve_workers(reload=core_config.debug)),
     )

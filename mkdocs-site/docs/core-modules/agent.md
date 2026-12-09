@@ -67,7 +67,7 @@ result.iterations        # LLM round-trips used
   yields `TextDelta`, `ToolCallStarted`, `ToolCallFinished`, then `Completed`
   (or `Failed` instead of raising). Text streams **token by token** within a
   turn: a provider with streamed message turns (`supports_streaming_tools`;
-  OpenAI and vLLM today) yields many `TextDelta`, one per chunk, while any
+  OpenAI, vLLM and Anthropic today) yields many `TextDelta`, one per chunk, while any
   other path (other providers, `LLM_STREAM_AGENT_TEXT=false`, prompt-coerced
   tools, `output_type`) yields one `TextDelta` per turn. A consumer must accept
   any number of deltas per turn; `Completed.result.text` is the consolidated
@@ -303,11 +303,22 @@ Resolution, argument validation and the gates live in
 `baselith/core/agent/_tool_runtime.py`, which gives the typed loop the three properties
 the [ReAct executor](reasoning.md#concurrent-multi-tool-turns) already had:
 
-- **Off the event loop.** A synchronous tool runs in a worker thread
-  (`asyncio.to_thread`) instead of inline on the loop. `tools=[my_function]`
-  invites ordinary blocking callables, and one blocking HTTP client or file
-  read on the loop stalls every other in-flight request in the process for as
-  long as it takes. Async tools are awaited directly, as before.
+- **Off the event loop, on a pool of its own.** A synchronous tool runs in a
+  worker thread instead of inline on the loop. `tools=[my_function]` invites
+  ordinary blocking callables, and one blocking HTTP client or file read on the
+  loop stalls every other in-flight request in the process for as long as it
+  takes. Async tools are awaited directly, as before. The thread comes from a
+  **dedicated, bounded tool pool**
+  (`baselith.core.utils.concurrency.run_tool_call`), not the interpreter's
+  default executor that DNS resolution, audit appends and every other
+  `to_thread` also use: eight agents each running eight one-second tools held
+  every default thread for five seconds and an unrelated `to_thread` waited
+  3.8 s behind them. The pool is `ORCHESTRATOR_TOOL_THREADS` wide (unset:
+  `cpu_count + 4`, at most 32, what the default executor had, so tool
+  throughput is unchanged and only the interference goes); a blocking sandbox
+  run has a pool of its own the same width. The caller's `contextvars` (tenant,
+  principal, budget, span) are copied across the hop explicitly, because
+  `run_in_executor` does not copy them the way `to_thread` does.
 - **Bounded.** `tool_timeout` caps each call at `120.0` seconds by default,
   shrunk to whatever the ambient [`LoopBudget`](orchestration.md) has left so
   a tool cannot outlive the request whose answer it is computing. An elapsed
@@ -319,7 +330,20 @@ the [ReAct executor](reasoning.md#concurrent-multi-tool-turns) already had:
   `MAX_PARALLEL_TOOL_CALLS = 8` (`baselith/core/reasoning/react_tools.py`), so the turn
   costs the slowest call instead of the sum. Each result is written back at
   the index of the call that produced it, so the `tool_result` blocks stay in
-  the order the model asked regardless of completion order.
+  the order the model asked regardless of completion order. The first call to
+  fail hard (not a tool error, which is an observation, but a failure of the
+  runtime around it) cancels the others and the turn waits for them to stop.
+
+!!! info "Under a checkpoint the calls overlap with `ORCHESTRATOR_DURABLE_PARALLEL`"
+    A durable run executes the calls of a turn one at a time by default (3
+    turns of 4 calls: 636 ms against 194 ms without a checkpoint). With
+    `ORCHESTRATOR_DURABLE_PARALLEL=true` they overlap exactly as they do
+    without one, at most 8 at once. Replay does not depend on the order they
+    ran in (a step is keyed by tool, arguments and occurrence, and the store
+    serialises every save), the occurrences are drawn up front in emission
+    order, and a checkpoint holding a pre-content-addressed (positional) step
+    keeps the turn sequential. See
+    [Workflows › concurrent durable fan-out](workflows.md#concurrent-durable-fan-out).
 
 !!! danger "Gates run strictly in order, before anything executes"
     Every call of the turn is resolved, argument-checked and gated in emission

@@ -16,7 +16,9 @@ span is redacted twice or emitted unredacted.
 
 Trade-offs, by design:
 
-* Time-to-first-byte grows by one holdback window (default 128 chars).
+* Time-to-first-byte grows by one holdback window (default 128 chars); the
+  first filter pass runs as soon as the buffer is longer than that window, and
+  :data:`DEFAULT_FILTER_STRIDE` only paces the passes after it.
 * A single PII token longer than the window can straddle the emit boundary;
   the window covers every built-in pattern with ample margin.
 
@@ -43,6 +45,9 @@ DEFAULT_HOLDBACK = 128
 #: is emitted in slightly larger pieces. Nothing sensitive gets through that
 #: did not before, and the output is cleaner: re-filtering a window that
 #: already holds a placeholder left fragments of the redacted address behind.
+#: The stride starts after the first filter pass: until then there is nothing
+#: to amortise, and waiting for it would hold the first byte back by 64 more
+#: characters than the holdback window alone requires.
 DEFAULT_FILTER_STRIDE = 64
 
 #: Longest unbroken credential-alphabet run the guard keeps whole before it
@@ -71,6 +76,13 @@ _KEY_STUB = "-----BEGIN PRIVATE KEY-----\n-----END PRIVATE KEY-----"
 #: stream. Bounds moderation-API spend on long answers; a short answer that
 #: never crosses the interval spends zero calls mid-stream.
 MODERATION_CHECK_INTERVAL = 512
+
+#: Characters of already-checked text carried into the next moderation call, so
+#: a phrase that straddles two checkpoints is still seen whole by at least one
+#: of them. A check sends at most ``interval + overlap`` characters (plus the
+#: chunk that crossed the boundary), not the whole answer so far: the bytes
+#: sent grow linearly with the answer instead of with its square.
+MODERATION_OVERLAP = 512
 
 #: Marker appended when a stream is cut by output moderation.
 _MODERATION_ABORT_MARKER = "\n[Response blocked by content moderation]"
@@ -104,16 +116,21 @@ def _output_moderation_active() -> bool:
 async def moderate_stream(
     chunks: AsyncIterator[str],
     interval: int = MODERATION_CHECK_INTERVAL,
+    overlap: int = MODERATION_OVERLAP,
 ) -> AsyncIterator[str]:
-    """Yield ``chunks``, aborting when accumulated output fails moderation.
+    """Yield ``chunks``, aborting when the output fails moderation.
 
-    The accumulated text is moderated every ``interval`` newly buffered
-    characters, BEFORE the chunk that crossed the boundary is emitted — a
-    flagged stream stops with an abort marker and the flagging chunk (and
-    everything after it) is never delivered. Text already emitted cannot be
-    recalled; that is inherent to streaming. Moderator failures are
-    fail-open, and the layer is a no-op unless ``BASELITH_MODERATION_OUTPUT``
-    and a moderation provider are configured.
+    Every ``interval`` newly buffered characters the moderator is called on a
+    sliding window: those characters plus the last ``overlap`` characters of
+    what the previous call already covered. The call happens BEFORE the chunk
+    that crossed the boundary is emitted — a flagged stream stops with an
+    abort marker and the flagging chunk (and everything after it) is never
+    delivered. Text already emitted cannot be recalled; that is inherent to
+    streaming. A phrase of up to ``overlap`` characters is always inside one
+    window whole; a judgement that needs more context than the window holds is
+    not made on the stream (the non-streaming path still moderates the whole
+    answer). Moderator failures are fail-open, and the layer is a no-op unless
+    ``BASELITH_MODERATION_OUTPUT`` and a moderation provider are configured.
     """
     if not _output_moderation_active():
         async for chunk in chunks:
@@ -128,14 +145,15 @@ async def moderate_stream(
             yield chunk
         return
 
-    accumulated = ""
-    last_checked = 0
+    window = ""
+    fresh = 0
     async for chunk in chunks:
-        accumulated += chunk
-        if len(accumulated) - last_checked >= interval:
-            last_checked = len(accumulated)
+        window += chunk
+        fresh += len(chunk)
+        if fresh >= interval:
+            fresh = 0
             try:
-                verdict = await moderator.moderate(accumulated)
+                verdict = await moderator.moderate(window)
             except Exception as exc:
                 logger.warning(
                     "stream_moderation_unavailable_fail_open",
@@ -152,6 +170,7 @@ async def moderate_stream(
                 )
                 yield _MODERATION_ABORT_MARKER
                 return
+            window = window[-overlap:] if overlap > 0 else ""
         yield chunk
 
 
@@ -232,6 +251,9 @@ async def guard_stream(
     # ``stride`` characters beyond it — not beyond the window — so a buffer the
     # guard is holding whole (a long token) is not re-filtered on every chunk.
     settled = holdback
+    # The first pass runs one character past the window; the stride applies
+    # from then on.
+    warmed = False
 
     def _cap(piece: str) -> str:
         """Trim ``piece`` to the cumulative output-length cap."""
@@ -263,8 +285,11 @@ async def guard_stream(
             if emitted >= max_length:
                 return
             continue
-        if len(pending) < max(settled, holdback) + stride:
+        if len(pending) < max(settled, holdback) + (
+            stride if warmed else min(stride, 1)
+        ):
             continue
+        warmed = True
         edge = _live_run_start(pending)
         live = pending[edge:]
         filtered = output_guard.filter(pending[:edge]).filtered_output if edge else ""
@@ -299,6 +324,7 @@ __all__ = [
     "DEFAULT_HOLDBACK",
     "MAX_TOKEN_HOLD",
     "MODERATION_CHECK_INTERVAL",
+    "MODERATION_OVERLAP",
     "guard_stream",
     "moderate_stream",
 ]

@@ -38,7 +38,9 @@ async def test_context_set_by_the_source_survives_across_reads() -> None:
     assert await hb.next() == "second"
     await hb.aclose()
 
-    assert seen == ["bound"]
+    # One pump task runs every step (and may be a step ahead of the consumer):
+    # whatever it saw, it saw the variable the first step set.
+    assert seen and set(seen) == {"bound"}
     assert closed == [True]
     assert _var.get() is None  # the caller's context was never touched
 

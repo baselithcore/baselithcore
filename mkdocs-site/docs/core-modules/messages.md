@@ -219,7 +219,7 @@ Every argument after `messages` is keyword-only.
 as the provider produces it and still returns the whole consolidated
 `LLMResult` (exactly one usage record is booked per call). It streams only on
 the native path, on a provider that declares `supports_streaming_tools`
-(`OpenAIProvider` and `VLLMProvider`, via `generate_messages_stream`), with
+(`OpenAIProvider`, `VLLMProvider` and `AnthropicProvider`, via `generate_messages_stream`), with
 `LLM_STREAM_AGENT_TEXT` on (default `true`) and no `response_format`; every
 other path ignores the callback and returns the turn at once, so a caller must
 handle a turn that never called it. vLLM streams live only for models known not to reason inline (llama, mistral, gemma,
@@ -250,6 +250,15 @@ Three ephemeral breakpoints make the append-only history pay off:
 The conversation breakpoint caches system + tools + every completed turn. It is
 skipped while the conversation is below the cacheable floor, so a breakpoint is
 never spent on nothing.
+
+The Anthropic streamed turn (`generate_messages_stream`,
+`providers/_anthropic_messages_stream.py`) builds its request with the same
+`_build_create_kwargs` as the buffered one and its result with the same
+`result_from_turn`, so the prefix, the three breakpoints, the usage record and
+the replayable assistant `message` are identical to a buffered turn. A paused
+turn (`pause_turn`) is continued on the same bound as the buffered path, with
+the text carrying on across the seam. Plain-text prompts (the RAG path) get the
+same treatment through [`SegmentedPrompt`](services.md#prompt-cache-breakpoints-on-the-text-path).
 
 ---
 

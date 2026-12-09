@@ -31,6 +31,7 @@ class TestAuthManager:
         ):
             mock_redis = AsyncMock()
             mock_redis.get.return_value = None
+            mock_redis.mget.side_effect = lambda keys: [None] * len(keys)
             mock_redis_factory.return_value = mock_redis
             mock_cache_redis = AsyncMock()
             mock_cache_redis.exists.return_value = False
@@ -116,6 +117,7 @@ class TestJWTHandlerAndAPIKeys:
         with patch("baselith.core.auth.jwt.create_redis_client") as mock_redis_factory:
             mock_redis = AsyncMock()
             mock_redis.get.return_value = None
+            mock_redis.mget.side_effect = lambda keys: [None] * len(keys)
             mock_redis_factory.return_value = mock_redis
 
             handler = JWTHandler(secret_key="secret-with-at-least-thirty-two-chars")
@@ -135,6 +137,7 @@ class TestJWTHandlerAndAPIKeys:
         with patch("baselith.core.auth.jwt.create_redis_client") as mock_redis_factory:
             mock_redis = AsyncMock()
             mock_redis.get.return_value = None
+            mock_redis.mget.side_effect = lambda keys: [None] * len(keys)
             mock_redis_factory.return_value = mock_redis
             handler = JWTHandler(secret_key="secret-with-at-least-thirty-two-chars")
 
@@ -156,6 +159,7 @@ class TestJWTHandlerAndAPIKeys:
         with patch("baselith.core.auth.jwt.create_redis_client") as mock_redis_factory:
             mock_redis = AsyncMock()
             mock_redis.get.return_value = None
+            mock_redis.mget.side_effect = lambda keys: [None] * len(keys)
             mock_redis_factory.return_value = mock_redis
 
             handler = JWTHandler(secret_key="secret-with-at-least-thirty-two-chars")
@@ -190,6 +194,7 @@ class TestJWTHandlerAndAPIKeys:
         with patch("baselith.core.auth.jwt.create_redis_client") as mock_redis_factory:
             mock_redis = AsyncMock()
             mock_redis.get.return_value = None
+            mock_redis.mget.side_effect = lambda keys: [None] * len(keys)
             mock_redis_factory.return_value = mock_redis
 
             handler = JWTHandler(secret_key="secret-with-at-least-thirty-two-chars")
@@ -214,6 +219,7 @@ class TestJWTHandlerAndAPIKeys:
         with patch("baselith.core.auth.jwt.create_redis_client") as mock_redis_factory:
             mock_redis = AsyncMock()
             mock_redis.get.return_value = None
+            mock_redis.mget.side_effect = lambda keys: [None] * len(keys)
             mock_redis_factory.return_value = mock_redis
 
             handler = JWTHandler(
@@ -234,6 +240,7 @@ class TestJWTHandlerAndAPIKeys:
         with patch("baselith.core.auth.jwt.create_redis_client") as mock_redis_factory:
             mock_redis = AsyncMock()
             mock_redis.get.return_value = None
+            mock_redis.mget.side_effect = lambda keys: [None] * len(keys)
             mock_redis_factory.return_value = mock_redis
 
             secret = "secret-with-at-least-thirty-two-chars"
@@ -318,6 +325,7 @@ class TestReservedTenantCannotBeMinted:
         with patch("baselith.core.auth.jwt.create_redis_client") as mock_redis_factory:
             mock_redis = AsyncMock()
             mock_redis.get.return_value = None
+            mock_redis.mget.side_effect = lambda keys: [None] * len(keys)
             mock_redis_factory.return_value = mock_redis
             yield JWTHandler(secret_key="secret-with-at-least-thirty-two-chars")
 
@@ -346,6 +354,7 @@ class TestReservedTenantCannotBeMinted:
         with patch("baselith.core.auth.jwt.create_redis_client") as mock_redis_factory:
             mock_redis = AsyncMock()
             mock_redis.get.return_value = None
+            mock_redis.mget.side_effect = lambda keys: [None] * len(keys)
             mock_redis_factory.return_value = mock_redis
             manager = AuthManager(config=security_config)
 

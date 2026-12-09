@@ -12,6 +12,9 @@ classes here.
 ```txt
 baselith/core/db/
 ├── connection.py     # Sync + async connection / cursor helpers and pool management
+├── _pool_check.py     # RecentUseCheck: skip the liveness probe for just-returned connections
+├── batched_delete.py  # delete_in_batches: a sweep as bounded, separately committed DELETEs
+├── migration_ops.py   # autocommit() / backfill_in_batches() / create_index_concurrently() for migrations
 ├── session_setup.py  # Per-checkout session setup: timezone + system_tenant_scope
 ├── _tenant_binding.py # RLS tenant binding (app.tenant_id) per pooled connection
 ├── documents.py       # Document feedback aggregation helpers
@@ -84,6 +87,46 @@ a health endpoint can't trigger a connection. Keys are the pool roles:
 `primary`, `primary_async`, `replica`, `replica_async`. Stats are best-effort
 telemetry: a pool whose counters cannot be read is skipped and logged at
 `debug` as `pool_stats_unavailable` with its role, never raised.
+
+### Saturation and the liveness probe
+
+`DB_POOL_MAX_WAITING` bounds the queue of requests waiting for a pooled
+connection. Unset it is `4 x DB_POOL_MAX_SIZE` (80 with the default pool of 20): an
+ordinary burst never reaches it, and once the queue is that deep the next request
+is refused **at once** with `psycopg_pool.TooManyRequests` (an
+`OperationalError`, so the API answers `503` with `Retry-After`) instead of
+waiting out `DB_POOL_TIMEOUT` (30 s) to fail anyway. `0` removes the bound, as
+before this setting existed. The same bound applies to every pool, the replica's
+included.
+
+With `DB_POOL_CHECK` on (the default), the pool probes a connection with a
+round trip every time it hands one out, so a failover is found by the pool and not
+by the first query of each connection. `DB_POOL_CHECK_SKIP_SECONDS` (default `0`:
+probe every checkout) trusts a connection that was **handed back less than that
+many seconds ago**: its hand-back is stamped by the pool's `reset` hook
+(`baselith.core.db._pool_check.RecentUseCheck`) and the probe is skipped inside the
+window. Under load every pooled connection is recent, so after a failover the
+first query on each of them fails instead of the probe; the damage is bounded by
+the window and by the pool size. Keep it at one or two seconds, and only where
+the probe is a measured cost. A connection the pool has never lent out is always
+probed.
+
+### Bounded deletes (`delete_in_batches`)
+
+A sweep that deletes "everything older than the horizon" in one statement holds a
+long transaction on a live table and dies against `DB_STATEMENT_TIMEOUT_MS`
+(30 s) exactly when it has the most to do. `baselith.core.db.batched_delete.delete_in_batches`
+runs a `DELETE` as a loop of bounded statements, one checkout (so one commit)
+each, until a batch removes fewer rows than asked. It is what the privacy
+retention sweep (`interactions`, `feedback`, `chat_feedback`), the tenant purge
+(every tenant table), webhook-delivery and online-evaluation retention and the
+tool-ledger purge use. The batch size is `RETENTION_DELETE_BATCH_ROWS` (default
+5,000). Statements pick their rows by primary key off the timestamp index (the
+tenant purge, which does not know a table's key, by physical address with the
+`tenant_id` test repeated), so the same rows match until none remain. A caller
+that must report exactly what was erased takes its counts from the `progress`
+callback, which fires as each batch commits, so a failure part-way still counts
+what was deleted.
 
 ### Row-Level Security session binding
 
@@ -197,7 +240,9 @@ and the tenant purge never found it. The migration adds the column (existing
 snapshots take their tenant from the parent checkpoint, then from the snapshot's
 own document, else `default`), an index on `(tenant_id, run_id)` and the same
 policy; `PostgresCheckpointStore` writes the tenant on every snapshot from then
-on. See
+on. The migration does **not** hold the table's `ACCESS EXCLUSIVE` lock across its
+backfill: see [Migrations that must not lock a table](#migrations-that-must-not-lock-a-table).
+See
 [Multi-Tenancy](../advanced/multi-tenancy.md#defense-in-depth-row-level-security)
 for the two-role deployment that makes those policies effective.
 
@@ -325,6 +370,59 @@ would turn it into a crash loop. The failure is logged at `error` as
 `core_schema_init_failed`, which is what an operator needs when the first write
 starts returning 500s.
 
+### Migrations that must not lock a table
+
+A migration runs in one transaction, and a transaction keeps every lock it takes
+until it commits: `ALTER TABLE ... ADD COLUMN` takes `ACCESS EXCLUSIVE` for an
+instant, but followed by a backfill and an index build in the same transaction it
+blocked every read and write of the table for the whole of them (measured on
+400,000 history rows: the lock was held 1.5 s of a 2 s migration; on a large table
+that is minutes of outage). `baselith.core.db.migration_ops` is the toolkit that
+keeps the lock to the instant:
+
+- `autocommit()` runs statements outside any transaction. Alembic commits what
+  precedes the block (releasing the locks), runs the block on an `AUTOCOMMIT`
+  connection and opens a fresh transaction after it. `migrations/env.py` ends the
+  transaction its two `SET` statements auto-begin, so Alembic owns the transaction
+  and can do this; the chain still runs in one transaction otherwise.
+- `backfill_in_batches()` splits an `UPDATE` over contiguous key ranges
+  (2,000 rows each, one commit each); statements write only rows whose value would
+  change, so a re-run writes nothing.
+- `create_index_concurrently()` is `CREATE INDEX CONCURRENTLY IF NOT EXISTS`,
+  which lets writers carry on. A build that failed (a lock timeout, a deadlock)
+  leaves an `INVALID` index, which `IF NOT EXISTS` would keep; the helper drops
+  such a leftover first, so a re-run rebuilds it.
+
+Everything before an `autocommit()` block is committed unconditionally, so a
+migration that uses it must be idempotent end to end (they all are): a boot that
+dies between the commit and the end finds the revision still unstamped and runs it
+again, touching only what is left. `BASELITH_MIGRATION_LOCK_TIMEOUT` (5 s) still
+bounds how long any statement waits for a lock, a `CONCURRENTLY` build's wait for
+older transactions included; if a long transaction makes it fail, the next run
+drops the invalid index and tries again.
+
+Migration `017_checkpoint_history_tenant` is written this way. `018_live_run_partial_indexes`
+builds two partial indexes, `ix_agent_checkpoints_live ON agent_checkpoints
+(tenant_id) WHERE status IN ('running', 'awaiting_approval')` and
+`ix_a2a_tasks_live ON a2a_tasks (tenant_id) WHERE status IN ('submitted',
+'working')`, for the two queries that wake every few minutes and look for a few
+dozen live rows among millions of finished ones (crash recovery's
+`list_resumable`, the A2A orphan sweep). They do not contain `updated_at`: every
+step rewrites it, and an index on it would make each of those updates non-HOT.
+Measured on 300,000 finished runs and 250 live ones, the cross-tenant
+`list_resumable` went from a sequential scan (9.2 ms, 2,852 buffers) to a read of
+the partial index (0.08 ms, 5 buffers); the a2a orphan select from 9.1 ms to
+0.04 ms. A partial index serves a query only when the planner can *prove* the
+query's `WHERE` implies the index predicate, which it cannot for a bound array
+(`status = ANY($1)`) once psycopg's prepared statement switches to a generic plan:
+`list_resumable` therefore spells `status IN ('running', 'awaiting_approval')` in
+the statement text, and a test pins that text against both `RESUMABLE_STATUSES`
+and the migration. `019_checkpoint_data_lz4` sets `COMPRESSION lz4` on the two
+checkpoint `data` columns where the server supports it (PostgreSQL 14 or later,
+built with lz4; probed through `pg_settings`, so it is a no-op that cannot fail on
+anything older): values written from then on are compressed and decompressed
+faster, and existing rows are not rewritten.
+
 ### Schema revision check at startup (`DB_SCHEMA_CHECK`)
 
 After the health probes, `baselith.core.api._schema_check.check_schema_revision()`
@@ -409,6 +507,15 @@ Behaviour is **additive and safe**:
 - Use it only for queries that tolerate replication lag; never for writes or
   read-after-write within the same logical operation (those must use the primary
   `get_connection` / `get_async_connection`).
+
+`get_async_cursor(read_only=True)` is the cursor-level form. It is what these
+reads use, and nothing else does: the operator **run listing**
+(`PostgresCheckpointStore.list_runs`), **feedback analytics**, the **webhook delivery
+listing**, the **online-evaluation listing** and the **subject-access export** of
+`interactions`/`feedback`. Approval listings and decisions, claims, recovery sweeps,
+erasure's lookups and every write stay on the primary (a test pins the list of
+modules that may read from the replica, and that the ones that must not, do not).
+Unset `DB_REPLICA_URL`, `read_only=True` is the primary pool and changes nothing.
 
 `close_pool()` / `close_async_pool()` also close the replica pools.
 

@@ -95,7 +95,10 @@ def test_candidates_are_empty_when_the_legacy_path_is_closed():
 
 async def test_the_handler_reads_the_flag_from_the_lifecycle_config():
     with patch("baselith.core.auth.jwt.create_redis_client") as factory:
-        factory.return_value = AsyncMock(get=AsyncMock(return_value=None))
+        factory.return_value = AsyncMock(
+            get=AsyncMock(return_value=None),
+            mget=AsyncMock(side_effect=lambda keys: [None] * len(keys)),
+        )
         handler = JWTHandler(
             secret_key=LEAKED,
             keys={"new": KEY_NEW},

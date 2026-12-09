@@ -39,6 +39,10 @@ from baselith.core.services.vectorstore.providers._pgvector_encoding import (
 from baselith.core.services.vectorstore.providers._pgvector_match import (
     match_fragment,
 )
+from baselith.core.services.vectorstore.providers._pgvector_search import (
+    bind_vector_once,
+    fetch_in_transaction,
+)
 
 logger = get_logger(__name__)
 
@@ -368,17 +372,15 @@ class PgVectorProvider:
         # returns a fraction of LIMIT. Iterative scan (pgvector >= 0.8) keeps
         # walking until LIMIT matching rows are found.
         settings = await self._search_settings(filtered=bool(where))
+        # The query vector appears three times in the statement; name the
+        # placeholders so it crosses the wire once (a 1024-dimension vector is
+        # ~20 kB of text), not once per mention.
+        sql, bound = bind_vector_once(sql, params, encoded)
         async with get_async_cursor(row_factory=dict_row) as cur:
             if settings:
-                async with cur.connection.transaction():
-                    # SET takes no bind parameters; see _search_settings for
-                    # why the statement text is safe.
-                    for statement in settings:
-                        await cur.execute(statement)  # nosec B608
-                    await cur.execute(sql, params)
-                    rows = await cur.fetchall()
+                rows = await fetch_in_transaction(cur, settings, sql, bound)
             else:
-                await cur.execute(sql, params)
+                await cur.execute(sql, bound)
                 rows = await cur.fetchall()
         return [
             PgVectorPoint(

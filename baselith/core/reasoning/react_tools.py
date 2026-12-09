@@ -16,9 +16,15 @@ from __future__ import annotations
 import asyncio
 import inspect
 import time
+from collections.abc import Awaitable, Callable
+from functools import partial
 from typing import Any
 
 from baselith.core.observability.logging import get_logger
+from baselith.core.orchestration.durable_fanout import (
+    concurrent_steps_allowed,
+    run_durable_fanout,
+)
 from baselith.core.orchestration.tool_output import escape_untrusted_markers
 from baselith.core.reasoning.react_failure import failure_fragment
 from baselith.core.reasoning.react_ledger import ToolLedgerMixin, observation_is_error
@@ -32,6 +38,8 @@ from baselith.core.reasoning.react_tool_gate import (
     render_observation,
 )
 from baselith.core.reasoning.react_types import ToolDefinition
+from baselith.core.utils.concurrency import run_tool_call
+from baselith.core.utils.fanout import Halt, run_fanout
 
 logger = get_logger(__name__)
 
@@ -75,6 +83,17 @@ def _shape_denial(name: str) -> str:
     return gate_denial(
         name, ToolHookDenied("redacted arguments do not match the call's shape")
     )
+
+
+async def _run_unit(
+    run: Callable[[ToolDefinition, dict[str, Any], dict[str, Any]], Awaitable[str]],
+    tool: ToolDefinition,
+    kwargs: dict[str, Any],
+    run_kwargs: dict[str, Any],
+    _halt: Halt,
+) -> str:
+    """Adapt one call of a plain overlapped turn to a fan-out unit."""
+    return await run(tool, kwargs, run_kwargs)
 
 
 class ToolExecutionMixin(ToolLedgerMixin):
@@ -176,12 +195,43 @@ class ToolExecutionMixin(ToolLedgerMixin):
             runnable.append((index, tool, kwargs, run_kwargs))
 
         if runnable:
-            if self._checkpoint is not None:
-                # Durable mode runs the turn sequentially: the checkpoint's
-                # replay cursor must assign the same key to the same call on
-                # every pass, and concurrent per-step saves would interleave
-                # version bumps in the store. Correctness of resume beats
-                # intra-turn latency here.
+            if self._checkpoint is not None and (
+                len(runnable) > 1 and concurrent_steps_allowed(self._checkpoint)
+            ):
+                # ORCHESTRATOR_DURABLE_PARALLEL: overlap the turn's calls like
+                # the non-durable branch below. Steps are keyed by tool,
+                # arguments and occurrence (not by when they ran) and the store
+                # serialises step saves, so replay is unchanged; occurrences are
+                # drawn here, in emission order, before any call runs.
+                gate = asyncio.Semaphore(MAX_PARALLEL_TOOL_CALLS)
+                drawn = [
+                    self._draw_step_occurrence(tool, (), kwargs)
+                    for _, tool, kwargs, _ in runnable
+                ]
+                overlapped = await run_durable_fanout(
+                    self._checkpoint,
+                    [
+                        partial(
+                            self._invoke_durable_unit,
+                            tool,
+                            kwargs,
+                            run_kwargs,
+                            occurrence,
+                            gate,
+                        )
+                        for (_, tool, kwargs, run_kwargs), occurrence in zip(
+                            runnable, drawn, strict=True
+                        )
+                    ],
+                )
+                for (index, *_), observation in zip(runnable, overlapped, strict=True):
+                    observations[index] = observation
+            elif self._checkpoint is not None:
+                # Durable mode runs the turn sequentially by default: the
+                # checkpoint's replay cursor must assign the same key to the
+                # same call on every pass, and concurrent per-step saves would
+                # interleave version bumps in the store. Correctness of resume
+                # beats intra-turn latency here.
                 for index, tool, kwargs, run_kwargs in runnable:
                     observations[index] = await self._invoke_tool(
                         tool, (), kwargs, run_kwargs=run_kwargs
@@ -199,13 +249,31 @@ class ToolExecutionMixin(ToolLedgerMixin):
                             tool, (), kwargs, run_kwargs=run_kwargs
                         )
 
-                results = await asyncio.gather(
-                    *(_run(tool, kw, run_kw) for _, tool, kw, run_kw in runnable)
+                # A hard failure of one call cancels the others and waits for them.
+                results = await run_fanout(
+                    [
+                        partial(_run_unit, _run, tool, kw, run_kw)
+                        for _, tool, kw, run_kw in runnable
+                    ]
                 )
                 for (index, *_), observation in zip(runnable, results, strict=True):
                     observations[index] = observation
 
         return [o if o is not None else "" for o in observations]
+
+    async def _invoke_durable_unit(
+        self,
+        tool: ToolDefinition,
+        kwargs: dict[str, Any],
+        run_kwargs: dict[str, Any],
+        occurrence: int | None,
+        gate: asyncio.Semaphore,
+        _halt: Halt,
+    ) -> str:
+        """One call of an overlapped durable turn (``_halt`` is unused)."""
+        return await self._invoke_tool(
+            tool, (), kwargs, run_kwargs=run_kwargs, occurrence=occurrence, gate=gate
+        )
 
     def _effective_tool_timeout(self) -> float | None:
         """Per-call timeout: the configured cap, shrunk to the ambient
@@ -359,7 +427,7 @@ class ToolExecutionMixin(ToolLedgerMixin):
             if inspect.iscoroutinefunction(tool.fn):
                 coro = tool.fn(*args, **kwargs)
             else:
-                coro = asyncio.to_thread(tool.fn, *args, **kwargs)
+                coro = run_tool_call(tool.fn, *args, **kwargs)
             timeout = self._effective_tool_timeout()
             # `asyncio.timeout(None)` is a no-op deadline: one path, not two.
             async with asyncio.timeout(timeout):

@@ -150,7 +150,8 @@ class TestRedisOutageIsLoggedOncePerMinute:
     async def test_the_budget_path_warns_once_per_minute(
         self, clock: dict[str, float]
     ) -> None:
-        budget, limiter = AuditBudget(), limiter_for(redis_down=True)
+        budget = AuditBudget(clock=lambda: clock["t"])
+        limiter = limiter_for(redis_down=True)
         with patch("baselith.core.middleware.rate_limiter.logger") as log:
             for _ in range(12):
                 await budget.admit(
@@ -164,6 +165,7 @@ class TestRedisOutageIsLoggedOncePerMinute:
             assert len(self._redis_warnings(log)) == 1
 
             clock["t"] += 61.0
+            limiter._redis_retry_at = 0.0  # the 3 s circuit closed long ago
             await budget.admit(
                 limiter,
                 config_for(),
@@ -187,18 +189,24 @@ class TestRedisOutageIsLoggedOncePerMinute:
         assert statuses == [401] * 10
         assert len(self._redis_warnings(log)) == 1
 
-    async def test_the_request_gate_still_warns_every_time(self) -> None:
+    async def test_the_request_gate_warns_once_per_minute_too(
+        self, clock: dict[str, float]
+    ) -> None:
         limiter = limiter_for(redis_down=True)
         with patch("baselith.core.middleware.rate_limiter.logger") as log:
             for _ in range(3):
                 await limiter.check("gate", 100, WINDOW)
+            assert len(self._redis_warnings(log)) == 1
 
-        assert len(self._redis_warnings(log)) == 3
+            clock["t"] += 61.0
+            limiter._redis_retry_at = 0.0  # the 3 s circuit closed long ago
+            await limiter.check("gate", 100, WINDOW)
+            assert len(self._redis_warnings(log)) == 2
 
     async def test_a_limiter_that_breaks_outright_does_not_flood_the_log(
         self, clock: dict[str, float]
     ) -> None:
-        limiter = MagicMock(charge=AsyncMock(side_effect=RuntimeError("bug")))
+        limiter = MagicMock(charge_pair=AsyncMock(side_effect=RuntimeError("bug")))
         budget = AuditBudget()
         with patch("baselith.core.middleware._audit_budget.logger") as log:
             admitted = [

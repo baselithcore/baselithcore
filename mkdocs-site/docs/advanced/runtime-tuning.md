@@ -19,6 +19,9 @@ pass. All knobs are opt-out where a safe default exists.
 | `UVICORN_KEEP_ALIVE` | `75` | API (all three entry points) | Seconds an idle client connection is kept open. uvicorn's own default is 5s — *shorter* than the upstream idle timeout of nginx, ALB and Envoy (60s), so the proxy reuses sockets the app already closed and surfaces sporadic `502`s. Keep it longer than your proxy's. |
 | `GRACEFUL_SHUTDOWN_TIMEOUT` | `30` | API (all three entry points) | Seconds to drain in-flight requests and streams on `SIGTERM` before lifespan teardown. Keep `preStop + this + 40s` (the teardown deadline) within the orchestrator's termination grace — the Helm chart sets 80s for the default 30s; see [Connection-pool drain on shutdown](#connection-pool-drain-on-shutdown). |
 | `UVICORN_LIMIT_CONCURRENCY` | unset (no limit) | API (all three entry points) | Load shedding: above this many concurrent connections/tasks uvicorn answers `503` immediately instead of queueing work until the client or the proxy times out — an explicit "over capacity" the proxy and the HPA can act on, where unbounded queueing shows up as latency collapse across every request. Size it from a load test against one replica; leave unset to keep uvicorn's default. |
+| `UVICORN_LIMIT_MAX_REQUESTS` | unset (off) | API (image `CMD`, `python backend.py`, `baselith run`) | Recycle a worker after this many requests — the defence against slow memory growth in a long-lived process. **Only honoured with `WEB_CONCURRENCY` > 1**: the multiprocess supervisor restarts the worker that exited, whereas a lone server process has no supervisor, so the same setting would end the process and the container after N requests. With one worker (or `--reload`) it is ignored and a line on stderr/the log says why; a non-integer or `0` is ignored too. Use it with `PROMETHEUS_MULTIPROC_DIR` aggregation: the dead worker's live gauges are reaped when its replacement starts. |
+| `UVICORN_LIMIT_MAX_REQUESTS_JITTER` | unset (`0`) | API (same) | Random extra requests (0..N) added to each worker's limit, so workers started together do not all restart together. Ignored without `UVICORN_LIMIT_MAX_REQUESTS`, and — in the Python entry points — dropped with a warning on a uvicorn too old to know `limit_max_requests_jitter` (the image's locked uvicorn knows it). |
+| `UVICORN_ACCESS_LOG` | `true` | API (same) | uvicorn's per-request access line. `false`/`0`/`no`/`off` switches it off — for a deployment whose gateway already logs every request, where the line is a duplicate that costs a log write per request. On unless set. |
 | `BASELITH_MEMORY_HYBRID_RECALL` | `true` | Memory | Fuse dense (cosine) recall with a BM25 keyword pass via RRF (see below). Set to `false` for the legacy pure-cosine path. |
 | `BASELITH_MEMORY_TTL_ENFORCE` | `true` | Memory | Enforce `TierConfig.ttl_seconds`: expired MTM/LTM items are swept during consolidation/compression and via `purge_expired()`. Set to `false` for legacy capacity-only eviction. |
 | `BASELITH_REACT_HISTORY_MAX_TOKENS` | `8000` | Agent loop | Token budget for ReAct loop history (`baselith/core/reasoning/history.py`): beyond it, the oldest thoughts/observations are deterministically collapsed to head-excerpts (newest turns stay intact) so long runs have bounded prompt cost and never overflow the context window. `0` disables compaction. With `ORCHESTRATOR_COMPACTION_SUMMARIZE=true` the native loop first condenses older complete turns into one untrusted summary turn (one LLM call, falls back to the deterministic pass on failure). |
@@ -68,6 +71,16 @@ the model's cache minimum (~1024 tokens Sonnet / 2048 Haiku), it is sent as a
 reused input under `cache_read_input_tokens`; the provider now sums
 `input + output + cache_read + cache_creation` so usage accounting is not
 under-counted. Typically a large input-cost and latency win on long prefixes.
+
+The plain-text paths (`generate` and the text stream) mark more than the system
+prompt: a prompt that says where its stable prefix ends (a `SegmentedPrompt`,
+which the RAG handlers build) is split at those points, and each prefix that
+reaches the minimum gets its own breakpoint. A breakpoint costs a cache write
+(1.25x) the first time and only pays back when a later request reads it, so on a
+conversation that has filled its history window set `CHAT_HISTORY_TRIM_STEP` (see
+[Chat › Conversation history and the prompt cache](../core-modules/chat.md#conversation-history-and-the-prompt-cache)).
+`BASELITH_LLM_PROMPT_CACHE=false` disables all of it. See
+[LLM Service › Prompt-cache breakpoints](../core-modules/services.md#prompt-cache-breakpoints-on-the-text-path).
 
 ## Tool-output truncation
 

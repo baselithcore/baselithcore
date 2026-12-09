@@ -203,6 +203,29 @@ class OrchestrationConfig(BaseSettings):
         "callback waits on a person, and a timed-out one never returns its "
         "thread, so sharing would starve short latency-critical tasks.",
     )
+    tool_threads: int | None = Field(
+        default=None,
+        ge=1,
+        description="Worker threads of each dedicated pool a blocking tool call "
+        "(a synchronous tool of the agent or ReAct loop, a workflow TOOL node) "
+        "and a blocking sandbox run execute on. Unset sizes both like the "
+        "interpreter's default pool (cpu_count + 4, at most 32). They never "
+        "use that default pool: a burst of one-second tools there delays "
+        "every short infrastructure call in the process (DNS, audit "
+        "appends) by the length of the queue.",
+    )
+    durable_parallel: bool = Field(
+        default=False,
+        description="Run the independent units of a durable (checkpointed) "
+        "run concurrently: the branches of a workflow PARALLEL node, the tool "
+        "calls of one model turn in the Agent and ReAct loops, and the items "
+        "of an ITERATION node that asks for concurrency. Off (the default "
+        "until 2.0, when it becomes the default), a durable run executes "
+        "them one after the other as before. Replay is unchanged either "
+        "way: steps are keyed by their content and occurrence, never by "
+        "when they ran, so a run recorded under one setting resumes under "
+        "the other.",
+    )
     crew_max_parallel: int = Field(
         default=8,
         ge=1,

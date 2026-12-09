@@ -139,6 +139,63 @@ def test_migration_017_backfills_the_tenant(scratch_db: str) -> None:
     assert rows == {"live": "acme", "orphan": "globex", "blank": "default"}
 
 
+def test_migration_017_backfills_across_several_batches(scratch_db: str) -> None:
+    """More rows than one batch: every range is visited, none twice, none skipped."""
+    import psycopg
+
+    from baselith.core.db.migration_ops import DEFAULT_BATCH_ROWS
+
+    runs = DEFAULT_BATCH_ROWS * 2 + 500
+    _alembic(scratch_db, "016_webhook_outbox")
+    with psycopg.connect(_conninfo(scratch_db), autocommit=True) as conn:
+        conn.execute(
+            "INSERT INTO agent_checkpoints (run_id, tenant_id, data) "
+            "SELECT 'run-' || lpad(i::text, 6, '0'), 't' || (i %% 3), '{}'::jsonb "
+            "FROM generate_series(1, %s) AS i",
+            (runs,),
+        )
+        conn.execute(
+            "INSERT INTO agent_checkpoint_history (run_id, version, data) "
+            "SELECT 'run-' || lpad(i::text, 6, '0'), v, '{}'::jsonb "
+            "FROM generate_series(1, %s) AS i, generate_series(1, 2) AS v",
+            (runs,),
+        )
+
+    _alembic(scratch_db, "head")
+
+    with psycopg.connect(_conninfo(scratch_db)) as conn:
+        wrong = conn.execute(
+            "SELECT count(*) FROM agent_checkpoint_history h "
+            "JOIN agent_checkpoints c USING (run_id) "
+            "WHERE h.tenant_id IS DISTINCT FROM c.tenant_id"
+        ).fetchone()
+        total = conn.execute("SELECT count(*) FROM agent_checkpoint_history").fetchone()
+    assert wrong == (0,)
+    assert total == (runs * 2,)
+
+
+def test_migration_017_rebuilds_an_invalid_index_on_rerun(scratch_db: str) -> None:
+    """A concurrent build that failed leaves an INVALID index; the re-run replaces it."""
+    import psycopg
+
+    _alembic(scratch_db, "head")
+    with psycopg.connect(_conninfo(scratch_db), autocommit=True) as conn:
+        conn.execute(
+            "UPDATE pg_index SET indisvalid = false "
+            "WHERE indexrelid = 'ix_checkpoint_history_tenant'::regclass"
+        )
+        conn.execute("UPDATE alembic_version SET version_num = '016_webhook_outbox'")
+
+    _alembic(scratch_db, "head")
+
+    with psycopg.connect(_conninfo(scratch_db)) as conn:
+        row = conn.execute(
+            "SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+            "WHERE c.relname = 'ix_checkpoint_history_tenant'"
+        ).fetchone()
+    assert row == (True,)
+
+
 def test_policy_hides_other_tenants_snapshots_from_a_least_privilege_role(
     scratch_db: str,
 ) -> None:

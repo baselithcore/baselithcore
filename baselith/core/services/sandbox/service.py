@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from baselith.core.observability.logging import get_logger
+from baselith.core.utils.concurrency import run_sandbox_call
 
 try:
     from docker.models.containers import Container
@@ -375,8 +376,6 @@ class SandboxService:
         resources: Resources | None = None,
     ) -> ExecutionResult:
         """Internal Docker execution path (Legacy)."""
-        import asyncio
-
         # Guard import for testing environments
         try:
             from docker.types import Mount
@@ -397,8 +396,6 @@ class SandboxService:
                     "ReadOnly": read_only,
                     **kwargs,
                 }
-
-        loop = asyncio.get_running_loop()
 
         # Prepare mounts
         docker_mounts = []
@@ -480,7 +477,9 @@ class SandboxService:
                     except Exception as e:
                         logger.warning(f"Failed to remove sandbox container: {e}")
 
-        return await loop.run_in_executor(None, _blocking_run)
+        # The container wait blocks a thread for the run's whole length: on the
+        # sandbox's own pool, never the default one infrastructure shares.
+        return await run_sandbox_call(_blocking_run)
 
     def execute_code(
         self, code: str, language: str = "python", timeout: int | None = None

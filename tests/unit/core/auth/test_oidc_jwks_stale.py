@@ -90,7 +90,11 @@ class FakeIdP:
 def _verifier(ledger, max_age=MAX_AGE) -> OIDCVerifier:
     return OIDCVerifier(
         config=make_config(),
-        lifecycle=TokenLifecycleConfig(OIDC_JWKS_MAX_AGE_SECONDS=max_age),
+        # These tests are about the signing-key set's age, so a verified token is
+        # not remembered between calls (the verify cache has its own tests).
+        lifecycle=TokenLifecycleConfig(
+            OIDC_JWKS_MAX_AGE_SECONDS=max_age, AUTH_REVOCATION_CACHE_SECONDS=0
+        ),
         ledger=ledger,
     )
 

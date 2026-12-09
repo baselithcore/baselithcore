@@ -234,6 +234,9 @@ TRUSTED_HOSTS: {{ include "baselithcore.trustedHosts" . | quote }}
 {{- if and (not (hasKey .Values.config "ALLOW_ORIGINS")) .Values.ingress.enabled }}
 ALLOW_ORIGINS: {{ include "baselithcore.allowOrigins" . | quote }}
 {{- end }}
+{{- if and .Values.database.poolMaxSize (not (hasKey .Values.config "DB_POOL_MAX_SIZE")) }}
+DB_POOL_MAX_SIZE: {{ .Values.database.poolMaxSize | quote }}
+{{- end }}
 {{- include "baselithcore.telemetryConfigData" . }}
 {{- include "baselithcore.inferenceConfigData" . }}
 {{- end -}}

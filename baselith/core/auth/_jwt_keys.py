@@ -218,6 +218,24 @@ class JWTKeyRing:
             headers=headers,
         )
 
+    def could_have_issued(self, token: str) -> bool:
+        """Whether the token's *unverified* header allows a local signature.
+
+        ``False`` only when verification here is certain to fail: the header
+        names a different ``alg`` than the one this ring pins, or a ``kid`` that
+        a configured ring does not hold. Anything else, including a header that
+        does not parse, is ``True`` so that :meth:`decode` stays the one place
+        that judges (and reports) a token. A ``True`` is never an acceptance.
+        """
+        try:
+            header = jwt.get_unverified_header(token)
+        except jwt.InvalidTokenError:
+            return True
+        if header.get("alg") != self.algorithm:
+            return False
+        kid = header.get("kid")
+        return not (kid and self._keys and kid not in self._keys)
+
     def decode(self, token: str, **kwargs: Any) -> dict[str, Any]:
         """Verify a token against whichever ring key its ``kid`` names.
 

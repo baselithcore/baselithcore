@@ -141,7 +141,9 @@ def _real_cursor_factory() -> Any:
     import psycopg
 
     @contextlib.asynccontextmanager
-    async def _cursor(*, row_factory: Any = None) -> AsyncIterator[Any]:
+    async def _cursor(
+        *, row_factory: Any = None, read_only: bool = False
+    ) -> AsyncIterator[Any]:
         conn = await psycopg.AsyncConnection.connect(_conninfo(), autocommit=True)
         try:
             kwargs = {"row_factory": row_factory} if row_factory is not None else {}

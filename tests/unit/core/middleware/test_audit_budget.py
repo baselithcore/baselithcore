@@ -164,7 +164,7 @@ class TestAdmission:
 
     async def test_a_limiter_that_breaks_keeps_the_evidence(self) -> None:
         limiter = MagicMock()
-        limiter.charge = AsyncMock(side_effect=RuntimeError("limiter bug"))
+        limiter.charge_pair = AsyncMock(side_effect=RuntimeError("limiter bug"))
 
         assert await _admit(AuditBudget(), limiter) is True
 
@@ -172,12 +172,15 @@ class TestAdmission:
         self,
     ) -> None:
         limiter = MagicMock()
-        limiter.charge = AsyncMock(return_value=True)
+        limiter.charge_pair = AsyncMock(return_value="admitted")
 
         await _admit(AuditBudget(), limiter, source="203.0.113.9")
 
-        keys = [c.args[0] for c in limiter.charge.await_args_list]
+        # One round trip names both budgets: the source's, then the ceiling.
+        (call,) = limiter.charge_pair.await_args_list
+        keys = [call.args[0][0], call.args[1][0]]
         assert keys[0] == "auditbudget:unauthorized:203.0.113.9"
+        assert keys[1] == "auditbudget-all:unauthorized"
         assert not any(k.startswith("authfail:") for k in keys)
         limiter.check.assert_not_called()
 
@@ -187,14 +190,14 @@ class TestOnlyADurableTrailIsBudgeted:
         previous = audit_module._audit_logger
         audit_module.set_audit_logger(AuditLogger([LoggerAuditSink()]))
         try:
-            limiter = MagicMock(check=AsyncMock(), charge=AsyncMock())
+            limiter = MagicMock(check=AsyncMock(), charge_pair=AsyncMock())
             admitted = [await _admit(AuditBudget(), limiter) for _ in range(LIMIT * 3)]
         finally:
             audit_module._audit_logger = previous
 
         assert admitted == [True] * (LIMIT * 3)
         limiter.check.assert_not_awaited()
-        limiter.charge.assert_not_awaited()
+        limiter.charge_pair.assert_not_awaited()
 
     async def test_a_file_sink_is_durable_and_is_budgeted(self, tmp_path: Any) -> None:
         previous = audit_module._audit_logger

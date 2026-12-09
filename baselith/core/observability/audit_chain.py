@@ -67,11 +67,10 @@ apart from the oldest records being deleted by hand, which leaves none.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 import sqlite3
-from datetime import UTC, datetime, timedelta
+from collections.abc import Sequence
 from pathlib import Path
 from threading import RLock
 from typing import Any
@@ -79,12 +78,14 @@ from typing import Any
 from pydantic import SecretStr, ValidationError
 
 from baselith.core.config.audit import get_audit_config
+from baselith.core.config.audit_sink import get_audit_sink_config
 from baselith.core.observability._audit_models import (
     AUDIT_COLUMNS,
     AuditQuery,
     ChainVerification,
 )
 from baselith.core.observability.audit import AuditEvent
+from baselith.core.observability.audit_chain_retention import ChainRetention
 from baselith.core.observability.audit_checkpoint import (
     CHECKPOINT_SUFFIX,
     AuditCheckpointStore,
@@ -98,12 +99,9 @@ from baselith.core.observability.audit_digest import (
     require_chain_key_from_env,
     storable_payload,
 )
-from baselith.core.observability.audit_purge import (
-    PURGE_SCHEMA,
-    PurgeReceipt,
-    record_purge,
-)
+from baselith.core.observability.audit_purge import PURGE_SCHEMA
 from baselith.core.observability.audit_verify import ChainVerifier
+from baselith.core.observability.audit_writer import GroupCommitWriter
 from baselith.core.observability.logging import get_logger
 
 logger = get_logger(__name__)
@@ -137,7 +135,7 @@ CREATE INDEX IF NOT EXISTS idx_audit_tenant     ON audit_log (tenant_id);
 _COLUMNS = AUDIT_COLUMNS
 
 
-class SQLiteAuditSink:
+class SQLiteAuditSink(ChainRetention):
     """Append-only, hash-chained SQLite implementation of ``AuditSink``."""
 
     def __init__(
@@ -209,6 +207,14 @@ class SQLiteAuditSink:
             if hash_chain
             else None
         )
+        sink_config = get_audit_sink_config()
+        self._writer = GroupCommitWriter(
+            self._commit_batch,
+            lambda payload: self._commit_batch([payload]),
+            batch_size=sink_config.batch_size,
+            linger_s=sink_config.batch_linger_ms / 1000.0,
+            queue_size=sink_config.queue_size,
+        )
 
     @property
     def checkpoint_path(self) -> Path | None:
@@ -265,29 +271,52 @@ class SQLiteAuditSink:
     # ------------------------------------------------------------------ write
 
     async def write(self, event: AuditEvent) -> None:
-        """Append ``event`` to the trail without blocking the event loop."""
-        payload = event.to_dict()
-        loop = asyncio.get_running_loop()
-        await loop.run_in_executor(None, self._append, payload)
+        """Append ``event`` to the trail without blocking the event loop.
+
+        Returns once the transaction holding the event has committed and the
+        checkpoint has been published: the same point at which a transaction per
+        event used to return, so an acknowledged event is durable. Events that
+        arrive while one commit is in flight share the next one (see
+        :mod:`baselith.core.observability.audit_writer`).
+        """
+        await self._writer.submit(self._prepare(event.to_dict()))
+
+    def _prepare(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """The payload as it will be hashed and stored.
+
+        Hashes what a read gives back, not what the caller happened to pass, and
+        truncates details *before* hashing so the digest covers exactly the bytes
+        stored.
+        """
+        payload = storable_payload(payload)
+        payload["details"] = self._bounded_details(payload["details"])
+        return payload
 
     def _append(self, payload: dict[str, Any]) -> None:
-        """Insert one record, linking it to the current chain head.
+        """Insert one record in a transaction of its own (see :meth:`_commit_batch`)."""
+        self._commit_batch([self._prepare(payload)])
 
-        Read-head and insert happen inside one ``BEGIN IMMEDIATE`` transaction,
+    def _commit_batch(self, payloads: Sequence[dict[str, Any]]) -> None:
+        """Insert prepared records, in order, in ONE transaction.
+
+        Read-head and inserts happen inside one ``BEGIN IMMEDIATE`` transaction,
         so two writers can never derive the same ``prev_hash``. The in-process
         lock alone covered threads, not processes: every worker opens its own
         sink on the same file, and two of them reading one head forked the
         chain, which ``verify_chain`` then reported as tampering. The
-        checkpoint's lock is taken first and its row rewritten after the commit
+        checkpoint's lock is taken first and its row rewritten once, after the
+        commit, for the whole batch
         (:class:`~baselith.core.observability.audit_checkpoint.ChainCheckpointer`).
+        Each record links to the one before it, so a batch is the same chain a
+        transaction per record would have written.
         """
-        # Hash what a read gives back, not what the caller happened to pass.
-        payload = storable_payload(payload)
-        payload["details"] = self._bounded_details(payload["details"])
         with self._lock, self._checkpointer.transaction() as txn:
-            seq, entry_hash = self._insert_locked(payload)
+            appended = [self._insert_locked(payload) for payload in payloads]
             if txn.before is not None:
-                txn.after = txn.before.after_append(seq, entry_hash)
+                state = txn.before
+                for seq, entry_hash in appended:
+                    state = state.after_append(seq, entry_hash)
+                txn.after = state
 
     def _insert_locked(self, payload: dict[str, Any]) -> tuple[int, str]:
         """Link ``payload`` to the head and insert it; the caller holds the write lock.
@@ -399,72 +428,9 @@ class SQLiteAuditSink:
             )
         return self._verifier.verify()
 
-    # -------------------------------------------------------------- retention
-
-    def purge_older_than(self, days: int) -> int:
-        """Delete the expired *prefix* of the chain; returns how many were removed.
-
-        The chain links by ``seq``, but timestamps are not monotonic in ``seq``:
-        an event is stamped before its worker wins the write lock, and worker
-        clocks drift. Deleting ``WHERE timestamp < cutoff`` could therefore
-        remove a link from the middle of the chain, which ``verify_chain``
-        would report as tampering forever after. Only the contiguous run of
-        rows *below the first unexpired one* is removed; an expired row that
-        follows a fresh one is retained until the prefix catches up (kept
-        longer, never shorter, than the horizon). Boundary read and delete run
-        in one ``BEGIN IMMEDIATE`` transaction, so a concurrent append cannot
-        slip between them.
-
-        ``days <= 0`` is a no-op (retain forever). Never call this with a
-        horizon below the statutory floor for a deployment in scope of the AI
-        Act — see :data:`baselith.core.config.audit.MIN_RETENTION_DAYS`.
-        """
-        if days <= 0:
-            return 0
-        cutoff = (datetime.now(UTC) - timedelta(days=days)).isoformat()
-        with self._lock, self._checkpointer.transaction() as txn:
-            row = self._conn.execute(
-                "SELECT MIN(seq) AS boundary FROM audit_log WHERE timestamp >= ?",
-                (cutoff,),
-            ).fetchone()
-            boundary = row["boundary"] if row is not None else None
-            if boundary is None:
-                # Every surviving record is expired: the whole trail goes.
-                cur = self._conn.execute("DELETE FROM audit_log")
-            else:
-                cur = self._conn.execute(
-                    "DELETE FROM audit_log WHERE seq < ?", (int(boundary),)
-                )
-            removed = max(cur.rowcount, 0)
-            # Nothing removed: the checkpoint already says what the chain holds.
-            if txn.before is not None and removed:
-                txn.after = txn.before.after_purge(
-                    removed, None if boundary is None else int(boundary)
-                )
-                if boundary is not None:
-                    self._write_purge_receipt(
-                        txn.before.min_seq, int(boundary), removed
-                    )
-            return removed
-
-    def _write_purge_receipt(self, from_seq: int, boundary: int, removed: int) -> None:
-        """Leave the evidence that this purge, not a deletion, moved the chain's start.
-
-        Written inside the purge's own transaction, so it commits with the
-        ``DELETE`` or not at all. A purge that took *every* record has no
-        surviving record to anchor one to and leaves none.
-        """
-        row = self._conn.execute(
-            "SELECT prev_hash FROM audit_log WHERE seq = ?", (boundary,)
-        ).fetchone()
-        if row is not None:
-            receipt = PurgeReceipt.issue(
-                from_seq, boundary, removed, str(row["prev_hash"]), self._hmac_key
-            )
-            record_purge(self._conn, receipt)
-
     def close(self) -> None:
-        """Close the underlying connections. Never raises."""
+        """Commit what is queued, then close the connections. Never raises."""
+        self._writer.close()
         with self._lock:
             if self._checkpointer.store is not None:
                 self._checkpointer.store.close()

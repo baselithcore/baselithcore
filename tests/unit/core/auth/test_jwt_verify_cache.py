@@ -19,6 +19,7 @@ from baselith.core.auth.types import AuthRole
 def mock_redis():
     redis = AsyncMock()
     redis.get.return_value = None
+    redis.mget.side_effect = lambda keys: [None] * len(keys)
     return redis
 
 
@@ -40,8 +41,8 @@ async def test_first_verify_is_a_cache_miss(handler, mock_redis):
     user = await handler.verify_token(token)
 
     assert user.user_id == "user123"
-    # Redis blacklist consulted exactly once on the miss path.
-    assert mock_redis.get.await_count == 1
+    # Redis revocation state read in exactly one round trip on the miss path.
+    assert mock_redis.mget.await_count == 1
     # Entry stored under the sha256(token) key, never the raw token.
     cache_key = hashlib.sha256(token.encode("utf-8")).hexdigest()
     assert cache_key in handler._verify_cache
@@ -54,7 +55,7 @@ async def test_second_verify_is_a_cache_hit(handler, mock_redis):
     token = handler.create_token("user123", roles={AuthRole.USER})
 
     first = await handler.verify_token(token)
-    assert mock_redis.get.await_count == 1
+    assert mock_redis.mget.await_count == 1
 
     with patch(
         "baselith.core.auth.jwt.jwt.decode", side_effect=AssertionError
@@ -64,7 +65,7 @@ async def test_second_verify_is_a_cache_hit(handler, mock_redis):
     # decode must NOT be called on the hit path.
     decode_spy.assert_not_called()
     # Redis must NOT be consulted again on the hit path.
-    assert mock_redis.get.await_count == 1
+    assert mock_redis.mget.await_count == 1
     assert second is first
 
 
@@ -76,7 +77,7 @@ async def test_cache_expiry_forces_reverification(handler, mock_redis):
     # t0: miss -> populates cache with expiry at t0 + ttl.
     with patch("baselith.core.auth.jwt.time.monotonic", return_value=1000.0):
         await handler.verify_token(token)
-    assert mock_redis.get.await_count == 1
+    assert mock_redis.mget.await_count == 1
 
     # Still within the window: hit, no extra decode/redis.
     with patch("baselith.core.auth.jwt.time.monotonic", return_value=1003.0):
@@ -85,13 +86,13 @@ async def test_cache_expiry_forces_reverification(handler, mock_redis):
         ) as decode_spy:
             await handler.verify_token(token)
     decode_spy.assert_not_called()
-    assert mock_redis.get.await_count == 1
+    assert mock_redis.mget.await_count == 1
 
     # Past the max TTL window: entry is stale -> full re-verification.
     with patch("baselith.core.auth.jwt.time.monotonic", return_value=2000.0):
         user = await handler.verify_token(token)
     assert user.user_id == "user123"
-    assert mock_redis.get.await_count == 2
+    assert mock_redis.mget.await_count == 2
 
 
 @pytest.mark.asyncio
@@ -108,7 +109,7 @@ async def test_revoke_evicts_local_cache_entry(handler, mock_redis):
 
     # After revocation, the next verify is a miss that consults Redis again;
     # simulate the blacklist now containing the jti.
-    mock_redis.get.return_value = b"1"
+    mock_redis.mget.side_effect = lambda keys: [b"1"] * len(keys)
     from baselith.core.auth.types import InvalidTokenError
 
     with pytest.raises(InvalidTokenError):

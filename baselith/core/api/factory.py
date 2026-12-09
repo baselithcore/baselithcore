@@ -12,7 +12,6 @@ from typing import Any
 
 from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import ORJSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
@@ -133,7 +132,6 @@ def create_app() -> FastAPI:
         title="Baselith-Core",
         version=__version__,
         lifespan=lifespan,
-        default_response_class=ORJSONResponse,
         docs_url=None if _docs_off else "/docs",
         redoc_url=None if _docs_off else "/redoc",
         openapi_url=None if _docs_off else "/openapi.json",
@@ -156,7 +154,7 @@ def create_app() -> FastAPI:
     # no per-chunk flush, so a buffered stream breaks token-by-token output.
     app.add_middleware(
         SmartGzipMiddleware,
-        minimum_size=500,
+        minimum_size=1000,
         excluded_paths=["/chat/stream", "/v1/chat/stream"],
     )
     # === Idempotency-Key replay for mutating requests (pure ASGI) ===

@@ -27,7 +27,8 @@ baselith/core/observability/
 ├── self_modify.py  # audit_self_modification — one record shape for self-modifications
 ├── cache.py      # Observability cache helpers
 ├── health.py     # CachedHealthCheck — TTL-cached health aggregation
-├── sentry.py     # Sentry integration
+├── sentry.py     # Sentry integration (the SDK is imported only when a DSN is set)
+├── _multiproc.py # PROMETHEUS_MULTIPROC_DIR housekeeping: create, clear at start, reap dead workers' gauges
 └── setup.py      # Logging/observability bootstrap
 ```
 
@@ -520,6 +521,19 @@ This is a representative subset — see `metrics.py` for the full set
 (rerank cache hits/misses, indexing runs, plugin load/call, agent tool
 calls, feedback, etc.).
 
+### Multiprocess mode
+
+With several uvicorn workers (`PROMETHEUS_MULTIPROC_DIR` set) every process
+writes its metrics to mmap files in that directory and `/metrics` aggregates
+them. `metrics.py` creates the directory before the first metric exists, and
+`_multiproc.py` keeps it tidy: `clear_stale_multiprocess_files()` removes the
+previous run's files (main process only, never the caller's own),
+`reap_dead_worker_gauges()` drops the `live*` gauge files of workers that no
+longer run (called by the lifespan of each starting worker), and counters and
+histograms of dead workers are deliberately kept. `http_requests_in_progress`
+uses `multiprocess_mode="livesum"`. Operator-facing detail:
+[Observability › Metrics](../advanced/observability.md).
+
 ### Guardrail metrics
 
 Emitted from the orchestrator guard pipeline
@@ -620,6 +634,12 @@ await audit.log(
 
 Convenience helpers `log_auth`, `log_api_request`, and `log_chat` wrap the
 common event types.
+
+The durable SQLite sink commits events in groups: `log` still returns only after
+the event's batch has committed, so an acknowledged event is durable, but events
+that arrive together share one transaction and one `fsync`
+(`AUDIT_BATCH_SIZE`, `AUDIT_BATCH_LINGER_MS`, `AUDIT_QUEUE_SIZE`, with back-pressure
+when the queue is full); see [Group commit](audit-trail.md#group-commit).
 
 The tool path has three members of `AuditEventType`. `TOOL_INVOKE`
 (`tool.invoke`) and `TOOL_BLOCKED` (`tool.blocked`) are written by the
@@ -790,6 +810,19 @@ character always takes every pass.
 | `Authorization: Bearer <token>` | `Authorization: [REDACTED]` — the scheme word belongs to the value |
 | `password hunter2`, `Bearer abcdefgh123` | `password [REDACTED]`, `Bearer [REDACTED]` |
 | a JWT (`eyJ….….…`) anywhere | `[REDACTED]` |
+
+**Nothing to hide, nothing to mask.** A value that holds nothing is left as it is, by
+key and in text: a secret-named field whose value is `None` or `""`, and an unquoted
+`null` / `None` or an empty quoted value after a credential key (`"session_id": null`).
+Masking them turned a valid JSON document into an invalid one and hid that there was no
+session at all. A quoted `"null"` is a string and is still masked. The key verdict
+(`_key_is_sensitive`) is a pure function of the field name, so it is computed with one
+compiled alternation and remembered for the 1024 most recent names of up to 128
+characters; a longer name is judged each time and never stored.
+
+The audit trail's logger sink passes the event to this pipeline as **fields** (message
+`audit_event`), not as a pre-rendered JSON document, so the value pass no longer reads
+a 300-character document as free text on every audit line.
 
 **One vocabulary.** The key pass, the message pass, the Sentry scrubber and
 `redact_secrets` below all read the same keyword list

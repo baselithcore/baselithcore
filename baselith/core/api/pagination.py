@@ -127,7 +127,7 @@ class PageParams:
     cursor: str | None = None
 
 
-def page_params(
+async def page_params(
     limit: Annotated[
         int | None,
         Query(
@@ -144,7 +144,12 @@ def page_params(
         ),
     ] = None,
 ) -> PageParams:
-    """FastAPI dependency: the standard pagination query parameters."""
+    """FastAPI dependency: the standard pagination query parameters.
+
+    ``async`` although it awaits nothing: FastAPI runs a plain ``def`` dependency
+    in the threadpool, which is a thread hop on every list request to build a
+    two-field dataclass.
+    """
     return PageParams(limit=limit, cursor=cursor)
 
 

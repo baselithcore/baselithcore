@@ -40,6 +40,7 @@ from typing import Any
 
 from baselith.core.context import reset_tenant_context, set_tenant_context
 from baselith.core.db import connection as db_connection
+from baselith.core.db.batched_delete import delete_in_batches
 from baselith.core.db.connection import get_async_cursor, system_tenant_scope
 from baselith.core.observability.logging import get_logger
 
@@ -282,15 +283,31 @@ async def purge_tenant_data(
                     await _rows_visible_to_tenant(table, tenant_id) if verify else 0
                 )
                 try:
-                    async with get_async_cursor() as cur:
-                        # table comes from information_schema (trusted), quoted
-                        # as an identifier; the value is parameterised.
-                        await cur.execute(
-                            f'DELETE FROM "{table}" WHERE tenant_id = %s',  # noqa: S608  # nosec B608
-                            (tenant_id,),
-                        )
-                        removed = cur.rowcount
-                        deleted[table] = deleted.get(table, 0) + removed
+                    # Bounded batches, one commit each: a tenant with a large
+                    # history would otherwise run one delete past
+                    # ``DB_STATEMENT_TIMEOUT_MS``, be cancelled, and report the
+                    # table as stuck. ``table`` comes from information_schema
+                    # (trusted) and is quoted as an identifier; the value is
+                    # parameterised. Rows are picked by physical address so the
+                    # statement needs no knowledge of the table's key; the
+                    # ``tenant_id`` check is repeated on the outer delete.
+                    # Counts are taken per committed batch, so a failure part-way
+                    # (a foreign key retried below) still reports what was erased.
+                    before = deleted.get(table, 0)
+
+                    def _count(n: int, _table: str = table) -> None:
+                        deleted[_table] = deleted.get(_table, 0) + n
+
+                    await delete_in_batches(
+                        f'DELETE FROM "{table}" WHERE tenant_id = %s AND ctid = ANY('  # noqa: S608  # nosec B608
+                        f'ARRAY(SELECT ctid FROM "{table}" WHERE tenant_id = %s LIMIT %s))',
+                        (tenant_id, tenant_id),
+                        progress=_count,
+                        cursor_factory=get_async_cursor,
+                    )
+                    # A table that matched nothing is still reported, as 0.
+                    deleted[table] = deleted.get(table, 0)
+                    removed = deleted[table] - before
                 except Exception as exc:
                     logger.debug("Tenant purge retry for %s: %s", table, exc)
                     continue

@@ -460,7 +460,9 @@ With `API_V1_ENABLED=false` nothing is versioned and nothing is marked.
 - **`StaticCacheMiddleware`** adds `Cache-Control: public, max-age=<n>` to
   `/static` and `/console` responses, but forces `no-store` for `application/json`
   console responses so the SPA shell stays fresh.
-- **`SmartGzipMiddleware`** subclasses Starlette's `GZipMiddleware` but skips
+- **`SmartGzipMiddleware`** subclasses Starlette's `GZipMiddleware` (level **3**,
+  from 6: about a third of the CPU for ~3% more bytes on JSON; bodies under
+  **1000** bytes, from 500, are left alone) but skips
   compression entirely for configured `excluded_paths` (the factory excludes
   both `/chat/stream` and `/v1/chat/stream`) to preserve the streaming
   "typewriter" effect. Requests whose `Accept` names `text/event-stream` are
@@ -844,8 +846,15 @@ The budget applies only while a sink other than the plain logger is attached
 (`AUDIT_ENABLED` with a database or file sink): the logger sink costs nothing
 per row, and the `AUDIT | AUTH | …` log line is written regardless, so a
 deployment without a durable trail pays no extra limiter round trip per
-rejected request. With one, a request costs one limiter round trip while its
-source is over budget and two while it is within it (source, then ceiling).
+rejected request. With one, a request costs **one** limiter round trip
+(`RateLimiter.charge_pair`: the source's window is charged and, only when it
+admits the row, the ceiling's, in one Lua step with a shared hash tag, with the
+verdicts of two `charge` calls in series). A source (or, for the ceiling, the
+whole outcome) already found over budget is not looked up again for one second
+(`OVER_MEMO_SECONDS`, at most 1024 verdicts remembered): its events are folded
+into the summary at memory speed, so a flood from one source costs no limiter
+round trip at all after the first. The memo can only delay re-admission by that
+second; it never admits anything.
 
 The budget decides about an audit row, never about a response or an alert: the
 client gets the same `401`/`403` it always did, and the check
@@ -905,10 +914,20 @@ whether it arrived as `X-API-Key` or as `Authorization: ApiKey <key>`. The `X-AP
 is not consulted when `Authorization` carries the key, so a caller cannot get a new bucket per
 request by varying a throwaway header beside a working key.
 
+A Redis client is built only when the deployment **declares** Redis
+(`CACHE_BACKEND=redis`, the same rule as the API-key denylist and the admin
+lockout); otherwise the per-process window is the design and no check dials an
+address nothing listens on (before, every check did, failed, and logged). After a
+Redis failure the limiter does not ask Redis again for 3 seconds
+(`_CIRCUIT_OPEN_SECONDS`): requests in that window get the answer a failure
+gives, the process-local window or, under `RATE_LIMIT_FAIL_MODE=closed`, the same
+`503`, so the configured fail mode is unchanged; a closed deployment can see up to
+3 s of extra `503` after Redis returns.
+
 `check()` is the request gate: it raises `429` (and bumps
 `security_events_total{reason="rate_limited"}`) over the limit, or `503` under
-`RATE_LIMIT_FAIL_MODE=closed` when Redis is down, and warns on every Redis
-failure. `charge(identifier, limit, window_seconds)` is its non-raising sibling
+`RATE_LIMIT_FAIL_MODE=closed` when Redis is down, and warns about a Redis failure
+at most once a minute. `charge(identifier, limit, window_seconds)` is its non-raising sibling
 for a caller that needs an *answer* (the audit budget above): same window and
 counting, returns `True` while within the limit and `False` once over it, never
 raises 429/503, never moves the `rate_limited` counter, falls to the per-process
@@ -938,10 +957,16 @@ backed by `SecurityManager`:
 - `check_admin_lockout(ip)` — raises `429` while a source is locked, or while
   the global failure ceiling is tripped and the source has not signed in as
   admin within the last 12 hours (the same `429` body for both, raised before
-  any credential is compared).
+  any credential is compared). The source's counter and the ceiling's flag are
+  read in one `MGET`; the call returns the counter it read (`0`: none; `None`:
+  not read from Redis), which `authenticate_admin_basic(..., lockout_checked=True,
+  failures_seen=...)` uses so a caller that has just checked does not make the
+  same check again, and a success does not `DEL` a counter it has just seen
+  absent. The check inside the KDF slot is never skipped.
 - `record_admin_failure(ip)` — increments the source's failure counter and
   charges the failure to the global ceiling (only failures are charged).
-- `clear_admin_failures(ip)` — clears it after a successful login.
+- `clear_admin_failures(ip, known_clean=False)` — clears it after a successful
+  login (`known_clean=True` skips the Redis `DEL`).
 - `remember_admin_source(ip)` (on the manager) — marks a source as one that
   authenticated as admin; `authenticate_admin_basic` calls it on every success.
 

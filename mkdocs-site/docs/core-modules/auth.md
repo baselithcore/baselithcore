@@ -83,6 +83,8 @@ For every request, the `AuthManager` verifies:
 5. **Audience** (`aud`): If `JWT_AUDIENCE` is configured (it defaults from `APP_BASE_URL`), only tokens intended for that audience are accepted.
 6. **Strict mode** (`JWT_STRICT_VALIDATION`): rejects any token missing the `aud` or `iss` claims, regardless of handler configuration. Enabled automatically once `AUTH_REQUIRED=true` and both claims resolve.
 
+A verification that misses the short in-process cache reads its whole revocation state (the `jti` blacklist, the refresh-family blacklist and the user epoch, whichever the token needs) in **one** Redis `MGET`, not one read per key. Any failure of that read refuses the token and caches nothing. See [Revocation staleness bound](#revocation-staleness-bound) for what the cache may serve.
+
 !!! tip "Multi-service environments"
     Configure `JWT_ISSUER` and `JWT_AUDIENCE` when running multiple services to prevent a token issued for service A from being accepted by service B. For multi-region deployments, also set `JWT_STRICT_VALIDATION=true` to enforce both claims.
 
@@ -320,6 +322,26 @@ not reach Redis" is only ever observed on the first denylist read. With
 `CACHE_BACKEND=redis` declared, a Redis that is down (or a client that cannot
 even be built) is an outage and resolves per the fail mode above — `closed`
 rejects every key until Redis is back.
+
+### Revocation staleness bound
+
+Three answers are remembered in process so that a request does not cost a Redis
+round trip each: "this API key is not on the denylist", "this local JWT
+verified", and "this OIDC token verified". **One** setting bounds all three:
+`AUTH_REVOCATION_CACHE_SECONDS` (default `5`, maximum `5`, `0` disables).
+
+| Case | Behaviour |
+| --- | --- |
+| Revoked on **this** worker (`revoke_key`, `revoke_token`, `revoke_user_tokens`, `OIDCVerifier.revoke_token` / `revoke_user`) | The entry is evicted at once, and a verification already in flight when the revocation ran does not store its (now stale) answer. |
+| Revoked on **another** worker, or written straight into Redis | Seen here after at most `AUTH_REVOCATION_CACHE_SECONDS`. This is the whole of the staleness. |
+| The read fails (Redis down, timeout) | **Never remembered.** The fail mode is the one it always was (`API_KEY_REVOCATION_FAIL_MODE`, the blacklist's fail-closed refusal), and the very next request asks Redis again. |
+| The key is on the denylist / the token is refused | Never remembered: every request is read again, so a reinstated key works at once. |
+| The token's own `exp` | Nothing is served past it. |
+
+The entries are keyed on a digest of the credential, never on the credential,
+and are bounded (a registered API key set, 8192 verified tokens). Set the
+variable to `0` where a revocation must reach every worker on the very next
+request and the extra Redis read per request is acceptable.
 
 ### Refresh-token family revocation
 
@@ -844,8 +866,22 @@ graph LR
    forged token would cost one outbound call to the IdP.
 3. The signature (`RS256`/`ES256`), `iss`, `aud`, and `exp` are validated.
 4. A token that identifies itself as an **ID token** is refused (below).
-5. The local deny-list is consulted (below).
+5. The local deny-list is consulted (below): the token's deny entry and the
+   user's revoked-before stamp are read in **one** round trip.
 6. Claims are mapped to an `AuthUser` (see below).
+
+A token that verified is remembered for at most `AUTH_REVOCATION_CACHE_SECONDS`
+(never past its `exp`, never after a failure, evicted at once by a revocation on
+this worker; see [Revocation staleness bound](#revocation-staleness-bound)), so a
+client that repeats one token pays steps 2 to 5 once per window.
+
+A bearer is only tried against the local verifier when its own (unverified)
+header allows it: a token whose `alg` is not the one this deployment signs with,
+or whose `kid` the configured key ring does not hold, cannot verify locally and
+goes straight to the provider. That saves the doomed local check and its
+`jwt_verification_failed` warning per federated request; the provider's
+signature check still decides, nothing is accepted on the strength of a header.
+The per-request "OIDC Authentication successful" line is logged at `DEBUG`.
 
 ### Transport rules
 
@@ -976,6 +1012,8 @@ This protects against brute-force attacks on the `/admin` interface without requ
 
 The lock is per source address, so a guesser with many addresses gets a fresh budget from each. Failed verifications from every source are therefore also charged to one **global ceiling** (50 in a minute, derived from the per-source threshold); while it is tripped, a source that has not signed in as admin within the last 12 hours gets the same `429` before its credential is compared. See [Admin Account Lockout](../advanced/security.md#admin-account-lockout) for what it protects and what it does not. In production a plaintext `ADMIN_PASS` shorter than 16 characters is refused at startup unless `ADMIN_PASS_HASHED` is set.
 
+A lockout check reads the source's counter and the global-ceiling flag together (one `MGET`); the up-front check is not repeated for a request that has just made it, while the check inside the KDF slot, which guards a burst, always runs; and a success does not delete a counter it has just read as absent. A steady admin Basic request (the `/metrics` scrape) costs two Redis round trips instead of seven.
+
 !!! info "Redis-down fallback"
     If Redis is temporarily unavailable, admin lockout state falls back to an **in-memory counter** within the current process. This ensures brute-force protection is maintained even during Redis outages, though the in-memory state is not shared across multiple worker processes.
 
@@ -991,6 +1029,8 @@ enrollment = auth.mfa.enroll("alice@example.com")   # secret + recovery codes
 ...
 auth.mfa.verify_code(secret, submitted_code)        # ±30s skew tolerance
 ```
+
+From async code call `await auth.mfa.averify_code(...)`: the guard's Redis calls are synchronous, and the async twin runs them in a worker thread instead of on the event loop. The same applies to the replay guards (`RedisClaimLedger.aclaim`, the AP2 `RedisReplayGuard.aregister_once`, the A2A `averify_signature`): same atomic `SET NX EX`, same degrade/fail-closed behaviour, off the loop.
 
 Full enrollment/verification flow, configuration, and operational guidance: **[Multi-Factor Authentication (TOTP)](mfa.md)**.
 
@@ -1015,6 +1055,8 @@ AUDIT | AUTH | unauthorized | ip=1.2.3.4 ua=curl/7.x path=/admin
 AUDIT | AUTH | unauthorized | error=InvalidTokenError reason=Invalid token ip=1.2.3.4 path=/chat
 AUDIT | AUTH | forbidden    | user=u-123 roles=['user'] ip=10.0.0.5 path=/admin
 ```
+
+The audit trail's logger sink writes each event as **structured fields** (`event_id`, `event_type`, `user_id`, `tenant_id`, `session_id`, `resource`, `action`, `details`, `success`, `ip_address`, plus `event_timestamp` for the event's own instant; the log entry keeps its own `timestamp`), under the message `audit_event`. It used to write one pre-rendered JSON document as the message. A field holding nothing (`None` or `""`) is left as it is by the redaction pass rather than rewritten to `[REDACTED]`.
 
 The `user-agent` field is truncated to 200 characters to prevent log injection via oversized headers, and the `reason` field goes through `baselith.core.utils.logsafe.sanitize_log_value` for the same reason (it can carry caller-controlled text, such as an unrecognised `kid`).
 
@@ -1115,9 +1157,10 @@ Settings are managed via `SecurityConfig` in `baselith/core/config/security.py`.
 | `OIDC_ROLE_MAP`        | -       | `idp_role:app_role,...` mapping to BaselithCore roles        |
 | `OIDC_JWKS_MAX_AGE_SECONDS` | `3600` | Longest the cached OIDC JWKS is trusted before it is re-fetched (min 60), see [How verification works](#how-verification-works) |
 | `JWT_REFRESH_ABSOLUTE_LIFETIME_DAYS` | `30` | Longest one login's refresh lineage may be rotated; `0` disables the cap, see [Token Rotation Flow](#token-rotation-flow) |
+| `AUTH_REVOCATION_CACHE_SECONDS` | `5` | How long a worker remembers that an API key / JWT / OIDC token was not revoked (`0` disables, max `5`): the staleness bound of a cross-worker revocation, see [Revocation staleness bound](#revocation-staleness-bound) |
 | `JWT_ACCEPT_LEGACY_SECRET_KEY` | `true` | With a `JWT_KEYS` ring, keep verifying kid-less tokens against `SECRET_KEY`; `false` retires it, see [Key rotation](#key-rotation-without-logging-everyone-out) |
 
-The last three live in `TokenLifecycleConfig`
+The last four live in `TokenLifecycleConfig`
 (`baselith/core/config/token_lifecycle.py`), not `SecurityConfig`, which sits at the
 file-size cap; they bind the same environment the same way.
 

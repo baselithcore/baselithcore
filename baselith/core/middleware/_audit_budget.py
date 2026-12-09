@@ -54,9 +54,11 @@ breaks outright records the event: losing evidence is the worse failure here.
 from __future__ import annotations
 
 import asyncio
+import time
 import weakref
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from baselith.core.middleware._quiet_log import warn_at_most_once_a_minute
 from baselith.core.middleware._security_metrics import SECURITY_EVENTS
@@ -86,6 +88,16 @@ GLOBAL_BUDGET_FACTOR = 10
 #: Open aggregates (one per source and outcome with suppressed events). Past it a
 #: suppressed event is still counted, its summary is not kept.
 MAX_PENDING_BURSTS = 1024
+
+#: How long an event's verdict "over budget" is reused without asking the limiter
+#: again. A flood from one source (or past the ceiling) is folded into its
+#: summary at memory speed instead of one limiter round trip per request. Short
+#: on purpose: the sliding window decides when a source is admitted again, this
+#: only delays that by at most this long.
+OVER_MEMO_SECONDS = 1.0
+
+#: Verdicts remembered at once; past it a verdict is simply asked for again.
+MAX_OVER_MEMO = 1024
 
 #: Distinct request paths a summary row lists, and the longest one kept. A path
 #: parameter makes the path attacker-chosen.
@@ -182,8 +194,11 @@ class AuditBudget:
     suppressed); the budget itself is the limiter's, so with Redis it is shared.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
         self._bursts: dict[str, _Burst] = {}
+        # budget key -> instant until which "over budget" is reused.
+        self._over: dict[str, float] = {}
+        self._clock = clock
         _LIVE.add(self)
 
     async def admit(
@@ -223,8 +238,30 @@ class AuditBudget:
         window = int(config.rate_limit_window_seconds)
         shown = label or source
         key = f"auditbudget:{kind}:{source}"
+        ceiling_key = f"auditbudget-all:{kind}"
         limit = budget_limit(config, kind)
-        if not await _within_budget(limiter, key, limit, window):
+        ceiling = global_budget_limit(config, kind)
+        # A source (or the whole outcome) already known to be over budget is
+        # folded into its summary without another limiter round trip.
+        verdict: Literal["admitted", "first_over", "second_over"] | None = (
+            self._remembered_over(key, ceiling_key)
+        )
+        if verdict is None:
+            # One round trip for both budgets. Only a row the source's own
+            # budget admits is charged to the outcome's ceiling, so one noisy
+            # source cannot spend everyone's.
+            verdict = await _charge_budgets(
+                limiter,
+                (key, limit),
+                (ceiling_key, ceiling),
+                window,
+                f"auditbudget:{kind}",
+            )
+            if verdict == "first_over":
+                self._remember_over(key)
+            elif verdict == "second_over":
+                self._remember_over(ceiling_key)
+        if verdict == "first_over":
             self._suppress(
                 key,
                 kind=kind,
@@ -236,24 +273,47 @@ class AuditBudget:
                 budget=limit,
             )
             return False
-        # Only a row that passed its own source's budget is charged to the
-        # outcome's ceiling, so one noisy source cannot spend everyone's.
-        ceiling = global_budget_limit(config, kind)
-        if await _within_budget(limiter, f"auditbudget-all:{kind}", ceiling, window):
-            return True
-        self._suppress(
-            f"auditbudget-all:{kind}",
-            kind=kind,
-            source="*",
-            path=path,
-            ip_address=None,
-            user_id=None,
-            window_seconds=window,
-            budget=ceiling,
-            scope="all_sources",
-            sample=shown,
-        )
-        return False
+        if verdict == "second_over":
+            self._suppress(
+                ceiling_key,
+                kind=kind,
+                source="*",
+                path=path,
+                ip_address=None,
+                user_id=None,
+                window_seconds=window,
+                budget=ceiling,
+                scope="all_sources",
+                sample=shown,
+            )
+            return False
+        return True
+
+    def _remembered_over(
+        self, key: str, ceiling_key: str
+    ) -> Literal["first_over", "second_over"] | None:
+        """The "over budget" verdict still being reused for this event, if any."""
+        if not self._over:
+            return None
+        now = self._clock()
+        if (until := self._over.get(key)) is not None:
+            if until > now:
+                return "first_over"
+            del self._over[key]
+        if (until := self._over.get(ceiling_key)) is not None:
+            if until > now:
+                return "second_over"
+            del self._over[ceiling_key]
+        return None
+
+    def _remember_over(self, key: str) -> None:
+        """Reuse "over budget" for ``key`` for :data:`OVER_MEMO_SECONDS`."""
+        now = self._clock()
+        if len(self._over) >= MAX_OVER_MEMO:
+            self._over = {k: u for k, u in self._over.items() if u > now}
+            if len(self._over) >= MAX_OVER_MEMO:
+                return  # full of live entries: ask the limiter instead
+        self._over[key] = now + OVER_MEMO_SECONDS
 
     def _suppress(
         self,
@@ -349,12 +409,20 @@ def _durable_sink_attached() -> bool:
     return any(not isinstance(sink, _audit.LoggerAuditSink) for sink in sinks)
 
 
-async def _within_budget(
-    limiter: RateLimiter, key: str, limit: int, window_seconds: int
-) -> bool:
-    """Charge ``key`` on the limiter; ``False`` only when it is over budget."""
+async def _charge_budgets(
+    limiter: RateLimiter,
+    first: tuple[str, int],
+    second: tuple[str, int],
+    window_seconds: int,
+    tag: str,
+) -> Literal["admitted", "first_over", "second_over"]:
+    """Charge the source's budget, then the ceiling when the source admits it.
+
+    A limiter that breaks outright admits the row: losing evidence is the worse
+    failure here.
+    """
     try:
-        return await limiter.charge(key, limit, window_seconds)
+        return await limiter.charge_pair(first, second, window_seconds, tag=tag)
     except Exception:
         warn_at_most_once_a_minute(
             logger,
@@ -362,7 +430,7 @@ async def _within_budget(
             "audit_budget_unavailable; recording the event",
             exc_info=True,
         )
-        return True
+        return "admitted"
 
 
 #: Every live budget, so the shutdown drain reaches the ones the app built.
@@ -381,8 +449,10 @@ __all__ = [
     "DEFAULT_BUDGET",
     "FORBIDDEN_BUDGET_FACTOR",
     "GLOBAL_BUDGET_FACTOR",
+    "MAX_OVER_MEMO",
     "MAX_PENDING_BURSTS",
     "MAX_SAMPLE_PATHS",
+    "OVER_MEMO_SECONDS",
     "AuditBudget",
     "budget_limit",
     "drain_audit_budgets",

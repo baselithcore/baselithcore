@@ -159,12 +159,28 @@ async def test_sqlite_store_serves_the_default_tenant_when_none_is_stored(
         store.close()
 
 
+class _Transaction:
+    """``connection.transaction()``: the erasure's two deletes share one."""
+
+    async def __aenter__(self) -> None:
+        return None
+
+    async def __aexit__(self, *exc: object) -> bool:
+        return False
+
+
+class _Connection:
+    def transaction(self) -> _Transaction:
+        return _Transaction()
+
+
 class _Cursor:
     def __init__(self, log: list[tuple[str, Any]], rowcounts: list[int]) -> None:
         self._log = log
         self._rowcounts = rowcounts
         self.rowcount = 0
         self._rows: list[Any] = []
+        self.connection = _Connection()
 
     async def execute(self, sql: str, params: Any = None) -> None:
         self._log.append((" ".join(sql.split()), params))

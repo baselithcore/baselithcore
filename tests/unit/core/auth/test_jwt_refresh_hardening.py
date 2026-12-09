@@ -43,6 +43,10 @@ class FakeRedis:
         await asyncio.sleep(0)
         return self.store.get(key)
 
+    async def mget(self, keys):
+        await asyncio.sleep(0)
+        return [self.store.get(key) for key in keys]
+
     async def setex(self, key, ttl, value):
         self.store[key] = value
 

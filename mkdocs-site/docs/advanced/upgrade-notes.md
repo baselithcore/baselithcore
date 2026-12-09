@@ -15,6 +15,132 @@ v0.4.0 module moves, see the [Migration Guide](migration-guide.md).
 
 ---
 
+## Storage and data access: migrations that do not lock, bounded deletes, opt-in retention, grouped audit commits
+
+**What changes.** Operator-visible changes of the data layer's performance pass.
+
+1. **Three migrations, one head change.** `017_checkpoint_history_tenant` no longer
+   holds an `ACCESS EXCLUSIVE` lock on `agent_checkpoint_history` through its backfill
+   and index build: the column is added, the lock released, the backfill runs in
+   2,000-row ranges, and the index is built `CONCURRENTLY` (writers carry on; measured,
+   the lock was held 1.5 s of a 2 s migration on 400,000 rows, now for an instant).
+   `018_live_run_partial_indexes` adds two small partial indexes
+   (`ix_agent_checkpoints_live`, `ix_a2a_tasks_live`) over the runs and tasks that are
+   still live, and `019_checkpoint_data_lz4` sets `lz4` compression on the checkpoint
+   `data` columns where PostgreSQL 14+ built with lz4 allows it (a no-op elsewhere; new
+   values only, nothing rewritten). The head is now `019_checkpoint_data_lz4`. To make
+   this possible `migrations/env.py` ends the transaction its timeout `SET`s start, so
+   Alembic owns the transaction; the migrations run in one transaction otherwise. If a
+   `CREATE INDEX CONCURRENTLY` fails (for instance on `BASELITH_MIGRATION_LOCK_TIMEOUT`
+   behind a long transaction), the next run drops the invalid index it left and rebuilds
+   it. A deployment with `DB_MIGRATIONS_ON_STARTUP=false` runs `baselith db migrate`
+   before rolling pods, as always. Downgrade: `alembic downgrade 017_checkpoint_history_tenant`
+   drops the two indexes and resets the compression.
+2. **Retention deletes are bounded batches.** The privacy sweep, the tenant purge,
+   webhook-delivery, online-evaluation and tool-ledger purges used to be single
+   statements that a large backlog ran past `DB_STATEMENT_TIMEOUT_MS`. They now delete
+   `RETENTION_DELETE_BATCH_ROWS` (5,000) rows per statement, one commit each. The
+   result is the same; a sweep that is cancelled or fails keeps what it deleted.
+3. **Runtime-state retention exists, off.** `RETENTION_CHECKPOINT_DAYS`,
+   `RETENTION_TOOL_LEDGER_DAYS`, `RETENTION_WEBHOOK_DELIVERY_DAYS`,
+   `RETENTION_A2A_TASK_DAYS` and `RETENTION_WEBHOOK_OUTBOX_DAYS` default to `0` (keep
+   forever, as before), and the app now logs a `runtime_state_grows_without_bound`
+   **warning at boot** naming the tables that nothing trims. When set, one daily sweep
+   deletes only terminal rows (never a `running` / `awaiting_approval` run, a live A2A
+   task, a pending delivery or outbox entry, an in-flight ledger row). **One behaviour
+   change for a deployment that already sets `PRIVACY_RETENTION_DAYS`:** the run-state
+   DSR provider is now part of that sweep, so finished runs, their history and
+   completed ledger rows older than that horizon are deleted along with the
+   interactions (a run's query and answer are personal data). Deployments with
+   `PRIVACY_RETENTION_DAYS=0` are unaffected.
+4. **A saturated pool sheds load instead of queueing for 30 s.** `DB_POOL_MAX_WAITING`
+   defaults to `4 x DB_POOL_MAX_SIZE`: the request that would be queued beyond that is
+   answered `503` with `Retry-After` at once (it used to wait `DB_POOL_TIMEOUT` and then
+   fail the same way). `DB_POOL_MAX_WAITING=0` restores the unbounded queue.
+   `DB_POOL_CHECK_SKIP_SECONDS` (default `0`, off) can skip the per-checkout liveness
+   probe for a connection returned in the last second or two.
+5. **Audit events share commits.** The durable audit sink commits the events that arrive
+   together in one transaction (`AUDIT_BATCH_SIZE` 64, `AUDIT_BATCH_LINGER_MS` 0,
+   `AUDIT_QUEUE_SIZE` 10,000). `write` still returns only after the event's batch is
+   committed, the chain and the checkpoint are unchanged, and a full queue makes callers
+   wait (back-pressure) rather than drop evidence. Throughput under concurrent load
+   rose from 3.3k to 20.7k events/s (default `fsync`), 229 to 7.5k with a hard barrier.
+6. **The embedding cache restarts cold once.** With `CACHE_BACKEND=redis` the embedder
+   stores vectors as raw `float32` bytes (a fifth of the size) under
+   `<CACHE_REDIS_PREFIX>:embed:v2:<dim>`; the JSON entries under the old prefix are
+   never read and expire on their TTL, so the first requests after the upgrade
+   re-embed. Cached vectors now come back as `float32` arrays, as freshly computed ones
+   always did.
+7. **Reads that tolerate lag use the replica.** With `DB_REPLICA_URL` set, the operator
+   run listing, feedback analytics, webhook-delivery and online-evaluation listings and
+   the subject-access export are served from it (they were all on the primary even with
+   a replica configured). Approvals, claims, recovery and erasure never are. Unset, nothing changes.
+8. **Crash recovery drains a backlog faster.** A cycle reads the liveness of the
+   resumable runs in one statement, resumes four runs at a time, and starts the next
+   cycle at once while a backlog remains (up to 20 in a row) instead of waiting the full
+   `ORCHESTRATOR_RECOVERY_SWEEP_INTERVAL_SECONDS`.
+9. **Opt-in Qdrant options.** `VECTORSTORE_QDRANT_QUANTIZATION=scalar` (new collections
+   only) and `VECTORSTORE_QDRANT_HNSW_EF`; both default to off.
+
+---
+
+## Smaller changes of the performance pass: the prompt's retrieval cap and the in-progress gauge
+
+1. **The prompt carries at most `CHAT_FINAL_TOP_K` retrieved chunks, reranker or not.**
+   With `CHAT_ENABLE_RERANKING=false` the answer used to be generated from
+   `CHAT_INITIAL_SEARCH_K` chunks (20 by default), about four times the context of the
+   reranked path. The handler now asks the store for `CHAT_FINAL_TOP_K` (5) and cuts to
+   that count, so an unreranked deployment sends a quarter of the retrieved text and
+   its answers may cite fewer sources. `CHAT_INITIAL_SEARCH_K` still sizes the
+   candidate pool when reranking is on. To keep the old context, raise
+   `CHAT_FINAL_TOP_K`.
+2. **`http_requests_in_progress` loses its `pid` label under several workers.**
+   In multiprocess mode the gauge is now a live sum (`livesum`), so a scrape reports
+   one series per `method` for the whole pod and the files of workers that exited are
+   dropped when the next worker starts. A dashboard or alert that grouped by `pid`
+   sees one series instead of one per worker; `sum(http_requests_in_progress)` still
+   gives the same total.
+
+---
+
+## Request path: fewer Redis round trips, with a stated revocation staleness bound
+
+**What changes.** The authenticated request path asks Redis less often. Four of the
+changes are visible to an operator.
+
+1. **A revocation made on another worker takes up to `AUTH_REVOCATION_CACHE_SECONDS`
+   (new, default `5`, maximum `5`) to reach this one.** The API-key denylist answer
+   "not revoked" and a verified OIDC token are now remembered in process for that
+   long, like a verified local JWT always was (that window was a fixed 5 s and now
+   follows the same variable). A revocation on the same worker evicts at once; a failed
+   read is never remembered, so the fail modes are unchanged; nothing is served past a
+   token's `exp`. `AUTH_REVOCATION_CACHE_SECONDS=0` restores "ask Redis on every
+   request". See [Auth › Revocation staleness bound](../core-modules/auth.md#revocation-staleness-bound).
+2. **The audit trail's logger sink writes fields, not a JSON document.** The
+   `audit` logger's INFO line used to carry one pre-rendered JSON string as its
+   message; it now carries the message `audit_event` and one field per attribute
+   (`event_id`, `event_type`, `user_id`, `tenant_id`, `session_id`, `resource`,
+   `action`, `details`, `success`, `ip_address`, and `event_timestamp` for the event's
+   own instant). A log shipper that parsed the `event` field as JSON must read the
+   fields instead. File and database sinks are unchanged. A secret-named field that
+   holds `None` or `""` is no longer rewritten to `[REDACTED]`.
+3. **The rate limiter uses Redis only when it is declared.** With `CACHE_BACKEND` other
+   than `redis`, the limiter counts in the process (it used to dial the cache URL on
+   every check, fail, log, and then count in the process). A deployment that ran
+   `CACHE_BACKEND=local` beside a reachable Redis and relied on the limiter sharing it
+   must set `CACHE_BACKEND=redis`. After a Redis failure the limiter also stops asking
+   for 3 s; under `RATE_LIMIT_FAIL_MODE=closed` that is up to 3 s of extra `503` after
+   Redis comes back.
+4. **Gzip is cheaper and starts later.** Responses are compressed at level 3 (was 6)
+   and only from 1000 bytes (was 500).
+
+Not visible on the wire: the app no longer forces `ORJSONResponse` as the default
+response class (the framework serialises a modelled route's return value straight to
+JSON bytes; OpenAPI is unchanged), `page_params` is an `async` dependency, SSE streams
+use one reader task, and replay guards have awaitable twins.
+
+---
+
 ## A bad hand-off setting is refused, a skill is judged before the catalog sees it, MCP tools are pinned, prompt versions are immutable
 
 **What changes.** Four places where text someone else wrote could reach every caller
@@ -362,6 +488,60 @@ provider is additive and has no switch; it exists only while `PRIVACY_ENABLED=tr
   trajectory must read it from its own record; there is no switch back, by design.
 - **Failure text.** A tool that wants the model to read its failure plainly should return a
   `SkillResult` with a short `message`, or raise with a short one; there is no switch back.
+
+---
+
+## Tool calls get thread pools of their own, a failed branch no longer leaves its siblings running, the scheduler starts runs together
+
+**What changes.** Three behaviours an operator can observe; two settings are new and
+both are off.
+
+1. **Blocking tool calls run on dedicated thread pools.** A synchronous tool of the
+   typed `Agent` or the ReAct loop, a workflow `TOOL` node's callable and a blocking
+   sandbox run each used to take a thread of the interpreter's default executor, the
+   one DNS resolution and audit appends also use (eight agents running eight
+   one-second tools made an unrelated `to_thread` wait 3.8 s). They now run on a
+   tool pool and a sandbox pool, each `ORCHESTRATOR_TOOL_THREADS` wide (new; unset:
+   `cpu_count + 4`, at most 32, what the default executor had), with the caller's
+   tenant and principal copied across the hop. **A workflow `TOOL` node's synchronous
+   callable used to run inline on the event loop**; it now runs on the tool pool, so
+   a callable that needs the loop thread (it touches a loop-bound object) must be a
+   coroutine function.
+2. **A failed `PARALLEL` branch, tool call or `ITERATION` item cancels the others.**
+   `asyncio.gather` left the siblings of a failed unit running after the run was
+   reported failed (still calling tools, spending budget); the siblings are now
+   cancelled and awaited before the failure is reported. A synchronous tool thread
+   already running cannot be interrupted, only abandoned.
+3. **The workflow scheduler starts due runs together.** `run_due` used to run due
+   workflows one after the other and `run_forever` awaited the whole pass. Runs now
+   start as tasks (`start_due`), `run_forever` only starts them, a workflow whose
+   previous scheduled run is still going is not started again (it stays due, once
+   however many fire times passed), and **a full runtime
+   (`WORKFLOWS_MAX_CONCURRENT_RUNS`) defers a run to the next pass instead of
+   recording it as a failure and emitting `on_failure`.** `WorkflowScheduler._run_one`
+   (private) changed signature.
+
+**Opt-in, off by default.** `ORCHESTRATOR_DURABLE_PARALLEL=true` overlaps the branches,
+tool calls and iteration items of a *durable* run; it becomes the default in 2.0, and a
+run recorded under either setting resumes under the other
+([Workflows › concurrent durable fan-out](../core-modules/workflows.md#concurrent-durable-fan-out)).
+`TASK_QUEUE_MAX_QUEUE_DEPTH` and `TASK_QUEUE_MAX_TENANT_INFLIGHT` (both `0`, off) refuse
+an enqueue with `503` / `429` plus `Retry-After`
+([Task Queue › Admission control](../core-modules/task-queue.md#admission-control-task_queue_max_queue_depth-task_queue_max_tenant_inflight)).
+
+**No change of verdict.** The indirect-injection scan skips patterns that cannot match
+and remembers its verdicts, a structured MCP payload scans each distinct string once,
+a tool's argument validator is built once, and the approval preview is built only when a
+person is asked; every one of them gives the answer it gave. The signed workflow trigger
+claims its replay slot in a worker thread instead of on the event loop
+(`TriggerVerifier.verify_async`).
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ORCHESTRATOR_TOOL_THREADS` | unset | Width of each blocking-work pool (tool calls, sandbox runs). |
+| `ORCHESTRATOR_DURABLE_PARALLEL` | `false` | Overlap the independent units of a durable run. |
+| `TASK_QUEUE_MAX_QUEUE_DEPTH` | `0` | Refuse an enqueue while the queue holds this many waiting jobs. `0` disables. |
+| `TASK_QUEUE_MAX_TENANT_INFLIGHT` | `0` | Refuse an enqueue while the tenant has this many jobs queued or running. `0` disables. |
 
 ---
 

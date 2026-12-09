@@ -1,0 +1,58 @@
+{{- if .Values.autoscaling.keda.enabled }}
+{{- if not .Values.autoscaling.enabled -}}
+{{- fail "autoscaling.keda.enabled is on but autoscaling.enabled is off: the ScaledObject replaces the HorizontalPodAutoscaler, so it only exists when autoscaling does. Set autoscaling.enabled=true, or turn autoscaling.keda.enabled off." -}}
+{{- end -}}
+{{- if not .Values.autoscaling.keda.prometheus.serverAddress -}}
+{{- fail "autoscaling.keda.enabled is on but autoscaling.keda.prometheus.serverAddress is empty. KEDA queries Prometheus itself, from the operator's own pod, so it needs the fully qualified address of one that scrapes this release's API pods, e.g. \"http://prometheus-operated.monitoring.svc.cluster.local:9090\"." -}}
+{{- end -}}
+{{/*
+In-flight-request autoscaling for the API (opt-in; see autoscaling.keda in
+values.yaml).
+
+An API pod spends most of a chat request waiting on an LLM or a vector store,
+so a pod saturated with open streams can sit at a fraction of its CPU and a
+CPU-only HorizontalPodAutoscaler sees nothing wrong while requests queue.
+`http_requests_in_progress` measures that saturation directly. KEDA creates and
+owns the HPA, so hpa.yaml renders nothing in this mode.
+
+The CPU trigger is kept (when targetCPUUtilizationPercentage is set): it is the
+safety net for a Prometheus outage, where the in-flight query reads as zero and
+would otherwise let the deployment scale away from real load.
+*/}}
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: {{ include "baselithcore.fullname" . }}
+  labels:
+    {{- include "baselithcore.labels" . | nindent 4 }}
+spec:
+  scaleTargetRef:
+    name: {{ include "baselithcore.fullname" . }}
+  minReplicaCount: {{ .Values.autoscaling.minReplicas }}
+  maxReplicaCount: {{ .Values.autoscaling.maxReplicas }}
+  {{- with .Values.autoscaling.behavior }}
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        {{- toYaml . | nindent 8 }}
+  {{- end }}
+  triggers:
+    {{- if .Values.autoscaling.targetCPUUtilizationPercentage }}
+    - type: cpu
+      metricType: Utilization
+      metadata:
+        value: {{ .Values.autoscaling.targetCPUUtilizationPercentage | quote }}
+    {{- end }}
+    - type: prometheus
+      {{- with .Values.autoscaling.keda.prometheus.authenticationRef }}
+      authenticationRef:
+        name: {{ . | quote }}
+      {{- end }}
+      metadata:
+        serverAddress: {{ .Values.autoscaling.keda.prometheus.serverAddress | quote }}
+        # Sum over the API pods of this release: each pod reports the in-flight
+        # requests of all its workers (the gauge is `livesum` in multiprocess
+        # mode), and KEDA divides the total by the threshold.
+        query: {{ default (printf "sum(http_requests_in_progress{namespace=%q,service=%q})" .Release.Namespace (include "baselithcore.fullname" .)) .Values.autoscaling.keda.prometheus.query | quote }}
+        threshold: {{ .Values.autoscaling.keda.inFlightPerReplica | quote }}
+{{- end }}

@@ -442,6 +442,8 @@ While logs capture "what happened", Sentry provides:
 ### Sentry Configuration
 
 Sentry is automatically initialized if a DSN is provided in the configuration.
+Without a DSN the SDK is never imported (it costs ~36 ms and ~9 MB in every
+worker process), so a deployment that does not use Sentry pays nothing for it.
 
 ```env title=".env"
 # Sentry Data Source Name
@@ -818,9 +820,29 @@ SENTRY_PROFILES_SAMPLE_RATE=0.0   # off by default; raise per investigation
     **Multiple workers** — with `WEB_CONCURRENCY>1` each uvicorn worker holds
     its own registry, so a scrape would read one arbitrary process. Set
     `PROMETHEUS_MULTIPROC_DIR` (e.g. `/tmp/prometheus`, the directory must
-    exist and be writable) to aggregate across workers via
-    `MultiProcessCollector`. The Helm chart wires both automatically when
-    `webConcurrency > 1`.
+    be writable) to aggregate across workers via `MultiProcessCollector`.
+    The Helm chart wires both automatically when `webConcurrency > 1`.
+
+    The directory is housekept for you
+    (`baselith.core.observability._multiproc`): it is **created when
+    missing** (a fresh container used to die at import with a bare
+    `FileNotFoundError` from `prometheus_client`); the **previous run's
+    `*.db` files are removed once, by the supervising process** — the image
+    `CMD`, `python backend.py` and `baselith run` do it before any worker
+    exists, a worker never does, because it would erase its siblings' files —
+    so a restarted container does not resume the old counters; and a worker
+    that starts **drops the live-gauge files of workers that no longer run**
+    (a worker recycled by `UVICORN_LIMIT_MAX_REQUESTS`, or respawned after a
+    crash). Counter and histogram files of dead workers are kept on purpose:
+    they are that worker's share of the running totals, and removing them would
+    make a counter go backwards at every recycle.
+    `http_requests_in_progress` is a `livesum` gauge: one series per method,
+    summed over the live workers, instead of one `pid`-labelled series per
+    worker that ever ran (a recycled worker's last value used to stay in the
+    exposition for good). Dashboards that read `sum(http_requests_in_progress)`
+    are unaffected; one that grouped by `pid` now sees a single series. The
+    directory must belong to one container: two containers sharing it would
+    clear each other's files.
 
     **The `Host` header, on Kubernetes** — Prometheus derives the HTTP `Host`
     from the target address, and a `ServiceMonitor` endpoint has no field to

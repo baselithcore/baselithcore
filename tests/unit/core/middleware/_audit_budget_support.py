@@ -30,6 +30,8 @@ def limiter_for(redis_down: bool = False, fail_mode: str = "open") -> RateLimite
     if redis_down:
         limiter._redis = AsyncMock()
         limiter._rate_limit_script = AsyncMock(side_effect=ConnectionError("down"))
+        limiter._charge_pair_script = AsyncMock(side_effect=ConnectionError("down"))
+        limiter._charge_pair_client = limiter._redis
     else:
         limiter._redis = None
     return limiter

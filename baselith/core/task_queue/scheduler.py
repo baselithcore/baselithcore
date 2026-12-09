@@ -225,17 +225,45 @@ class TaskScheduler:
             retry_config = Retry(max=retries, interval=retry_intervals(retries, delay))
 
         job_meta = _merge_meta(meta)
-        job = queue.enqueue(
-            func,
-            *args,
-            job_timeout=timeout,
-            result_ttl=res_ttl,
-            failure_ttl=fail_ttl,
-            retry=retry_config,
-            meta=job_meta,
-            job_id=job_id,
-            **kwargs,
-        )
+        tenant_id = job_meta.get("tenant_id")
+        counted = False
+        if config.max_queue_depth > 0 or config.max_tenant_inflight > 0:
+            # Both caps off (the default) costs nothing: this is never reached.
+            import uuid
+
+            from baselith.core.task_queue import get_queue_redis_connection
+            from baselith.core.task_queue.admission import admit
+
+            job_id = job_id or uuid.uuid4().hex
+            counted = admit(
+                get_queue_redis_connection(),
+                queue,
+                tenant_id,
+                job_id,
+                max_depth=config.max_queue_depth,
+                max_tenant_inflight=config.max_tenant_inflight,
+                timeout=timeout,
+                attempts=(retries or 0) + 1,
+            )
+        try:
+            job = queue.enqueue(
+                func,
+                *args,
+                job_timeout=timeout,
+                result_ttl=res_ttl,
+                failure_ttl=fail_ttl,
+                retry=retry_config,
+                meta=job_meta,
+                job_id=job_id,
+                **kwargs,
+            )
+        except BaseException:
+            if counted and job_id:
+                from baselith.core.task_queue import get_queue_redis_connection
+                from baselith.core.task_queue.admission import release
+
+                release(get_queue_redis_connection(), tenant_id, job_id)
+            raise
 
         # Initialize task status. The owning tenant is recorded with it so a
         # status read can refuse a caller from another tenant.

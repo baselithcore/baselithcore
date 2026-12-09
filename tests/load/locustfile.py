@@ -17,14 +17,28 @@ the unit suite; run it explicitly against a deployed target:
 Set ``BASELITH_API_KEY`` for authenticated paths; without it only the public
 health probe is exercised meaningfully. Set ``BASELITH_PERF_SKIP_CHAT=true``
 where no LLM provider is reachable, so chat failures do not swamp the run.
+
+Chat needs a model. The scheduled smoke run gives it a deterministic one - the
+stub in ``benchmarks/fake_llm.py`` behind ``python -m benchmarks.serve`` - so
+the numbers are the framework's, not a provider's. Locally::
+
+    python -m benchmarks.fake_llm --port 8099 &
+    LLM_PROVIDER=openai LLM_API_KEY=x LLM_API_BASE=http://127.0.0.1:8099/v1 \
+      python -m benchmarks.serve &
+
+The streaming task records **time to first token** as its own Locust request,
+``TTFT POST /chat/stream`` (type ``TTFT``): the ``POST /chat/stream`` row is the
+whole stream, the TTFT row is what a user waits before the first word.
 """
 
 from __future__ import annotations
 
 import os
+import time
 import uuid
 
-from locust import HttpUser, between, task
+import requests
+from locust import HttpUser, between, events, task
 
 _API_KEY = os.getenv("BASELITH_API_KEY", "")
 _API_PREFIX = os.getenv("BASELITH_API_PREFIX", "/v1")
@@ -63,11 +77,61 @@ class BaselithUser(HttpUser):
         self.client.post(
             f"{_API_PREFIX}/chat",
             json={
-                "query": "What is BaselithCore?",
+                # Unique, so it misses the answer caches and costs a model call.
+                "query": f"What is BaselithCore? ({uuid.uuid4().hex[:8]})",
                 "conversation_id": self._conversation_id,
             },
             headers=self._headers,
             name="POST /chat",
+        )
+
+    @task(5)
+    def chat_stream(self) -> None:
+        """One streamed chat turn; reports the whole stream and its TTFT."""
+        if _SKIP_CHAT:
+            return
+        started = time.perf_counter()
+        ttft_ms: float | None = None
+        finished = False
+        with self.client.post(
+            f"{_API_PREFIX}/chat/stream",
+            json={
+                "query": f"Stream an answer about BaselithCore ({uuid.uuid4().hex[:8]})",
+                "conversation_id": self._conversation_id,
+            },
+            headers={**self._headers, "Accept": "text/event-stream"},
+            stream=True,
+            catch_response=True,
+            name="POST /chat/stream",
+        ) as response:
+            try:
+                for raw in response.iter_lines():
+                    line = raw.decode("utf-8", "replace") if raw else ""
+                    if "[DONE]" in line:
+                        finished = True
+                    elif ttft_ms is None and line.startswith("data:"):
+                        ttft_ms = (time.perf_counter() - started) * 1000
+            except requests.RequestException as exc:
+                response.failure(exc)
+                return
+            # Locust stops the clock when the headers arrive; a stream is over
+            # when its last frame is, so the row must say that.
+            response.request_meta["response_time"] = (
+                time.perf_counter() - started
+            ) * 1000
+            if response.status_code == 200 and ttft_ms is not None and finished:
+                response.success()
+            else:
+                response.failure("stream ended without a data frame and [DONE]")
+                return
+        events.request.fire(
+            request_type="TTFT",
+            name="TTFT POST /chat/stream",
+            response_time=ttft_ms,
+            response_length=0,
+            response=None,
+            context={},
+            exception=None,
         )
 
     @task(2)

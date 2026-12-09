@@ -31,6 +31,11 @@ class _FakeRedis:
             raise ConnectionError("redis down")
         return self.store.get(key)
 
+    async def mget(self, keys):
+        if self.fail:
+            raise ConnectionError("redis down")
+        return [self.store.get(key) for key in keys]
+
     async def incr(self, key):
         if self.fail:
             raise ConnectionError("redis down")

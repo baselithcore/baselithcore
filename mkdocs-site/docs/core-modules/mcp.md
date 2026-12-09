@@ -1192,6 +1192,19 @@ of the same object gets a free numbered suffix (`"name (2)"`, logged as
 a poisoned key never survives unsanitized just because its clean twin was sent
 alongside it.
 
+**Cost.** A tabular payload repeats itself (5,000 rows of five fields hold the
+same five keys 5,000 times and a few distinct statuses), and each occurrence
+used to be scanned again: 300 ms for 5,000 rows. A string is now scanned once
+per payload (`MemoScan` in `baselith/core/mcp/structured_scan.py`; same source
+label, same sanitize policy, so the same answer: 134 ms before the scan's own
+gates, 96 ms after). Each *distinct* string is still scanned alone. Scanning
+the fields joined into one block first, and each field only when the block is
+flagged, was considered and rejected: the override patterns exempt a benign
+phrase after certain words (a negative lookbehind), and in a block those words
+could be the end of the previous field, so a field the sender controls could
+exempt the next one. A verdict on a text of 64 characters or more is also cached
+across calls ([Guardrails › what the scan costs](guardrails.md#scan-cost)).
+
 ### SSRF guard (Streamable HTTP transport)
 
 `HTTPClientTransport` (the client side of the Streamable HTTP transport)

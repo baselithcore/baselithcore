@@ -13,6 +13,7 @@ operators (CLI / admin endpoint) to advance the level.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Any, Final
@@ -167,7 +168,7 @@ async def enforce_approval(
     timeout: int | None = None,
     checkpoint: Any | None = None,
     args_digest: str | None = None,
-    args_preview: str | None = None,
+    args_preview: str | Callable[[], str | None] | None = None,
     force: bool = False,
     reason: str | None = None,
 ) -> None:
@@ -203,7 +204,10 @@ async def enforce_approval(
             and as ``context["args_preview"]`` of a synchronous one (a longer
             text is cut, head and tail kept and the cut announced). It is
             what :func:`~baselith.core.orchestration.approval_preview.args_preview`
-            builds, with ``args_digest`` as ``context["args_digest"]``.
+            builds, with ``args_digest`` as ``context["args_digest"]``. May be
+            a zero-argument callable returning that text: it is called only
+            once the matrix (or ``force``) asks for a person, so a call that
+            needs no approval never pays for a preview.
         force: Ask for approval even when the matrix would not (a tool hook
             required it). The rest of the gate is unchanged: a recorded
             decision is consumed, a missing channel pauses or refuses.
@@ -218,6 +222,9 @@ async def enforce_approval(
     """
     if not force and not policy.requires_approval(category):
         return
+
+    if callable(args_preview):
+        args_preview = args_preview()
 
     from baselith.core.orchestration.approval_preview import (
         MAX_PREVIEW_CHARS,

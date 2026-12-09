@@ -58,6 +58,15 @@ def run_server(
         print_error("uvicorn is not installed", "Run: pip install uvicorn")
         return 1
 
+    from baselith.core.api.server_options import (
+        access_log_enabled,
+        worker_recycling_options,
+    )
+    from baselith.core.observability._multiproc import (
+        clear_stale_multiprocess_files,
+        ensure_multiprocess_dir,
+    )
+
     # Check if backend.py exists
     backend_path = Path.cwd() / "backend.py"
     if not backend_path.exists():
@@ -140,7 +149,9 @@ def run_server(
             "port": port,
             "reload": reload,
             "log_level": log_level,
-            "access_log": True,
+            # On unless UVICORN_ACCESS_LOG says otherwise (a gateway that
+            # already logs every request makes this line a duplicate).
+            "access_log": access_log_enabled(),
             "proxy_headers": True,
             "forwarded_allow_ips": os.getenv("FORWARDED_ALLOW_IPS", "127.0.0.1"),
             "timeout_graceful_shutdown": int(
@@ -164,6 +175,10 @@ def run_server(
         if not reload and workers > 1:
             config["workers"] = workers
 
+        # Opt-in worker recycling (UVICORN_LIMIT_MAX_REQUESTS): honoured only
+        # when a supervisor exists to restart the worker, i.e. workers > 1.
+        config.update(worker_recycling_options(workers if not reload else 1))
+
         # Children inherit this and can tell they are one of several
         # processes — the only way for a plugin to know that request-spanning
         # state cannot live in its own memory.
@@ -174,6 +189,13 @@ def run_server(
 
         set_web_concurrency(workers if not reload else 1)
         share_cpu_threads()
+
+        # Multiprocess metrics (PROMETHEUS_MULTIPROC_DIR): the directory must
+        # exist and must not carry the previous run's files. Done here, in the
+        # parent, before any worker exists — a worker doing it would erase its
+        # siblings' files.
+        ensure_multiprocess_dir()
+        clear_stale_multiprocess_files()
 
         uvicorn.run(**config)
         return 0

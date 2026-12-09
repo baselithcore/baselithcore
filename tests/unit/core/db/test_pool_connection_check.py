@@ -92,3 +92,70 @@ def test_check_can_be_disabled(
     kwargs = _build_pool_kwargs(monkeypatch, factory_name, check_enabled=False)
     assert kwargs is not None, f"{factory_name} did not build a pool"
     assert kwargs.get("check") is None
+
+
+# --------------------------------------------------------------------------- #
+# Overload bound and the optional probe shortcut
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("factory_name", sorted(_FACTORIES))
+def test_the_queue_for_a_connection_is_bounded(
+    monkeypatch: pytest.MonkeyPatch, factory_name: str
+) -> None:
+    """A saturated pool refuses the request that would wait forever in line."""
+    monkeypatch.setattr(connection, "DB_POOL_MAX_WAITING", 80, raising=False)
+    kwargs = _build_pool_kwargs(monkeypatch, factory_name, check_enabled=True)
+    assert kwargs is not None
+    assert kwargs["max_waiting"] == 80
+
+
+def test_the_default_bound_is_four_times_the_pool_size() -> None:
+    from baselith.core.config.db_pool import DbPoolConfig
+
+    assert DbPoolConfig().max_waiting is None  # resolved against the pool size
+    assert connection.DB_POOL_MAX_WAITING in {
+        4 * connection.DB_POOL_MAX_SIZE,
+        DbPoolConfig().max_waiting,
+    }
+
+
+def test_zero_removes_the_bound_as_before(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(connection, "DB_POOL_MAX_WAITING", 0, raising=False)
+    kwargs = _build_pool_kwargs(monkeypatch, "_get_pool", check_enabled=True)
+    assert kwargs is not None and kwargs["max_waiting"] == 0
+
+
+@pytest.mark.parametrize("factory_name", sorted(_FACTORIES))
+def test_with_no_skip_window_the_pools_own_probe_is_installed_unwrapped(
+    monkeypatch: pytest.MonkeyPatch, factory_name: str
+) -> None:
+    """The default leaves the check exactly as it was: nothing wraps or resets."""
+    monkeypatch.setattr(connection, "DB_POOL_CHECK_SKIP_SECONDS", 0.0, raising=False)
+    kwargs = _build_pool_kwargs(monkeypatch, factory_name, check_enabled=True)
+    assert kwargs is not None
+    assert getattr(kwargs["check"], "__qualname__", "").endswith("check_connection")
+    assert "reset" not in kwargs
+
+
+@pytest.mark.parametrize(
+    "factory_name, is_async",
+    [("_get_pool", False), ("_get_async_pool", True)],
+)
+def test_a_skip_window_wraps_the_probe_and_stamps_hand_backs(
+    monkeypatch: pytest.MonkeyPatch, factory_name: str, is_async: bool
+) -> None:
+    monkeypatch.setattr(connection, "DB_POOL_CHECK_SKIP_SECONDS", 2.0, raising=False)
+    kwargs = _build_pool_kwargs(monkeypatch, factory_name, check_enabled=True)
+    assert kwargs is not None
+    check, reset = kwargs["check"], kwargs["reset"]
+    assert callable(check) and callable(reset)
+    assert getattr(check, "__name__", "") == ("acheck" if is_async else "check")
+
+
+def test_disabling_the_check_disables_the_shortcut_too(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(connection, "DB_POOL_CHECK_SKIP_SECONDS", 2.0, raising=False)
+    kwargs = _build_pool_kwargs(monkeypatch, "_get_pool", check_enabled=False)
+    assert kwargs is not None and kwargs["check"] is None and "reset" not in kwargs

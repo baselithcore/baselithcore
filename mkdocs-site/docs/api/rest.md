@@ -489,7 +489,7 @@ Streaming response useful for long answers displayed progressively.
 - **Per-chunk size**: hard-capped at **64 KB**. Oversized chunks are split transparently.
 - **Wall clock**: `CHAT_STREAM_TIMEOUT_SECONDS` (default `300.0`) bounds the whole response; on expiry the stream is closed cleanly with its terminal `event: done` frame rather than dropped mid-token.
 - **Client disconnect**: the generator stops as soon as the client is gone, releasing the upstream LLM call instead of leaving it running (and billing).
-- **Heartbeat**: while the model is quiet a `: keepalive` comment frame goes out every `SSE_HEARTBEAT_SECONDS` (default `15`), so a proxy or client idle timeout does not drop a stream that is merely waiting; the client is re-checked on every heartbeat. Comment frames are ignored by every SSE consumer, both SDKs included.
+- **Heartbeat**: while the model is quiet a `: keepalive` comment frame goes out every `SSE_HEARTBEAT_SECONDS` (default `15`), so a proxy or client idle timeout does not drop a stream that is merely waiting; the client is re-checked on every heartbeat. Comment frames are ignored by every SSE consumer, both SDKs included. One reader task per stream feeds a one-slot queue, so the producer can run one item ahead of the socket; whatever was read ahead is dropped when the stream closes.
 - **Identifiers**: `conversation_id`, `kb_label` and `tenant_id` are capped at 128 characters (`422` beyond).
 - **`max_response_tokens`** (optional request field, `1–16000`): client-side upper bound on the number of response tokens. Useful to enforce stricter budgets per request.
 
@@ -695,7 +695,12 @@ curl -X POST http://localhost:8000/agent/async \
 Body: `query` (1–8000 chars, required) and optional `conversation_id` (≤128
 chars). The poll URL is returned both as `status_url` and in the `Location`
 header, under `/v1` (unprefixed when `API_V1_ENABLED=false`). A queue
-outage surfaces as `503`, never a hang.
+outage surfaces as `503`, never a hang. With admission control configured
+(`TASK_QUEUE_MAX_QUEUE_DEPTH`, `TASK_QUEUE_MAX_TENANT_INFLIGHT`; both off by
+default) the request is refused at the door instead of growing the queue: `503`
+when the queue already holds that many waiting jobs, `429` when the caller's
+tenant already has that many queued or running, both with `Retry-After`
+([Task Queue › Admission control](../core-modules/task-queue.md#admission-control-task_queue_max_queue_depth-task_queue_max_tenant_inflight)).
 
 ### `GET /agent/status/{task_id}` - Async Run Status
 
@@ -770,6 +775,23 @@ is fine. The plugin-less fallback route behaves the same way.
     thinks it will — a configuration that never set `LLM_PROVIDER` inherits
     the package default and answers every request from a local model on that
     pod, successfully, which is exactly why nothing downstream reports it.
+
+!!! note "Startup health checks run concurrently"
+    The lifespan's health checks (`run_startup_health_checks`) are three
+    independent chains — PostgreSQL (warm and ping, RLS posture, schema
+    revision), Redis (ping, then the eviction policy) and the LLM preflight —
+    and run at once, so a degraded infrastructure costs the slowest timeout
+    instead of the sum of all of them. Which failure ends the boot did not
+    change: when several checks refuse to start, the one reported is always the
+    one the old sequential order reported — RLS posture, then schema revision,
+    then LLM preflight — whichever answered first, and a refusal cancels the
+    lower-ranked probes still in flight
+    (`baselith.core.api._probe_group.run_in_precedence`). The LLM preflight no
+    longer imports the OpenAI SDK for a deployment that does not use it, and
+    `sentry_sdk` is imported only when `SENTRY_DSN` is set: on an Ollama-style
+    configuration this takes startup from ~310 ms to ~150 ms, ~900 modules and
+    ~24 MB fewer per process (see
+    [Performance › Startup cost](../advanced/performance.md#startup-cost)).
 
 !!! note "Shutdown drains long-lived streams"
     At startup the application lifespan installs a drain hook in front of the

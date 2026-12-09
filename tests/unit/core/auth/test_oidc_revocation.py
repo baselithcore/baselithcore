@@ -197,6 +197,9 @@ async def test_the_shared_epoch_bump_reaches_federated_tokens(rsa_key):
     ):
         assert (await v.verify(token)).user_id == "okta|123"
         assert await handler.bump_user_epoch("okta|123") == 1
+        # The bump is another worker's write here, so this verifier sees it once
+        # its short verify window has elapsed (see test_oidc_verify_cache.py).
+        v.invalidate_cache()
         with pytest.raises(InvalidTokenError, match="revoked"):
             await v.verify(token)
 

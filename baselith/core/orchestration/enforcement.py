@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 from collections.abc import Mapping
+from functools import partial
 from typing import Any
 
 from baselith.core.auth.principal import current_principal
@@ -49,6 +50,33 @@ def _args_digest(args: Any) -> str:
     return args_digest(args)
 
 
+class _GateDigest:
+    """The digest of the arguments a gate is deciding on, computed once.
+
+    The hook event, the approval binding and the audit record all carry the
+    SHA-256 of the same arguments, and serialising a large argument three
+    times is the cost of the gate. The digest is remembered against the
+    arguments *object* it was taken from: the original arguments and the
+    redacted copy a hook asked for are two objects and get two digests, so
+    each record still names exactly what it describes.
+    """
+
+    __slots__ = ("_args", "_digest")
+
+    def __init__(self) -> None:
+        self._args: Any = _UNSET
+        self._digest: str | None = None
+
+    def of(self, args: Any | None) -> str | None:
+        """``args``' digest (``None`` for no arguments); one hash per object."""
+        if args is None:
+            return None
+        if args is not self._args or self._digest is None:
+            digest = _args_digest(args)  # raises before anything is remembered
+            self._args, self._digest = args, digest
+        return self._digest
+
+
 def _optional_str(value: Any) -> str | None:
     """``value`` as a non-empty string, or ``None``."""
     if value is None:
@@ -74,6 +102,7 @@ async def _emit_tool_audit(
     blocked: str | None = None,
     rule: str | None = None,
     obligations: Mapping[str, Any] | None = None,
+    digests: _GateDigest | None = None,
 ) -> None:
     """Record the invocation on the audit trail; never breaks the tool path."""
     try:
@@ -81,7 +110,7 @@ async def _emit_tool_audit(
 
         details: dict[str, Any] = {}
         if args is not None:
-            details["args_digest"] = _args_digest(args)
+            details["args_digest"] = (digests or _GateDigest()).of(args)
         agent_id = context.get("agent_id")
         if agent_id:
             details["agent_id"] = agent_id
@@ -144,7 +173,11 @@ def _hooks_for(context: Mapping[str, Any]) -> Any:
 
 
 async def _run_pre_hooks(
-    context: Mapping[str, Any], tool_name: str, category: str, args: Any | None
+    context: Mapping[str, Any],
+    tool_name: str,
+    category: str,
+    args: Any | None,
+    digests: _GateDigest,
 ) -> PreHookOutcome:
     """Dispatch the pre-hooks and read their obligations (fail closed)."""
     from baselith.core.orchestration.hook_identity import (
@@ -163,7 +196,7 @@ async def _run_pre_hooks(
         category=category,
         phase="pre",
         tenant_id=context.get("tenant_id"),
-        args_digest=_args_digest(args) if args is not None else None,
+        args_digest=digests.of(args),
         agent_id=agent_id,
         run_id=run_id,
         user_id=user_id,
@@ -352,6 +385,7 @@ async def enforce_tool_invocation(
     if not context:
         return None
     final_args = args
+    digests = _GateDigest()
     changed = False
     outcome: PreHookOutcome | None = None
     matches: int | None = None
@@ -370,12 +404,12 @@ async def enforce_tool_invocation(
         # Pre-hooks before the approval gate: a policy must decide before a
         # person is asked, and the reviewer must approve the arguments that
         # will actually run (the redacted ones).
-        outcome = await _run_pre_hooks(context, tool_name, category, args)
+        outcome = await _run_pre_hooks(context, tool_name, category, args, digests)
         final_args, matches = await _redacted_args(
             outcome, args, accepts_rewrite=accepts_rewrite
         )
         changed = bool(matches)
-        digest = _args_digest(final_args) if final_args is not None else None
+        digest = digests.of(final_args)
         policy = context.get("autonomy_policy")
         if outcome.approvals:
             # One request, whatever the matrix says. Without a policy on the
@@ -388,7 +422,7 @@ async def enforce_tool_invocation(
                 context.get("human_intervention"),
                 checkpoint=context.get("checkpoint"),
                 args_digest=digest,
-                args_preview=args_preview(final_args),
+                args_preview=partial(args_preview, final_args),
                 force=True,
                 reason=_approval_reason(outcome),
             )
@@ -406,7 +440,9 @@ async def enforce_tool_invocation(
                 # one invocation never authorises another of the same tool.
                 args_digest=digest,
                 # What the reviewer reads: a hash alone approves unseen input.
-                args_preview=args_preview(final_args),
+                # Built only if the matrix asks for a person: a call that needs
+                # no approval pays nothing for text nobody will read.
+                args_preview=partial(args_preview, final_args),
             )
         budget = context.get("loop_budget")
         if budget is not None:
@@ -435,6 +471,7 @@ async def enforce_tool_invocation(
             blocked=denied.reason if denied is not None else str(exc),
             rule=denied.rule if denied is not None else None,
             obligations=_obligation_details(outcome, matches=matches),
+            digests=digests,
         )
         raise
     await _emit_tool_audit(
@@ -443,5 +480,6 @@ async def enforce_tool_invocation(
         category,
         final_args,
         obligations=_obligation_details(outcome, matches=matches),
+        digests=digests,
     )
     return final_args if changed else None

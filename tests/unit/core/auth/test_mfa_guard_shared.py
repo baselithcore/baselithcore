@@ -359,3 +359,45 @@ def test_saturation_is_logged_once_per_interval(monkeypatch):
 def test_retention_must_be_positive():
     with pytest.raises(ValueError):
         InMemoryTOTPGuard(retention_seconds=0)
+
+
+# -- the async twin keeps the guard's blocking Redis calls off the loop ------- #
+
+
+class TestAsyncVerify:
+    SECRET = "JBSWY3DPEHPK3PXP"
+
+    @staticmethod
+    def _provider(client):
+        return TOTPProvider(guard=RedisTOTPGuard(client))
+
+    async def test_a_fresh_code_verifies_once(self, fake_sync_redis):
+        provider = self._provider(fake_sync_redis)
+        code = generate_totp(self.SECRET)
+        assert await provider.averify_code(self.SECRET, code, identity="u") is True
+        assert await provider.averify_code(self.SECRET, code, identity="u") is False
+
+    async def test_a_wrong_code_counts_toward_the_lockout(self, fake_sync_redis):
+        provider = self._provider(fake_sync_redis)
+        for _ in range(5):
+            assert (
+                await provider.averify_code(self.SECRET, "000000", identity="u")
+                is False
+            )
+        # Locked out: even the right code is refused now.
+        assert (
+            await provider.averify_code(
+                self.SECRET, generate_totp(self.SECRET), identity="u"
+            )
+            is False
+        )
+
+    async def test_the_guard_calls_leave_the_loop_free(
+        self, slow_sync_redis, loop_stall
+    ):
+        provider = self._provider(slow_sync_redis)
+        ok, stall = await loop_stall(
+            provider.averify_code(self.SECRET, generate_totp(self.SECRET), identity="u")
+        )
+        assert ok is True
+        assert stall < 0.05

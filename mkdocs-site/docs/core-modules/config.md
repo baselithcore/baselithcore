@@ -48,6 +48,9 @@ baselith/core/config/
 ├── vectorstore.py        # VectorStoreConfig (Qdrant / pgvector)
 ├── multimodal.py         # VisionConfig, VoiceConfig, FineTuningConfig
 ├── storage.py            # PostgreSQL, GraphDB (RedisGraph), cache/queue Redis
+├── db_pool.py            # DbPoolConfig (DB_POOL_MAX_WAITING, DB_POOL_CHECK_SKIP_SECONDS)
+├── retention.py          # RetentionConfig (RETENTION_*_DAYS, RETENTION_DELETE_BATCH_ROWS)
+├── audit_sink.py         # AuditSinkConfig (AUDIT_BATCH_SIZE, AUDIT_BATCH_LINGER_MS, AUDIT_QUEUE_SIZE)
 ├── resilience.py         # Circuit breaker, retry, rate limiting, bulkhead
 ├── security.py           # Auth, secrets, CORS, rate limits, headers
 ├── _security_parsers.py  # env-string -> typed credential coercion for security.py
@@ -55,7 +58,7 @@ baselith/core/config/
 ├── _encryption_keys.py   # DATA_ENCRYPTION_KEYS ring check: active id resolves, weak passphrases reported
 ├── _security_posture.py  # Startup refuse/warn checks over a finished SecurityConfig
 ├── platform_tenant.py    # PlatformConfig (PLATFORM_TENANT_ID: whose credentials hold platform power)
-├── token_lifecycle.py    # TokenLifecycleConfig (JWT_REFRESH_ABSOLUTE_LIFETIME_DAYS, JWT_ACCEPT_LEGACY_SECRET_KEY, OIDC_JWKS_MAX_AGE_SECONDS)
+├── token_lifecycle.py    # TokenLifecycleConfig (JWT_REFRESH_ABSOLUTE_LIFETIME_DAYS, JWT_ACCEPT_LEGACY_SECRET_KEY, OIDC_JWKS_MAX_AGE_SECONDS, AUTH_REVOCATION_CACHE_SECONDS)
 ├── _collections.py       # csv_list — the parser every NoDecode collection field uses
 ├── observability.py      # ObservabilityConfig (metric cardinality, trace exemplars)
 ├── orchestration.py      # OrchestrationConfig, RouterConfig
@@ -530,7 +533,23 @@ QDRANT_PREFER_GRPC=false             # Use gRPC (VECTORSTORE_GRPC_PORT) instead 
 VECTORSTORE_TIMEOUT_SECONDS=30.0     # Per-request deadline for vector store calls
 VECTORSTORE_SEARCH_CACHE_ENABLED=true  # Cache vector search results in Redis
 VECTORSTORE_SEARCH_CACHE_TTL=300     # Cached result lifetime in seconds (>= 1)
+
+CHAT_SPECULATIVE_RETRIEVAL=false     # Search while the intent is classified; cancelled if not retrieval
+CHAT_HISTORY_TRIM_STEP=1             # Turns dropped at once when CHAT_MEMORY_MAX_TURNS overflows (1 = slide)
 ```
+
+!!! note "Two chat switches for time to first token"
+    `speculative_retrieval` (default `False`, env `CHAT_SPECULATIVE_RETRIEVAL`)
+    starts the default intent's embedding and vector search while the classifier
+    runs, keeps the result when the intent resolves to retrieval and cancels it
+    otherwise — see
+    [Orchestration › Speculative retrieval](orchestration.md#speculative-retrieval-chat_speculative_retrieval-default-false).
+    `history_trim_step` (default `1`, `ge=1`, env `CHAT_HISTORY_TRIM_STEP`) drops
+    that many turns at once when the history window overflows, which keeps the
+    start of the history fixed between drops so a provider's prompt cache can read
+    it back — see
+    [Chat › Conversation history and the prompt cache](chat.md#conversation-history-and-the-prompt-cache).
+    Both default to the behaviour before they existed.
 
 !!! note "Search result cache switches"
     `search_cache_enabled` (default `True`, env
@@ -678,6 +697,17 @@ ORCHESTRATOR_TOOL_LEDGER=auto                     # 'auto' | 'postgres' | 'memor
 # scan flags as an instruction to the model. A crew's handoff= argument always wins.
 ORCHESTRATOR_CREW_HANDOFF=raw                     # 'raw' | 'protected' | 'strict'
 
+# Run the independent units of a durable (checkpointed) run concurrently: workflow
+# PARALLEL branches, the tool calls of one model turn (typed Agent and ReAct),
+# ITERATION items that ask for concurrency. Off until 2.0, when it becomes the
+# default; replay is unchanged either way (steps are keyed by content, not by when
+# they ran), so a run recorded under one setting resumes under the other.
+ORCHESTRATOR_DURABLE_PARALLEL=false
+# Width of each of the two dedicated pools blocking work runs on (a synchronous tool
+# call; a blocking sandbox run). Unset = cpu_count + 4, at most 32, per pool: what the
+# interpreter's default executor had, which neither pool shares any more.
+# ORCHESTRATOR_TOOL_THREADS=
+
 # Burst limit on side-effecting tool invocations — opt-in, in-process,
 # keyed (tenant, tool); categories destructive / external_side_effect only.
 ORCHESTRATOR_TOOL_RATE_LIMIT_ENABLED=false
@@ -698,6 +728,16 @@ ORCHESTRATOR_TOOL_RATE_LIMIT_WINDOW_SECONDS=60
     Set `ORCHESTRATOR_CHECKPOINT_ENABLED=false` to run without
     checkpointing. Full flow:
     [Orchestration › Durable checkpointing & resume](orchestration.md#durable-checkpointing-resume).
+
+!!! note "`ORCHESTRATOR_DURABLE_PARALLEL` and `ORCHESTRATOR_TOOL_THREADS`"
+    `ORCHESTRATOR_DURABLE_PARALLEL` (default `false`) lets a durable run overlap what a
+    run without a checkpoint already overlaps; a pause for approval lets the units in
+    flight finish their step, and a failure cancels the rest. See
+    [Workflows › concurrent durable fan-out](workflows.md#concurrent-durable-fan-out).
+    `ORCHESTRATOR_TOOL_THREADS` (unset by default) sizes the dedicated pools of
+    synchronous tool calls and of blocking sandbox runs, so a slow tool no longer
+    queues the interpreter's default executor that DNS resolution and audit appends
+    use ([Agent › how a tool call runs](agent.md#how-a-tool-call-runs)).
 
 !!! note "`ORCHESTRATOR_TOOL_LEDGER` picks who remembers an effectful call"
     The tool idempotency ledger keeps a redelivered or resumed run from
@@ -775,6 +815,21 @@ CACHE_BACKEND=local                  # default 'local'; set 'redis' to use CACHE
 CACHE_REDIS_URL=redis://localhost:6379/1
 QUEUE_REDIS_URL=redis://localhost:6379/2
 ```
+
+Three small settings classes refine what `StorageConfig` leaves to defaults; each
+has its own getter and is documented where it acts:
+
+| Class (getter) | Variables | Default | What it does |
+| --- | --- | --- | --- |
+| `DbPoolConfig` (`get_db_pool_config`, `db_pool.py`) | `DB_POOL_MAX_WAITING` | unset = `4 x DB_POOL_MAX_SIZE` | Requests allowed to queue for a pooled connection; the next is refused at once (`503`). `0` is unbounded. See [DB › saturation](db.md#saturation-and-the-liveness-probe) |
+| | `DB_POOL_CHECK_SKIP_SECONDS` | `0` (probe every checkout) | Trust a connection handed back less than this many seconds ago (max 60) |
+| `RetentionConfig` (`get_retention_config`, `retention.py`) | `RETENTION_CHECKPOINT_DAYS`, `RETENTION_TOOL_LEDGER_DAYS`, `RETENTION_WEBHOOK_DELIVERY_DAYS`, `RETENTION_A2A_TASK_DAYS`, `RETENTION_WEBHOOK_OUTBOX_DAYS` | `0` (keep forever) | Opt-in retention of finished runtime rows; a boot warning names the tables that grow without it. See [Privacy › runtime-state retention](privacy.md#runtime-state-retention-retention_days) |
+| | `RETENTION_DELETE_BATCH_ROWS` | `5000` | Rows per `DELETE` of every retention sweep (100 to 100,000) |
+| `AuditSinkConfig` (`get_audit_sink_config`, `audit_sink.py`) | `AUDIT_BATCH_SIZE` / `AUDIT_BATCH_LINGER_MS` / `AUDIT_QUEUE_SIZE` | `64` / `0` / `10000` | Group commit of the durable audit sink. See [Audit trail › group commit](audit-trail.md#group-commit) |
+
+`VectorStoreConfig` gains two opt-in Qdrant options, `VECTORSTORE_QDRANT_QUANTIZATION`
+(`none`, or `scalar` for new collections) and `VECTORSTORE_QDRANT_HNSW_EF` (`0` =
+Qdrant's default); see [Services › vector store](services.md#vectorstore-basic-usage).
 
 !!! warning "Production requirement"
     When the runtime environment resolves to `production` (see [Runtime
@@ -924,8 +979,9 @@ or key's plan can be raised or lowered without redeploying. See
 `SecurityConfig` covers auth, secrets, CORS, rate limiting, and security
 headers. Fields use explicit aliases.
 
-The three token-lifecycle knobs (`JWT_REFRESH_ABSOLUTE_LIFETIME_DAYS`,
-`JWT_ACCEPT_LEGACY_SECRET_KEY`, `OIDC_JWKS_MAX_AGE_SECONDS`) are not on
+The four token-lifecycle knobs (`JWT_REFRESH_ABSOLUTE_LIFETIME_DAYS`,
+`JWT_ACCEPT_LEGACY_SECRET_KEY`, `OIDC_JWKS_MAX_AGE_SECONDS`,
+`AUTH_REVOCATION_CACHE_SECONDS`) are not on
 `SecurityConfig`, which sits at the 500-line cap: they live in
 `TokenLifecycleConfig`, read with `get_token_lifecycle_config()` from
 `baselith.core.config.token_lifecycle` (and replaceable per scope with
@@ -962,6 +1018,7 @@ JWT_ACTIVE_KID=                      # Which ring key signs new tokens (every HM
 JWT_REFRESH_ABSOLUTE_LIFETIME_DAYS=30   # TokenLifecycleConfig: longest one login's refresh lineage may be rotated; 0 = no cap
 JWT_ACCEPT_LEGACY_SECRET_KEY=true       # TokenLifecycleConfig: with a ring, keep verifying kid-less tokens against SECRET_KEY; false retires it
 OIDC_JWKS_MAX_AGE_SECONDS=3600          # TokenLifecycleConfig: re-fetch the cached OIDC JWKS after this long (min 60)
+AUTH_REVOCATION_CACHE_SECONDS=5         # TokenLifecycleConfig: how long a worker remembers "not revoked" (API key / JWT / OIDC); 0 = off, max 5
 AUTH_ACCESS_TOKEN_LIFETIME=3600      # Access-token TTL in seconds (alias: AUTH_SESSION_LIFETIME)
 ALLOW_ORIGINS=                       # CORS — empty blocks all cross-origin by default
 TRUSTED_HOSTS=                       # Host allowlist; empty = TrustedHostMiddleware not mounted

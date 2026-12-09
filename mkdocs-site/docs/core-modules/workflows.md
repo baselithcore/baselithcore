@@ -26,13 +26,15 @@ baselith/core/workflows/
 ├── serialization.py  # YAML/JSON loading and export (hardened)
 ├── catalog.py        # WorkflowCatalog — named definitions, directory-backed
 ├── runtime.py        # WorkflowRuntime — limits, history, approval pauses
-├── triggers.py       # Inbound trigger signature verification (single-use, keyed on the parsed signature; shared across workers with CACHE_BACKEND=redis)
+├── triggers.py       # Inbound trigger signature verification (single-use, keyed on the parsed signature; shared across workers with CACHE_BACKEND=redis; verify_async keeps the shared claim off the event loop)
 ├── service.py        # WorkflowService — catalog + runtime + scheduler + MCP sync
 ├── mcp_tools.py      # Catalog workflows as MCP tools
 ├── adapters.py       # CrewNodeAdapter / ColonyNodeAdapter — multi-agent primitives behind the AGENT-node contract
 ├── schedule.py       # WorkflowScheduler — in-process cron scheduling
 ├── versioning.py     # Pins a definition to a durable run
 ├── durable.py        # Durable node visits: one step per visit + the visit's child scope
+├── parallel.py       # PARALLEL fan-out: overlapped, cancel-on-failure, or sequential in a durable run
+├── branch.py         # Per-branch state of overlapped durable branches + the disjointness check
 └── flow_handler.py   # WorkflowFlowHandler — orchestrator bridge
 ```
 
@@ -456,7 +458,9 @@ can still be asked about first. A `GET` passes the chokepoint as `read_only`
   `{"error": …}` for a failed item instead of stopping. With `concurrency > 1`
   a failure cancels the items still running. In
   [durable mode](#durable-execution-checkpoint-replay) items run one at a time,
-  each in its own child scope, so a resumed run replays the finished ones.
+  each in its own child scope, so a resumed run replays the finished ones;
+  with `ORCHESTRATOR_DURABLE_PARALLEL=true` the declared `concurrency` applies
+  there too ([details](#concurrent-durable-fan-out)).
 
 ### LIST
 
@@ -710,7 +714,7 @@ code it calls.
 | ----------------------- | -------------------------------------------------------------------- |
 | **Timeouts**            | Per-node `timeout` field (`asyncio.wait_for`); a timeout fails the node |
 | **Per-node retry**      | `retries` + `retry_backoff` fields: extra attempts with exponential backoff; timeouts are never retried |
-| **Parallel + fan-in**   | `PARALLEL` nodes fan out to all outgoing edges with `asyncio.gather`; branches halt at their convergence `MERGE` node, which then executes **once** with the list of branch outputs and the chain continues past it. Branches must converge on the same `MERGE` (or none). In [durable mode](#durable-execution-checkpoint-replay) branches run sequentially in edge order |
+| **Parallel + fan-in**   | `PARALLEL` nodes fan out to all outgoing edges, concurrently; branches halt at their convergence `MERGE` node, which then executes **once** with the list of branch outputs and the chain continues past it. Branches must converge on the same `MERGE` (or none). The first branch to fail cancels the others and the run waits for them to stop before it reports the failure. In [durable mode](#durable-execution-checkpoint-replay) branches run sequentially in edge order unless `ORCHESTRATOR_DURABLE_PARALLEL` is on ([details](#concurrent-durable-fan-out)) |
 | **Subgraphs**           | `SUBGRAPH` nodes run a nested `WorkflowDefinition` (own context and `max_steps` budget); the nested output becomes the node output and a failed nested run fails the node. In [durable mode](#durable-execution-checkpoint-replay) the nested workflow runs under the node visit's scope, so its finished inner nodes replay |
 | **Condition branching** | Safe AST-based expression evaluation (`baselith/core/workflows/conditions.py`); edges are chosen by their `condition_label` (`"true"`/`"false"`) |
 | **Cycles / evaluation loops** | Traversal is iterative, so a CONDITION edge looping back to an earlier node (generate → evaluate → refine) executes correctly; `WorkflowExecutor(max_steps=...)` (default 1000) fails a loop that never converges |
@@ -763,12 +767,43 @@ Semantics to know:
   subgraph pauses the whole run, exactly as one at the top level.
 - **JSON-serializable outputs.** Durable runs require node outputs to be
   JSON-serializable — that is the persistent checkpoint store's contract.
-- **Sequential `PARALLEL` branches.** In durable mode fan-out branches
-  execute sequentially in edge order: concurrent per-step saves would
-  interleave version bumps in the store. Without a checkpoint, branches run
-  concurrently via `asyncio.gather` as before.
+- **Sequential `PARALLEL` branches (the default).** In durable mode fan-out
+  branches execute sequentially in edge order unless
+  `ORCHESTRATOR_DURABLE_PARALLEL` is on, see below. Without a checkpoint,
+  branches run concurrently.
 
 Without a `checkpoint` argument, execution behavior is unchanged.
+
+#### Concurrent durable fan-out
+
+A durable run used to execute the branches of a `PARALLEL` node, the tool calls
+of one model turn and the items of an `ITERATION` one after the other: eight 50
+ms branches took 415 ms where the same graph without a checkpoint took 53 ms.
+Set **`ORCHESTRATOR_DURABLE_PARALLEL=true`** (default `false`; it becomes the
+default in 2.0) and they overlap under the checkpoint as well (53 ms). Replay
+does not depend on the order the steps ran in (they are keyed by node and
+occurrence, never by time) and the store already serialises every save under
+one lock, so a run recorded under one setting resumes under the other and
+re-executes nothing. What the setting does change, and what is done about it:
+
+| Concern | Behaviour with the setting on |
+| --- | --- |
+| **Branch input** | Every branch starts from the `PARALLEL` node's output, and each node reads the output of *its own branch's* previous node, never a sibling's (`get_last_output()` is per branch). Sequentially, the second branch's first node used to read the last node of the first |
+| **Same node in two branches** | Branches overlap only when they cannot visit a common node (walked along every edge, up to the `MERGE`); otherwise the fan-out stays sequential. A node visit's occurrence, which keys its step, is then deterministic whatever finishes first |
+| **At most 8 at once** | The same ceiling the Agent and ReAct loops use for the tool calls of a turn |
+| **An approval wanted by one branch** | Not a failure: the branches already running finish the step they are in (so it is recorded and replays on resume), none starts another node and none that was queued begins, then the run pauses `awaiting_approval` as usual. With several pending approvals the run asks for one at a time |
+| **A branch fails** | The others are cancelled and awaited, as without a checkpoint. A tool thread already running cannot be interrupted; its step is recorded by nobody and runs again on resume (a tool with an effect is protected by the idempotency ledger) |
+| **A checkpoint with positional steps** | A checkpoint written before content-addressed keys (`<cursor>:<tool>:<hash>`) matches a step only at the position it was recorded at, which overlap does not reproduce, so a run holding one stays sequential |
+| **Trajectory** | Each recorded step carries the `cursor` it took when it started, in the order the steps were started; entries of the trajectory list are appended in completion order. Nothing replays by cursor |
+
+An `ITERATION` honours its declared `concurrency` (default 1) in durable mode
+with the setting on, each item keeping its own child scope.
+
+`TOOL` nodes call a synchronous callable on the tool pool (see
+[Agent › tools run off the event loop](agent.md)) instead of inline on the event
+loop: four 50 ms blocking tools stalled every other request of the process for
+224 ms. A coroutine function is awaited where it is; the caller's tenant and
+principal travel with the call.
 
 ### Human approval gates (`HUMAN` nodes)
 
@@ -943,12 +978,24 @@ task = asyncio.create_task(scheduler.run_forever(interval=30.0))
 
 Design points, all verified behavior:
 
-- **Deterministic by design** — time is injected via a `clock=` override,
-  `due(now)` / `run_due(now)` take an explicit `now` (naive treated as UTC),
-  and the class spawns no background tasks itself; `run_forever` is a thin
-  loop callers own and cancel.
-- **Reschedules before executing** — `run_due` computes each entry's next
-  fire time *before* running it, so a long or crashing run cannot stall or
+- **Deterministic by design** — time is injected via a `clock=` override and
+  `due(now)` / `run_due(now)` take an explicit `now` (naive treated as UTC);
+  `run_forever` is a thin loop callers own and cancel.
+- **Due runs start together** — `start_due(now)` starts every due workflow as
+  a task and returns at once; `run_due` waits for them and returns their
+  results in fire order. Six due workflows of 50 ms took 306 ms in one pass
+  and now take 51 ms. `run_forever` only *starts* runs, so a slow workflow
+  never delays the next pass or the workflows beside it; cancelling it cancels
+  the runs still in flight.
+- **A running workflow is not started twice** — one whose previous scheduled
+  run is still going stays due and starts when that run ends, once however
+  many fire times passed.
+- **A full runtime defers, it does not fail** — when the runtime has no free
+  slot (`RuntimeBusyError`, `WORKFLOWS_MAX_CONCURRENT_RUNS`) the run is not a
+  failure: no `on_failure` event is emitted and the workflow is due again at
+  the next pass.
+- **Reschedules before executing** — each entry's next fire time is computed
+  *before* its run starts, so a long or crashing run cannot stall or
   double-fire the schedule.
 - **Contains executor exceptions** — an exception from `execute()` is
   converted into a `FAILED` `WorkflowResult` per workflow; one broken

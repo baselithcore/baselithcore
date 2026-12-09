@@ -255,6 +255,12 @@ still valid can then be replayed once its entry expires.
     taxonomy and surface it as a temporary failure — an availability blip is
     cheaper than a double charge.
 
+`RedisReplayGuard` also offers `await guard.aregister_once(key)` for a caller on
+the event loop: the Redis client is synchronous, so the same atomic `SET NX EX`
+runs in a worker thread and the loop keeps serving while Redis answers. It is
+fail-closed in the same way. `verify_chain` itself remains synchronous; an async
+caller runs it in a thread.
+
 `InMemoryReplayGuard` is also **bounded**: `max_entries` (default
 `_MAX_REMEMBERED_INTENTS = 100_000`) caps the consumed-intent ledger, dropping
 the oldest ids first — the backing map is a plain insertion-ordered `dict`, so

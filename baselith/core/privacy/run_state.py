@@ -27,6 +27,15 @@ request retryable instead of leaving rows nothing can name any more.
 Every query is scoped to the active tenant
 (:func:`~baselith.core.context.get_tenant_or_default`), exactly as
 :class:`~baselith.core.privacy.postgres.PostgresDataProvider` does.
+
+**Retention.** The same data is personal data, so the provider also takes part in
+the retention sweep (:class:`~baselith.core.privacy.provider.RetentionProvider`):
+when ``PRIVACY_RETENTION_DAYS`` is set, finished (``completed``/``failed``) runs,
+their history snapshots and completed tool-ledger rows older than that horizon
+are deleted along with the interactions. Runs that are ``running`` or
+``awaiting_approval`` are never touched. The sweep is global (every tenant), like
+the rest of retention. A backend that cannot purge (the in-memory and SQLite
+stores) simply keeps its runs.
 """
 
 from __future__ import annotations
@@ -67,6 +76,31 @@ async def erase_ledger_rows(run_ids: list[str], tenant_id: str) -> int:
     return await checkpoint_erasure.erase_ledger_rows(run_ids, tenant_id)
 
 
+#: Runs loaded per statement when a store can load several at once.
+_LOAD_CHUNK = 100
+
+
+async def _load_runs(store: Any, run_ids: list[str]) -> list[Any]:
+    """The checkpoints of ``run_ids`` that still exist, in order.
+
+    One ``run_id = ANY(...)`` statement per :data:`_LOAD_CHUNK` runs when the
+    store implements ``load_many``; otherwise one ``load`` per run, as before.
+    """
+    bulk = getattr(store, "load_many", None)
+    found: list[Any] = []
+    if not callable(bulk):
+        for run_id in run_ids:
+            checkpoint = await store.load(run_id)
+            if checkpoint is not None:
+                found.append(checkpoint)
+        return found
+    for start in range(0, len(run_ids), _LOAD_CHUNK):
+        chunk = run_ids[start : start + _LOAD_CHUNK]
+        loaded = await bulk(chunk)
+        found.extend(loaded[run_id] for run_id in chunk if run_id in loaded)
+    return found
+
+
 class RunStateDataProvider:
     """DSR provider over durable run state.
 
@@ -101,10 +135,7 @@ class RunStateDataProvider:
             return {"runs": [], "truncated": False}
         run_ids = await store.find_subject_runs(subject_id, get_tenant_or_default())
         runs: list[dict[str, Any]] = []
-        for run_id in run_ids[:MAX_EXPORTED_RUNS]:
-            checkpoint = await store.load(run_id)
-            if checkpoint is None:
-                continue
+        for checkpoint in await _load_runs(store, run_ids[:MAX_EXPORTED_RUNS]):
             runs.append(
                 {
                     "run_id": checkpoint.run_id,
@@ -142,6 +173,38 @@ class RunStateDataProvider:
             removed += await erase_ledger_rows(run_ids, tenant)
         removed += int(await store.erase_runs(run_ids, tenant))
         return removed
+
+    async def purge_expired(self, older_than_seconds: int) -> int:
+        """Delete finished runs and completed ledger rows past the horizon.
+
+        The retention half of the provider (see the module docstring): global
+        across tenants and run under the maintenance identity by the scheduler,
+        in bounded batches. Only ``completed`` and ``failed`` runs are selected,
+        never one that is ``running`` or waiting for approval.
+
+        Returns:
+            Runs and ledger rows removed; ``0`` when checkpointing is off or the
+            store cannot purge.
+        """
+        removed = 0
+        store = _checkpoint_store()
+        purge = getattr(store, "purge_terminal", None)
+        if callable(purge):
+            removed += int(await purge(float(older_than_seconds)))
+        if _ledger_in_use():
+            removed += await _purge_ledger(older_than_seconds)
+        return removed
+
+
+async def _purge_ledger(older_than_seconds: int) -> int:
+    """Completed tool-ledger rows older than the horizon (``0`` without a ledger)."""
+    from baselith.core.orchestration.ledger_factory import get_tool_ledger
+
+    ledger = get_tool_ledger()
+    purge = getattr(ledger, "purge_completed_before", None)
+    if not callable(purge):
+        return 0
+    return int(await purge(float(older_than_seconds)))
 
 
 def register_run_state_provider() -> None:

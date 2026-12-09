@@ -8,12 +8,14 @@ survives restarts (config-sourced keys would otherwise reload on boot);
 otherwise revocation is process-local.
 """
 
+import time
 from datetime import UTC, datetime
 from typing import Any
 
 from baselith.core.auth.platform import platform_tenant_id
 from baselith.core.auth.types import AuthRole, AuthUser
 from baselith.core.config.security import SecurityConfig, get_security_config
+from baselith.core.config.token_lifecycle import get_token_lifecycle_config
 from baselith.core.observability.logging import get_logger
 from baselith.core.security.digest import credential_digest
 
@@ -55,11 +57,35 @@ class APIKeyValidator:
     denylist *read* failures resolve per ``API_KEY_REVOCATION_FAIL_MODE``:
     ``closed`` (the default) rejects the key, ``open`` accepts it on local
     state — see :meth:`_is_denylisted`.
+
+    The answer "no tombstone" is remembered in process for at most
+    ``AUTH_REVOCATION_CACHE_SECONDS`` (default 5, ``0`` disables), so a request
+    does not cost a Redis round trip each. That is also the longest a
+    revocation made on another worker can go unnoticed here; a revocation made
+    on this worker evicts the verdict at once, a failed read is never
+    remembered, and a denylisted key is read every time.
     """
 
-    def __init__(self, config: SecurityConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: SecurityConfig | None = None,
+        *,
+        revocation_cache_seconds: float | None = None,
+    ) -> None:
         self._keys: dict[str, AuthUser] = {}
         self._config = config or get_security_config()
+        self._cache_seconds = (
+            get_token_lifecycle_config().auth_revocation_cache_seconds
+            if revocation_cache_seconds is None
+            else revocation_cache_seconds
+        )
+        self._clock = time.monotonic
+        # digest -> monotonic deadline of a "not denylisted" verdict. Only keys
+        # that are registered reach the denylist, so it is bounded by them.
+        self._clear_until: dict[str, float] = {}
+        # Bumped by every local revocation: a read that started before one must
+        # not store its (now stale) "fine" answer after it.
+        self._revocations = 0
         self._redis: Any | None = None
         self._denylist_prefix = "auth:api_key_denylist:"
         self._denylist_declared = _redis_denylist_declared()
@@ -197,6 +223,8 @@ class APIKeyValidator:
         hashed = self._hash_key(api_key)
         existed = hashed in self._keys
         self._keys.pop(hashed, None)
+        self._revocations += 1
+        self._clear_until.pop(hashed, None)
         if self._redis is not None:
             try:
                 # Tombstone even unknown keys: another worker may hold them.
@@ -249,11 +277,28 @@ class APIKeyValidator:
         """
         if self._redis is None and not self._denylist_declared:
             return False
+        if self._cache_seconds > 0:
+            deadline = self._clear_until.get(hashed)
+            if deadline is not None:
+                if deadline > self._clock():
+                    return False
+                del self._clear_until[hashed]
+        revocations = self._revocations
         try:
             if self._redis is None:
                 # Declared but the client could not even be built: an outage.
                 raise ConnectionError("Redis denylist client unavailable")
-            return bool(await self._redis.exists(self._denylist_prefix + hashed))
+            listed = bool(await self._redis.exists(self._denylist_prefix + hashed))
+            # Only a successful read of "no tombstone" is remembered: never a
+            # failure (whichever way the fail mode resolves it) and never a
+            # hit. A revoke that ran while the read was in flight wins.
+            if (
+                not listed
+                and self._cache_seconds > 0
+                and revocations == self._revocations
+            ):
+                self._clear_until[hashed] = self._clock() + self._cache_seconds
+            return listed
         except Exception as exc:
             if self._config.api_key_revocation_fail_mode == "open":
                 logger.warning(

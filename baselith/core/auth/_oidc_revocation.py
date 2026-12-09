@@ -37,7 +37,7 @@ import time
 from typing import Any
 
 from baselith.core.auth._token_epoch import (
-    read_revoked_at,
+    parse_revoked_at,
     revoked_at_prefix,
     write_revoked_at,
 )
@@ -95,6 +95,9 @@ class _MemoryStore:
                 return None
             return value
 
+    async def mget(self, keys: list[str]) -> list[bytes | None]:
+        return [await self.get(key) for key in keys]
+
     async def set(self, key: str, value: Any, ex: int | None = None) -> bool:
         now = time.monotonic()
         with self._lock:
@@ -113,7 +116,7 @@ class OIDCRevocationLedger:
     """Deny-list and revoked-before stamps for federated tokens.
 
     Args:
-        store: An async client exposing ``get`` and ``set``. Built lazily from
+        store: An async client exposing ``get``, ``mget`` and ``set``. Built lazily from
             the cache Redis (the one the local JWT blacklist uses) when omitted.
         cache_prefix: Key namespace. Defaults to the cache configuration's.
     """
@@ -196,12 +199,17 @@ class OIDCRevocationLedger:
         """
         try:
             client = self._client()
-            denied = await client.get(self._deny_key(issuer, jti, uti, token))
+            # One round trip for both reads: the deny-list entry of this token
+            # and the user's revoked-before stamp.
+            denied, raw_stamp = await client.mget(
+                [
+                    self._deny_key(issuer, jti, uti, token),
+                    revoked_at_prefix(str(self._cache_prefix)) + user_id,
+                ]
+            )
             if denied:
                 return "token"
-            stamp = await read_revoked_at(
-                client, revoked_at_prefix(str(self._cache_prefix)) + user_id
-            )
+            stamp = parse_revoked_at(raw_stamp)
         except RevocationStoreError:
             raise
         except Exception as exc:

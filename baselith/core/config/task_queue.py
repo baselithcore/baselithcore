@@ -109,6 +109,30 @@ class TaskQueueConfig(AliasedSettings):
     default_retry_count: int = 3
     default_retry_delay: int = 60
 
+    # Admission control at enqueue. Both are off (0) by default, so nothing
+    # changes unless a deployment sets them: one tenant (or one runaway
+    # producer) enqueueing faster than the workers drain otherwise grows the
+    # queue without bound, and every other tenant's work waits behind it.
+    max_queue_depth: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "Refuse an enqueue (503, Retry-After) while the target queue "
+            "already holds this many waiting jobs. 0 disables the cap."
+        ),
+    )
+    max_tenant_inflight: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "Refuse an enqueue (429, Retry-After) while the tenant already has "
+            "this many jobs queued or running. A job counts until it reaches a "
+            "terminal status, or until its own timeout (with retries) has "
+            "passed, so a job lost with its worker cannot hold a slot forever. "
+            "0 disables the cap."
+        ),
+    )
+
     # Dead-letter retention. The DLQ is a diagnosis and replay aid, not an
     # archive: without a horizon every terminally-failed job stays in Redis
     # forever, so one bad deploy's failures sit in memory indefinitely.

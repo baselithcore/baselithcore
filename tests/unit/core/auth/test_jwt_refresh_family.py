@@ -25,6 +25,9 @@ class FakeRedis:
     async def get(self, key):
         return self.store.get(key)
 
+    async def mget(self, keys):
+        return [await self.get(key) for key in keys]
+
     async def setex(self, key, ttl, value):
         self.store[key] = value
 
@@ -111,12 +114,13 @@ async def test_unrelated_family_unaffected(handler, redis):
 @pytest.mark.asyncio
 async def test_access_tokens_skip_family_checks(handler, redis):
     """Access tokens carry no family logic — no extra Redis lookups."""
-    spy = AsyncMock(wraps=redis.get)
-    redis.get = spy
+    spy = AsyncMock(wraps=redis.mget)
+    redis.mget = spy
     token = handler.create_token("u1", roles={AuthRole.USER})
     await handler.verify_token(token)
-    # Exactly one blacklist GET (jti), no family GET.
+    # One round trip, reading the blacklist (jti) only: no family key.
     assert spy.await_count == 1
+    assert len(spy.await_args.args[0]) == 1
 
 
 @pytest.mark.asyncio

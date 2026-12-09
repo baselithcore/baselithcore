@@ -90,9 +90,15 @@ class EpochStore:
     async def get(self, key):
         return await self._store.get(key)
 
+    async def mget(self, keys):
+        return await self._store.mget(keys)
+
 
 class BrokenStore:
     async def get(self, key):
+        raise ConnectionError("redis down")
+
+    async def mget(self, keys):
         raise ConnectionError("redis down")
 
     async def set(self, key, value, ex=None):

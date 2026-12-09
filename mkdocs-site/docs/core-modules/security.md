@@ -354,6 +354,11 @@ module is the shared part of the guards that fix that
   `SET key NX EX ttl`: `True` on first use, `False` on a replay, so two workers racing
   on one value cannot both win. `key_for(namespace, *parts)` hashes the parts into the
   key, keeping identities and signatures out of the key space.
+- `await ledger.aclaim(value, ttl_seconds)` is `claim` for a caller on the event
+  loop. The client is synchronous, so a `claim` made directly from a coroutine
+  stalls every other request for the round trip (up to the socket timeout when Redis
+  is slow); `aclaim` runs the same atomic `SET NX EX` in a worker thread. The
+  decision and the failure mode are `claim`'s. Use it from any `async def`.
 - **Fail mode**: `claim` raises `ReplayLedgerUnavailableError` (carrying only the
   exception type, since a Redis error can echo the credentialed URL) and the guards
   degrade to their process-local behaviour for that call, with a rate-limited

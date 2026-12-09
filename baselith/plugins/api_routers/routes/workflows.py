@@ -412,7 +412,7 @@ async def trigger_workflow(
     service = _service()
     body = await _read_body(request, MAX_TRIGGER_BODY_BYTES)
     try:
-        service.verifier.verify(workflow_id, body, signature)
+        await service.verifier.verify_async(workflow_id, body, signature)
     except TriggerAuthError as exc:
         if not service.verifier.configured:
             raise HTTPException(

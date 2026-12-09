@@ -56,8 +56,16 @@ service: `memory` (the default) keeps the in-memory store, `postgres` selects
   secret; plaintext rows written before the keys were configured keep reading
   after they are.
 - **Retention.** `PostgresWebhookStore.purge_deliveries_before(cutoff)` deletes
-  delivery records created before `cutoff` (unix seconds) and returns the count.
-  Nothing in the app schedules it — call it from your own job. Migration
+  delivery records created before `cutoff` (unix seconds) and returns the count,
+  in bounded batches (`RETENTION_DELETE_BATCH_ROWS`, one commit each; with
+  `finished_only=True` it keeps deliveries still `pending`). Set
+  `RETENTION_WEBHOOK_DELIVERY_DAYS` to have the retention scheduler call it daily
+  with `finished_only=True`, and `RETENTION_WEBHOOK_OUTBOX_DAYS` to have it drop
+  `dead`-lettered outbox entries (`PostgresOutbox.purge_dead`); both default to `0`
+  (keep forever), see [Runtime-state retention](privacy.md#runtime-state-retention-retention_days).
+  Without them, call it from your own job. The delivery listing
+  (`list_deliveries`) is served by the read replica when `DB_REPLICA_URL` is set.
+  Migration
   `012_webhook_retention_idx` adds `ix_webhook_deliveries_created_at`, so the
   sweep is an index range scan over the expired rows instead of a read of the
   whole `(tenant_id, created_at)` index.

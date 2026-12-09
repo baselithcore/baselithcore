@@ -20,7 +20,7 @@ from baselith.core.graph import graph_db
 from baselith.core.observability.logging import get_logger
 from baselith.core.resilience.retry import retry
 
-from .connection import get_async_connection
+from .connection import get_async_connection, get_async_read_connection
 from .documents import build_document_stats
 from .serializers import deserialize_sources, serialize_sources
 from .utils import as_iso, now_iso
@@ -269,9 +269,13 @@ async def get_feedback_analytics(
     async def _fetch_all(
         query: sql.Composed, query_params: Iterable[Any]
     ) -> list[dict[str, Any]]:
-        """Run one analytics query on its own pooled connection."""
+        """Run one analytics query on its own pooled connection.
+
+        Aggregations over a window of days: a read-only dashboard that tolerates
+        replica lag, so the read replica serves it when one is configured.
+        """
         async with fetch_gate:
-            async with get_async_connection() as conn:
+            async with get_async_read_connection() as conn:
                 async with conn.cursor(row_factory=dict_row) as cursor:
                     await cursor.execute(query, list(query_params))
                     rows: list[dict[str, Any]] = await cursor.fetchall()

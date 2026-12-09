@@ -108,7 +108,7 @@ class TestEnforceAuthAuditBudget:
     ) -> None:
         manager = _manager(mock_security_config)
         manager.rate_limiter = MagicMock(
-            check=AsyncMock(), charge=AsyncMock(return_value=True)
+            check=AsyncMock(), charge_pair=AsyncMock(return_value="admitted")
         )
 
         with patch("baselith.core.auth.manager.get_auth_manager") as get_auth:
@@ -118,7 +118,11 @@ class TestEnforceAuthAuditBudget:
             await _hammer(manager, _request(), {"user"}, 3)
 
         manager.rate_limiter.check.assert_not_awaited()
-        keys = [c.args[0] for c in manager.rate_limiter.charge.await_args_list]
+        keys = [
+            ident
+            for c in manager.rate_limiter.charge_pair.await_args_list
+            for ident in (c.args[0][0], c.args[1][0])
+        ]
         assert keys, "the budget was never consulted"
         assert not any(k.startswith("authfail:") for k in keys)
 
@@ -184,7 +188,7 @@ class TestEnforceAuthAuditBudget:
         self, mock_security_config: Any
     ) -> None:
         manager = _manager(mock_security_config)
-        manager.rate_limiter = MagicMock(check=AsyncMock(), charge=AsyncMock())
+        manager.rate_limiter = MagicMock(check=AsyncMock(), charge_pair=AsyncMock())
         previous = audit_module._audit_logger
         audit_module.reset_audit_logger()  # the default: logger sink only
         try:
@@ -198,13 +202,13 @@ class TestEnforceAuthAuditBudget:
 
         assert statuses == [401] * (LIMIT * 3)
         manager.rate_limiter.check.assert_not_awaited()
-        manager.rate_limiter.charge.assert_not_awaited()
+        manager.rate_limiter.charge_pair.assert_not_awaited()
 
     async def test_a_disabled_audit_logger_costs_no_budget_check(
         self, mock_security_config: Any
     ) -> None:
         manager = _manager(mock_security_config)
-        manager.rate_limiter = MagicMock(check=AsyncMock(), charge=AsyncMock())
+        manager.rate_limiter = MagicMock(check=AsyncMock(), charge_pair=AsyncMock())
         disabled = AuditLogger()
         disabled.enabled = False
         previous = audit_module._audit_logger
@@ -219,4 +223,4 @@ class TestEnforceAuthAuditBudget:
             audit_module._audit_logger = previous
 
         manager.rate_limiter.check.assert_not_awaited()
-        manager.rate_limiter.charge.assert_not_awaited()
+        manager.rate_limiter.charge_pair.assert_not_awaited()

@@ -26,6 +26,8 @@ the flag unset the historical logger-only behaviour is byte-for-byte unchanged.
 | ------ | ---- |
 | [`audit.py`](https://github.com/baselithcore/baselithcore) | Event model (`AuditEvent`, `AuditEventType`), sink protocol, fan-out `AuditLogger`, `audit_emit()` |
 | `audit_chain.py` | `SQLiteAuditSink` — append-only, hash-chained, queryable, purgeable |
+| `audit_writer.py` | `GroupCommitWriter` — the single writer that commits queued events in batches (see [Group commit](#group-commit)) |
+| `audit_chain_retention.py` | `purge_older_than`, mixed into `SQLiteAuditSink` (split out for the module size cap) |
 | `_audit_models.py` | `ChainVerification`, `AuditQuery` and the internal row type — re-exported from `audit_chain.py`, so the public import path is unchanged |
 | `audit_checkpoint.py` | The keyed truncation checkpoint in a second file, and the lock order around it |
 | `audit_verify.py` | The chain walk, the comparison with the checkpoint, and the single-flight, cached verification |
@@ -47,6 +49,9 @@ the flag unset the historical logger-only behaviour is byte-for-byte unchanged.
 | `AUDIT_CHAIN_REQUIRE_KEY` | `false` | Refuse to start the durable sink without that key, instead of silently downgrading to an unkeyed chain. |
 | `AUDIT_RETENTION_DAYS` | `180` | Retention horizon; `0` keeps records forever |
 | `AUDIT_MAX_DETAIL_CHARS` | `2000` | Cap on caller-supplied `details` per record |
+| `AUDIT_BATCH_SIZE` | `64` | Most events committed in one transaction ([Group commit](#group-commit)); `1` is a transaction per event |
+| `AUDIT_BATCH_LINGER_MS` | `0` | How long the writer waits for a batch to fill; `0` never delays an event |
+| `AUDIT_QUEUE_SIZE` | `10000` | Events waiting for the writer; when full, callers wait for room (back-pressure) |
 
 The 180-day default *is* the AI Act Art. 19 / Art. 26(6) six-month floor.
 Configuring less is allowed (not every deployment is in AI Act scope) but is
@@ -222,6 +227,48 @@ still pending after the timeout are cancelled and reported as
 registered with `register_drain_hook()`, which is how a component that holds
 rows back (the per-window summary of suppressed auth rejections) emits them
 before shutdown.
+
+## Group commit
+
+The sink used to commit every event in its own SQLite transaction, which is one
+`fsync` for the chain and another for its checkpoint file per event, serialized
+behind one lock: the trail capped request throughput at the disk's flush rate.
+Now one writer (`GroupCommitWriter`, a task on a one-thread executor that exists only
+while the queue is non-empty) drains a bounded queue and commits **every event that
+is waiting**, up to `AUDIT_BATCH_SIZE`, in one transaction, and publishes the
+checkpoint **once per batch**. Events that arrive while a commit is in flight form
+the next batch, so an idle trail pays nothing and a busy one amortizes the flush.
+
+What does not change:
+
+- **What "acknowledged" means.** `AuditSink.write` (and so `AuditLogger.log`)
+  returns only after the transaction holding the event has **committed** under
+  `synchronous=FULL` and the checkpoint has been published, exactly where the
+  transaction-per-event sink returned. An acknowledged event is durable; an event
+  still queued when the process dies was never acknowledged. A caller that is
+  cancelled while it waits has still handed its event over, and it is committed.
+- **The chain.** Events are stored in the order they were submitted (one FIFO
+  queue, one writer), each linked to the one before it by the same
+  `MAC(prev_hash || canonical_json(event))`; a batch is byte-for-byte the chain a
+  transaction per event would have written (a test compares the two heads), and
+  `verify_chain` and truncation detection are unchanged. A purge, its receipt and
+  the keyed checkpoint work as before.
+- **A bad event fails alone.** A batch that does not commit rolls back whole and is
+  retried one event at a time, so only the event that is actually bad (a duplicate
+  `event_id`, say) raises, in its own caller; the neighbours are stored.
+
+What is new: **back-pressure.** The queue is bounded (`AUDIT_QUEUE_SIZE`); when it
+is full, `write` waits for room on an executor thread (never on the event loop), so
+a stalled disk slows the callers that produce events instead of growing memory or
+dropping evidence. `close()` stops accepting events and commits what was queued
+before it closes the connections; the lifespan's `audit_events` flush already
+awaits every in-flight `write`, so a graceful shutdown loses nothing it accepted.
+
+Measured with 3,000 events through `write()`, default `fsync`: 64 concurrent
+callers went from 3,328 to 20,746 events/s (p50 18 ms to 2.9 ms); with a real
+barrier (`PRAGMA fullfsync=1`, what `F_FULLFSYNC` costs on macOS), from 229 to 7,486
+events/s (p50 273 ms to 9 ms); a single caller is unchanged at the barrier (233 to
+244 events/s: one event per commit) and faster without it (2,789 to 5,264 events/s).
 
 ## Tamper evidence
 
@@ -453,8 +500,9 @@ check continuity (and, holding the HMAC key, the hashes themselves); keep
 
 - **Storage is stdlib `sqlite3`**, matching `baselith/core/incidents/persistence.py`:
   zero new dependencies, no infrastructure, single-writer semantics that suit an
-  append-only workload. Writes are offloaded to the default executor so a
-  disk-bound append never blocks the request path.
+  append-only workload. Writes are handed to a single writer thread
+  ([group commit](#group-commit)) so a disk-bound append never blocks the request
+  path.
 - **Committed means on disk.** The database runs with `PRAGMA synchronous=FULL`
   (it was `NORMAL`): an evidence sink must not lose a committed record to a
   power cut, and the extra `fsync` per append is the price of that claim.

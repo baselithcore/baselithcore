@@ -1,7 +1,9 @@
 """Fixtures shared by the ``tests/unit/core`` packages."""
 
+import asyncio
 import functools
 import threading
+import time
 
 import pytest
 
@@ -105,3 +107,60 @@ class FakeSyncRedis:
 @pytest.fixture
 def fake_sync_redis() -> FakeSyncRedis:
     return FakeSyncRedis()
+
+
+class SlowSyncRedis(FakeSyncRedis):
+    """A ``FakeSyncRedis`` whose every command blocks for ``delay`` seconds.
+
+    A sync client on the event loop freezes it for that long; a test that runs
+    a guard against this and watches the loop tick proves the call left it.
+    """
+
+    def __init__(self, delay: float = 0.08) -> None:
+        super().__init__()
+        self.delay = delay
+
+    def _check(self, command: str) -> None:
+        time.sleep(self.delay)
+        super()._check(command)
+
+
+@pytest.fixture
+def slow_sync_redis() -> SlowSyncRedis:
+    return SlowSyncRedis()
+
+
+async def _loop_stall_during(awaitable) -> tuple[object, float]:
+    """Await ``awaitable`` and report the longest gap the event loop went dark.
+
+    Returns:
+        ``(result, longest_gap_seconds)``. A guard that calls a sync client on
+        the loop shows a gap close to the client's latency; one that offloads it
+        keeps the gap near the 5 ms tick.
+    """
+    longest = 0.0
+    running = True
+
+    async def ticker() -> None:
+        nonlocal longest
+        last = time.perf_counter()
+        while running:
+            await asyncio.sleep(0.005)
+            now = time.perf_counter()
+            longest = max(longest, now - last)
+            last = now
+
+    task = asyncio.create_task(ticker())
+    await asyncio.sleep(0.02)
+    try:
+        result = await awaitable
+    finally:
+        running = False
+        await task
+    return result, longest
+
+
+@pytest.fixture
+def loop_stall():
+    """``await loop_stall(coro)`` -> ``(result, longest event-loop gap in s)``."""
+    return _loop_stall_during

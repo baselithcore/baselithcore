@@ -11,6 +11,7 @@ from typing import Any
 
 from pydantic import SecretStr
 
+from baselith.core.auth._bearer import verify_bearer
 from baselith.core.auth.api_keys import APIKeyValidator
 from baselith.core.auth.jwt import JWTHandler
 from baselith.core.auth.mfa import TOTPProvider
@@ -20,7 +21,6 @@ from baselith.core.auth.types import (
     AuthUser,
     InsufficientPermissionsError,
     InsufficientScopeError,
-    TokenExpiredError,
 )
 from baselith.core.config.security import SecurityConfig, get_security_config
 from baselith.core.observability.logging import get_logger
@@ -138,66 +138,12 @@ class AuthManager:
         return bool(getattr(self._config, "mfa_enabled", False))
 
     async def _verify_bearer(self, credential: str) -> AuthUser:
-        """Verify a bearer token: local HS256 first, OIDC fallback if enabled.
+        """Verify a bearer token: local JWT first, OIDC fallback if enabled.
 
-        Returns an anonymous user if neither path accepts the token. Local
-        verification is tried first so the common (self-issued) token path stays
-        a single in-process check with no network dependency.
+        Returns an anonymous user if neither path accepts the token. See
+        :func:`baselith.core.auth._bearer.verify_bearer`.
         """
-        try:
-            user = await self._jwt.verify_token(credential)
-            # DEBUG (not INFO): this fires on every authenticated request, and
-            # the security middleware already emits a per-request DEBUG audit
-            # line. Lazy %-args so the string is never built when DEBUG is off.
-            logger.debug(
-                "AUDIT | AUTH | JWT Authentication successful for user %s",
-                user.user_id,
-            )
-            return user
-        except Exception as local_exc:
-            if not self._oidc.is_configured:
-                # Log only the exception class — messages may include token bytes.
-                # An *expired* access token is routine (the client silently
-                # refreshes and retries), so log it at DEBUG to keep it out of
-                # the WARNING stream; malformed/bad-signature/revoked tokens stay
-                # at WARNING as a genuine signal worth surfacing.
-                log = (
-                    logger.debug
-                    if isinstance(local_exc, TokenExpiredError)
-                    else logger.warning
-                )
-                # ``verify_token`` collapses every non-expiry failure into the
-                # base ``InvalidTokenError``, so the class name alone is opaque.
-                # Surface the discriminating detail: the underlying PyJWT cause
-                # *class* (InvalidSignatureError / DecodeError /
-                # InvalidAudienceError / MissingRequiredClaimError …) when the
-                # error was wrapped, else our own message (token-type mismatch /
-                # missing claim). Neither includes token bytes — only the raw
-                # message does, which we still never log. The bound request
-                # context already carries http_path/http_method, so the
-                # offending route is visible on the same line.
-                cause = local_exc.__cause__
-                detail = type(cause).__name__ if cause is not None else str(local_exc)
-                log(
-                    "AUDIT | AUTH | JWT Authentication failed: %s (%s)",
-                    type(local_exc).__name__,
-                    detail,
-                )
-                return AuthUser(user_id="anonymous", roles={AuthRole.ANONYMOUS})
-
-        # Local verification failed and OIDC is configured — try the IdP.
-        try:
-            user = await self._oidc.verify(credential)
-            logger.info(
-                f"AUDIT | AUTH | OIDC Authentication successful for user {user.user_id}"
-            )
-            return user
-        except Exception as oidc_exc:
-            logger.warning(
-                "AUDIT | AUTH | Bearer Authentication failed (local+OIDC): %s",
-                type(oidc_exc).__name__,
-            )
-            return AuthUser(user_id="anonymous", roles={AuthRole.ANONYMOUS})
+        return await verify_bearer(self._jwt, self._oidc, credential)
 
     async def revoke_user_tokens(self, user_id: str) -> bool:
         """Invalidate every access token currently held for ``user_id``.
@@ -215,7 +161,14 @@ class AuthManager:
         """
         from baselith.core.auth._token_epoch import NO_EPOCH
 
-        return await self._jwt.bump_user_epoch(user_id) != NO_EPOCH
+        try:
+            return await self._jwt.bump_user_epoch(user_id) != NO_EPOCH
+        finally:
+            # A token verified a moment ago must not be served from memory once
+            # its user's sessions were ended on this worker (other workers see
+            # it within AUTH_REVOCATION_CACHE_SECONDS).
+            self._jwt.forget_verified()
+            self._oidc.invalidate_cache()
 
     async def create_token(
         self,

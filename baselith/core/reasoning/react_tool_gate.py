@@ -22,7 +22,6 @@ the mixin stays readable (and the module stays under the size cap):
 
 from __future__ import annotations
 
-import inspect
 import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -42,6 +41,11 @@ from baselith.core.orchestration.tool_output import (
     wrap_untrusted,
 )
 from baselith.core.reasoning.react_failure import failure_fragment
+from baselith.core.reasoning.react_schema import (  # noqa: F401  (re-export)
+    _accepts_extra_kwargs,
+    _strictened,
+    arguments_validator,
+)
 
 if TYPE_CHECKING:
     from baselith.core.reasoning.react_types import ToolDefinition
@@ -145,40 +149,12 @@ def gate_denial(tool_name: str, exc: Exception) -> str:
     )
 
 
-def _accepts_extra_kwargs(fn: Any) -> bool:
-    """Whether ``fn`` really would swallow keys its signature does not name."""
-    try:
-        signature = inspect.signature(fn)
-    except (TypeError, ValueError):  # builtins, C callables, mocks
-        return True
-    return any(
-        p.kind is inspect.Parameter.VAR_KEYWORD for p in signature.parameters.values()
-    )
-
-
-def _strictened(tool: ToolDefinition, schema: dict[str, Any]) -> dict[str, Any]:
-    """Close an *inferred* schema to extra keys.
-
-    An inferred schema mirrors the callable's signature exactly, so a key it
-    does not name is one the call will reject anyway — as a bare ``TypeError``
-    raised *after* the invocation consumed an approval, a rate-limit slot and a
-    tool-call budget entry. Refusing it up front turns a hallucinated argument
-    into a message the model can correct on its next turn.
-
-    Two schemas are deliberately left alone: one the tool author declared
-    (``parameters`` is their contract, and tightening it would change their
-    meaning) and one whose callable takes ``**kwargs`` (which genuinely does
-    accept extra keys).
-    """
-    if tool.parameters is not None or _accepts_extra_kwargs(tool.fn):
-        return schema
-    if "additionalProperties" in schema:
-        return schema
-    return {**schema, "additionalProperties": False}
-
-
 def validate_arguments(tool: ToolDefinition, arguments: dict[str, Any]) -> None:
     """Check model-supplied ``arguments`` against *tool*'s JSON Schema.
+
+    The validator is built once per tool
+    (:func:`~baselith.core.reasoning.react_schema.arguments_validator`); a tool
+    with no declared properties is not validated at all.
 
     Args:
         tool: The tool about to be invoked.
@@ -189,26 +165,15 @@ def validate_arguments(tool: ToolDefinition, arguments: dict[str, Any]) -> None:
             the offending field and what was expected, so the model can fix
             the call on its next turn instead of guessing at a ``TypeError``.
     """
-    schema = tool.json_schema()
-    # A schema with no ``properties`` — a permissive ``{"type": "object"}`` from
-    # an uninspectable callable, or a ``**kwargs``-only tool — describes nothing
-    # to check against, so nothing here is validated. That is not a gap being
-    # tolerated: there is no declared contract to hold the model to, and
-    # inventing one would reject calls the tool would have accepted.
-    if not isinstance(schema, dict) or not schema.get("properties"):
+    validator = arguments_validator(tool)
+    if validator is None:
         return
-    try:
-        import jsonschema
-    except ImportError:  # pragma: no cover - jsonschema is a hard dependency
-        logger.debug("jsonschema unavailable; skipping tool argument validation")
-        return
-    try:
-        jsonschema.validate(instance=arguments, schema=_strictened(tool, schema))
-    except jsonschema.ValidationError as exc:
-        path = ".".join(str(p) for p in exc.absolute_path) or "<arguments>"
-        raise ToolArgumentError(f"{path}: {exc.message}") from exc
-    except jsonschema.SchemaError as exc:  # pragma: no cover - malformed tool
-        logger.warning("Tool '%s' declares an invalid schema: %s", tool.name, exc)
+    from jsonschema.exceptions import best_match
+
+    error = best_match(validator.iter_errors(arguments))
+    if error is not None:
+        path = ".".join(str(p) for p in error.absolute_path) or "<arguments>"
+        raise ToolArgumentError(f"{path}: {error.message}") from error
 
 
 def new_ledger() -> Any:

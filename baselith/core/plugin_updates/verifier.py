@@ -13,7 +13,6 @@ from importlib.metadata import version as dist_version
 from pathlib import Path
 
 import yaml
-from packaging.requirements import InvalidRequirement, Requirement
 
 from baselith.core.plugins._links import first_symlink
 from baselith.core.plugins.integrity import compute_plugin_hash, find_manifest_file
@@ -26,6 +25,10 @@ from .release_manifest import files_mismatch
 
 def requirement_satisfied(req: str) -> bool:
     """Whether the running environment already satisfies a PEP 508 requirement."""
+    # ``packaging``'s requirement parser costs a few ms to import and only a
+    # release carrying dependencies ever reaches it, so it is not paid at boot.
+    from packaging.requirements import InvalidRequirement, Requirement
+
     try:
         parsed = Requirement(req)
     except InvalidRequirement:

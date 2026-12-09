@@ -14,6 +14,7 @@ Mixed into :class:`baselith.core.reasoning.react.ReActAgent` through
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from baselith.core.observability.logging import get_logger
@@ -150,6 +151,20 @@ class ToolLedgerMixin:
         self._ledger_step = step + 1
         return run_id, step
 
+    def _draw_step_occurrence(
+        self, tool: ToolDefinition, args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> int | None:
+        """The checkpoint occurrence of this call, or ``None`` without a counter.
+
+        An overlapped durable turn draws every call's up front, in emission
+        order, and hands each to :meth:`_invoke_tool`.
+        """
+        next_occurrence = getattr(self._checkpoint, "next_occurrence", None)
+        if not callable(next_occurrence):
+            return None
+        payload = {"args": list(args), "kwargs": kwargs}
+        return int(next_occurrence(tool.name, payload))
+
     async def _invoke_tool(
         self,
         tool: ToolDefinition,
@@ -158,6 +173,8 @@ class ToolLedgerMixin:
         *,
         run_args: tuple[Any, ...] | None = None,
         run_kwargs: dict[str, Any] | None = None,
+        occurrence: int | None = None,
+        gate: asyncio.Semaphore | None = None,
     ) -> str:
         """Run an already-gated tool, durably when a checkpoint is attached.
 
@@ -175,6 +192,11 @@ class ToolLedgerMixin:
         using ``args`` / ``kwargs`` — the arguments the model asked for — so a
         resumed run, which asks for the same call again, still lands on the
         same keys and replays instead of repeating the effect.
+
+        ``occurrence`` is the one an overlapped durable turn drew up front (drawn
+        here when omitted); ``gate`` bounds how many calls *execute* at once —
+        held around the call itself, not the step, so a replayed call takes no
+        slot and every step takes its replay cursor in emission order.
         """
         if self._checkpoint is not None:
             payload = {"args": list(args), "kwargs": kwargs}
@@ -187,23 +209,34 @@ class ToolLedgerMixin:
                     "args": list(args if run_args is None else run_args),
                     "kwargs": kwargs if run_kwargs is None else run_kwargs,
                 }
-            occurrence: int | None = None
-            next_occurrence = getattr(self._checkpoint, "next_occurrence", None)
-            if callable(next_occurrence):
-                occurrence = next_occurrence(tool.name, payload)
+            if occurrence is None:
+                occurrence = self._draw_step_occurrence(tool, args, kwargs)
+            if occurrence is not None:
                 step_options["occurrence"] = occurrence
+            drawn = occurrence
+
+            async def _execute() -> str:
+                if gate is None:
+                    return await self._invoke_tool_ledgered(
+                        tool,
+                        args,
+                        kwargs,
+                        occurrence=drawn,
+                        run_args=run_args,
+                        run_kwargs=run_kwargs,
+                    )
+                async with gate:
+                    return await self._invoke_tool_ledgered(
+                        tool,
+                        args,
+                        kwargs,
+                        occurrence=drawn,
+                        run_args=run_args,
+                        run_kwargs=run_kwargs,
+                    )
+
             result = await self._checkpoint.run_step(
-                tool.name,
-                payload,
-                lambda: self._invoke_tool_ledgered(
-                    tool,
-                    args,
-                    kwargs,
-                    occurrence=occurrence,
-                    run_args=run_args,
-                    run_kwargs=run_kwargs,
-                ),
-                **step_options,
+                tool.name, payload, _execute, **step_options
             )
             return str(result)
         return await self._invoke_tool_ledgered(

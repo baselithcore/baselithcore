@@ -18,6 +18,7 @@ per-process ledger.
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from baselith.core.ap2.mandate_checks import MAX_INTENT_LIFETIME_SECONDS
@@ -104,6 +105,18 @@ class RedisReplayGuard:
         # redis-py returns True on a successful NX write and None when the key
         # already existed.
         return bool(created)
+
+    async def aregister_once(self, key: str) -> bool:
+        """:meth:`register_once` for an async caller.
+
+        The client is synchronous; this runs the same atomic ``SET NX EX`` in a
+        worker thread so the event loop keeps serving while Redis answers.
+        Still fail-closed.
+
+        Raises:
+            ReplayLedgerUnavailableError: The ledger could not be reached.
+        """
+        return await asyncio.to_thread(self.register_once, key)
 
 
 def build_default_replay_guard() -> Any:

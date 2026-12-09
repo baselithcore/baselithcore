@@ -57,5 +57,8 @@ Budgets live in `scripts/perf_budget.json` and are **ceilings set deliberately**
 broke it enforces nothing. They carry wide headroom (a shared CI runner is
 noisy): they catch a dead backend or a 10x regression, not a 10% drift.
 
-The task weights (health 5 : chat 10 : feedback 2) approximate a chat-heavy
-workload; adjust in `locustfile.py` to match your traffic mix.
+The task weights (health 5 : chat 10 : streamed chat 5 : feedback 2) approximate
+a chat-heavy workload; adjust in `locustfile.py` to match your traffic mix. The
+streamed task also reports `TTFT POST /chat/stream` (time to the first SSE
+`data:` frame) as its own request row; budget entries marked `requires_llm` (chat
+and the TTFT row) may be absent from a run made with `--skip-llm`.

@@ -179,3 +179,80 @@ def test_an_explicit_none_keeps_the_memory_local_even_with_redis(
     first.verify("w1", BODY, header)
     second.verify("w1", BODY, header)
     assert fake_sync_redis.keys() == []
+
+
+async def test_the_async_verify_claims_the_same_way(fake_sync_redis):
+    a, b = _worker(fake_sync_redis), _worker(fake_sync_redis)
+    header = _sign()
+    await a.verify_async("w1", BODY, header)
+    with pytest.raises(TriggerAuthError) as exc:
+        await b.verify_async("w1", BODY, header)
+    assert exc.value.replay is True
+
+
+async def test_the_async_claim_leaves_the_event_loop_thread(fake_sync_redis):
+    seen: list[str] = []
+    claim = fake_sync_redis.set
+
+    def spy(*args, **kwargs):
+        seen.append(threading.current_thread().name)
+        return claim(*args, **kwargs)
+
+    fake_sync_redis.set = spy
+    await _worker(fake_sync_redis).verify_async("w1", BODY, _sign())
+    assert seen and threading.current_thread().name not in seen
+
+
+async def test_concurrent_async_deliveries_of_one_request_have_one_winner(
+    fake_sync_redis,
+):
+    import asyncio
+
+    verifier = _worker(fake_sync_redis)
+    header = _sign()
+
+    async def deliver() -> bool:
+        try:
+            await verifier.verify_async("w1", BODY, header)
+        except TriggerAuthError as exc:
+            assert exc.replay is True
+            return False
+        return True
+
+    outcomes = await asyncio.gather(*(deliver() for _ in range(8)))
+    assert outcomes.count(True) == 1
+
+
+async def test_concurrent_async_deliveries_without_redis_have_one_winner():
+    import asyncio
+
+    verifier = TriggerVerifier(SecretStr(MASTER), TOLERANCE, None)
+    header = _sign()
+
+    async def deliver() -> bool:
+        try:
+            await verifier.verify_async("w1", BODY, header)
+        except TriggerAuthError:
+            return False
+        return True
+
+    outcomes = await asyncio.gather(*(deliver() for _ in range(8)))
+    assert outcomes.count(True) == 1
+
+
+async def test_a_redis_outage_degrades_the_async_claim_too(fake_sync_redis):
+    verifier = _worker(fake_sync_redis)
+    fake_sync_redis.fail = True
+    header = _sign()
+    await verifier.verify_async("w1", BODY, header)  # served, not a 500
+    with pytest.raises(TriggerAuthError) as exc:
+        await verifier.verify_async("w1", BODY, header)
+    assert exc.value.replay is True
+
+
+async def test_the_async_verify_refuses_what_the_sync_one_refuses(fake_sync_redis):
+    verifier = _worker(fake_sync_redis)
+    with pytest.raises(TriggerAuthError):
+        await verifier.verify_async("w1", BODY, None)
+    with pytest.raises(TriggerAuthError):
+        await verifier.verify_async("w1", BODY, _sign("another"))

@@ -129,6 +129,30 @@ class TriggerVerifier:
             TriggerAuthError: No secret configured, header missing or
                 malformed, bad or stale signature, or a replay.
         """
+        key = self._authenticate(workflow_id, body, header)
+        if not self._claim(key):
+            raise TriggerAuthError("signature already used", replay=True)
+
+    async def verify_async(
+        self, workflow_id: str, body: bytes, header: str | None
+    ) -> None:
+        """:meth:`verify` for a request handler: the shared claim is off the loop.
+
+        The signature check and the process-local memory run on the event
+        loop, as before (no await between "seen?" and "remember", so two
+        deliveries of one request still have exactly one winner); only the
+        network round trip of the cross-worker claim goes to a worker thread,
+        so a slow Redis stalls this request and not every request.
+
+        Raises:
+            TriggerAuthError: As :meth:`verify`.
+        """
+        key = self._authenticate(workflow_id, body, header)
+        if not await self._claim_async(key):
+            raise TriggerAuthError("signature already used", replay=True)
+
+    def _authenticate(self, workflow_id: str, body: bytes, header: str | None) -> str:
+        """Check the signature; the replay key of the request when it holds."""
         if not self.configured or self._secret is None:
             raise TriggerAuthError("trigger secret is not configured")
         if not header:
@@ -145,9 +169,7 @@ class TriggerVerifier:
         # captured request had unlimited spellings that all verified and none
         # of which matched the remembered string.
         _, signature = parse_signature_header(header)
-        key = f"{workflow_id}:{(signature or header).lower()}"
-        if not self._claim(key):
-            raise TriggerAuthError("signature already used", replay=True)
+        return f"{workflow_id}:{(signature or header).lower()}"
 
     def _shared_ledger(self) -> RedisClaimLedger | None:
         """The cross-worker ledger, resolved from the configuration on first use."""
@@ -173,6 +195,24 @@ class TriggerVerifier:
                 # not.
                 self._remember_locally(key)
                 return True
+        return self._claim_locally(key)
+
+    async def _claim_async(self, key: str) -> bool:
+        """:meth:`_claim` with the shared ledger's round trip off the loop."""
+        ledger = self._shared_ledger()
+        if ledger is not None:
+            try:
+                first = await ledger.aclaim(key, self._remember_seconds)
+            except ReplayLedgerUnavailableError as exc:
+                self._degraded(exc)
+            else:
+                if not first:
+                    return False
+                self._remember_locally(key)
+                return True
+        return self._claim_locally(key)
+
+    def _claim_locally(self, key: str) -> bool:
         now = time.time()
         self._evict(now)
         if key in self._seen:

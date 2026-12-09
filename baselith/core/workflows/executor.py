@@ -13,7 +13,9 @@ from enum import Enum
 from typing import Any
 
 from baselith.core.observability.logging import get_logger
+from baselith.core.utils.fanout import FanoutHalted, Halt
 
+from .branch import branch_output, in_branch, note_branch_output
 from .builder import NodeType, WorkflowDefinition, WorkflowEdge, WorkflowNode
 from .conditions import (  # noqa: F401  (re-export: tests and callers import from here)
     _ast_interpret,
@@ -70,7 +72,15 @@ class ExecutionContext:
         return self.variables.get(name, default)
 
     def get_last_output(self) -> Any:
-        """Get the output of the last executed node."""
+        """Get the output of the last executed node.
+
+        Inside a concurrent branch of a durable run
+        (``ORCHESTRATOR_DURABLE_PARALLEL``) that is the last node *of that
+        branch*, seeded with the PARALLEL node's output.
+        """
+        tail = branch_output()
+        if tail is not None:
+            return tail[0]
         if not self.node_results:
             return None
         last_result = list(self.node_results.values())[-1]
@@ -181,7 +191,9 @@ class WorkflowExecutor:
                 run replays completed nodes' outputs instead of re-executing
                 them. Durable runs require node outputs to be
                 JSON-serializable for the persistent store, and execute
-                PARALLEL branches sequentially (deterministic replay cursors).
+                PARALLEL branches in sequence unless
+                ``ORCHESTRATOR_DURABLE_PARALLEL`` is on (see
+                :mod:`baselith.core.workflows.parallel`).
             gate_context: Optional orchestration context. When given, every
                 TOOL node call goes through
                 :func:`~baselith.core.orchestration.enforcement.enforce_tool_invocation`
@@ -270,6 +282,7 @@ class WorkflowExecutor:
         node: WorkflowNode | None,
         context: ExecutionContext,
         halt_before_merge: bool = False,
+        halt: Halt | None = None,
     ) -> WorkflowNode | None:
         """Run a chain of nodes iteratively from *node* until END or no edge.
 
@@ -281,10 +294,16 @@ class WorkflowExecutor:
         *before* executing a MERGE node and returns it, so the fan-in node
         runs exactly once — after all branches have completed — instead of
         once per branch (or, as before this flag existed, never).
+
+        ``halt`` is the flag of the fan-out this chain is a branch of: once it
+        is set (another branch is waiting for an approval) the chain stops
+        *between* nodes, never inside one.
         """
         while node is not None:
             if halt_before_merge and node.type == NodeType.MERGE:
                 return node
+            if halt is not None and halt.is_set():
+                raise FanoutHalted
 
             output = await self._execute_single_node(node, context)
 
@@ -306,7 +325,9 @@ class WorkflowExecutor:
                 # Fan-out: each branch is its own iterative chain; continue
                 # from the convergence MERGE node (None when branches ran to
                 # END on their own).
-                node = await self._execute_parallel(workflow, outgoing_edges, context)
+                node = await self._execute_parallel(
+                    workflow, outgoing_edges, context, halt
+                )
             else:
                 node = (
                     workflow.get_node(outgoing_edges[0].target_id)
@@ -379,6 +400,8 @@ class WorkflowExecutor:
             error=error,
             duration_ms=duration,
         )
+        if in_branch():
+            note_branch_output(output)
 
         if status == ExecutionStatus.FAILED:
             raise Exception(error)
@@ -446,39 +469,17 @@ class WorkflowExecutor:
         workflow: WorkflowDefinition,
         edges: list[WorkflowEdge],
         context: ExecutionContext,
+        halt: Halt | None = None,
     ) -> WorkflowNode | None:
-        """Execute branches in parallel; return their convergence MERGE node.
+        """Execute branches; return their convergence MERGE node.
 
-        Each branch halts before a MERGE node. All branches must converge on
-        the same one (or on none — legacy graphs whose branches run to END);
-        divergent merges are a graph error. The returned node is executed by
-        the caller exactly once, after every branch has completed.
+        Body in :func:`baselith.core.workflows.parallel.execute_parallel`
+        (module size cap): how the branches are run — overlapped, or one after
+        the other in a durable run — and why.
         """
-        tasks = []
-        for edge in edges:
-            next_node = workflow.get_node(edge.target_id)
-            if next_node:
-                task = self._run_chain(
-                    workflow, next_node, context, halt_before_merge=True
-                )
-                tasks.append(task)
+        from .parallel import execute_parallel
 
-        if not tasks:
-            return None
-        if context.__dict__.get("_checkpoint") is not None:
-            # Durable mode runs branches sequentially (edge order): replay
-            # cursors must assign the same key to the same node on every
-            # pass, and concurrent per-step saves would interleave version
-            # bumps in the store.
-            halted = [await task for task in tasks]
-        else:
-            halted = await asyncio.gather(*tasks)
-        merges = {n.id: n for n in halted if n is not None}
-        if len(merges) > 1:
-            raise RuntimeError(
-                f"Parallel branches converge on different MERGE nodes: {sorted(merges)}"
-            )
-        return next(iter(merges.values()), None)
+        return await execute_parallel(self, workflow, edges, context, halt)
 
     async def _invoke_handler(
         self, handler: NodeHandler, node: WorkflowNode, context: ExecutionContext

@@ -25,7 +25,10 @@ def handler_factory():
         with patch("baselith.core.auth.jwt.create_redis_client") as redis_factory:
             # `get` must answer None, not a truthy Mock — otherwise every token
             # reads as blacklisted and the signature path is never reached.
-            redis_factory.return_value = AsyncMock(get=AsyncMock(return_value=None))
+            redis_factory.return_value = AsyncMock(
+                get=AsyncMock(return_value=None),
+                mget=AsyncMock(side_effect=lambda keys: [None] * len(keys)),
+            )
             return JWTHandler(secret_key=SECRET_A, **kwargs)
 
     return _make
@@ -143,7 +146,10 @@ async def test_key_dropped_from_the_ring_stops_verifying(handler_factory):
     token = old.create_token("u-4")
     # SECRET_A is gone from both the ring and the deployment secret.
     with patch("baselith.core.auth.jwt.create_redis_client") as redis_factory:
-        redis_factory.return_value = AsyncMock(get=AsyncMock(return_value=None))
+        redis_factory.return_value = AsyncMock(
+            get=AsyncMock(return_value=None),
+            mget=AsyncMock(side_effect=lambda keys: [None] * len(keys)),
+        )
         from baselith.core.auth.jwt import JWTHandler
 
         retired = JWTHandler(

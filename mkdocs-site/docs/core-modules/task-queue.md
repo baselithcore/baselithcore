@@ -196,6 +196,31 @@ delay at all, so a job whose dependency is briefly down would previously
 exhaust its whole retry budget in under a second and be dead-lettered before
 that dependency could plausibly recover.
 
+### Admission control (`TASK_QUEUE_MAX_QUEUE_DEPTH`, `TASK_QUEUE_MAX_TENANT_INFLIGHT`)
+
+Without a cap, a producer that enqueues faster than the workers drain grows the queue
+without bound and every other tenant's jobs wait behind it. Two caps, **both off (`0`)
+by default** so nothing changes until a deployment sets them, refuse the work at the
+door (`baselith/core/task_queue/admission.py`, checked by `TaskScheduler.enqueue` before
+the job is created or a status written):
+
+| Cap | Refuses when | `/agent/async` answers |
+| --- | --- | --- |
+| `TASK_QUEUE_MAX_QUEUE_DEPTH` | the target queue already holds this many *waiting* jobs (capacity of the service) | `503` + `Retry-After` |
+| `TASK_QUEUE_MAX_TENANT_INFLIGHT` | the tenant already has this many jobs *queued or running* (fairness) | `429` + `Retry-After` |
+
+A refusal raises `TaskAdmissionError` (`reason` is `queue_full` or `tenant_busy`,
+`retry_after` in seconds) from `enqueue` and `enqueue_task`; callers other than the HTTP
+route decide for themselves. The per-tenant count is a Redis sorted set per tenant
+(`task:inflight:<tenant>`, job id to deadline): a job is added at admission, removed when
+its status turns terminal (`TaskTracker.set_status` with `completed`, `failed` or
+`cancelled`), and stops counting at its own deadline (timeout times attempts, plus an
+hour) if it was lost with its worker, so a crashed worker cannot hold a tenant's slots
+forever. The slot is taken *before* the count, so two concurrent enqueues can both be
+refused at the boundary but never both admitted over it; an enqueue that fails after
+admission gives its slot back. Only `enqueue` is checked; `enqueue_at`/`enqueue_in`
+(delayed work) are not. The worker model is unchanged: one job per process.
+
 ### Idempotent enqueue (`job_id`)
 
 `enqueue`/`enqueue_at`/`enqueue_in` accept an explicit `job_id`. Enqueueing
@@ -337,7 +362,7 @@ The `api-routers` plugin exposes it over HTTP (authenticated via
 
 | Method & path | Response |
 | ------------- | -------- |
-| `POST /agent/async` — body `{"query": "...", "conversation_id": null}` | `202` with `{"task_id": ..., "status_url": "/v1/agent/status/{task_id}"}` and the same URL in `Location` (unprefixed when `API_V1_ENABLED=false`); `503` when the queue is unavailable |
+| `POST /agent/async` — body `{"query": "...", "conversation_id": null}` | `202` with `{"task_id": ..., "status_url": "/v1/agent/status/{task_id}"}` and the same URL in `Location` (unprefixed when `API_V1_ENABLED=false`); `503` when the queue is unavailable or full, `429` when the tenant is over its in-flight cap (both with `Retry-After`, only when [admission control](#admission-control-task_queue_max_queue_depth-task_queue_max_tenant_inflight) is configured) |
 | `GET /agent/status/{task_id}` | The TaskTracker record (`status`, `progress`, `result`, `tenant_id`, ...); `404` for an unknown task id **or one enqueued by another tenant** (indistinguishable by design), `503` when the tracker is unreachable |
 
 ```bash
@@ -642,6 +667,8 @@ QUEUE_REDIS_URL=redis://localhost:6379/2
 | `health_check_interval`     | `TASK_QUEUE_HEALTH_CHECK_INTERVAL` | `30.0` | Idle-connection health check (s) |
 | `socket_timeout`            | `TASK_QUEUE_SOCKET_TIMEOUT` | `10.0` | Per-command read deadline (s) on the enqueue-side pool, so a Redis that accepts and stops answering cannot hang an enqueue while it holds a pooled connection. Not applied to the worker: its blocking dequeue opens its own connection, which a read deadline would cut short — never hand `get_queue_redis_connection()` to a `Worker` |
 | `socket_connect_timeout`    | `TASK_QUEUE_SOCKET_CONNECT_TIMEOUT` | `2.0` | TCP connect deadline (s) for a new task-queue connection |
+| `max_queue_depth`           | `TASK_QUEUE_MAX_QUEUE_DEPTH` | `0` (off) | Refuse an enqueue (503) while the queue holds this many waiting jobs — [admission control](#admission-control-task_queue_max_queue_depth-task_queue_max_tenant_inflight) |
+| `max_tenant_inflight`       | `TASK_QUEUE_MAX_TENANT_INFLIGHT` | `0` (off) | Refuse an enqueue (429) while the tenant has this many jobs queued or running |
 | `dlq_retention_seconds`     | `TASK_QUEUE_DLQ_RETENTION_SECONDS` | `604800` | DLQ record TTL (s); `0` keeps records forever |
 | `dlq_replay_allowed_modules` | `TASK_QUEUE_DLQ_REPLAY_ALLOWED_MODULES` | `["core.", "plugins."]` | Module prefixes a dead-lettered job may be replayed from; empty refuses every replay |
 

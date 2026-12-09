@@ -16,6 +16,10 @@ against the explicit budgets in ``scripts/perf_budget.json``:
 * every budgeted endpoint's ``p95_ms`` and failure ratio are within budget;
 * no endpoint in the run is missing from the budget file.
 
+An endpoint marked ``"requires_llm": true`` (chat and its streaming time to
+first token) may be absent from a run made with ``--skip-llm`` /
+``BASELITH_PERF_SKIP_CHAT=true``; a run that includes it is held to its budget.
+
 Budgets are **ceilings set deliberately**, not numbers derived from the last
 run: there is no ``--update-baseline``. A CI runner is noisy, so they are set
 with wide headroom — this catches a 10x regression or a dead backend, not a 10%
@@ -31,6 +35,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -90,8 +95,14 @@ def check_perf_budget(
     endpoints: dict[str, EndpointStats],
     aggregate: EndpointStats | None,
     budget: dict[str, object],
+    *,
+    skip_llm: bool = False,
 ) -> list[str]:
-    """Return human-readable budget violations (empty when within budget)."""
+    """Return human-readable budget violations (empty when within budget).
+
+    ``skip_llm`` says the run had no model to talk to: budgeted endpoints marked
+    ``requires_llm`` are then allowed to be absent.
+    """
     violations: list[str] = []
     per_endpoint: dict[str, dict[str, float]] = budget.get("endpoints", {})  # type: ignore[assignment]
     min_total = int(budget.get("min_total_requests", 0))  # type: ignore[arg-type]
@@ -109,6 +120,8 @@ def check_perf_budget(
     for name, limits in sorted(per_endpoint.items()):
         stats = endpoints.get(name)
         if stats is None:
+            if skip_llm and limits.get("requires_llm"):
+                continue
             violations.append(f"{name}: budgeted but absent from the run")
             continue
         min_requests = int(limits.get("min_requests", 0))
@@ -164,6 +177,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--report", action="store_true", help="print observed vs budget"
     )
+    parser.add_argument(
+        "--skip-llm",
+        action="store_true",
+        default=os.getenv("BASELITH_PERF_SKIP_CHAT", "").strip().lower()
+        in {"1", "true", "yes"},
+        help="the run had no model: chat endpoints may be absent "
+        "(default: BASELITH_PERF_SKIP_CHAT)",
+    )
     args = parser.parse_args(argv)
 
     stats_path = Path(args.stats)
@@ -177,7 +198,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.report:
         print(format_report(endpoints, budget))
 
-    violations = check_perf_budget(endpoints, aggregate, budget)
+    violations = check_perf_budget(endpoints, aggregate, budget, skip_llm=args.skip_llm)
     if violations:
         print("Performance budget violations:", file=sys.stderr)
         for violation in violations:

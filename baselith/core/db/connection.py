@@ -15,6 +15,8 @@ from psycopg.rows import AsyncRowFactory, RowFactory
 from psycopg_pool import AsyncConnectionPool, ConnectionPool
 
 from baselith.core.config import get_storage_config
+from baselith.core.config.db_pool import get_db_pool_config
+from baselith.core.db._pool_check import RecentUseCheck
 from baselith.core.db._tenant_binding import (
     _async_apply_tenant,
     _current_tenant_for_session,
@@ -61,6 +63,17 @@ DB_POOL_MIN_SIZE = _storage_config.db_pool_min_size
 DB_POOL_MAX_SIZE = _storage_config.db_pool_max_size
 DB_POOL_TIMEOUT = _storage_config.db_pool_timeout
 DB_POOL_CHECK = _storage_config.db_pool_check
+_pool_tuning = get_db_pool_config()
+# Requests allowed to queue for a connection before one more is refused at once
+# (psycopg_pool ``TooManyRequests``, a 503): unset means 4 x the pool size, 0 no
+# bound. Seconds a connection stays trusted after it is handed back, so the
+# liveness probe is skipped (0: probe every checkout).
+DB_POOL_MAX_WAITING = (
+    _pool_tuning.max_waiting
+    if _pool_tuning.max_waiting is not None
+    else 4 * DB_POOL_MAX_SIZE
+)
+DB_POOL_CHECK_SKIP_SECONDS = _pool_tuning.check_skip_seconds
 # Opt-in Row-Level-Security: bind the request tenant to the DB session on every
 # checkout so RLS policies can isolate rows. OFF by default → the apply hook is
 # skipped entirely and the connection path is byte-identical to before.
@@ -98,6 +111,27 @@ def _connection_kwargs(cursor_factory: type[Any]) -> dict[str, Any]:
     }
 
 
+def _pool_policy(pool_class: Any, *, is_async: bool) -> dict[str, Any]:
+    """The overload and liveness arguments every pool is built with.
+
+    ``max_waiting`` bounds the queue for a connection. ``check`` is the pool's own
+    probe, wrapped in a :class:`~baselith.core.db._pool_check.RecentUseCheck` (with
+    the ``reset`` hook that stamps a hand-back) only when
+    ``DB_POOL_CHECK_SKIP_SECONDS`` asks to trust recently used connections; at
+    ``0`` the probe is installed exactly as before.
+    """
+    policy: dict[str, Any] = {"max_waiting": DB_POOL_MAX_WAITING}
+    if not DB_POOL_CHECK:
+        policy["check"] = None
+    elif DB_POOL_CHECK_SKIP_SECONDS <= 0:
+        policy["check"] = pool_class.check_connection
+    else:
+        recent = RecentUseCheck(pool_class.check_connection, DB_POOL_CHECK_SKIP_SECONDS)
+        policy["check"] = recent.acheck if is_async else recent.check
+        policy["reset"] = recent.astamp if is_async else recent.stamp
+    return policy
+
+
 def _refuse_rls_pooler_conflict() -> None:
     """Refuse to build a pool whose pooling mode defeats RLS tenant binding.
 
@@ -125,12 +159,11 @@ def _get_pool() -> ConnectionPool:
             min_size=DB_POOL_MIN_SIZE,
             max_size=DB_POOL_MAX_SIZE,
             timeout=DB_POOL_TIMEOUT,
-            # Hand out a connection only after checking it is still alive. A
-            # database restart or failover kills every pooled connection at
-            # once, and without this the pool keeps lending them out: each one
-            # fails on first use with AdminShutdown, so a maintenance window
-            # turns into a burst of 500s that nothing retries.
-            check=ConnectionPool.check_connection if DB_POOL_CHECK else None,
+            # Liveness probe and queue bound: see ``_pool_policy``. A database
+            # restart or failover kills every pooled connection at once, and
+            # without the probe the pool keeps lending them out, so a
+            # maintenance window turns into a burst of 500s.
+            **_pool_policy(ConnectionPool, is_async=False),
             kwargs=_connection_kwargs(TrackingCursor),
             open=False,
         )
@@ -149,7 +182,7 @@ def _get_async_pool() -> AsyncConnectionPool:
             min_size=DB_POOL_MIN_SIZE,
             max_size=DB_POOL_MAX_SIZE,
             timeout=DB_POOL_TIMEOUT,
-            check=AsyncConnectionPool.check_connection if DB_POOL_CHECK else None,
+            **_pool_policy(AsyncConnectionPool, is_async=True),
             kwargs=_connection_kwargs(TrackingAsyncCursor),
             open=False,
         )
@@ -241,13 +274,20 @@ async def get_async_connection() -> AsyncIterator[AsyncConnection[object]]:
 async def get_async_cursor(
     *,
     row_factory: AsyncRowFactory[Any] | None = None,
+    read_only: bool = False,
 ) -> AsyncIterator[Any]:
     """
     Returns an asynchronous ready-to-use cursor.
     Note: the 'Any' return annotation is used because AsyncCursor is generic.
+
+    ``read_only=True`` serves the cursor from the read replica when
+    ``DB_REPLICA_URL`` is set (see :func:`get_async_read_connection`); unset, it is
+    the primary pool and the flag changes nothing. Pass it only for a query that
+    tolerates replica lag and is never part of a read-then-write.
     """
     # See get_cursor(): `row_factory=None` is not one of the overloads.
-    async with get_async_connection() as connection:
+    connect = get_async_read_connection if read_only else get_async_connection
+    async with connect() as connection:
         if row_factory is None:
             async with connection.cursor() as cursor:
                 yield cursor
@@ -276,12 +316,11 @@ def _get_replica_pool() -> ConnectionPool:
             min_size=DB_POOL_MIN_SIZE,
             max_size=DB_POOL_MAX_SIZE,
             timeout=DB_POOL_TIMEOUT,
-            # Hand out a connection only after checking it is still alive. A
-            # database restart or failover kills every pooled connection at
-            # once, and without this the pool keeps lending them out: each one
-            # fails on first use with AdminShutdown, so a maintenance window
-            # turns into a burst of 500s that nothing retries.
-            check=ConnectionPool.check_connection if DB_POOL_CHECK else None,
+            # Liveness probe and queue bound: see ``_pool_policy``. A database
+            # restart or failover kills every pooled connection at once, and
+            # without the probe the pool keeps lending them out, so a
+            # maintenance window turns into a burst of 500s.
+            **_pool_policy(ConnectionPool, is_async=False),
             kwargs=_connection_kwargs(TrackingCursor),
             open=False,
         )
@@ -299,7 +338,7 @@ def _get_async_replica_pool() -> AsyncConnectionPool:
             min_size=DB_POOL_MIN_SIZE,
             max_size=DB_POOL_MAX_SIZE,
             timeout=DB_POOL_TIMEOUT,
-            check=AsyncConnectionPool.check_connection if DB_POOL_CHECK else None,
+            **_pool_policy(AsyncConnectionPool, is_async=True),
             kwargs=_connection_kwargs(TrackingAsyncCursor),
             open=False,
         )

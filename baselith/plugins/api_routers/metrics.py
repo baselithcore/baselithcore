@@ -87,15 +87,20 @@ async def _authenticate(request: Request, credentials: HTTPBasicCredentials) -> 
 
     client_ip = request.client.host if request.client else "unknown"
     manager = get_security_manager()
-    await manager.check_admin_lockout(client_bucket(client_ip))
+    failures = await manager.check_admin_lockout(client_bucket(client_ip))
     if _is_scrape_credential(credentials):
         # A source that has shown the scrape credential is a known operator
         # source: while the global admin-failure ceiling is tripped it keeps
         # being served instead of being refused with everyone else.
         await manager.remember_admin_source(client_bucket(client_ip))
         return
+    # The lockout was just checked for this very source: not asked a second time.
     if not await authenticate_admin_basic(
-        client_ip, credentials.username, credentials.password
+        client_ip,
+        credentials.username,
+        credentials.password,
+        lockout_checked=True,
+        failures_seen=failures,
     ):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

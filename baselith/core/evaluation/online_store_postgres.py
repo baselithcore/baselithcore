@@ -22,6 +22,7 @@ from typing import Any
 from psycopg.rows import dict_row
 
 from baselith.core.context import reset_tenant_context, set_tenant_context
+from baselith.core.db.batched_delete import delete_in_batches
 from baselith.core.db.connection import get_async_cursor, system_tenant_scope
 from baselith.core.evaluation.online_store import OnlineEvalRecord
 
@@ -40,6 +41,13 @@ SELECT id, tenant_id, run_id, intent, source, score, quality, aspects, flags,
        signals, query_text, response_text, created_at
 FROM online_eval_results
 """
+
+# One bounded retention batch: picked by primary key off ``created_at``'s index
+# (migration 013); the batch size is the final ``LIMIT %s``.
+_PURGE = (
+    "DELETE FROM online_eval_results WHERE id IN ("
+    "SELECT id FROM online_eval_results WHERE created_at < %s LIMIT %s)"
+)
 
 
 def _json(value: Any, empty: Any) -> Any:
@@ -116,15 +124,20 @@ class PostgresOnlineEvalStore:
         params.append(max(0, limit))
         # Only the constant clauses above are interpolated; values are bound.
         query = f"{_SELECT}{where}ORDER BY created_at DESC LIMIT %s"  # nosec B608
-        async with get_async_cursor(row_factory=dict_row) as cur:
+        # A dashboard read: served by the read replica when one is configured.
+        async with get_async_cursor(row_factory=dict_row, read_only=True) as cur:
             await cur.execute(query, tuple(params))
             rows = await cur.fetchall()
         return [_record(row) for row in rows]
 
     async def purge_before(self, cutoff: float) -> int:
+        """Delete results older than ``cutoff`` (unix seconds), in bounded batches.
+
+        Each batch is its own short statement (``RETENTION_DELETE_BATCH_ROWS``),
+        so a sweep over a large store neither holds one long transaction nor
+        outlives ``DB_STATEMENT_TIMEOUT_MS``.
+        """
         with system_tenant_scope():
-            async with get_async_cursor() as cur:
-                await cur.execute(
-                    "DELETE FROM online_eval_results WHERE created_at < %s", (cutoff,)
-                )
-                return int(cur.rowcount or 0)
+            return await delete_in_batches(
+                _PURGE, (cutoff,), cursor_factory=get_async_cursor
+            )

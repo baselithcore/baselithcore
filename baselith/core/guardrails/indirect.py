@@ -29,6 +29,8 @@ from enum import Enum
 
 from baselith.core.observability.logging import get_logger
 
+from . import agent_directives
+from ._verdict_cache import MIN_CACHED_CHARS, VerdictCache, digest_of
 from .agent_directives import agent_directive_matches
 from .markup_scan import (
     find_html_exfil,
@@ -147,14 +149,43 @@ _COMPILED_AI_DIRECTIVES = [re.compile(p, re.IGNORECASE) for p in _AI_DIRECTIVE_P
 # with harmless query strings.
 
 
+def _policy_signature() -> tuple[object, ...]:
+    """What a verdict depends on besides the text: the patterns and the limits.
+
+    Source strings and flags, not pattern objects: hashing a compiled pattern
+    hashes its whole program, and the strings' own hashes are cached. A swapped,
+    added or edited pattern changes this, so a verdict is never read back under
+    a policy that did not produce it.
+    """
+    return (
+        tuple((p.pattern, p.flags) for p in _COMPILED_AI_DIRECTIVES),
+        tuple((p.pattern, p.flags) for p in agent_directives._OVERRIDE_PATTERNS),
+        (agent_directives._AGENT_ALTERNATION.pattern, agent_directives._AGENT_GATE),
+        (_HIDDEN_CSS_RE.pattern, _HIDDEN_CSS_RE.flags),
+        agent_directives.MAX_MATCHES,
+        agent_directives.MAX_OVERRIDE_SCAN_CHARS,
+        # The stages themselves, by identity: a stage swapped out (a test, a
+        # deployment's own hardening) is a different policy.
+        agent_directive_matches,
+        find_markdown_exfil,
+        find_html_exfil,
+        html_comment_bodies,
+    )
+
+
 class IndirectInjectionScanner:
     """
     Scan untrusted external content for hidden agent directives.
 
     The scanner is stateless and cheap (pure regex + unicode inspection),
     designed to run on every web page, email, or document the agent ingests
-    before that content reaches the model.
+    before that content reaches the model. The verdict on a text is remembered
+    (bounded, keyed by the text's digest and the pattern set), so scanning the
+    same content again costs a hash instead of a scan.
     """
+
+    #: Verdicts of texts already scanned, shared by every scanner instance.
+    _verdicts: VerdictCache[IndirectScanResult] = VerdictCache()
 
     def scan(self, content: str) -> IndirectScanResult:
         """
@@ -168,7 +199,22 @@ class IndirectInjectionScanner:
         """
         if not content:
             return IndirectScanResult(is_suspicious=False)
+        if len(content) < MIN_CACHED_CHARS:
+            return self._scan(content)
+        digest, policy = digest_of(content), _policy_signature()
+        known = self._verdicts.get(digest, policy)
+        if known is None:
+            known = self._scan(content)
+            self._verdicts.put(digest, policy, known)
+        elif known.findings:
+            logger.warning(
+                "Indirect injection scan flagged content: %s",
+                [f.kind.value for f in known.findings],
+            )
+        return IndirectScanResult(known.is_suspicious, list(known.findings))
 
+    def _scan(self, content: str) -> IndirectScanResult:
+        """The scan itself: every stage, no cache."""
         findings: list[IndirectFinding] = []
 
         zw = _ZERO_WIDTH_RE.findall(content)

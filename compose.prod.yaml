@@ -94,11 +94,13 @@ services:
       interval: 30s
       timeout: 10s
       retries: 3
-      # Same budget as the image HEALTHCHECK (Dockerfile): the boot imports
-      # torch, loads the cached embedder and reranker, runs the plugin loader
-      # and opens the pools, and on the 1-CPU limit above that regularly
-      # outlasts the 150s this used to say — the container was flagged
-      # unhealthy mid-boot. The first success ends the period early, and
+      # Same budget as the image HEALTHCHECK (Dockerfile): the boot runs the
+      # plugin loader and opens the pools, and a plugin that uses memory or RAG
+      # also imports torch and loads the cached embedder and reranker; on the
+      # 1-CPU limit above that has outlasted the 150s this used to say — the
+      # container was flagged unhealthy mid-boot. (With the shipped plugin set
+      # no ML library loads at boot and the container serves within seconds.)
+      # The first success ends the period early, and
       # start_interval polls every 5s meanwhile so a fast boot is not held
       # to the 30s tick (Docker >= 25; ignored by older daemons).
       start_period: 300s

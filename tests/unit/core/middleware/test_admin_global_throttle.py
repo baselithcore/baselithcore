@@ -240,6 +240,12 @@ class FakeRedis:
     async def get(self, key: str) -> None:
         return None
 
+    async def mget(self, keys: list[str]) -> list[str | None]:
+        if self.down:
+            raise ConnectionError("redis down")
+        # The per-source counters are never set here; the throttle key may be.
+        return [self.data.get(key) for key in keys]
+
     async def delete(self, *keys: str) -> int:
         return 0
 

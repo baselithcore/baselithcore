@@ -663,6 +663,7 @@ See [AP2](../core-modules/ap2.md#replay-protection).
 | `JWT_ALGORITHM`            | `HS256`      | JWS algorithm for access/refresh tokens. `HS256` signs with `SECRET_KEY`; an asymmetric choice (`EdDSA`/`RS256`/`ES256`) also needs `JWT_SIGNING_KEY` and `JWT_KEYS`. |
 | `JWT_REFRESH_ABSOLUTE_LIFETIME_DAYS` | `30` | Longest one login's refresh-token lineage may be rotated, counted from the login; `0` disables the cap. Rotation past it is refused and the user signs in again. See [Auth](../core-modules/auth.md#token-rotation-flow). |
 | `JWT_ACCEPT_LEGACY_SECRET_KEY` | `true`   | With a `JWT_KEYS` ring configured, keep verifying kid-less tokens against `SECRET_KEY` (today's behaviour). Set `false` once the tokens minted before the ring have expired, so a leaked `SECRET_KEY` is retired by rotating through the ring; every kid-less token is then refused. Production logs a warning while a ring is configured and this is still `true`. Every HMAC `JWT_KEYS` entry must be at least 32 characters. |
+| `AUTH_REVOCATION_CACHE_SECONDS` | `5` | **The staleness bound of a revocation.** A worker remembers, for at most this many seconds, that an API key was not on the denylist, that a local JWT verified, and that an OIDC token verified, instead of asking Redis on every request. A revocation made on **this** worker (`revoke_key`, `revoke_token`, `revoke_user_tokens`, `OIDCVerifier.revoke_token`/`revoke_user`) evicts the entry at once; one made on **another** worker, or directly in Redis, reaches this one within this many seconds. A read that fails is never remembered (the fail mode of `API_KEY_REVOCATION_FAIL_MODE` and the blacklist is unchanged), a denylisted key is read every time, and nothing is served past the token's own `exp`. `0` disables the cache (every request asks Redis); the maximum is `5`. See [Auth](../core-modules/auth.md#revocation-staleness-bound). |
 | `AUTH_ACCESS_TOKEN_LIFETIME` | `3600`     | Access-token lifetime in seconds, minimum `60` (legacy alias `AUTH_SESSION_LIFETIME`). Refresh tokens keep 7 days. |
 | `SECURITY_HEADERS_ENABLED` | `true`       | Enables CSP, HSTS, Permissions-Policy. Baseline headers are always active.           |
 | `ENABLE_HSTS`              | `true`       | Adds `Strict-Transport-Security` header. Enabled by default. Disable only if TLS is not terminated upstream. |
@@ -1647,6 +1648,12 @@ not the application logger. `get_audit_logger()` returns the process-wide
 `LoggerAuditSink` by default; add the hash-chained `SQLiteAuditSink`
 (`baselith/core/observability/audit_chain.py`) with `add_sink(...)` when the trail has
 to be evidence rather than telemetry.
+
+The logger sink writes each event as structured log fields under the message
+`audit_event` (`event_id`, `event_type`, `user_id`, `tenant_id`, `session_id`,
+`resource`, `action`, `details`, `success`, `ip_address`, and `event_timestamp` for
+the event's own instant), not as one pre-rendered JSON string; a field that holds
+`None` or `""` is not rewritten to `[REDACTED]`.
 
 ```python
 from baselith.core.observability import AuditEventType, audit_emit, get_audit_logger

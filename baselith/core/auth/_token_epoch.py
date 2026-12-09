@@ -53,6 +53,20 @@ def revoked_at_prefix(cache_prefix: str) -> str:
     return f"{cache_prefix}:jwt_user_revoked_at:"
 
 
+def parse_revoked_at(raw: Any) -> int | None:
+    """A stored stamp as unix seconds, or ``None`` when there is none.
+
+    An unreadable stamp reads as "revoked just now", never as "never revoked".
+    """
+    if raw is None:
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        logger.warning("token_revoked_at_unreadable")
+        return 2**62
+
+
 async def read_revoked_at(redis: Any, key: str) -> int | None:
     """The stamp stored at ``key`` as unix seconds, or ``None`` when absent.
 
@@ -61,15 +75,26 @@ async def read_revoked_at(redis: Any, key: str) -> int | None:
             the local JWT path refuses the token, the federated path fails
             closed.
     """
-    raw = await redis.get(key)
+    return parse_revoked_at(await redis.get(key))
+
+
+def parse_epoch(raw: Any, user_id: str) -> int:
+    """A stored epoch counter, :data:`NO_EPOCH` when absent or unreadable."""
     if raw is None:
-        return None
+        return NO_EPOCH
     try:
         return int(raw)
     except (TypeError, ValueError):
-        # An unreadable stamp must not read as "never revoked".
-        logger.warning("token_revoked_at_unreadable")
-        return 2**62
+        logger.warning("token_epoch_unreadable", user_id=user_id)
+        return NO_EPOCH
+
+
+def epoch_matches(claimed: Any, current: int) -> bool:
+    """Whether a token's ``tv`` claim equals the user's current epoch."""
+    try:
+        return int(claimed) == current
+    except (TypeError, ValueError):
+        return False
 
 
 async def write_revoked_at(redis: Any, key: str) -> None:
@@ -108,13 +133,7 @@ class TokenEpochMixin:
         except Exception as exc:  # never block token issuance
             logger.warning("token_epoch_read_failed", user_id=user_id, error=str(exc))
             return NO_EPOCH
-        if raw is None:
-            return NO_EPOCH
-        try:
-            return int(raw)
-        except (TypeError, ValueError):
-            logger.warning("token_epoch_unreadable", user_id=user_id)
-            return NO_EPOCH
+        return parse_epoch(raw, user_id)
 
     async def bump_user_epoch(self, user_id: str) -> int:
         """Invalidate every access token currently held for ``user_id``.
@@ -171,10 +190,7 @@ class TokenEpochMixin:
             if payload.get("type") != "refresh":
                 return True
             return await self.untagged_refresh_allowed(payload)
-        try:
-            return int(claimed) == await self.current_user_epoch(str(user_id))
-        except (TypeError, ValueError):
-            return False
+        return epoch_matches(claimed, await self.current_user_epoch(str(user_id)))
 
     async def untagged_refresh_allowed(
         self, payload: dict[str, Any], current: int | None = None
@@ -224,6 +240,9 @@ class TokenEpochMixin:
 __all__ = [
     "NO_EPOCH",
     "TokenEpochMixin",
+    "epoch_matches",
+    "parse_epoch",
+    "parse_revoked_at",
     "read_revoked_at",
     "revoked_at_prefix",
     "write_revoked_at",

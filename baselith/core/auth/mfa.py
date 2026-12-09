@@ -24,6 +24,7 @@ Design notes:
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -448,6 +449,16 @@ class TOTPProvider:
             self.guard.record_failure(identity)
             return False
         return self.guard.consume(identity, matched)
+
+    async def averify_code(
+        self, secret: str | SecretStr, code: str, *, identity: str | None = None
+    ) -> bool:
+        """:meth:`verify_code` for async callers: the guard's Redis runs off-loop."""
+        if identity is None:
+            return self.verify_code(secret, code)
+        return await asyncio.to_thread(
+            self.verify_code, secret, code, identity=identity
+        )
 
     def verify_recovery_code(self, code: str, hashes: Sequence[str]) -> str | None:
         """Verify a recovery ``code``; returns the consumed hash or ``None``."""

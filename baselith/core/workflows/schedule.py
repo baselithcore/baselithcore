@@ -2,10 +2,18 @@
 
 ``WorkflowScheduler`` keeps a registry of workflows carrying a cron
 ``schedule`` and executes the due ones through a ``WorkflowExecutor``.
-Deterministic by design: time is injected via a clock override, ``due`` /
-``run_due`` take an explicit ``now``, and the class spawns no background
-tasks itself — callers may run :meth:`WorkflowScheduler.run_forever` as a
-task of their own.
+Deterministic by design: time is injected via a clock override and ``due`` /
+``run_due`` take an explicit ``now``. The class keeps no loop of its own;
+callers may run :meth:`WorkflowScheduler.run_forever` as a task of their own.
+
+Due runs start together, each as a task, instead of one after the other: six
+due workflows of 50 ms took 306 ms in a pass, and a slow run delayed every
+workflow behind it and the next pass. A workflow whose previous scheduled run is
+still going is not started a second time (it stays due and starts when that one
+ends, once however many fire times passed, as the serial pass did). When the
+runtime has no free slot (:class:`~baselith.core.workflows.runtime.RuntimeBusyError`)
+the run is not a failure: it is deferred to the next pass, and no ``on_failure``
+event is emitted for it.
 """
 
 from __future__ import annotations
@@ -21,6 +29,7 @@ from baselith.core.task_queue.cron import CronExpression
 
 from .builder import WorkflowDefinition
 from .executor import ExecutionStatus, WorkflowResult
+from .runtime import RuntimeBusyError
 
 logger = get_logger(__name__)
 
@@ -69,6 +78,8 @@ class _Entry:
     workflow: WorkflowDefinition
     cron: CronExpression
     next_run_at: datetime
+    #: The task of the run in flight, if any.
+    running: asyncio.Task[WorkflowResult | None] | None = None
 
 
 class WorkflowScheduler:
@@ -103,6 +114,7 @@ class WorkflowScheduler:
         self._clock: Clock = clock or _utc_now
         self._webhooks = webhook_service
         self._entries: dict[str, _Entry] = {}
+        self._tasks: set[asyncio.Task[WorkflowResult | None]] = set()
 
     def _resolve_executor(self) -> SupportsWorkflowExecute:
         """Return the executor, calling the factory when one was given."""
@@ -164,13 +176,48 @@ class WorkflowScheduler:
             if entry.next_run_at <= moment
         ]
 
+    def start_due(
+        self, now: datetime | None = None
+    ) -> list[asyncio.Task[WorkflowResult | None]]:
+        """Start every due workflow as a task and return at once.
+
+        Each started workflow is rescheduled first, strictly after ``now``. One
+        whose previous run is still going is left due and not started again.
+        A task's result is ``None`` when the runtime had no free slot: the
+        workflow is then due again, for the next pass.
+
+        Args:
+            now: Reference instant (naive treated as UTC); defaults to the
+                scheduler clock.
+
+        Returns:
+            The tasks started, in fire order.
+        """
+        moment = _as_utc(now) if now is not None else self._clock()
+        due_entries = [
+            entry for entry in self._entries.values() if entry.next_run_at <= moment
+        ]
+        started: list[asyncio.Task[WorkflowResult | None]] = []
+        for entry in sorted(due_entries, key=lambda e: e.next_run_at):
+            if entry.running is not None and not entry.running.done():
+                continue
+            fire_time = entry.next_run_at
+            entry.next_run_at = entry.cron.next_after(moment)
+            task = asyncio.ensure_future(self._run_one(entry, fire_time))
+            entry.running = task
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+            started.append(task)
+        return started
+
     async def run_due(self, now: datetime | None = None) -> list[WorkflowResult]:
-        """Execute every due workflow once and reschedule each.
+        """Execute every due workflow once, together, and reschedule each.
 
         Executor exceptions are contained per workflow (converted into a
         failed :class:`WorkflowResult`); a failed run emits the workflow's
         ``on_failure`` webhook event best-effort (emit errors are logged,
-        never raised).
+        never raised). A workflow the runtime had no free slot for is deferred
+        to the next pass and is not in the result.
 
         Args:
             now: Reference instant (naive treated as UTC); defaults to the
@@ -179,21 +226,21 @@ class WorkflowScheduler:
         Returns:
             The results of the runs performed in this pass, in fire order.
         """
-        moment = _as_utc(now) if now is not None else self._clock()
-        due_entries = [
-            entry for entry in self._entries.values() if entry.next_run_at <= moment
-        ]
-        results: list[WorkflowResult] = []
-        for entry in sorted(due_entries, key=lambda e: e.next_run_at):
-            entry.next_run_at = entry.cron.next_after(moment)
-            result = await self._run_one(entry.workflow)
-            results.append(result)
-        return results
+        outcomes = await asyncio.gather(*self.start_due(now))
+        return [result for result in outcomes if result is not None]
 
-    async def _run_one(self, workflow: WorkflowDefinition) -> WorkflowResult:
+    async def _run_one(
+        self, entry: _Entry, fire_time: datetime
+    ) -> WorkflowResult | None:
         """Execute one workflow, containing errors and emitting on failure."""
+        workflow = entry.workflow
         try:
             result = await self._resolve_executor().execute(workflow)
+        except RuntimeBusyError:
+            # No free slot is not a failed run: it is due again next pass.
+            entry.next_run_at = min(entry.next_run_at, fire_time)
+            logger.info("scheduled_workflow_deferred", workflow_id=workflow.id)
+            return None
         except Exception as exc:
             logger.error(
                 "scheduled_workflow_error", workflow_id=workflow.id, error=str(exc)
@@ -233,15 +280,23 @@ class WorkflowScheduler:
             )
 
     async def run_forever(self, interval: float = 30.0) -> None:
-        """Poll ``run_due`` on an interval until cancelled.
+        """Start the due runs every ``interval`` seconds until cancelled.
 
         A thin loop for callers to run as a task of their own
-        (``asyncio.create_task(scheduler.run_forever())``); cancellation
-        propagates cleanly between passes.
+        (``asyncio.create_task(scheduler.run_forever())``). A pass only
+        *starts* runs, so a slow workflow never delays the next pass or the
+        workflows beside it. Cancellation propagates between passes and
+        cancels the runs still in flight.
 
         Args:
             interval: Seconds to sleep between passes.
         """
-        while True:
-            await self.run_due(self._clock())
-            await asyncio.sleep(interval)
+        try:
+            while True:
+                self.start_due(self._clock())
+                await asyncio.sleep(interval)
+        finally:
+            running = list(self._tasks)
+            for task in running:
+                task.cancel()
+            await asyncio.gather(*running, return_exceptions=True)

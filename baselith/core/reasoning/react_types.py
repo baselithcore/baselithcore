@@ -109,6 +109,12 @@ class ToolDefinition:
     description: str
     parameters: dict[str, Any] | None = None
     category: str = _UNDECLARED_DESTRUCTIVE
+    #: ``(fn, declared parameters as text, validator)``: the compiled argument
+    #: validator and what it was built from (see ``react_schema``). Not part of
+    #: the tool's identity, so never compared, shown or passed to ``__init__``.
+    _validator_cache: tuple[Any, str | None, Any] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def json_schema(self) -> dict[str, Any]:
         """The JSON-Schema object describing this tool's arguments.

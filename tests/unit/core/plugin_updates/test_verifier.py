@@ -234,3 +234,24 @@ def test_expected_files_mismatch_is_refused_first(
         result.refusal is Refusal.FILES_MISMATCH and result.detail == "extra: README.md"
     )
     assert _verify(d, pub).ok  # without a list, only the hash surface is checked
+
+
+def test_importing_the_verifier_does_not_import_the_requirement_parser() -> None:
+    """``packaging.requirements`` costs ~25 ms and only a release with
+    dependencies reaches it, so process start does not pay for it."""
+    import subprocess
+    import sys
+
+    probe = (
+        "import sys\n"
+        "import baselith.core.plugin_updates.verifier\n"
+        "print('packaging.requirements' in sys.modules)\n"
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=110,
+    ).stdout
+    assert out.strip().splitlines()[-1] == "False"

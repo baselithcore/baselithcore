@@ -29,6 +29,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from baselith.core.orchestration.checkpoint import STATUS_RUNNING
+
 # The database clock below is spelled out in every statement, as
 # ``EXTRACT(EPOCH FROM now())::float8`` (Unix seconds; ``EXTRACT`` returns
 # ``numeric`` on PostgreSQL 14+ and the cast keeps the arithmetic in the
@@ -195,3 +197,84 @@ def _run_list_query(
         sql += " WHERE " + " AND ".join(where)
     params.append(limit)
     return sql + " ORDER BY updated_at DESC LIMIT %s", params
+
+
+# The runs crash recovery and the approvals surface look for. The predicate is
+# spelled out in the statement rather than bound as ``status = ANY(%s)`` on
+# purpose: it must match ``ix_agent_checkpoints_live`` (migration 018) *as text*,
+# because the planner uses a partial index only when it can prove the query
+# implies the index predicate, and it cannot for a bound array once psycopg's
+# prepared statement switches to a generic plan (measured: a seq scan over every
+# finished run instead of a read of the few live ones).
+# ``tests/unit/core/orchestration/test_checkpoint_live_index.py`` pins the text
+# against ``RESUMABLE_STATUSES`` and against the migration. ``running`` sorts
+# first (``status <> 'running'`` is false for it), oldest first within a status.
+_RESUMABLE_ALL = (
+    "SELECT run_id FROM agent_checkpoints "
+    "WHERE status IN ('running', 'awaiting_approval') "
+    "ORDER BY (status <> %s), updated_at ASC LIMIT %s"
+)
+_RESUMABLE_TENANT = (
+    "SELECT run_id FROM agent_checkpoints "
+    "WHERE status IN ('running', 'awaiting_approval') AND tenant_id = %s "
+    "ORDER BY (status <> %s), updated_at ASC LIMIT %s"
+)
+
+
+def _resumable_query(tenant_id: str | None, limit: int) -> tuple[str, list[Any]]:
+    """The resumable-run page statement and its parameters."""
+    if tenant_id is None:
+        return _RESUMABLE_ALL, [STATUS_RUNNING, limit]
+    return _RESUMABLE_TENANT, [tenant_id, STATUS_RUNNING, limit]
+
+
+# Several runs in one statement (the approvals listing, a subject export), the
+# same columns ``_LOAD`` returns; the run id travels inside the document.
+_LOAD_MANY = """
+SELECT data, version, owner,
+       lease_expires_at - EXTRACT(EPOCH FROM now())::float8 AS lease_remaining
+FROM agent_checkpoints WHERE run_id = ANY(%s)
+"""
+
+# What the recovery sweeps need to know about a page of runs, without shipping
+# their documents. ``jsonb_to_record`` reads each document once (a document is
+# TOASTed and compressed, and every ``data -> ...`` expression would detoast it
+# again) and hands back only the two top-level keys the sweeps use; the lease is
+# measured on the database clock, as in ``_LOAD``.
+_RUN_STATES = """
+SELECT c.run_id, c.tenant_id, c.status, c.owner,
+       c.lease_expires_at - EXTRACT(EPOCH FROM now())::float8 AS lease_remaining,
+       d.updated_at AS doc_updated_at,
+       d.plugin_data -> 'loop_last_progress_at' AS loop_progress,
+       d.plugin_data -> 'yielded_for_shutdown' AS yielded
+FROM agent_checkpoints AS c
+CROSS JOIN LATERAL jsonb_to_record(c.data)
+    AS d(updated_at jsonb, plugin_data jsonb)
+WHERE c.run_id = ANY(%s)
+"""
+
+# Retention of finished runs (``RETENTION_CHECKPOINT_DAYS``): one bounded batch
+# per statement, the batch size bound as the final ``LIMIT %s``. Only terminal
+# statuses are named, positively, so a ``running`` or ``awaiting_approval`` run
+# can never match whatever its age; the status test is repeated on the outer
+# delete so that a row which changed between the two reads is not removed, and a
+# run whose lease has not run out is left alone. ``FOR UPDATE SKIP LOCKED`` keeps
+# the batch away from a row a worker is writing right now. The snapshots go in
+# the same statement, so a crash cannot leave history without its run.
+_PURGE_TERMINAL = """
+WITH doomed AS (
+    SELECT run_id FROM agent_checkpoints
+    WHERE status IN ('completed', 'failed')
+      AND updated_at < now() - make_interval(secs => %s)
+      AND (lease_expires_at IS NULL
+           OR lease_expires_at < EXTRACT(EPOCH FROM now())::float8)
+    LIMIT %s
+    FOR UPDATE SKIP LOCKED
+), snapshots AS (
+    DELETE FROM agent_checkpoint_history
+    WHERE run_id IN (SELECT run_id FROM doomed)
+)
+DELETE FROM agent_checkpoints
+WHERE run_id IN (SELECT run_id FROM doomed)
+  AND status IN ('completed', 'failed')
+"""
