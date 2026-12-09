@@ -7,6 +7,8 @@ credential-header vocabulary and the guard every outbound client now calls.
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from baselith.core.security.cleartext import (
@@ -127,7 +129,7 @@ def test_guard_refuses_a_credential_over_public_http_without_echoing_it() -> Non
     message = str(info.value)
     assert "s3cr3t-value" not in message
     assert "Authorization" in message
-    assert "api.example.com" in message
+    assert re.search(r"\bapi\.example\.com\b", message)
     assert isinstance(info.value, ValueError)
 
 

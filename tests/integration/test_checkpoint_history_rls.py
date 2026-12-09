@@ -141,11 +141,22 @@ def test_migration_017_backfills_the_tenant(scratch_db: str) -> None:
 
 def test_migration_017_backfills_across_several_batches(scratch_db: str) -> None:
     """More rows than one batch: every range is visited, none twice, none skipped."""
+    import importlib.util
+    from pathlib import Path
+
     import psycopg
 
-    from baselith.core.db.migration_ops import DEFAULT_BATCH_ROWS
+    # The batch size is the revision's own (it imports nothing from the package).
+    revision = (
+        Path(__file__).resolve().parents[2]
+        / "baselith/core/db/migrations/versions/017_checkpoint_history_tenant.py"
+    )
+    spec = importlib.util.spec_from_file_location("rev_017_batches", revision)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
 
-    runs = DEFAULT_BATCH_ROWS * 2 + 500
+    runs = module._BATCH_ROWS * 2 + 500
     _alembic(scratch_db, "016_webhook_outbox")
     with psycopg.connect(_conninfo(scratch_db), autocommit=True) as conn:
         conn.execute(

@@ -21,7 +21,7 @@ included).
 read and write of the history table would queue behind a full-table backfill and
 an index build. So the lock is held only for the instant the column is added.
 The transaction is committed there, the backfill runs in bounded key ranges (one
-commit each, :func:`baselith.core.db.migration_ops.backfill_in_batches`), the
+commit each, :func:`_backfill_in_batches`), the
 index is built with ``CREATE INDEX CONCURRENTLY`` (writers carry on), and a new
 transaction then enables row-level security and creates the policy, which are
 metadata-only. Everything in the migration is idempotent, which that structure
@@ -49,18 +49,19 @@ run or, at the latest, by re-running this backfill.
 Like 008, the policy is **inert** for the table owner and for a superuser, so on
 the default single-role install every query behaves as before; isolation is real
 once the runtime role is not the owner (see ``baselith.core.db.rls_posture``).
+
+The batching and index helpers are local to this file on purpose. A revision is
+history: it must keep doing what it did when it shipped, so it imports nothing
+that a later refactor of the package could change, and it loads with Alembic and
+SQLAlchemy alone (every other revision does, and the distribution check loads the
+revision graph from an unpacked wheel with the package off the import path).
 """
 
 from collections.abc import Sequence
-from typing import Union
+from typing import Any, Union
 
+import sqlalchemy as sa
 from alembic import op
-
-from baselith.core.db.migration_ops import (
-    autocommit,
-    backfill_in_batches,
-    create_index_concurrently,
-)
 
 # revision identifiers, used by Alembic.
 revision: str = "017_checkpoint_history_tenant"
@@ -102,6 +103,115 @@ UPDATE agent_checkpoint_history AS h
 """
 
 
+#: Rows per backfill batch: small enough that one batch commits in well under a
+#: second on a wide table, large enough that the round trips stay negligible.
+_BATCH_ROWS = 2_000
+#: Where the key-range predicate of one batch goes in the statements above.
+_WINDOW = "{window}"
+_BACKFILL_STATEMENTS = (_BACKFILL_FROM_PARENT, _BACKFILL_FROM_DOCUMENT)
+_INDEX = "ix_checkpoint_history_tenant"
+
+#: The key ``:skip`` rows past the start (or past ``:after``): the batch's end.
+_NEXT_KEY = (
+    "SELECT run_id FROM agent_checkpoint_history ORDER BY run_id OFFSET :skip LIMIT 1"
+)
+_NEXT_KEY_AFTER = (
+    "SELECT run_id FROM agent_checkpoint_history WHERE run_id > :after "
+    "ORDER BY run_id OFFSET :skip LIMIT 1"
+)
+#: A build that failed part-way leaves an INVALID index of the same name behind.
+_INVALID_INDEX = (
+    "SELECT 1 FROM pg_index AS i "
+    "JOIN pg_class AS c ON c.oid = i.indexrelid "
+    "JOIN pg_namespace AS n ON n.oid = c.relnamespace "
+    "WHERE c.relname = :name AND n.nspname = current_schema() "
+    "AND NOT i.indisvalid"
+)
+
+
+def _offline() -> bool:
+    """Alembic's ``--sql`` mode: no connection, so no loop to run."""
+    return bool(op.get_context().as_sql)
+
+
+def _upper_bound(bind: Any, after: str | None, batch_rows: int) -> str | None:
+    """The key ``batch_rows`` rows past ``after``, or ``None`` on the last batch."""
+    if after is None:
+        row = bind.execute(sa.text(_NEXT_KEY), {"skip": batch_rows - 1}).first()
+    else:
+        row = bind.execute(
+            sa.text(_NEXT_KEY_AFTER), {"skip": batch_rows - 1, "after": after}
+        ).first()
+    return None if row is None else str(row[0])
+
+
+def _window(after: str | None, upto: str | None) -> tuple[str, dict[str, str]]:
+    """The key-range predicate for one batch, and its bound parameters."""
+    clauses: list[str] = []
+    params: dict[str, str] = {}
+    if after is not None:
+        clauses.append("h.run_id > :win_after")
+        params["win_after"] = after
+    if upto is not None:
+        clauses.append("h.run_id <= :win_upto")
+        params["win_upto"] = upto
+    return (" AND ".join(clauses) or "TRUE"), params
+
+
+def _backfill_in_batches(batch_rows: int = _BATCH_ROWS) -> int:
+    """Run the backfill over contiguous key ranges, one commit each.
+
+    Call it inside Alembic's ``autocommit_block`` so each statement commits on
+    its own. The ranges together cover the table, so every row is visited once
+    per statement; a run's several snapshots share one key and are never split
+    across two batches. Every statement writes only rows whose value would change
+    (``IS DISTINCT FROM``), so a re-run touches nothing. Offline (``--sql``) the
+    plain unbounded statements are emitted.
+
+    Returns:
+        The number of rows the statements reported writing.
+    """
+    if batch_rows < 1:
+        raise ValueError("batch_rows must be at least 1")
+    if _offline():
+        for statement in _BACKFILL_STATEMENTS:
+            op.execute(statement.replace(_WINDOW, "TRUE"))
+        return 0
+    bind = op.get_bind()
+    written = 0
+    after: str | None = None
+    while True:
+        upto = _upper_bound(bind, after, batch_rows)
+        predicate, params = _window(after, upto)
+        for statement in _BACKFILL_STATEMENTS:
+            # The statements are module constants and the predicate is assembled
+            # from fixed fragments; every value in it is a bound parameter.
+            # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text
+            clause = sa.text(statement.replace(_WINDOW, predicate))
+            result = bind.execute(clause, params)
+            written += max(int(result.rowcount or 0), 0)
+        if upto is None:
+            return written
+        after = upto
+
+
+def _create_history_index() -> None:
+    """``CREATE INDEX CONCURRENTLY IF NOT EXISTS``, rebuilding an INVALID leftover.
+
+    ``IF NOT EXISTS`` would treat a half-built index as present and the planner
+    would keep ignoring it, so one is dropped first. Offline there is nothing to
+    probe.
+    """
+    if not _offline():
+        leftover = op.get_bind().execute(sa.text(_INVALID_INDEX), {"name": _INDEX})
+        if leftover.first() is not None:
+            op.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {_INDEX}")
+    op.execute(
+        f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {_INDEX} "
+        "ON agent_checkpoint_history (tenant_id, run_id)"
+    )
+
+
 def upgrade() -> None:
     # The only statement that needs the table's ACCESS EXCLUSIVE lock, and it is
     # metadata-only: the lock is released when the block below commits it.
@@ -109,19 +219,12 @@ def upgrade() -> None:
         "ALTER TABLE agent_checkpoint_history "
         "ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'default'"
     )
-    with autocommit():
-        backfill_in_batches(
-            "agent_checkpoint_history",
-            "run_id",
-            (_BACKFILL_FROM_PARENT, _BACKFILL_FROM_DOCUMENT),
-            alias="h",
-        )
+    # Alembic commits what precedes the block (releasing the lock), runs the block
+    # outside any transaction and opens a fresh one after it.
+    with op.get_context().autocommit_block():
+        _backfill_in_batches()
         # The tenant purge deletes by tenant; the policy filters on it.
-        create_index_concurrently(
-            "ix_checkpoint_history_tenant",
-            "agent_checkpoint_history",
-            "tenant_id, run_id",
-        )
+        _create_history_index()
 
     for table in TENANT_SCOPED_TABLES:
         op.execute(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")

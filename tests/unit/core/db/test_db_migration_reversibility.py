@@ -23,8 +23,6 @@ from types import ModuleType
 
 import pytest
 
-from baselith.core.db import migration_ops
-
 VERSIONS = (
     Path(__file__).resolve().parents[4]
     / "baselith"
@@ -53,7 +51,7 @@ _DROP_COLUMN = re.compile(r"ALTER TABLE (\w+) DROP COLUMN IF EXISTS (\w+)")
 class _OfflineContext:
     """What ``op.get_context()`` returns in Alembic's offline (``--sql``) mode.
 
-    The helpers in ``baselith.core.db.migration_ops`` degrade to the plain
+    The helpers inside revisions 017 and 018 degrade to the plain
     statements there, which is exactly the form this test can vet.
     """
 
@@ -91,7 +89,6 @@ def _load(path: Path) -> ModuleType:
 def _run(module: ModuleType, direction: str, monkeypatch) -> list[str]:
     recorder = _RecordingOp()
     monkeypatch.setattr(module, "op", recorder)
-    monkeypatch.setattr(migration_ops, "op", recorder)
     getattr(module, direction)()
     return recorder.statements
 

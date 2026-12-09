@@ -122,12 +122,9 @@ class _OfflineOp:
 
 
 def _statements(direction: str, monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    from baselith.core.db import migration_ops
-
     module = _migration()
     fake = _OfflineOp()
     monkeypatch.setattr(module, "op", fake)
-    monkeypatch.setattr(migration_ops, "op", fake)
     getattr(module, direction)()
     return fake.seen
 

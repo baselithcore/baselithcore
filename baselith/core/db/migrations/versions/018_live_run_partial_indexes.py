@@ -39,7 +39,7 @@ select), and a test pins that the literal equals ``RESUMABLE_STATUSES``.
 set drops out of the index (the status change is the only update that touches
 it), and a row born ``completed`` never enters it.
 
-The indexes are built ``CONCURRENTLY`` (``baselith.core.db.migration_ops``), so
+The indexes are built ``CONCURRENTLY``, so
 writers carry on while a large table is indexed; a build that failed leaves an
 ``INVALID`` index which the next run drops and rebuilds. ``idx_agent_checkpoints_resumable``
 stays: ``list_runs`` filters by tenant and status over *all* statuses. Retiring
@@ -49,9 +49,8 @@ it, if a later release finds nothing uses it, is its own change.
 from collections.abc import Sequence
 from typing import Union
 
+import sqlalchemy as sa
 from alembic import op
-
-from baselith.core.db.migration_ops import autocommit, create_index_concurrently
 
 # revision identifiers, used by Alembic.
 revision: str = "018_live_run_partial_indexes"
@@ -76,10 +75,41 @@ INDEXES: tuple[tuple[str, str, str, str], ...] = (
 )
 
 
+#: A build that failed part-way leaves an INVALID index of the same name behind.
+_INVALID_INDEX = (
+    "SELECT 1 FROM pg_index AS i "
+    "JOIN pg_class AS c ON c.oid = i.indexrelid "
+    "JOIN pg_namespace AS n ON n.oid = c.relnamespace "
+    "WHERE c.relname = :name AND n.nspname = current_schema() "
+    "AND NOT i.indisvalid"
+)
+
+
+def _create_index_concurrently(
+    name: str, table: str, columns: str, predicate: str
+) -> None:
+    """``CREATE INDEX CONCURRENTLY IF NOT EXISTS``, rebuilding an INVALID leftover.
+
+    ``IF NOT EXISTS`` would treat a half-built index as present and the planner
+    would keep ignoring it, so one is dropped first. Offline (``--sql``) there is
+    nothing to probe. The helper is local to this revision on purpose: a revision
+    imports nothing from the package (see revision 017).
+    """
+    if not op.get_context().as_sql:
+        leftover = op.get_bind().execute(sa.text(_INVALID_INDEX), {"name": name})
+        if leftover.first() is not None:
+            op.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {name}")
+    op.execute(
+        f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {name} ON {table} ({columns}) "
+        f"WHERE {predicate}"
+    )
+
+
 def upgrade() -> None:
-    with autocommit():
+    # Outside any transaction: ``CREATE INDEX CONCURRENTLY`` cannot run in one.
+    with op.get_context().autocommit_block():
         for name, table, columns, predicate in INDEXES:
-            create_index_concurrently(name, table, columns, where=predicate)
+            _create_index_concurrently(name, table, columns, predicate)
 
 
 def downgrade() -> None:

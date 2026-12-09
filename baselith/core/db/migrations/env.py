@@ -79,7 +79,7 @@ def do_run_migrations(connection: Connection) -> None:
     # Alembic's to commit). Both ``SET`` are session-scoped, so ending the
     # transaction here keeps them and hands Alembic a clean connection. The
     # chain still runs in one transaction and commits when it ends; only a
-    # migration that opts out through ``baselith.core.db.migration_ops`` commits
+    # migration that opts out through ``autocommit_block()`` commits
     # earlier, so that a backfill or a concurrent index build does not keep an
     # ``ACCESS EXCLUSIVE`` lock for its whole duration.
     connection.commit()

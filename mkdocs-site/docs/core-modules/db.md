@@ -14,7 +14,6 @@ baselith/core/db/
 ├── connection.py     # Sync + async connection / cursor helpers and pool management
 ├── _pool_check.py     # RecentUseCheck: skip the liveness probe for just-returned connections
 ├── batched_delete.py  # delete_in_batches: a sweep as bounded, separately committed DELETEs
-├── migration_ops.py   # autocommit() / backfill_in_batches() / create_index_concurrently() for migrations
 ├── session_setup.py  # Per-checkout session setup: timezone + system_tenant_scope
 ├── _tenant_binding.py # RLS tenant binding (app.tenant_id) per pooled connection
 ├── documents.py       # Document feedback aggregation helpers
@@ -377,23 +376,27 @@ until it commits: `ALTER TABLE ... ADD COLUMN` takes `ACCESS EXCLUSIVE` for an
 instant, but followed by a backfill and an index build in the same transaction it
 blocked every read and write of the table for the whole of them (measured on
 400,000 history rows: the lock was held 1.5 s of a 2 s migration; on a large table
-that is minutes of outage). `baselith.core.db.migration_ops` is the toolkit that
-keeps the lock to the instant:
+that is minutes of outage). A revision avoids it in three steps, written into the
+revision itself (017 and 018) rather than imported, because a revision is history
+and loads with Alembic and SQLAlchemy alone:
 
-- `autocommit()` runs statements outside any transaction. Alembic commits what
-  precedes the block (releasing the locks), runs the block on an `AUTOCOMMIT`
-  connection and opens a fresh transaction after it. `migrations/env.py` ends the
-  transaction its two `SET` statements auto-begin, so Alembic owns the transaction
-  and can do this; the chain still runs in one transaction otherwise.
-- `backfill_in_batches()` splits an `UPDATE` over contiguous key ranges
-  (2,000 rows each, one commit each); statements write only rows whose value would
-  change, so a re-run writes nothing.
-- `create_index_concurrently()` is `CREATE INDEX CONCURRENTLY IF NOT EXISTS`,
-  which lets writers carry on. A build that failed (a lock timeout, a deadlock)
-  leaves an `INVALID` index, which `IF NOT EXISTS` would keep; the helper drops
-  such a leftover first, so a re-run rebuilds it.
+- `op.get_context().autocommit_block()` runs statements outside any transaction.
+  Alembic commits what precedes the block (releasing the locks), runs the block on
+  an `AUTOCOMMIT` connection and opens a fresh transaction after it.
+  `migrations/env.py` ends the transaction its two `SET` statements auto-begin, so
+  Alembic owns the transaction and can do this; the chain still runs in one
+  transaction otherwise.
+- A backfill splits its `UPDATE` over contiguous key ranges (2,000 rows each, one
+  commit each); statements write only rows whose value would change, so a re-run
+  writes nothing.
+- An index is `CREATE INDEX CONCURRENTLY IF NOT EXISTS`, which lets writers carry
+  on. A build that failed (a lock timeout, a deadlock) leaves an `INVALID` index,
+  which `IF NOT EXISTS` would keep; the revision drops such a leftover first, so a
+  re-run rebuilds it.
 
-Everything before an `autocommit()` block is committed unconditionally, so a
+A unit test pins that no revision imports the package.
+
+Everything before an `autocommit_block()` is committed unconditionally, so a
 migration that uses it must be idempotent end to end (they all are): a boot that
 dies between the commit and the end finds the revision still unstamped and runs it
 again, touching only what is left. `BASELITH_MIGRATION_LOCK_TIMEOUT` (5 s) still

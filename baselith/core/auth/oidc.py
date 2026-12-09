@@ -346,6 +346,10 @@ class OIDCVerifier(OIDCJWKSMixin, OIDCClaimsMixin):
             signing_key = await asyncio.to_thread(self._resolve_signing_key, token)
             payload = self._decode(token, signing_key)
         except Exception as exc:
+            # The rule reads "token" in the event name as a secret being logged;
+            # the only argument is the exception's class name, never the
+            # presented credential.
+            # nosemgrep: python.lang.security.audit.logging.logger-credential-leak.python-logger-credential-disclosure
             logger.warning("oidc_revoke_token_rejected: %s", type(exc).__name__)
             return False
         ttl = int(payload["exp"]) - int(time.time())

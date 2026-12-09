@@ -54,8 +54,11 @@ FORBIDDEN_PROVIDER_SDKS: tuple[str, ...] = (
     "playwright",
 )
 
-API_KEY = "bench-user-key-0123456789abcdef0123456789abcdef"
-ADMIN_API_KEY = "bench-admin-key-0123456789abcdef0123456789abcdef"
+# Throwaway values the harness configures itself; neither is a credential.
+# (They avoid the ``key-`` + 32 hex shape, which secret scanners read as a
+# Mailgun key.)
+API_KEY = "bench-user-0123456789abcdef0123456789abcdef"
+ADMIN_API_KEY = "bench-admin-0123456789abcdef0123456789abcdef"
 
 #: Variables forwarded from the parent: enough for the interpreter and its
 #: shared libraries to be found, nothing that configures BaselithCore.
@@ -188,6 +191,22 @@ def run_probe(
             raise RuntimeError(f"probe {module} failed (rc={proc.returncode}):\n{tail}")
         data: dict[str, Any] = json.loads(result_path.read_text(encoding="utf-8"))
         return data
+
+
+def fetch_json(host: str, port: int, path: str, *, timeout: float = 5.0) -> Any:
+    """GET ``path`` from ``host:port`` over plain HTTP and parse the JSON body.
+
+    ``http.client`` speaks to one host and port and nothing else (no ``file:``
+    or redirect handling), which is all the stub's ``/_stats`` needs.
+    """
+    import http.client
+
+    connection = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        connection.request("GET", path)
+        return json.loads(connection.getresponse().read())
+    finally:
+        connection.close()
 
 
 def write_result(payload: Mapping[str, Any]) -> None:

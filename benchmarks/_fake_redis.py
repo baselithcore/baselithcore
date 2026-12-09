@@ -120,6 +120,9 @@ def _run(args: tuple[Any, ...]) -> Any:
         return _script(_s(args[1]), int(args[2]), args[3:])
     if cmd == "EVAL":
         body = args[1] if isinstance(args[1], bytes) else _s(args[1]).encode()
+        # Redis names a script by the SHA-1 of its body (what EVALSHA takes); the
+        # fake reproduces that naming, it signs nothing.
+        # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1
         sha = hashlib.sha1(body, usedforsecurity=False).hexdigest()
         SCRIPTS.setdefault(sha, _s(args[1]))
         return _script(sha, int(args[2]), args[3:])

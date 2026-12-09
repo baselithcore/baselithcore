@@ -43,7 +43,7 @@ if not __package__:  # run by path: `python benchmarks/http_bench.py`
 
 from benchmarks import _fake_redis, _retrieval
 from benchmarks._asgi import Response, call, percentile
-from benchmarks._env import API_KEY, run_probe, write_result
+from benchmarks._env import API_KEY, fetch_json, run_probe, write_result
 from benchmarks.fake_llm import StubConfig, running_stub
 
 #: Routes tried, in order, for the authenticated case: the first that answers
@@ -139,14 +139,17 @@ def cases(authed_path: str, *, chat: bool) -> list[Case]:
 
 def _llm_requests() -> int:
     """How many model calls the stub has served (0 when there is no stub)."""
-    import urllib.request
+    from urllib.parse import urlsplit
 
     base = os.environ.get("LLM_API_BASE", "")
     if not base:
         return 0
-    url = base.removesuffix("/v1") + "/_stats"
-    with urllib.request.urlopen(url, timeout=5) as resp:  # noqa: S310
-        stats: dict[str, Any] = json.loads(resp.read())
+    parts = urlsplit(base)
+    if parts.scheme != "http" or not parts.hostname:
+        raise ValueError(f"LLM_API_BASE must be a plain http URL, got {parts.scheme!r}")
+    stats: dict[str, Any] = fetch_json(
+        parts.hostname, parts.port or 80, parts.path.removesuffix("/v1") + "/_stats"
+    )
     return int(stats.get("requests", 0))
 
 

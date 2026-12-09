@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from baselith.core.context import reset_tenant_context, set_tenant_context
-from baselith.core.orchestration import checkpoint_postgres_ops as ops
+from baselith.core.orchestration import checkpoint_postgres as store_module
 from baselith.core.orchestration.checkpoint import Checkpoint
 from baselith.core.orchestration.checkpoint_approvals import list_pending_approvals
 from baselith.core.orchestration.checkpoint_postgres import PostgresCheckpointStore
@@ -69,7 +69,7 @@ async def test_load_many_is_one_statement_and_keys_by_run_id() -> None:
         },
     ]
     cursor = _cursor(rows)
-    with patch.object(ops, "get_async_cursor", _factory(cursor)):
+    with patch.object(store_module, "get_async_cursor", _factory(cursor)):
         loaded = await PostgresCheckpointStore().load_many(["a", "b", "gone"])
 
     assert cursor.execute.await_count == 1
@@ -81,7 +81,7 @@ async def test_load_many_is_one_statement_and_keys_by_run_id() -> None:
 
 async def test_load_many_of_nothing_asks_nothing() -> None:
     cursor = _cursor()
-    with patch.object(ops, "get_async_cursor", _factory(cursor)):
+    with patch.object(store_module, "get_async_cursor", _factory(cursor)):
         assert await PostgresCheckpointStore().load_many([]) == {}
     cursor.execute.assert_not_awaited()
 
@@ -111,7 +111,7 @@ async def test_run_states_projects_a_page_in_one_statement() -> None:
             },
         ]
     )
-    with patch.object(ops, "get_async_cursor", _factory(cursor)):
+    with patch.object(store_module, "get_async_cursor", _factory(cursor)):
         states = await PostgresCheckpointStore().run_states(["a", "b"])
 
     assert cursor.execute.await_count == 1
@@ -145,7 +145,7 @@ async def test_purge_terminal_runs_in_bounded_batches_as_the_system_tenant() -> 
         seen.append(get_current_tenant_id())
         yield cursor
 
-    with patch.object(ops, "get_async_cursor", _ctx):
+    with patch.object(store_module, "get_async_cursor", _ctx):
         removed = await PostgresCheckpointStore().purge_terminal(30 * 86400.0)
 
     assert removed == 10_007

@@ -26,7 +26,7 @@ from typing import Any
 from psycopg.rows import dict_row
 
 from baselith.core.db.batched_delete import delete_in_batches
-from baselith.core.db.connection import get_async_cursor, system_tenant_scope
+from baselith.core.db.connection import system_tenant_scope
 from baselith.core.orchestration.checkpoint import Checkpoint
 from baselith.core.orchestration.checkpoint_postgres_sql import (
     _LOAD_MANY,
@@ -36,6 +36,21 @@ from baselith.core.orchestration.checkpoint_postgres_sql import (
 from baselith.core.orchestration.checkpoint_projection import RunState, state_from_row
 
 __all__ = ["CheckpointBulkOps", "atomic"]
+
+
+def _cursor(**kwargs: Any) -> AbstractAsyncContextManager[Any]:
+    """A cursor through the store module's own ``get_async_cursor``.
+
+    The bulk reads and the retention sweep are methods of the same store as
+    ``load`` and ``save``, so they open their cursors through the same name,
+    looked up when the call is made: a caller (the chaos and contract suites
+    point a store at a throwaway schema) replaces that one name, and every
+    statement the store sends then follows it. A second imported reference here
+    would keep talking to the default schema.
+    """
+    from baselith.core.orchestration import checkpoint_postgres
+
+    return checkpoint_postgres.get_async_cursor(**kwargs)  # type: ignore[no-any-return]
 
 
 def atomic(cursor: Any, enabled: bool = True) -> AbstractAsyncContextManager[Any]:
@@ -69,7 +84,7 @@ class CheckpointBulkOps:
 
         if not run_ids:
             return {}
-        async with get_async_cursor(row_factory=dict_row) as cur:
+        async with _cursor(row_factory=dict_row) as cur:
             await cur.execute(_LOAD_MANY, (list(run_ids),))
             rows = await cur.fetchall()
         loaded: dict[str, Checkpoint] = {}
@@ -89,7 +104,7 @@ class CheckpointBulkOps:
         """
         if not run_ids:
             return {}
-        async with get_async_cursor(row_factory=dict_row) as cur:
+        async with _cursor(row_factory=dict_row) as cur:
             await cur.execute(_RUN_STATES, (list(run_ids),))
             rows = await cur.fetchall()
         states = [state_from_row(row) for row in rows if isinstance(row, dict)]
@@ -115,5 +130,5 @@ class CheckpointBulkOps:
             return await delete_in_batches(
                 _PURGE_TERMINAL,
                 (older_than_seconds,),
-                cursor_factory=get_async_cursor,
+                cursor_factory=_cursor,
             )

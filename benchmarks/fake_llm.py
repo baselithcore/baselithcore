@@ -37,7 +37,7 @@ from typing import Any
 if not __package__:  # run by path: `python benchmarks/fake_llm.py`
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from benchmarks._env import REPO_ROOT
+from benchmarks._env import REPO_ROOT, fetch_json
 
 Scope = MutableMapping[str, Any]
 Receive = Callable[[], Awaitable[MutableMapping[str, Any]]]
@@ -291,12 +291,7 @@ class Stub:
         }
 
     def stats(self) -> dict[str, Any]:
-        import urllib.request
-
-        with urllib.request.urlopen(
-            f"http://127.0.0.1:{self.port}/_stats", timeout=5
-        ) as resp:
-            data: dict[str, Any] = json.loads(resp.read())
+        data: dict[str, Any] = fetch_json("127.0.0.1", self.port, "/_stats")
         return data
 
 
