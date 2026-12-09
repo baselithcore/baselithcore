@@ -80,7 +80,16 @@ with BaselithClient("https://api.example.com", basic_auth=("admin", "pw")) as op
 
     for page in ops.iter_pages(ops.list_approvals):
         for pending in page.items:
-            ops.decide_approval(pending.run_id, approved=True, reason="reviewed")
+            request = pending.pending_approval
+            # Echo the listing's tool_name and args_digest: the decision is then
+            # recorded only if the run still waits on the request the reviewer read.
+            ops.decide_approval(
+                pending.run_id,
+                approved=True,
+                reason="reviewed",
+                tool_name=request.get("tool_name"),
+                args_digest=request.get("args_digest"),
+            )
             ops.resume_run(pending.run_id)
 ```
 
@@ -135,6 +144,14 @@ The runs and approvals routes use the admin HTTP Basic credentials instead:
 | `timeout`      | `30.0`  | Per-request timeout (seconds)                |
 | `max_retries`  | `2`     | Retries on 429/5xx with backoff + jitter     |
 | `stream_read_timeout` | `60.0` | Max gap between SSE frames; `None` disables it |
+
+`decide_approval` takes the `tool_name` and `args_digest` that
+`list_approvals` returned under `pending_approval`. With either, the server
+records the decision only if the run still waits on that request and answers
+`409` otherwise (`error.code` is `approval_mismatch`, `approval_already_decided`
+or `approval_conflict`); `result.bound` says whether the check ran. Leaving both
+out still works but is deprecated: the decision then applies to whatever the run
+holds pending when it arrives.
 
 `decide_approval`, `resume_run` and `replay_webhook_delivery` are
 non-idempotent: they always send an `Idempotency-Key` (pass

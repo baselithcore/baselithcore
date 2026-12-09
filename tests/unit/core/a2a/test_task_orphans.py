@@ -153,28 +153,27 @@ def _cursors(*cursors: MagicMock) -> Any:
 
 
 class TestPostgresSweep:
-    @pytest.mark.parametrize("rowcount, expected", [(1, ["t1"]), (0, [])])
+    @staticmethod
+    def _candidate(task_id: str, now: float, tenant: str = "acme") -> dict[str, Any]:
+        return {
+            "task_id": task_id,
+            "tenant_id": tenant,
+            "status": "working",
+            "data": _task(task_id, TaskState.WORKING, 0).to_dict(),
+            "updated_at": now - 7200,
+        }
+
+    @pytest.mark.parametrize("returned, expected", [([("t1",)], ["t1"]), ([], [])])
     async def test_fails_stale_rows_conditionally(
-        self, rowcount: int, expected: list[str]
+        self, returned: list[tuple[str]], expected: list[str]
     ) -> None:
         now = 10_000.0
-        stale = _task("t1", TaskState.WORKING, 0)
         select = MagicMock()
         select.execute = AsyncMock()
-        select.fetchall = AsyncMock(
-            return_value=[
-                {
-                    "task_id": "t1",
-                    "tenant_id": "acme",
-                    "status": "working",
-                    "data": stale.to_dict(),
-                    "updated_at": now - 7200,
-                }
-            ]
-        )
+        select.fetchall = AsyncMock(return_value=[self._candidate("t1", now)])
         update = MagicMock()
         update.execute = AsyncMock()
-        update.rowcount = rowcount
+        update.fetchall = AsyncMock(return_value=returned)
         with patch(
             "baselith.core.a2a.task_store_postgres.get_async_cursor",
             _cursors(select, update),
@@ -188,8 +187,51 @@ class TestPostgresSweep:
         assert "status IN ('submitted', 'working')" in select_sql
         assert select_params == (now - 3600, 7)
         update_sql, params = update.execute.call_args.args
-        assert "AND status = %s AND updated_at = %s" in update_sql
-        assert params[0] == "failed"
-        assert '"orphaned"' in params[1]
+        assert "t.status = v.status AND t.updated_at = v.updated_at" in update_sql
+        assert params[:2] == ("failed", now)
         # The row keeps its own tenant and is matched on what was read.
-        assert params[3:] == ("t1", "acme", "working", now - 7200)
+        task_ids, tenant_ids, statuses, read_at, documents = params[2:]
+        assert (task_ids, tenant_ids, statuses) == (["t1"], ["acme"], ["working"])
+        assert read_at == [now - 7200]
+        assert '"orphaned"' in documents[0]
+
+    async def test_every_candidate_is_failed_in_one_statement(self) -> None:
+        """A sweep of N orphans is one UPDATE, not N round trips."""
+        now = 10_000.0
+        select = MagicMock()
+        select.execute = AsyncMock()
+        select.fetchall = AsyncMock(
+            return_value=[self._candidate(f"t{i}", now) for i in range(5)]
+        )
+        update = MagicMock()
+        update.execute = AsyncMock()
+        # t2 moved after it was read: the conditional update matches the rest.
+        update.fetchall = AsyncMock(return_value=[("t0",), ("t1",), ("t3",), ("t4",)])
+        with patch(
+            "baselith.core.a2a.task_store_postgres.get_async_cursor",
+            _cursors(select, update),
+        ):
+            failed = await sweep_orphaned_tasks(
+                PostgresTaskStore(), max_age_seconds=3600, now=now
+            )
+
+        assert update.execute.await_count == 1
+        assert failed == ["t0", "t1", "t3", "t4"]
+        assert update.execute.call_args.args[1][2] == [f"t{i}" for i in range(5)]
+
+    async def test_nothing_to_fail_never_issues_the_update(self) -> None:
+        select = MagicMock()
+        select.execute = AsyncMock()
+        select.fetchall = AsyncMock(return_value=[])
+        update = MagicMock()
+        update.execute = AsyncMock()
+        with patch(
+            "baselith.core.a2a.task_store_postgres.get_async_cursor",
+            _cursors(select, update),
+        ):
+            failed = await sweep_orphaned_tasks(
+                PostgresTaskStore(), max_age_seconds=3600, now=10_000.0
+            )
+
+        assert failed == []
+        update.execute.assert_not_awaited()

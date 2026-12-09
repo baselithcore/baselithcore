@@ -1053,9 +1053,14 @@ BASELITH_API_KEY=sk-... locust -f tests/load/locustfile.py \
   --host http://localhost:8000 --headless -u 50 -r 10 -t 30s
 ```
 
-Task weights (health 5 : chat 10 : feedback 2) approximate a chat-heavy
-workload; tune them in the locustfile. Set `BASELITH_PERF_SKIP_CHAT=true` where
-no LLM provider is reachable, so chat failures do not swamp the run. See
+Task weights (health 5 : chat 10 : streamed chat 5 : feedback 2) approximate a
+chat-heavy workload; tune them in the locustfile. The streamed task also records
+**time to first token** as its own request, `TTFT POST /chat/stream` (type
+`TTFT`). Set `BASELITH_PERF_SKIP_CHAT=true` where no LLM provider is reachable,
+so chat failures do not swamp the run. The scheduled smoke needs no provider: it
+points the real OpenAI provider path at the deterministic stub in
+`benchmarks/fake_llm.py` and serves with `python -m benchmarks.serve`
+(in-memory retrieval; see [Measuring](performance.md#measuring)). See
 `tests/load/README.md`.
 
 ### Performance budget
@@ -1076,6 +1081,7 @@ python scripts/check_perf_budget.py --stats perf_stats.csv --report
 | per-endpoint `p95_ms` | a latency regression |
 | per-endpoint `max_failure_ratio` | errors under modest concurrency |
 | unbudgeted endpoint | a task added to the profile with no budget behind it |
+| `requires_llm` | marks the chat rows; they may be absent from a run made with `--skip-llm` (or `BASELITH_PERF_SKIP_CHAT`), and are held to their budget whenever they are present |
 
 Budgets in `scripts/perf_budget.json` are ceilings set by hand. There is no
 `--update-baseline`: a perf budget rewritten from the run that broke it enforces
@@ -1101,15 +1107,17 @@ python scripts/check_perf_budget.py --stats perf_stats.csv --report
 
 The same run is a click in CI: **Actions → Perf Smoke → Run workflow** takes
 `users`, `spawn_rate` and `duration`, defaulting to the weekly smoke's values,
-and uploads `perf_*.csv` plus `backend.log` as the artifact. The budget applies
+and uploads `perf_*.csv`, `backend.log`, the stub's `fake_llm.log`, the cold-start
+probe `perf_startup.json` and the backend's RSS (`perf_rss.txt`) as the artifact. The budget applies
 unchanged — its per-endpoint `p95_ms` and `max_failure_ratio` are the checks
 that matter at any scale, while `min_requests` is only a floor.
 
-Two things to hold on to while reading any result: the profile skips chat
-wherever no LLM is reachable (`BASELITH_PERF_SKIP_CHAT`), so a run with it set
-exercises everything *except* the path with the real latency and the real cost;
-and a GitHub-hosted runner shares a machine, so it establishes a lower bound,
-never a capacity number for your hardware.
+Two things to hold on to while reading any result: chat is answered by a
+deterministic stub with in-memory retrieval, so its latency is the framework's
+own and says nothing about a real provider's or a vector store's (a run made with
+`BASELITH_PERF_SKIP_CHAT` set exercises everything *except* that path); and a
+GitHub-hosted runner shares a machine, so it establishes a lower bound, never a
+capacity number for your hardware.
 
 ## Chaos / Resilience Testing
 

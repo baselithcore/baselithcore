@@ -15,6 +15,10 @@ table carrying a ``tenant_id`` column. Two stores hold tenant data without one:
 In-process caches (the ``local`` cache backend, the semantic LLM cache) live
 in each worker's memory; no single process can reach the others, so they are
 left to expire on their TTLs.
+
+:func:`unreachable_stores` names, for the deployment as configured, every store
+that holds tenant data and that neither function reads, so a purge result can
+say what it did *not* erase instead of implying the tables were everything.
 """
 
 from __future__ import annotations
@@ -27,7 +31,7 @@ from baselith.core.observability.logging import get_logger
 
 logger = get_logger(__name__)
 
-__all__ = ["TenantStoresPurge", "purge_tenant_stores"]
+__all__ = ["TenantStoresPurge", "purge_tenant_stores", "unreachable_stores"]
 
 _SCAN_BATCH = 500
 _GLOB_SPECIAL = str.maketrans({c: f"\\{c}" for c in "*?[]\\"})
@@ -128,3 +132,57 @@ async def purge_tenant_stores(tenant_id: str) -> TenantStoresPurge:
     await _purge_vectors(tenant_id, outcome)
     await _purge_redis(tenant_id, outcome)
     return outcome
+
+
+def unreachable_stores() -> dict[str, str]:
+    """Stores this deployment uses that a tenant purge does not read, and why.
+
+    Read from configuration only (nothing is opened or queried), so it is safe
+    to call before, during or after a purge. A store appears only when the
+    deployment actually runs it.
+
+    Returns:
+        ``{store: reason}``; an empty map means the purge reached everything
+        this module knows about. Never contains a path or a credential.
+    """
+    from baselith.core.config import get_storage_config
+    from baselith.core.config.audit import get_audit_config
+    from baselith.core.config.privacy import get_privacy_config
+    from baselith.core.orchestration.checkpoint_factory import (
+        resolved_checkpoint_backend,
+    )
+
+    missed: dict[str, str] = {}
+    backend = resolved_checkpoint_backend()
+    if backend == "sqlite":
+        missed["checkpoints_sqlite"] = (
+            "run state in the SQLite file named by "
+            "ORCHESTRATOR_CHECKPOINT_SQLITE_PATH is not read; remove it, or "
+            "erase runs per data subject"
+        )
+    elif backend == "memory":
+        missed["checkpoints_memory"] = (
+            "run state in each worker's memory is not reachable from here; it is "
+            "gone at the next restart"
+        )
+    if get_privacy_config().enabled:
+        missed["consent_log"] = (
+            "the consent log is keyed by data subject, not swept by tenant; "
+            "erase it through the privacy API"
+        )
+        missed["dsr_requests"] = (
+            "the data-subject request register is kept as accountability "
+            "evidence (GDPR Art. 12(3)) and is not tenant-purged"
+        )
+    audit = get_audit_config()
+    if audit.enabled and audit.db_path:
+        missed["audit_trail"] = (
+            "the audit trail is append-only by design; its records leave through "
+            "AUDIT_RETENTION_DAYS, not a tenant purge"
+        )
+    if str(get_storage_config().cache_backend).lower() == "local":
+        missed["local_caches"] = (
+            "in-process caches (including chat history) live in each worker's "
+            "memory and expire on their TTL"
+        )
+    return missed

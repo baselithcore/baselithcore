@@ -59,6 +59,7 @@ CHAT_MEMORY_TTL = _app_config.chat_memory_ttl
 CHAT_MEMORY_SUMMARY_ENABLED = _app_config.chat_memory_summary_enabled
 CHAT_MEMORY_SUMMARY_MAX_CHARS = _app_config.chat_memory_summary_max_chars
 CHAT_MEMORY_SUMMARY_MAX_TURNS = _app_config.chat_memory_summary_max_turns
+CHAT_HISTORY_TRIM_STEP = _chat_config.history_trim_step
 
 CHAT_RERANK_CACHE_ENABLED = _app_config.chat_rerank_cache_enabled
 CHAT_RERANK_CACHE_MAXSIZE = _app_config.chat_rerank_cache_maxsize
@@ -323,6 +324,7 @@ class ChatDependencyConfig:
     history_enabled: bool = CHAT_MEMORY_ENABLED
     history_ttl: float = CHAT_MEMORY_TTL
     history_max_turns: int = CHAT_MEMORY_MAX_TURNS
+    history_trim_step: int = CHAT_HISTORY_TRIM_STEP
     history_max_sessions: int = CHAT_MEMORY_MAX_SESSIONS
     summary_enabled: bool = CHAT_MEMORY_SUMMARY_ENABLED
     summary_max_turns: int = CHAT_MEMORY_SUMMARY_MAX_TURNS
@@ -449,6 +451,7 @@ def create_default_dependencies(
         history_manager = ChatHistoryManager(
             history_cache,
             max_turns=cfg.history_max_turns,
+            trim_step=cfg.history_trim_step,
             summary_enabled=cfg.summary_enabled,
             summary_max_turns=cfg.summary_max_turns,
             summary_max_chars=cfg.summary_max_chars,

@@ -12,7 +12,10 @@ request instead of failing.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
+import secrets
 import uuid
 from typing import Any
 
@@ -58,6 +61,38 @@ class _ToolRaisedTimeout(Exception):
     def __init__(self, original: Exception) -> None:
         super().__init__(str(original))
         self.original = original
+
+
+#: Per-process key of :func:`arguments_digest`; never persisted or logged.
+_DIGEST_KEY = secrets.token_bytes(32)
+
+
+def arguments_digest(arguments: dict[str, Any]) -> str:
+    """A short, stable digest of a call's arguments, for correlation only.
+
+    Tool arguments are caller data and routinely carry credentials, personal
+    data and whole documents, so a log line may name *that* a call happened and
+    whether two calls were identical, never what it was given. The first 12 hex
+    digits of an HMAC-SHA-256 of the canonical (key-sorted) JSON rendering,
+    keyed with a secret that exists only in this process, identify a call
+    across log lines without revealing a value. The key matters: a bare hash of
+    a short argument (a 6-digit code, a PIN) can be brute-forced from a log
+    line in well under a second. The digest is therefore comparable within one
+    process, not across restarts or replicas.
+
+    Args:
+        arguments: The ``arguments`` object of a ``tools/call`` request.
+
+    Returns:
+        12 lowercase hex characters. Never raises: an argument that cannot be
+        rendered as JSON falls back to its ``repr`` before hashing.
+    """
+    try:
+        rendered = json.dumps(arguments, sort_keys=True, default=str)
+    except (TypeError, ValueError):
+        rendered = repr(arguments)
+    mac = hmac.new(_DIGEST_KEY, rendered.encode("utf-8", "replace"), hashlib.sha256)
+    return mac.hexdigest()[:12]
 
 
 def _tool_annotations(category: str) -> dict[str, Any]:
@@ -180,7 +215,14 @@ class ToolHandlerMixin(RoundTripMixin, TaskHandlerMixin):
                     "transport has no approval channel."
                 )
 
-        logger.info(f"MCP tool call: tool={tool_name}, arguments={arguments}")
+        # Names and counts, never values: the arguments are caller data, and
+        # this line leaves the process (see ``arguments_digest``).
+        logger.info(
+            "mcp_tool_call",
+            tool_name=tool_name,
+            argument_count=len(arguments),
+            arguments_digest=arguments_digest(arguments),
+        )
 
         if tool.long_running and self.client_wants_tasks():
             # The client asked to be handed a durable handle rather than have
@@ -420,8 +462,13 @@ class ToolHandlerMixin(RoundTripMixin, TaskHandlerMixin):
         try:
             validator.validate(result)
         except ValidationError as exc:
+            # Which rule broke and where, not ``str(exc)``: that renders the
+            # offending instance, i.e. the tool's own output values.
             logger.error(
-                "mcp_tool_output_schema_violation", tool_name=tool.name, error=str(exc)
+                "mcp_tool_output_schema_violation",
+                tool_name=tool.name,
+                keyword=exc.validator,
+                path="/".join(str(part) for part in exc.absolute_path),
             )
             return self._tool_execution_error(
                 f"Tool '{tool.name}' returned output violating its schema: "

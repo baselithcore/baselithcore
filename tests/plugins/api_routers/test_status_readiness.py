@@ -70,3 +70,40 @@ async def test_db_check_never_raises(monkeypatch):
 
 async def _async(value):
     return value
+
+
+class _Conn:
+    async def execute(self, sql):
+        return None
+
+
+class _Checkout:
+    async def __aenter__(self):
+        return _Conn()
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+async def test_database_check_is_not_ready_while_the_rls_posture_is_unverified(
+    monkeypatch,
+):
+    """The boot-time posture check could not run (database unreachable); until a
+    checkout has re-probed it successfully, the instance must not take traffic."""
+    import baselith.core.db.connection as connection
+    import baselith.core.db.rls_verification as rls
+
+    monkeypatch.setattr(connection, "get_async_connection", lambda: _Checkout())
+    monkeypatch.setattr(rls, "rls_unverified", lambda: True)
+
+    assert await status._check_database() is False
+
+
+async def test_database_check_is_ready_once_the_rls_posture_is_verified(monkeypatch):
+    import baselith.core.db.connection as connection
+    import baselith.core.db.rls_verification as rls
+
+    monkeypatch.setattr(connection, "get_async_connection", lambda: _Checkout())
+    monkeypatch.setattr(rls, "rls_unverified", lambda: False)
+
+    assert await status._check_database() is True

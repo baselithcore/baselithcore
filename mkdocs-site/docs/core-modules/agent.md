@@ -67,7 +67,7 @@ result.iterations        # LLM round-trips used
   yields `TextDelta`, `ToolCallStarted`, `ToolCallFinished`, then `Completed`
   (or `Failed` instead of raising). Text streams **token by token** within a
   turn: a provider with streamed message turns (`supports_streaming_tools`;
-  OpenAI and vLLM today) yields many `TextDelta`, one per chunk, while any
+  OpenAI, vLLM and Anthropic today) yields many `TextDelta`, one per chunk, while any
   other path (other providers, `LLM_STREAM_AGENT_TEXT=false`, prompt-coerced
   tools, `output_type`) yields one `TextDelta` per turn. A consumer must accept
   any number of deltas per turn; `Completed.result.text` is the consolidated
@@ -102,7 +102,7 @@ result.iterations        # LLM round-trips used
 | `max_identical_calls` | `None` (off) | Brake on a looping model: the first N calls of one tool with identical arguments run, the next is not executed and the model is told to answer with what it has, and a further one ends the run with `RepeatedToolCallError`. |
 | `task_category` | `None` | Cost-aware routing hint (`TaskCategory` value) |
 | `llm_service` | shared service | Injection seam for tests |
-| `autonomy_policy` | standalone guard | Left at its default, tools **explicitly declared** `category="destructive"` are refused (see [Safe defaults for a standalone run](#safe-defaults-for-a-standalone-run)); every other tool runs as before. An `AutonomyPolicy` replaces the guard with the real approval gate: tools whose category needs approval at the active level go through the enforcement chokepoint. `None` is the explicit opt-out — no guard, gate inert. |
+| `autonomy_policy` | the request's policy, else the standalone guard | Left at its default, an agent built **inside an orchestrated request** is gated by the policy, approval channel and checkpoint that request runs under (see [Inside an orchestrated request](#inside-an-orchestrated-request)). With no request to inherit from, tools **explicitly declared** `category="destructive"` are refused (see [Safe defaults for a standalone run](#safe-defaults-for-a-standalone-run)); every other tool runs as before. An `AutonomyPolicy` replaces both with the real approval gate: tools whose category needs approval at the active level go through the enforcement chokepoint. `None` is the explicit opt-out — no guard, gate inert, the request's policy ignored. |
 | `tool_ledger` | process-wide ledger | With a stable `run_id`, every non-`read_only` tool is recorded before it executes and replayed instead of re-executed on a retry of the same run. Defaults to the ledger `ORCHESTRATOR_TOOL_LEDGER` selected (`baselith/core/orchestration/ledger_factory.py`) — durable where the deployment has Postgres; pass one explicitly to override it |
 | `tool_timeout` | `120.0` (`DEFAULT_TOOL_TIMEOUT_SECONDS`) | Per-call wall-clock cap in seconds, shrunk further to whatever an ambient `LoopBudget` has left. `None` removes the cap — the behaviour before this release, where a tool that never returned pinned the agent |
 | `loop_limits` | orchestrator defaults | Caps for a run with no ambient `LoopBudget`: by default the orchestrator's `LoopLimits()` (`budget_usd`, `max_tool_calls`, `ORCHESTRATOR_LOOP_MAX_TOKENS`, `ORCHESTRATOR_LOOP_MAX_SECONDS`) with the iteration cap widened to `max_iterations`. An explicit `LoopLimits` replaces them; `None` disables the default budget. Under an ambient budget the default and `None` reuse it, while an explicit `LoopLimits` is still enforced through a nested child budget that also charges the ambient one (once). |
@@ -201,7 +201,9 @@ whose author wrote `category="destructive"` — on a `ToolDefinition`, a
 connector action or a declarative MCP tool — is not run (a connector
 `ActionSpec` left at its default category counts as undeclared, like a
 `ToolDefinition`). An `Agent` built inside an orchestrated request — by a plugin
-handler, say — is not guarded either: the host owns approval policy there. The model receives an
+handler, say — is gated by that request's own policy instead
+([below](#inside-an-orchestrated-request)); this guard is what remains when the
+request published none. The model receives an
 `is_error` tool result saying the tool needs approval (and naming the opt-in
 for the operator), and `agent_destructive_tool_refused` is logged. Nothing
 else changes:
@@ -217,6 +219,39 @@ else changes:
   a `checkpoint` for durable approval) replaces the guard with the real gate,
   and a host that sets `agent._autonomy_policy` disarms it the same way;
 - `autonomy_policy=None` restores the previous behaviour: no guard, no gate.
+
+### Inside an orchestrated request
+
+`Orchestrator.process` (and `process_stream`) publishes the request's autonomy
+policy, approval channel (`human_intervention`) and checkpoint through
+`baselith.core.orchestration.budget_context.activate_request_gate`, the way it
+publishes the loop budget. An `Agent` left at the default `autonomy_policy` that
+runs inside it reads them, so a plugin handler that builds
+`Agent(tools=[...])` gets the policy its request runs under, not none:
+
+- a tool whose category needs approval at the request's level is **asked about**
+  on the request's channel; with no channel and a checkpoint the run pauses
+  (`ApprovalPendingError`, `awaiting_approval`, decided through `/approvals`);
+  with neither the model receives an `is_error` result saying approval is
+  required;
+- a tool left at the default category (a plain callable, or a `ToolDefinition`
+  with no `category`) is **not** held by the request's policy: refusing those
+  would break every existing typed agent, as the standalone guard above already
+  recognises. It still passes the contract, hooks, budget, rate limit and
+  audit, and `agent_tool_undeclared_category_not_gated` is logged once per tool
+  name. **Declare the category** (`ToolDefinition(category="mutating")`,
+  `"external_side_effect"`, `"destructive"`, or `"read_only"` for a
+  side-effect-free tool) to have the request's policy gate it;
+- an agent given its own `autonomy_policy` (an `AutonomyPolicy`, or an explicit
+  `None`) governs itself as it always did, and the agent's own
+  `_human_intervention` / `_checkpoint` win over the request's;
+- the destructive-tool guard above stays armed whenever the agent finds **no**
+  policy, so a nested agent is never less guarded than the same agent
+  standalone.
+
+To restore the old behaviour for a deployment, run the orchestrator at a looser
+level (`AutonomyPolicy(level=AutonomyLevel.FULLY_AUTONOMOUS)`), or construct
+the specific agent with `autonomy_policy=None`.
 
 **A run with no ambient budget gets one.** Without a `LoopBudget` an
 `Agent.run` was bounded by `max_iterations` alone — no dollar, token or
@@ -268,11 +303,22 @@ Resolution, argument validation and the gates live in
 `baselith/core/agent/_tool_runtime.py`, which gives the typed loop the three properties
 the [ReAct executor](reasoning.md#concurrent-multi-tool-turns) already had:
 
-- **Off the event loop.** A synchronous tool runs in a worker thread
-  (`asyncio.to_thread`) instead of inline on the loop. `tools=[my_function]`
-  invites ordinary blocking callables, and one blocking HTTP client or file
-  read on the loop stalls every other in-flight request in the process for as
-  long as it takes. Async tools are awaited directly, as before.
+- **Off the event loop, on a pool of its own.** A synchronous tool runs in a
+  worker thread instead of inline on the loop. `tools=[my_function]` invites
+  ordinary blocking callables, and one blocking HTTP client or file read on the
+  loop stalls every other in-flight request in the process for as long as it
+  takes. Async tools are awaited directly, as before. The thread comes from a
+  **dedicated, bounded tool pool**
+  (`baselith.core.utils.concurrency.run_tool_call`), not the interpreter's
+  default executor that DNS resolution, audit appends and every other
+  `to_thread` also use: eight agents each running eight one-second tools held
+  every default thread for five seconds and an unrelated `to_thread` waited
+  3.8 s behind them. The pool is `ORCHESTRATOR_TOOL_THREADS` wide (unset:
+  `cpu_count + 4`, at most 32, what the default executor had, so tool
+  throughput is unchanged and only the interference goes); a blocking sandbox
+  run has a pool of its own the same width. The caller's `contextvars` (tenant,
+  principal, budget, span) are copied across the hop explicitly, because
+  `run_in_executor` does not copy them the way `to_thread` does.
 - **Bounded.** `tool_timeout` caps each call at `120.0` seconds by default,
   shrunk to whatever the ambient [`LoopBudget`](orchestration.md) has left so
   a tool cannot outlive the request whose answer it is computing. An elapsed
@@ -284,7 +330,20 @@ the [ReAct executor](reasoning.md#concurrent-multi-tool-turns) already had:
   `MAX_PARALLEL_TOOL_CALLS = 8` (`baselith/core/reasoning/react_tools.py`), so the turn
   costs the slowest call instead of the sum. Each result is written back at
   the index of the call that produced it, so the `tool_result` blocks stay in
-  the order the model asked regardless of completion order.
+  the order the model asked regardless of completion order. The first call to
+  fail hard (not a tool error, which is an observation, but a failure of the
+  runtime around it) cancels the others and the turn waits for them to stop.
+
+!!! info "Under a checkpoint the calls overlap with `ORCHESTRATOR_DURABLE_PARALLEL`"
+    A durable run executes the calls of a turn one at a time by default (3
+    turns of 4 calls: 636 ms against 194 ms without a checkpoint). With
+    `ORCHESTRATOR_DURABLE_PARALLEL=true` they overlap exactly as they do
+    without one, at most 8 at once. Replay does not depend on the order they
+    ran in (a step is keyed by tool, arguments and occurrence, and the store
+    serialises every save), the occurrences are drawn up front in emission
+    order, and a checkpoint holding a pre-content-addressed (positional) step
+    keeps the turn sequential. See
+    [Workflows › concurrent durable fan-out](workflows.md#concurrent-durable-fan-out).
 
 !!! danger "Gates run strictly in order, before anything executes"
     Every call of the turn is resolved, argument-checked and gated in emission
@@ -400,7 +459,7 @@ crew = Crew(
 result = await crew.run(inputs={"topic": "vector databases"})
 result.final          # the last task's output
 result.task_results   # per-task: name, output, text, agent_index,
-                      #           latency_ms, cost_usd, review
+                      #           latency_ms, cost_usd, review, reviewed
 ```
 
 - **Processes** — `process="sequential"` (default) threads each task's output
@@ -442,9 +501,14 @@ construction. Each task runs a bounded delegate → execute → review cycle
 
 Any manager LLM failure (brief, review call, or malformed review JSON)
 **fails open**: the worker output is accepted as `approved` and a warning is
-logged — coordination is never allowed to block delivery. Tasks still run in
-order, with each accepted output threading into the next task's context as in
-the sequential process.
+logged — coordination is never allowed to block delivery. A model reviewing a
+model is not an approval gate, so the crew does not refuse a deliverable it could
+not have judged. What it does is say so: `TaskResult.reviewed` is `True` when the
+manager actually judged the output (approved or asked for a revision), and `False`
+when the review could not be obtained or read and the approval is a default, so a
+caller that routes a deliverable on `review == "approved"` can tell the two apart.
+Tasks still run in order, with each accepted output threading into the next task's
+context as in the sequential process.
 
 ```python
 from baselith.core.agent import Agent, Crew, Task
@@ -461,6 +525,7 @@ crew = Crew(
 )
 result = await crew.run(inputs={"topic": "vector databases"})
 result.task_results[0].review   # "approved" | "revised"
+result.task_results[0].reviewed # True: the manager judged it. False: it did not run
 ```
 
 ### Coordination tax (latency & cost accounting)
@@ -510,15 +575,36 @@ crew = Crew(agents=[researcher, writer], tasks=[...], handoff=PROTECTED_HANDOFF)
 ```
 
 `RAW_HANDOFF` switches all of it off and reproduces the text a crew has always
-produced, byte for byte. **`raw` is the default**: the prompt a task receives is
-observable behaviour of a stable package, a cut is lossy, and whether a
-downstream task still follows its own description when the previous output is
-marked as data is a property of the model, to be checked on yours (see the measurements below). A deployment
-chooses once with `ORCHESTRATOR_CREW_HANDOFF=protected` or `strict` (the value is read
-case-insensitively); `Crew(handoff=...)` always wins over the setting, and a
-`handoff` that is not a `HandoffPolicy` is refused with a `TypeError` at
-construction. If the setting cannot be read the crew keeps handing outputs over
-raw and logs one warning, so a misconfiguration is visible rather than silent. In the hierarchical process the manager's
+produced, byte for byte. **`raw` is the default today and `protected` becomes the
+default in 2.0** (see [Upgrade Notes](../advanced/upgrade-notes.md)): the prompt a
+task receives is observable behaviour of a stable package, a cut is lossy, and whether
+a downstream task still follows its own description when the previous output is
+marked as data is a property of the model, to be checked on yours (see the
+measurements below). A deployment chooses once with `ORCHESTRATOR_CREW_HANDOFF=raw`,
+`protected` or `strict` (the value is read case-insensitively); a process that never
+chose logs one warning and raises one `DeprecationWarning` saying so. `Crew(handoff=...)`
+always wins over the setting, and a `handoff` that is not a `HandoffPolicy` is refused
+with a `TypeError` at construction. **A setting that is set to something that names
+no mode (`ORCHESTRATOR_CREW_HANDOFF=stict`) is refused**: a `Crew` or an
+`LLMManagerSelector` built without a policy of its own raises `HandoffConfigError`
+(a `ValueError`) at construction, naming the variable and the three modes, and the
+reader raises it again if a component built earlier asks. It used to resolve to
+`raw` with one warning, which left an operator who typed `strict` believing outputs
+were scanned while they went across unscanned. An unset variable, and one passed
+through blank (`ORCHESTRATOR_CREW_HANDOFF=`), still take the default `raw`; the
+default itself does not change before 2.0. If the configuration layer itself cannot
+be loaded the crew keeps handing outputs over raw and logs one warning, so trouble
+elsewhere in the configuration does not change what a crew sends. An output that is cut to its budget is logged
+(`handoff_output_truncated`, with the source and the sizes).
+
+**A durable run keeps its hand-off.** A durable step is keyed by a hash of its prompt,
+and every prompt after the first embeds the hand-off, so a run that resumed under a
+different mode would run its later tasks again. `Crew.run(checkpoint=...)` records the
+mode it starts under as a step of its own (category `crew_handoff`) and every later
+pass reads it back; a run recorded before that existed keeps the setting if an
+operator set one and `raw` otherwise; a crew given `handoff=` records nothing. The
+decision is `pinned_handoff` in `baselith.core.agent._crew_durable`, and
+`CheckpointScope.has_recorded_steps` is what tells a new run from a recorded one. In the hierarchical process the manager's
 delegation brief and its review feedback are the manager's own instructions to
 the worker, so they are cut to the per-output budget but neither scanned nor
 enveloped (the manager's brief and feedback can still relay what it read, which
@@ -548,7 +634,15 @@ carries an instruction addressed to the model (`ai_directive`) or a zero-click
 exfiltration link (`exfil_link`) is replaced by `[… paragraph withheld: … …]`
 while the others pass unchanged. Text with no such finding is byte-identical to
 the protected rendering. Each withholding is logged with the source and the
-kinds (`handoff_directive_withheld`).
+kinds (`handoff_directive_withheld`). In a `hierarchical` crew the manager's own
+words are scanned the same way under `strict`: the delegation brief and the review
+feedback (sources `crew_manager:brief` and `crew_manager:feedback`) go through the
+same paragraph quarantine before they reach the worker, because a manager that read a
+hostile deliverable can copy its instruction into the brief it writes. The brief is
+never wrapped in the envelope, and a policy that withholds whole outputs
+(`on_directive="withhold"`) still quarantines paragraphs of a brief rather than
+erasing it. `raw` and `protected` leave the brief and the feedback exactly as they
+were: bounded, unscanned.
 
 ```python
 from baselith.core.agent import STRICT_HANDOFF, HandoffPolicy

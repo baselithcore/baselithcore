@@ -167,7 +167,7 @@ This enables a high-level overview of capabilities across the entire multi-agent
 
 ## 5. API Endpoints
 
-The framework exposes seven REST endpoints under `/api/backstage`. All require `admin` or `job` credentials.
+The framework exposes seven REST endpoints under `/api/backstage`. All require `admin` or `job` credentials **of the platform tenant** (`PLATFORM_TENANT_ID`, default `default`): the export lists and publishes the whole deployment's plugin catalog, so a token bound to another tenant gets `403` even with the `admin` role. See [Platform tenant](../advanced/security.md#platform-tenant).
 
 ### `GET /api/backstage/entities`
 

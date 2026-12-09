@@ -34,6 +34,7 @@ from baselith.core.observability.logging import get_logger
 from .builder import NodeType, WorkflowDefinition
 from .catalog import WorkflowCatalog
 from .executor import ExecutionStatus, WorkflowExecutor, WorkflowResult
+from .run_gate import gate_needs_checkpoint, run_gate_kwargs
 
 logger = get_logger(__name__)
 
@@ -101,8 +102,9 @@ class RunRecord:
 def contains_human_gate(workflow: WorkflowDefinition, _depth: int = 0) -> bool:
     """Whether ``workflow`` (or a nested one) has a HUMAN node.
 
-    Only such workflows run under a checkpoint: a durable run needs every node
-    output to be JSON-serializable, a cost the rest do not have to pay.
+    Only such workflows run under a checkpoint (and those whose nodes
+    ``WORKFLOWS_AUTONOMY_LEVEL`` could hold for approval): a durable run needs
+    every node output to be JSON-serializable, a cost the rest do not have to pay.
     """
     for node in workflow.nodes:
         if node.type is NodeType.HUMAN:
@@ -386,6 +388,7 @@ class WorkflowRuntime:
         """Run once. The caller has already reserved an in-flight slot."""
         from baselith.core.orchestration.autonomy import ApprovalPendingError
         from baselith.core.orchestration.checkpoint import CheckpointLeaseHeldError
+        from baselith.core.orchestration.checkpoint_principal import RunPrincipalScope
 
         record = record or self._new_record(
             workflow, source, run_id or uuid.uuid4().hex
@@ -393,10 +396,20 @@ class WorkflowRuntime:
         record.status = RUNNING
         manager = None
         result: WorkflowResult | None = None
+        identity = RunPrincipalScope()
         try:
             manager = await self._open_checkpoint(workflow, input_data, record, resume)
+            if resume and manager is not None:
+                # The run continues under the identity it started with.
+                checkpoint = manager.checkpoint
+                identity.rebind(checkpoint.inputs, checkpoint.tenant_id)
+            # With WORKFLOWS_AUTONOMY_LEVEL set the run carries an approval
+            # policy; unset, this adds nothing and the call is what it was.
+            gate = run_gate_kwargs(self._config, workflow, record.run_id, manager)
             result = await asyncio.wait_for(
-                self._factory().execute(workflow, input_data, checkpoint=manager),
+                self._factory().execute(
+                    workflow, input_data, checkpoint=manager, **gate
+                ),
                 timeout=self._config.run_timeout_seconds,
             )
             record.output = result.output
@@ -426,6 +439,7 @@ class WorkflowRuntime:
             record.status, record.error = FAILED, f"{type(exc).__name__}: {exc}"
             await self._fail_checkpoint(manager, record.error)
         finally:
+            identity.release()
             self._inflight -= 1
             if manager is not None:
                 await manager.end_attempt()
@@ -445,7 +459,9 @@ class WorkflowRuntime:
         record: RunRecord,
         resume: bool,
     ) -> Any | None:
-        if not contains_human_gate(workflow):
+        if not contains_human_gate(workflow) and not gate_needs_checkpoint(
+            self._config, workflow
+        ):
             return None
         store = self._store()
         if store is None:

@@ -20,7 +20,6 @@ a reviewer still has to decide, for any surface that lists them.
 
 from __future__ import annotations
 
-import asyncio
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
@@ -396,10 +395,10 @@ def _pending_from(run_id: str, checkpoint: Any) -> PendingApproval | None:
     )
 
 
-async def _load_pending(store: Any, run_id: str) -> PendingApproval | None:
-    """Load and shape one run; a corrupt row is skipped, never raised."""
+def _shape_pending(run_id: str, checkpoint: Any) -> PendingApproval | None:
+    """Shape one loaded run; a corrupt row is skipped, never raised."""
     try:
-        return _pending_from(run_id, await store.load(run_id))
+        return _pending_from(run_id, checkpoint)
     except Exception:  # silent-ok: one corrupt row must not hide the others
         logger.debug("pending_approval_row_skipped run=%s", run_id, exc_info=True)
         return None
@@ -410,6 +409,7 @@ async def _collect_pending(
 ) -> list[PendingApproval]:
     from baselith.core.orchestration.checkpoint import STATUS_AWAITING_APPROVAL
     from baselith.core.orchestration.checkpoint_history import list_runs
+    from baselith.core.orchestration.checkpoint_projection import load_checkpoints
 
     rows = await list_runs(
         store,
@@ -426,8 +426,12 @@ async def _collect_pending(
     found: list[PendingApproval] = []
     for start in range(0, len(run_ids), _LOAD_BATCH):
         batch = run_ids[start : start + _LOAD_BATCH]
-        loaded = await asyncio.gather(*(_load_pending(store, r) for r in batch))
-        found.extend(entry for entry in loaded if entry is not None)
+        # One ``run_id = ANY(...)`` statement per batch on a store that has
+        # ``load_many``; the 50-way gather of ``load`` calls this replaced queued
+        # on a pool of ~20 connections and still ran 50 statements.
+        loaded = await load_checkpoints(store, batch)
+        shaped = (_shape_pending(run_id, loaded.get(run_id)) for run_id in batch)
+        found.extend(entry for entry in shaped if entry is not None)
         if len(found) >= limit:
             break
     return found[:limit]

@@ -17,7 +17,12 @@ either protocol era:
 * Authorization is caller-supplied: static ``headers``, and/or an ``auth``
   provider evaluated for **every** request (token refresh), and/or an
   ``on_unauthorized`` hook that may supply fresh headers for one retry after a
-  401. Credentials are never logged and never placed in an error message.
+  401. Credentials are never logged and never placed in an error message, and
+  they never travel over plain ``http`` to a host that may be public: the same
+  rule as every other client (:mod:`baselith.core.security.cleartext`) refuses
+  the transport at construction when it holds a credential, and any request
+  whose headers (including those an ``auth`` provider or the 401 hook just
+  returned) carry one.
 
 The server is untrusted, so the transport bounds everything it controls:
 ``max_response_bytes`` caps a JSON body and the accumulated SSE stream, a
@@ -60,6 +65,10 @@ from baselith.core.mcp.reply_matching import (
     is_server_request,
 )
 from baselith.core.observability.logging import get_logger
+from baselith.core.security.cleartext import (
+    InsecureCredentialTransportError,
+    assert_credentials_may_travel,
+)
 from baselith.core.security.http import create_hardened_async_client
 from baselith.core.security.ssrf import SsrfError, SsrfPolicy
 
@@ -113,6 +122,8 @@ class HTTPClientTransport:
 
         Raises:
             ValueError: ``allowed_hosts`` is given and the URL host is not in it.
+            MCPBlockedError: The URL is plain ``http`` to a host that may be
+                public and ``headers`` carry a credential or ``auth`` is set.
         """
         self.url = url
         self._headers = dict(headers or {})
@@ -133,6 +144,8 @@ class HTTPClientTransport:
                 f"MCP endpoint host {host!r} is not in the allowed host list"
             )
         mcp_config = get_mcp_config()
+        self._internal_ok = bool(mcp_config.mcp_allow_internal_endpoints)
+        self._check_credentials(self._headers, carries_credentials=auth is not None)
         self._client = create_hardened_async_client(
             policy=SsrfPolicy(
                 allow_internal=mcp_config.mcp_allow_internal_endpoints,
@@ -145,6 +158,28 @@ class HTTPClientTransport:
 
     # ------------------------------------------------------------------ headers
 
+    def _check_credentials(
+        self, headers: Mapping[str, str], *, carries_credentials: bool = False
+    ) -> None:
+        """Refuse to put a credential on a plain-http public endpoint.
+
+        Raises:
+            MCPBlockedError: ``headers`` hold a credential (or the request is
+                credentialed by an auth provider) and the URL is plain ``http``
+                to a host that may be on the public internet.
+        """
+        try:
+            assert_credentials_may_travel(
+                self.url,
+                headers,
+                carries_credentials=carries_credentials,
+                internal_allowed=self._internal_ok,
+            )
+        except InsecureCredentialTransportError as exc:
+            raise MCPBlockedError(
+                f"MCP request blocked by egress policy: {exc}"
+            ) from exc
+
     async def _request_headers(
         self,
         message: dict[str, Any] | None = None,
@@ -155,6 +190,9 @@ class HTTPClientTransport:
             base.update(await self._auth())
         if override:
             base.update(override)
+        # Checked on what is about to be sent, not on what was configured: an
+        # auth provider or the 401 hook may only now return the credential.
+        self._check_credentials(base)
         headers = {
             "Accept": _ACCEPT,
             **{k: v for k, v in base.items() if k.lower() != "accept-encoding"},
@@ -214,6 +252,8 @@ class HTTPClientTransport:
             raise MCPTransportError(
                 f"MCP request exceeded the {self._total_timeout:g}s total deadline"
             ) from exc
+        except MCPBlockedError:
+            raise
         except SsrfError as exc:
             raise MCPBlockedError(
                 f"MCP request blocked by egress policy: {exc}"

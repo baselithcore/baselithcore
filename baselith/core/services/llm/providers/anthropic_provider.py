@@ -21,6 +21,7 @@ from baselith.core.services.llm.exceptions import LLMProviderError, describe_exc
 from baselith.core.services.llm.messages import Message
 from baselith.core.services.llm.providers._anthropic_mapping import (
     _build_system_param,
+    _build_user_content,
 )
 from baselith.core.services.llm.providers._anthropic_request import (
     RESERVED_KWARGS,
@@ -28,10 +29,6 @@ from baselith.core.services.llm.providers._anthropic_request import (
     forwardable_kwargs,
 )
 from baselith.core.services.llm.providers._anthropic_response import check_stop_reason
-from baselith.core.services.llm.stop_reasons import (
-    MAX_PAUSE_TURN_CONTINUATIONS,
-    is_paused,
-)
 from baselith.core.services.llm.tool_calling import (
     LLMResult,
     LLMToolSpec,
@@ -59,6 +56,10 @@ class AnthropicProvider:
     # thinking replays verbatim, and an append-only history keeps the prompt
     # prefix cacheable across iterations.
     supports_messages: bool = True
+
+    # Streamed message turns (``generate_messages_stream``): text deltas as they
+    # arrive, tool calls delivered whole on the final result.
+    supports_streaming_tools: bool = True
 
     #: Serving backends. ``api`` (default) needs an Anthropic key; ``bedrock``
     #: and ``vertex`` use the Anthropic SDK's native cloud clients, which
@@ -208,70 +209,17 @@ class AnthropicProvider:
     ) -> tuple[Any, list[Any], Usage]:
         """Run one turn, resuming ``pause_turn`` up to the continuation budget.
 
-        A long-running turn can come back with ``stop_reason == "pause_turn"``
-        and *no* end to the work: the API expects the conversation to be resent
-        with the partial assistant content appended. Returning it as a finished
-        answer silently truncates whatever the model was doing, so the loop is
-        closed here — the only layer holding the wire-level message list.
-
-        Args:
-            kwargs: Caller kwargs (for betas/headers routing).
-            create_kwargs: Fully-shaped request for ``messages.create``.
-
-        A continuation that fails is NOT fatal: the turns already completed
-        were billed and their content is real, so the partial answer is
-        returned with ``stop_reason == "pause_turn"`` (the caller can see it is
-        unfinished) instead of discarding paid-for work. A failure on the first
-        call has nothing to fall back on and propagates.
+        Body lives in ``_anthropic_create`` (module size cap).
 
         Returns:
             tuple: the final response, every content block across turns, and
             the merged usage (each continuation is billed separately).
         """
-        api, extra = self._messages_api(kwargs)
-        messages = list(create_kwargs.get("messages") or [])
-        blocks: list[Any] = []
-        usage = Usage()
-        response: Any = None
-        #: The last response that asked to be resumed; the answer a failed
-        #: continuation falls back to (always set once turn > 0).
-        paused_response: Any = None
-
-        for turn in range(MAX_PAUSE_TURN_CONTINUATIONS + 1):
-            try:
-                response = await api.create(
-                    **{**create_kwargs, "messages": messages}, **extra
-                )
-            except Exception as exc:
-                if turn == 0:
-                    raise
-                logger.warning(
-                    "anthropic_pause_turn_continuation_failed",
-                    extra={
-                        "model": create_kwargs.get("model"),
-                        "turn": turn,
-                        "error": describe_exception(exc),
-                    },
-                )
-                return paused_response, blocks, usage
-            turn_blocks = list(response.content or [])
-            blocks.extend(turn_blocks)
-            usage = usage.merge(Usage.from_anthropic(getattr(response, "usage", None)))
-            if not is_paused(getattr(response, "stop_reason", None)):
-                return response, blocks, usage
-            # Held so a failed continuation can still answer with the paused
-            # stop reason rather than a success the model never reached.
-            paused_response = response
-            messages = [*messages, {"role": "assistant", "content": turn_blocks}]
-
-        logger.warning(
-            "anthropic_pause_turn_budget_exhausted",
-            extra={
-                "model": create_kwargs.get("model"),
-                "continuations": MAX_PAUSE_TURN_CONTINUATIONS,
-            },
+        from baselith.core.services.llm.providers._anthropic_create import (
+            create_with_continuation,
         )
-        return response, blocks, usage
+
+        return await create_with_continuation(self, kwargs, create_kwargs)
 
     @staticmethod
     def _record_usage(kwargs: dict[str, Any], usage: Usage) -> None:
@@ -324,7 +272,14 @@ class AnthropicProvider:
 
             create_kwargs: dict[str, Any] = {
                 "model": model,
-                "messages": [{"role": "user", "content": prompt}],
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": _build_user_content(
+                            prompt, prefix_chars=len(system_prompt)
+                        ),
+                    }
+                ],
                 "system": _build_system_param(system_prompt),
                 **build_request_kwargs(model, kwargs),
                 **forwardable_kwargs(kwargs),
@@ -428,6 +383,42 @@ class AnthropicProvider:
         return await generate_messages(
             self, messages, model, tools=tools, system=system, **kwargs
         )
+
+    # An async generator: errors surface during iteration, and a half-consumed
+    # stream must never be retried (it would duplicate delivered text).
+    @get_circuit_breaker("anthropic_provider")
+    async def generate_messages_stream(
+        self,
+        messages: list[Message],
+        model: str,
+        *,
+        tools: list[LLMToolSpec] | None = None,
+        system: str | None = None,
+        **kwargs: Any,
+    ) -> AsyncIterator[Any]:
+        """Stream one turn from a neutral message history.
+
+        Body lives in ``_anthropic_messages_stream`` (module size cap).
+
+        Args:
+            messages: Conversation so far, oldest first.
+            model: Model name.
+            tools: Tools the model may call (delivered whole, never streamed).
+            system: System prompt; carries the prompt-cache breakpoint.
+            **kwargs: Same surface as :meth:`generate_messages`.
+
+        Yields:
+            ``TextDelta`` per text chunk, then one ``StreamEnd`` with the
+            authoritative :class:`LLMResult`.
+        """
+        from baselith.core.services.llm.providers._anthropic_messages_stream import (
+            stream_messages,
+        )
+
+        async for event in stream_messages(
+            self, messages, model, tools=tools, system=system, **kwargs
+        ):
+            yield event
 
     # No @retry on the streaming generators: decorating an async generator
     # never retried anything (errors surface during iteration, outside the

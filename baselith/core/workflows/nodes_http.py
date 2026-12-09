@@ -39,6 +39,7 @@ from baselith.core.security.ssrf import SsrfPolicy, resolve_pinned_target
 
 from ._scope import build_scope, render_value
 from .builder import WorkflowNode
+from .node_gate import gate_http_call
 
 if TYPE_CHECKING:
     from .executor import ExecutionContext, WorkflowExecutor
@@ -183,6 +184,10 @@ async def handle_http(
         max_response_bytes: Response cap, at most 10 MiB (default 1 MiB).
         allow_error_status: Return 4xx/5xx instead of failing the node.
 
+    With ``WORKFLOWS_AUTONOMY_LEVEL`` set, the call passes the approval gate
+    first (see :mod:`baselith.core.workflows.node_gate`): a method that writes
+    needs approval at the run's level, ``GET`` does not.
+
     Returns:
         ``{"status", "ok", "content_type", "body"}``; ``body`` is parsed JSON
         for JSON responses and text otherwise.
@@ -213,6 +218,19 @@ async def handle_http(
         request["json"] = render_value(config["json"], scope)
     elif config.get("body") is not None:
         request["content"] = str(render_value(config["body"], scope)).encode("utf-8")
+
+    # Approval of a call that writes, when the run carries a policy (opt-in:
+    # WORKFLOWS_AUTONOMY_LEVEL). Before anything leaves the process, and with
+    # what the call would send; a redaction a hook asked for is applied here.
+    url, headers, request = await gate_http_call(
+        context,
+        node,
+        method=method,
+        url=url,
+        headers=headers,
+        request=request,
+        credential=credential.name if credential is not None else None,
+    )
 
     policy = _policy()
     pinned_url, host = await asyncio.to_thread(resolve_pinned_target, url, policy)

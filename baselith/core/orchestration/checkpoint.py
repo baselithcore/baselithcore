@@ -313,6 +313,7 @@ class CheckpointManager(ApprovalGateMixin, LeaseHolder, ScopeHost):
         *,
         category: str = "tool",
         occurrence: int | None = None,
+        persisted_args: Any | None = None,
     ) -> Any:
         """Execute (or replay) one idempotent tool step.
 
@@ -329,6 +330,13 @@ class CheckpointManager(ApprovalGateMixin, LeaseHolder, ScopeHost):
             category: Step category for the trajectory record.
             occurrence: Occurrence number from :meth:`next_occurrence`; drawn
                 here when omitted.
+            persisted_args: What the step and the trajectory **store** as the
+                call's arguments, when that is not what keys it. A pre-hook
+                that had an argument redacted (an IBAN, a token) hands the
+                redacted copy here: the key keeps being derived from ``args``
+                (what was asked for, so a resumed run still replays the step),
+                while the stored record never holds what the hook masked.
+                ``None`` stores ``args``.
 
         Returns:
             The tool result (freshly computed or replayed).
@@ -371,9 +379,10 @@ class CheckpointManager(ApprovalGateMixin, LeaseHolder, ScopeHost):
         publish_run_event(
             self.run_id, EventType.TOOL_RESULT, {**step_meta, "replayed": False}
         )
+        stored_args = args if persisted_args is None else persisted_args
         entry = {
             "tool_name": tool_name,
-            "args": args,
+            "args": stored_args,
             "result": result,
             "category": category,
             "at": time.time(),
@@ -381,7 +390,7 @@ class CheckpointManager(ApprovalGateMixin, LeaseHolder, ScopeHost):
         trajectory_entry = {
             "cursor": cursor,
             "tool": tool_name,
-            "args": args,
+            "args": stored_args,
             "category": category,
         }
         self.checkpoint.steps[key] = entry

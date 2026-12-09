@@ -34,7 +34,11 @@ import json
 import time
 from typing import TYPE_CHECKING, Any
 
-from baselith.core.agent._safety import destructive_denial
+from baselith.core.agent._safety import (
+    ambient_gate_for,
+    destructive_denial,
+    note_undeclared_category,
+)
 from baselith.core.agent._tool_ledger import (
     EMPTY_RESULT_NOTE as _EMPTY_RESULT_NOTE,
 )
@@ -46,6 +50,7 @@ from baselith.core.orchestration.idempotency import (
     claim_call,
 )
 from baselith.core.orchestration.tool_output import escape_untrusted_markers
+from baselith.core.reasoning.react_failure import failure_fragment
 from baselith.core.reasoning.react_tool_gate import (
     dispatch_post_hook,
     gate_denial,
@@ -95,16 +100,19 @@ def gate_context(agent: Agent) -> dict[str, Any]:
     why ``tenant_id`` is always present even when it is ``None``: the
     chokepoint short-circuits on an empty context.
 
-    The budget is picked up *ambiently* because one exists to pick up
-    (``budget_context`` publishes the active request's). There is no equivalent
-    for the autonomy policy — it is owned by whoever constructed the
-    orchestrator or the parallel executor, never published to the async context
-    — so the approval gate here is **inert unless a host injects a policy**,
-    by setting ``agent._autonomy_policy`` (and optionally
-    ``_human_intervention`` / ``_checkpoint``) the way ``_tool_hooks`` is
-    injected. Manufacturing a default ``AutonomyPolicy()`` instead would start
-    demanding approval for every effectful tool of every existing typed agent,
-    with no channel to approve on — a fail-closed break, not a fix.
+    The budget is picked up *ambiently*, and so are the request's approval
+    controls: ``Orchestrator.process`` publishes its autonomy policy, approval
+    channel and checkpoint (:func:`~baselith.core.orchestration.budget_context.activate_request_gate`),
+    and an agent left at the default takes them (:func:`ambient_gate_for`), so
+    one a plugin handler builds inside a request is gated by the policy the
+    request runs under. An agent with its own policy (or an explicit ``None``)
+    keeps it, and a host can still inject ``agent._autonomy_policy`` (and
+    optionally ``_human_intervention`` / ``_checkpoint``) the way
+    ``_tool_hooks`` is injected. Outside any request there is nothing ambient,
+    and the approval gate is **inert unless a host injects a policy**:
+    manufacturing a default ``AutonomyPolicy()`` there would start demanding
+    approval for every effectful tool of every standalone typed agent, with no
+    channel to approve on — a fail-closed break, not a fix.
     """
     from baselith.core.orchestration.budget_context import get_active_budget
 
@@ -122,6 +130,16 @@ def gate_context(agent: Agent) -> dict[str, Any]:
         value = getattr(agent, attribute, None)
         if value is not None:
             context[key] = value
+    gate = ambient_gate_for(agent)
+    if gate is not None:
+        # The request's own controls fill only what the agent does not carry.
+        for key, value in (
+            ("autonomy_policy", gate.autonomy_policy),
+            ("human_intervention", gate.human_intervention),
+            ("checkpoint", gate.checkpoint),
+        ):
+            if value is not None and key not in context:
+                context[key] = value
     # Who is calling, for the hook events (an explicit ``agent_id`` attribute,
     # else the contract's declared name). The run id is added by the loop,
     # which knows the run-level id.
@@ -327,6 +345,13 @@ async def _prepare(
     refused = destructive_denial(agent, definition)
     if refused is not None:
         return None, _runtime_error(refused), call
+    if not definition.category_declared and ambient_gate_for(agent) is not None:
+        # A tool nobody declared keeps running as it always did: the request's
+        # policy gates the categories authors wrote down, not a plain callable
+        # (refusing those would break every existing typed agent). It still
+        # passes the contract, hooks, budget, rate limit and audit.
+        note_undeclared_category(definition)
+        context = {k: v for k, v in context.items() if k != "autonomy_policy"}
 
     gated = (
         await _gate(definition, call, context)
@@ -428,9 +453,12 @@ async def _dispatch(
             # Record the failure so the key is re-claimable: the effect did not
             # land, and a retry of this run must be allowed to try again.
             await ledger.fail(key, str(exc))
+        # The prefix and the tool name are the runtime's; what the tool said
+        # (an HTTP tool may put the remote body in its exception) is bounded,
+        # scanned and sealed in the untrusted envelope.
         failure = (
             f"Error: tool {escape_untrusted_markers(call.name)} failed: "
-            f"{escape_untrusted_markers(str(exc))}"
+            f"{failure_fragment(call.name, str(exc), fallback=type(exc).__name__)}"
         )
         return failure, False, failure
 

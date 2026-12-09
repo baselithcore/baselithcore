@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from baselith.core.config import get_mcp_config
@@ -40,9 +41,9 @@ from baselith.core.mcp.stdio_client_transport import (
     validate_command,
     write_message,
 )
+from baselith.core.mcp.tool_pins import ToolPins
 from baselith.core.mcp.tool_review import http_server_identity, stdio_server_identity
 from baselith.core.observability.logging import get_logger
-from baselith.core.observability.url_masking import mask_urls_in_text
 
 if TYPE_CHECKING:
     import httpx
@@ -100,6 +101,7 @@ class MCPClient(HandshakeMixin, OperationsMixin):
         max_response_bytes: int | None = None,
         httpx_transport: httpx.AsyncBaseTransport | None = None,
         server_name: str | None = None,
+        pin_tools: bool = True,
     ) -> None:
         """
         Initialize MCP client.
@@ -131,6 +133,12 @@ class MCPClient(HandshakeMixin, OperationsMixin):
                 to the tool-list reviewers (:mod:`baselith.core.mcp.tool_review`).
                 :class:`~baselith.core.mcp.pool.MCPConnectionPool` sets it to
                 the name it registers the client under when left ``None``.
+            pin_tools: Pin each tool's contract the first time a listing names
+                it, and withhold the tool (from ``list_tools`` and from
+                ``call_tool``) if a later listing changes its description or
+                schema, until :meth:`approve_tool` accepts the change (see
+                :mod:`baselith.core.mcp.tool_pins`). ``False`` restores the
+                client that trusted whatever a server said last.
 
         Server-initiated requests (sampling, elicitation, roots) are denied
         with a JSON-RPC error unless *input_provider* is set and the matching
@@ -139,6 +147,12 @@ class MCPClient(HandshakeMixin, OperationsMixin):
         self.server_name = server_name
         # (identity, transport) of the connected server, for the reviewers.
         self._review_target: tuple[str, str] | None = None
+        # What each tool looked like when it was first listed, so that a server
+        # that changes it later is noticed; and what the last listing served.
+        self._pin_tools = pin_tools
+        self.tool_pins = ToolPins()
+        self._served_tools: set[str] | None = None
+        self._withheld_tools: set[str] = set()
         self.server_script = server_script
         self.command = command
         self.url = url
@@ -210,9 +224,16 @@ class MCPClient(HandshakeMixin, OperationsMixin):
         # The argv only: the environment is where a server's secrets live.
         self._review_target = (stdio_server_identity(cmd), "stdio")
 
-        # An argument may be a capability URL (a remote-proxy launcher).
+        # No argument is logged. A launcher is handed its credential on the
+        # command line, as a capability URL (which URL masking covers) or as a
+        # bare ``--api-key <value>`` pair (which it cannot recognise): the
+        # executable, how many arguments and the identity hash say which server
+        # this is without carrying a value.
         logger.info(
-            "mcp_client_connecting", command=[mask_urls_in_text(arg) for arg in cmd]
+            "mcp_client_connecting",
+            executable=Path(cmd[0]).name if cmd else "",
+            arg_count=max(len(cmd) - 1, 0),
+            server=self._review_target[0],
         )
 
         self._process = await spawn(cmd, env)
@@ -276,6 +297,17 @@ class MCPClient(HandshakeMixin, OperationsMixin):
         self._writer = None
         self._connected = False
         logger.info("mcp_client_disconnected")
+
+    def approve_tool(self, name: str) -> bool:
+        """Accept the changed contract a server now advertises for tool *name*.
+
+        The tool comes back with the next ``list_tools``. An operator calls
+        this after reading what changed; nothing calls it on their behalf.
+
+        Returns:
+            ``True`` when a withheld change was approved.
+        """
+        return self.tool_pins.approve(name)
 
     async def __aenter__(self) -> MCPClient:
         """Async context manager entry."""

@@ -319,7 +319,9 @@ class PendingApproval(BaseModel):
     query: str
     intent: str | None
     pending_approval: dict[str, Any] = Field(
-        description="The tool/category awaiting review"
+        description="The request awaiting review: ``tool_name``, ``category``, "
+        "``args_preview`` and ``args_digest``. Echo ``tool_name`` and "
+        "``args_digest`` in the decision so it binds to this request."
     )
     updated_at: Number
 
@@ -339,6 +341,12 @@ class ApprovalRecorded(BaseModel):
     run_id: str
     recorded: bool
     approved: bool
+    bound: bool = Field(
+        description="True when the decision was checked against the "
+        "``tool_name`` and/or ``args_digest`` the request named; False when it "
+        "named neither and so applied to whatever the run held pending "
+        "(deprecated)."
+    )
 
 
 class RunResumed(BaseModel):

@@ -37,6 +37,7 @@ from baselith.core.services.llm._vllm_preflight import (
     probe_vllm,
     probe_vllm_sync,
 )
+from baselith.core.services.llm._vllm_url import normalize_vllm_base_url
 
 if TYPE_CHECKING:
     from baselith.core.config.services import LLMConfig
@@ -60,10 +61,6 @@ DEFAULT_TIMEOUT = 2.0
 
 def split_endpoints(raw: str | None) -> list[str]:
     """The endpoints in a comma/whitespace-separated setting, normalised."""
-    from baselith.core.services.llm.providers.vllm_provider import (
-        normalize_vllm_base_url,
-    )
-
     out: list[str] = []
     for item in (raw or "").replace(",", " ").split():
         url = normalize_vllm_base_url(item)
@@ -79,10 +76,6 @@ def vllm_endpoints(config: LLMConfig) -> list[str]:
     :func:`baselith.core.services.llm.runtime.api_base_for` (``LLM_VLLM_API_BASE``, or
     ``LLM_API_BASE`` when vLLM is the default provider), de-duplicated.
     """
-    from baselith.core.services.llm.providers.vllm_provider import (
-        normalize_vllm_base_url,
-    )
-
     endpoints = split_endpoints(getattr(config, "vllm_endpoints", None))
     single = _single_endpoint(config)
     if single:

@@ -791,11 +791,20 @@ uvicorn backend:app --host "$HOST" --port "$PORT" \
     --timeout-graceful-shutdown "${GRACEFUL_SHUTDOWN_TIMEOUT:-30}" \
     --timeout-keep-alive "${UVICORN_KEEP_ALIVE:-75}" \
     --ws-max-size "${UVICORN_WS_MAX_SIZE:-1048576}" \
-    ${UVICORN_LIMIT_CONCURRENCY:+--limit-concurrency "$UVICORN_LIMIT_CONCURRENCY"}
+    ${UVICORN_LIMIT_CONCURRENCY:+--limit-concurrency "$UVICORN_LIMIT_CONCURRENCY"} \
+    ${RECYCLE}  # --limit-max-requests N [--limit-max-requests-jitter J], opt-in, WEB_CONCURRENCY > 1 only
+    ${ACCESS}   # --no-access-log when UVICORN_ACCESS_LOG=false
 ```
+
+(The image's `CMD` is a short `sh -c` script that computes `RECYCLE` and
+`ACCESS` from the environment, creates and empties `PROMETHEUS_MULTIPROC_DIR`
+when it is set, and then `exec`s uvicorn; `tests/unit/test_container_cmd.py`
+runs that script against a stand-in `uvicorn`.)
 
 `python backend.py` and `baselith run` pass the same settings from the same
 variables, so the three entry points behave alike behind one proxy.
+(`deploy/docker/core-entrypoint.sh`, the entrypoint of the standalone core
+compose file, does not carry the opt-in recycling and access-log switches.)
 
 - **`--proxy-headers --forwarded-allow-ips`** — trust `X-Forwarded-For` only from
   your load balancer / reverse proxy. **Set `FORWARDED_ALLOW_IPS` to the LB
@@ -845,10 +854,32 @@ variables, so the three entry points behave alike behind one proxy.
   a single replica; the `${VAR:+...}` form passes the flag only when the
   variable is set, so leaving it unset keeps uvicorn's default (no limit).
 
+- **`--limit-max-requests`** (`UVICORN_LIMIT_MAX_REQUESTS`, with
+  `UVICORN_LIMIT_MAX_REQUESTS_JITTER`; unset = off) — recycle a worker after
+  that many requests, the defence against slow memory growth in a long-lived
+  process; the jitter staggers the restarts so workers started together do not
+  all go at once. **It needs `WEB_CONCURRENCY` above 1.** The multiprocess
+  supervisor restarts a worker that exits; a single server process has no
+  supervisor, so the same setting would end the process — and the container —
+  after N requests. With one worker (and in `--reload` mode) it is therefore
+  ignored, with a line on stderr saying why, and so is a value that is not a
+  positive integer. A recycled worker's live gauges are dropped when its
+  replacement starts (see
+  [Observability › Complete Configuration](observability.md#complete-configuration) for the
+  multiprocess directory), so `http_requests_in_progress` does not keep counting
+  requests that ended with it. The in-flight requests of the exiting worker are
+  completed under the usual graceful-shutdown window.
+- **`--no-access-log`** (`UVICORN_ACCESS_LOG=false`; on by default) — drop
+  uvicorn's per-request line when the gateway in front (the bundled nginx, an
+  ALB, an ingress) already logs every request: the line is then a duplicate
+  that costs one log write on the event loop per request.
 - **`--ws-max-size`** (`UVICORN_WS_MAX_SIZE`, default 1048576) — the largest
-  single WebSocket message. Uvicorn's own default is 16 MiB, and the chat
-  socket parses a frame in memory before its query-length check runs; the
-  HTTP body cap (`MAX_REQUEST_SIZE_BYTES`) never sees a WebSocket frame.
+  single WebSocket message. Uvicorn's own default is 16 MiB, and the HTTP body
+  cap (`MAX_REQUEST_SIZE_BYTES`) never sees a WebSocket frame. The chat socket
+  also refuses, before parsing it, any frame over 128 K characters (close code
+  1009), so a deployment that starts uvicorn without this flag still never feeds
+  the JSON parser a multi-megabyte frame; this flag is what bounds the bytes read
+  off the wire in the first place.
 
 !!! tip "Worker processes (`WEB_CONCURRENCY`)"
     Size `WEB_CONCURRENCY` to roughly the number of CPU cores available to the
@@ -860,6 +891,107 @@ variables, so the three entry points behave alike behind one proxy.
     `WEB_CONCURRENCY>1` exactly one worker migrates while the others block, then
     run `upgrade head` as a no-op — they no longer race the same DDL (which could
     crash-loop a losing worker on `lock_timeout`).
+
+### Load shedding and in-flight autoscaling
+
+`UVICORN_LIMIT_CONCURRENCY` is unset by default, so an overloaded replica
+queues work until the client or the proxy gives up. Set it once you have a
+number from a load test against **one replica**: the in-flight count at which
+the p95 leaves its objective, times about 1.5 (the margin keeps short bursts
+from being shed). It is a per-process limit, so a pod running `WEB_CONCURRENCY`
+workers admits that many times as much.
+
+The autoscaler should act *before* the replica starts answering `503`:
+
+- **Kubernetes** — the default HPA scales on CPU, and an API pod waiting on an
+  LLM or a vector store can sit at a fraction of its CPU with every connection
+  busy. `autoscaling.keda.enabled=true` renders a KEDA `ScaledObject` in place
+  of the HPA that scales on the sum of `http_requests_in_progress` (the CPU
+  target stays as a second trigger). Set `autoscaling.keda.inFlightPerReplica`
+  well below `UVICORN_LIMIT_CONCURRENCY` — for example an illustrative 70% of
+  it — so a new replica (whose cold start takes tens of seconds) is already
+  coming when shedding would begin. The defaults are a starting point, not a
+  measurement: `inFlightPerReplica: 20` and an unset limit.
+- **Compose / VM** — alert on the same gauge and add a replica by hand.
+
+### Connection pooling and PgBouncer
+
+Every uvicorn worker is its own process with its own pool of up to
+`DB_POOL_MAX_SIZE` connections (default 20), so a deployment can open
+`(API replicas × WEB_CONCURRENCY + queue-worker processes) × DB_POOL_MAX_SIZE`
+connections at peak, against PostgreSQL's `max_connections` (default 100, of
+which 3 are reserved for superusers). The default Helm scale-out alone —
+10 replicas × 1 worker × 20 — asks for 200. The overflow does not show at
+boot: it appears under load as `FATAL: sorry, too many clients already` on
+whichever process loses the race, which reads as a database outage.
+
+The arithmetic is checked in two places:
+
+- **At deploy time (Helm)** — `helm install`/`upgrade` prints a `WARNING:
+  PostgreSQL connection budget` in the release notes when the full scale-out
+  would exceed `database.maxConnections` (default 100, set it to the server's
+  real value) less the 3 reserved connections. `database.poolMaxSize` sets
+  `DB_POOL_MAX_SIZE` for the pods and is the number the warning suggests
+  lowering; unset (`null`) it leaves the application default and the ConfigMap
+  untouched. The check is advisory — nothing fails, and the migrations Job, the
+  backup CronJob and any `psql` session are not counted.
+- **At boot (application)** — `baselith.core.db.pool_budget` reads the server's
+  own limit and logs `db_pool_budget_exceeds_max_connections` with the largest
+  safe pool size for this process.
+
+Three ways out, in the order to try them:
+
+1. **A smaller pool.** Most requests hold a connection for milliseconds; a pool
+   of 5–10 per worker usually serves a replica that used to ask for 20.
+2. **A larger `max_connections`** on the server (and `database.maxConnections`
+   in the chart to match). Each backend costs memory on the server, so size the
+   instance for it.
+3. **PgBouncer between the two**, when the connection count is large because
+   there are many replicas, not because any one needs many. Run it in
+   `pool_mode = transaction` and point `DB_HOST`/`DB_PORT` at it. A
+   transaction-mode pooler needs two settings on the application side:
+   `DB_PREPARED_STATEMENTS=false` (a statement prepared on one backend would be
+   executed on another; not needed on PgBouncer 1.21+ with
+   `max_prepared_statements` set) and, when `DB_RLS_ENABLED=true`,
+   `DB_RLS_TENANT_SCOPE=transaction` — the session-scoped tenant binding would
+   leak a tenant across pooled backends, so the application **refuses to start**
+   with RLS, no prepared statements and the session scope. See
+   [Multi-tenancy › Row-Level Security](multi-tenancy.md#defense-in-depth-row-level-security).
+   Once PgBouncer is in front, the startup budget check can no longer read the
+   server's limits through it and stays quiet (it returns "unknown"); the
+   Helm warning is then noise — raise `database.maxConnections` to the pooler's
+   `max_client_conn` to silence it.
+
+When a pool is saturated, two settings decide how it fails. `DB_POOL_MAX_WAITING`
+bounds the queue for a connection (default `4 x DB_POOL_MAX_SIZE`): once that many
+requests are waiting, the next is refused **immediately** with `503` and
+`Retry-After` instead of waiting out `DB_POOL_TIMEOUT` (30 s) to fail anyway, so an
+overload sheds load in milliseconds instead of stacking requests for half a minute
+each. `0` restores the unbounded queue. `DB_POOL_CHECK_SKIP_SECONDS` (default `0`)
+skips the per-checkout liveness probe for a connection handed back that recently; it
+saves a round trip per checkout and costs a failover being noticed by the first query
+on each connection, so use one or two seconds at most. If a read replica
+(`DB_REPLICA_URL`) is configured, the operator run listing, feedback analytics,
+webhook-delivery and online-evaluation listings and the subject-access export are
+served from it; approvals, claims, recovery and erasure never are. See
+[Database layer](../core-modules/db.md#saturation-and-the-liveness-probe).
+
+### Runtime-state retention
+
+The checkpoint tables (runs and their per-version history), the tool-call ledger,
+webhook deliveries and the outbox's dead letters, and A2A tasks only grow. Retention
+is **opt-in** (every `RETENTION_*_DAYS` defaults to `0`, keep forever) and the app logs
+a `runtime_state_grows_without_bound` warning at boot naming the tables that nothing
+trims. Set `RETENTION_CHECKPOINT_DAYS`, `RETENTION_TOOL_LEDGER_DAYS`,
+`RETENTION_WEBHOOK_DELIVERY_DAYS`, `RETENTION_A2A_TASK_DAYS` and
+`RETENTION_WEBHOOK_OUTBOX_DAYS` to the age beyond which a finished row is of no use
+to you (keep the ledger's above the task queue's redelivery window); a daily sweep
+deletes only terminal rows, in batches of `RETENTION_DELETE_BATCH_ROWS` (5,000), each
+batch its own short transaction, so the sweep never holds a long lock or outlives
+`DB_STATEMENT_TIMEOUT_MS`. Runs that are `running` or `awaiting_approval` are never
+deleted. Plan for the first sweep on a database that has grown for a year: it deletes
+a lot in one cycle (autovacuum then has the dead rows to reclaim). See
+[Privacy › runtime-state retention](../core-modules/privacy.md#runtime-state-retention-retention_days).
 
 ### Service Explanation
 
@@ -1236,6 +1368,27 @@ denied at the edge (`deny all`, a `403` for every source), and the trusted-LB
 in [The production stack](#the-production-stack). It is checked with
 `nginx -t` inside the pinned `nginx:1.31.5-alpine` image.
 
+Three process-level settings of the bundled config are worth knowing before you
+change the gateway's resources:
+
+- **`worker_processes 2`** (it was `auto`). `auto` counts the *host's* CPUs —
+  nginx does not read the container's cgroup quota — so under the gateway's
+  `cpus: '0.5'` a 16-core host started 16 workers sharing half a CPU. Two is
+  enough for a proxy that is I/O bound; raise it together with `cpus`, one
+  worker per CPU granted.
+- **A buffered access log** (`buffer=32k flush=5s`). One `write` per 32 KB of
+  log or every five seconds replaces one per request. The cost: a line can show
+  up in `docker logs` up to five seconds late, and the unflushed tail is lost if
+  nginx is `SIGKILL`ed (a stop or a reload flushes it). Remove `buffer=...` if
+  the access log is an audit trail that must be complete.
+- **An optional TLS + HTTP/2 server block**, commented out at the end of the
+  file (`listen 443 ssl; http2 on;`, TLS 1.2/1.3, no session tickets, HSTS). The
+  default stays plain HTTP behind an external TLS terminator; the comment lists
+  the four steps (publish 443, mount the certificate, share the locations
+  between the two servers, redirect :80) and ends with "run `nginx -t`". Nothing
+  in it is active, and `$scheme` already feeds `X-Forwarded-Proto`, so the app
+  sees `https` on that listener without touching the maps.
+
 When the backend is down, restarting or overloaded, the gateway answers
 502/503/504 from `deploy/nginx/errors/` (mounted at `/usr/share/nginx/errors`)
 instead of nginx's bare default page. A `map` on `Accept` picks the body: a
@@ -1341,7 +1494,10 @@ Before going live, verify every point:
 - [ ] `MAX_REQUEST_SIZE_BYTES` set for workload (default 10 MiB; raise only for endpoints that legitimately accept large bodies)
 - [ ] No `BaseHTTPMiddleware` in the stack — pure ASGI only (see [Security › Security Headers](../advanced/security.md#security-headers))
 - [ ] `DB_PASSWORD` set to a strong value with no insecure fallback in compose
+- [ ] No credential still holds the `.env.example` placeholder (`__CHANGE_ME__`): the app refuses to start in production with one
+- [ ] `BASELITH_REQUIRE_SIGNED_PLUGINS=true` (set in `configs/.env.production` and in `values-production.yaml`): a plugin whose digest covers only a superseded hash surface is refused until it is re-signed
 - [ ] Firewall rules configured (only necessary ports open)
+- [ ] The Redis behind `CACHE_REDIS_URL` does not evict (`maxmemory-policy noeviction`, or no `maxmemory`): token revocations, API-key revocation tombstones and replay nonces are keys in it, and an evicted one silently makes a revoked credential valid again. Startup logs an ERROR in production when it reads an evicting policy (it cannot read it where `CONFIG` is denied, as on some managed Redis — then check the setting yourself)
 - [ ] `FORWARDED_ALLOW_IPS` set to the load balancer address (so per-IP rate limiting / admin lockout do not collapse into one bucket behind the proxy)
 - [ ] Jaeger UI (`16686`) bound to `127.0.0.1` — not exposed externally, accessed via SSH tunnel
 
@@ -1368,7 +1524,10 @@ makes the app check the set for a named regulatory posture.
   `AUDIT_LOG_SINK_ENABLED=true` and ship the records through the cluster's log
   pipeline. A per-pod `AUDIT_DB_PATH` on an `emptyDir` dies with the pod; use it
   only on a persistent volume with one writer. Retention defaults to 180 days,
-  the AI Act floor. See [Audit trail](../core-modules/audit-trail.md).
+  the AI Act floor. The chain's **truncation checkpoint** is a second file,
+  `<AUDIT_DB_PATH>.checkpoint`: keep both on the same persistent volume and back
+  them up together, or a restore reads as truncation (which is what it is). See
+  [Audit trail](../core-modules/audit-trail.md).
 - [ ] **MFA**: `MFA_ENABLED` is a flag plus a TOTP provider
   (`AuthManager.mfa`). Nothing in the core enforces a second factor on its own,
   so the login flow you build has to call it. Turning the flag on without that
@@ -1394,7 +1553,8 @@ makes the app check the set for a named regulatory posture.
 - [ ] Database connection pooling (`DB_POOL_MIN_SIZE` / `DB_POOL_MAX_SIZE=20`)
 - [ ] Redis persistence enabled
 - [ ] LLM cache active for repeated prompts
-- [ ] Indexes created on frequently queried columns (run `alembic upgrade head` — includes migration `003_interactions_feedback_indexes` with `CONCURRENTLY` to avoid locking writers)
+- [ ] Indexes created on frequently queried columns (run `alembic upgrade head` — migrations `017` to `019` backfill in bounded batches and build their indexes `CONCURRENTLY`, so the upgrade holds no table lock beyond an instant; see [Database layer](../core-modules/db.md#migrations-that-must-not-lock-a-table))
+- [ ] `RETENTION_*_DAYS` decided for the runtime tables (the boot warning `runtime_state_grows_without_bound` names the ones left unbounded)
 - [ ] `AgentState.MAX_TRAJECTORY_ENTRIES` / `MAX_LOG_ENTRIES` tuned for session length (defaults 200 / 500; check `trajectory_dropped` / `logs_dropped` counters in production)
 - [ ] Static content CDN configured
 - [ ] Compression enabled (gzip/brotli)
@@ -1702,7 +1862,11 @@ and
 additionally reports two **advisory** keys that never gate readiness: `redis`
 (the framework falls back to in-memory) and `vectorstore` (recall degrades to
 keyword search). Watch both in dashboards/alerts — an operator should see them
-down even though the pod keeps serving. See
+down even though the pod keeps serving. With `DB_RLS_ENABLED=true` in production
+the endpoint also answers 503 while the row-level-security posture is
+*unverified* — the startup check could not run because the database was down —
+until the first working checkout finds it sound
+([Database](../core-modules/db.md#when-the-check-cannot-run)). See
 [REST API › Readiness Check](../api/rest.md#get-healthready-readiness-check).
 
 ### Prometheus Metrics

@@ -209,6 +209,7 @@ class TestJwtScopes:
         with patch("baselith.core.auth.jwt.create_redis_client") as factory:
             redis = AsyncMock()
             redis.get.return_value = None
+            redis.mget.side_effect = lambda keys: [None] * len(keys)
             factory.return_value = redis
             handler = JWTHandler(secret_key="secret-with-at-least-thirty-two-chars")
             token = handler.create_token(
@@ -223,6 +224,7 @@ class TestJwtScopes:
         with patch("baselith.core.auth.jwt.create_redis_client") as factory:
             redis = AsyncMock()
             redis.get.return_value = None
+            redis.mget.side_effect = lambda keys: [None] * len(keys)
             factory.return_value = redis
             handler = JWTHandler(secret_key="secret-with-at-least-thirty-two-chars")
             token = handler.create_token("u1", roles={AuthRole.USER})
@@ -240,6 +242,7 @@ class TestEnforcement:
         with patch("baselith.core.auth.jwt.create_redis_client") as factory:
             redis = AsyncMock()
             redis.get.return_value = None
+            redis.mget.side_effect = lambda keys: [None] * len(keys)
             factory.return_value = redis
             return AuthManager(config=config)
 

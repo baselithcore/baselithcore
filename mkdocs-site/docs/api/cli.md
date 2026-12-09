@@ -287,8 +287,15 @@ used by the runtime image: `VECTORSTORE_EMBEDDING_MODEL=BAAI/bge-m3`,
 `DOCUMENTS_PDF_READER=auto` so PDF ingestion uses Docling when the documents
 runtime includes it and falls back to the legacy pypdf/OCR path otherwise.
 
+It also sets `BASELITH_BIND_ADDRESS=127.0.0.1`. The quickstart stack runs with
+`AUTH_REQUIRED=false`, so the API port is published on the loopback interface
+only; set `0.0.0.0` only behind a firewall or after turning authentication on.
+
 Both preserve a credential that is already valid and generate a `DB_PASSWORD`
-and a `SECRET_KEY` only where a placeholder is still in place. Neither downloads
+and a `SECRET_KEY` only where a placeholder is still in place. A placeholder is
+whatever the shipped templates use (`__CHANGE_ME__`, `changeme`, `todo`, ...),
+read by the same predicate the startup posture check uses: in production a
+deployment still on one does not boot. Neither downloads
 the core image nor builds it — `baselith up` does that — and neither starts a
 backing service unless `setup dev` is given `--start-services`.
 
@@ -1082,6 +1089,8 @@ and the container's own command, so the three entry points behave alike:
 | `timeout_graceful_shutdown` | `$GRACEFUL_SHUTDOWN_TIMEOUT`, default 30s | Bounds the drain so a Ctrl-C or `SIGTERM` with open streams still runs lifespan cleanup before the supervisor kills the process. |
 | `timeout_keep_alive` | `$UVICORN_KEEP_ALIVE`, default 75s | uvicorn's own 5s is shorter than the upstream idle timeout of every common proxy (nginx, ALB, Envoy: 60s), so the proxy reuses sockets the app already closed and surfaces sporadic `502`s. Keep the app side longer than the proxy side. |
 | `limit_concurrency` | `$UVICORN_LIMIT_CONCURRENCY`, unset by default | Load shedding: above this many concurrent connections uvicorn answers `503` at once instead of queueing until something times out. Only passed when the variable is set, so the default stays uvicorn's (no limit). |
+| `access_log` | `$UVICORN_ACCESS_LOG`, on by default | `false`/`0`/`no`/`off` drops uvicorn's per-request line — for a gateway that already logs every request. |
+| `limit_max_requests` (+ `_jitter`) | `$UVICORN_LIMIT_MAX_REQUESTS` (+ `$UVICORN_LIMIT_MAX_REQUESTS_JITTER`), unset by default | Recycles a worker after that many requests. Only passed with `--workers` above one and no `--reload`: a lone server process has no supervisor to restart it, so the limit would end the command. Otherwise ignored, with a warning in the log. |
 | `ws_max_size` | `$UVICORN_WS_MAX_SIZE`, default 1 MiB | Largest single WebSocket message. uvicorn's own 16 MiB default is parsed in memory by the chat socket before its query-length check runs, and the HTTP body cap never sees a WebSocket frame. |
 
 With `--workers` above one (and no `--reload`), `run` also splits the CPUs

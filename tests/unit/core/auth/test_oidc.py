@@ -154,6 +154,7 @@ class TestAuthManagerFallback:
         with patch("baselith.core.auth.jwt.create_redis_client") as factory:
             redis = AsyncMock()
             redis.get.return_value = None
+            redis.mget.side_effect = lambda keys: [None] * len(keys)
             factory.return_value = redis
             mgr = AuthManager(config=oidc_config)
 
@@ -174,6 +175,7 @@ class TestAuthManagerFallback:
         with patch("baselith.core.auth.jwt.create_redis_client") as factory:
             redis = AsyncMock()
             redis.get.return_value = None
+            redis.mget.side_effect = lambda keys: [None] * len(keys)
             factory.return_value = redis
             mgr = AuthManager(config=oidc_config)
             token = await mgr.create_token("local-user", roles={AuthRole.USER})
@@ -188,6 +190,7 @@ class TestAuthManagerFallback:
         with patch("baselith.core.auth.jwt.create_redis_client") as factory:
             redis = AsyncMock()
             redis.get.return_value = None
+            redis.mget.side_effect = lambda keys: [None] * len(keys)
             factory.return_value = redis
             mgr = AuthManager(config=oidc_config)
         with patch.object(

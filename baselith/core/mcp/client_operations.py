@@ -10,7 +10,7 @@ failure.
 from __future__ import annotations
 
 import json
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from baselith.core.mcp.client_errors import (
@@ -21,6 +21,12 @@ from baselith.core.mcp.client_errors import (
 )
 from baselith.core.mcp.client_limits import client_limits
 from baselith.core.mcp.client_types import MCPToolInfo
+from baselith.core.mcp.structured_scan import (
+    MemoScan,
+    scan_key,
+    scan_subtree_as_block,
+)
+from baselith.core.mcp.tool_pins import ensure_callable, record_served, screen_listing
 from baselith.core.mcp.tool_review import (
     has_tool_list_reviewers,
     review_tool_list,
@@ -88,142 +94,24 @@ STRUCTURED_SCAN_MAX_DEPTH = 32
 STRUCTURED_SCAN_MAX_NODES = 10_000
 
 
-def _iter_strings(value: Any) -> Iterator[str]:
-    """Yield every string leaf and string key of *value*, iteratively."""
-    stack: list[Any] = [value]
-    while stack:
-        node = stack.pop()
-        if isinstance(node, str):
-            yield node
-        elif isinstance(node, dict):
-            for key, item in node.items():
-                if isinstance(key, str):
-                    yield key
-                stack.append(item)
-        elif isinstance(node, (list, tuple)):
-            stack.extend(node)
-
-
-def _scan_key(
-    key: Any,
-    original: dict[Any, Any],
-    out: dict[Any, Any],
-    suffixes: dict[str, int],
-    **kw: Any,
-) -> Any:
-    """Scan one object key; disambiguate when the sanitized one collides.
-
-    Sanitizing can map two distinct keys to the same text (``"a\u200b"`` and
-    ``"a"``); writing both under one key would silently drop a value. Keeping
-    the *original* key instead would hand the flagged, unsanitized text to the
-    model — an attacker could force exactly that by sending the clean twin of
-    a poisoned key. So the sanitized key gets a numbered suffix that is free
-    in both the input and the output built so far: no value is lost and no
-    unsanitized key ever leaves. ``suffixes`` (one dict per object) remembers
-    the next number to try for each sanitized key, so many colliding keys
-    cost linear, not quadratic, work.
-    """
-    from baselith.core.guardrails import scan_external_content
-
-    if not isinstance(key, str):
-        return key
-    scanned = scan_external_content(key, **kw)
-    if scanned == key or (scanned not in original and scanned not in out):
-        return scanned
-    logger.warning("mcp_structured_key_sanitize_collision source=%s", kw.get("source"))
-    n = suffixes.get(scanned, 2)
-    while f"{scanned} ({n})" in original or f"{scanned} ({n})" in out:
-        n += 1
-    suffixes[scanned] = n + 1
-    return f"{scanned} ({n})"
-
-
-def _sanitize_iteratively(value: Any, source: str) -> Any:
-    """Copy *value* with every string leaf and key sanitized; no recursion.
-
-    Container types are preserved (a tuple stays a tuple), so the payload's
-    shape never changes however deep it is. Only flagged strings change.
-    """
-    from baselith.core.guardrails import scan_external_content
-
-    kw: dict[str, Any] = {"source": source, "sanitize": True}
-
-    def fresh(node: Any) -> Any:
-        if isinstance(node, str):
-            return scan_external_content(node, **kw)
-        if isinstance(node, dict):
-            return {}
-        if isinstance(node, (list, tuple)):
-            return []
-        return node
-
-    root = fresh(value)
-    # (source container, its copy); tuples are filled as lists, frozen below.
-    stack: list[tuple[Any, Any]] = []
-    tuples: list[tuple[Any, Any, list[Any]]] = []  # (holder, slot, list)
-    if isinstance(value, (dict, list, tuple)):
-        stack.append((value, root))
-    while stack:
-        src, dst = stack.pop()
-        suffixes: dict[str, int] = {}
-        items = (
-            ((_scan_key(k, src, dst, suffixes, **kw), v) for k, v in src.items())
-            if isinstance(src, dict)
-            else enumerate(src)
-        )
-        for slot, item in items:
-            copy = fresh(item)
-            if isinstance(dst, dict):
-                dst[slot] = copy
-            else:
-                dst.append(copy)
-            if isinstance(item, (dict, list, tuple)):
-                stack.append((item, copy))
-                if isinstance(item, tuple):
-                    tuples.append((dst, slot, copy))
-    # Children were recorded after their parents: freeze innermost first.
-    for holder, slot, lst in reversed(tuples):
-        holder[slot] = tuple(lst)
-    return tuple(root) if isinstance(value, tuple) else root
-
-
-def _scan_subtree_as_block(value: Any, source: str) -> Any:
-    """Scan an over-bound subtree without recursion; never change its shape.
-
-    Detection always runs, once, over the subtree's strings joined into one
-    block. Only when that scan changed the block — it was flagged *and* the
-    ``BASELITH_SANITIZE_EXTERNAL_CONTENT`` policy sanitizes — is the subtree
-    copied with each flagged string leaf (and key) sanitized in place, via an
-    explicit stack. Log-only mode keeps the original value byte for byte.
-    """
-    from baselith.core.guardrails import scan_external_content
-
-    block = "\n".join(_iter_strings(value))
-    if scan_external_content(block, source=source) == block:
-        return value
-    return _sanitize_iteratively(value, source)
-
-
-def _scan_structured(value: Any, source: str, depth: int, budget: list[int]) -> Any:
+def _scan_structured(value: Any, scan: MemoScan, depth: int, budget: list[int]) -> Any:
     """Return *value* with every string leaf (and key) scanned."""
-    from baselith.core.guardrails import scan_external_content
-
     if isinstance(value, str):
-        return scan_external_content(value, source=source)
+        return scan(value)
     if not isinstance(value, (dict, list, tuple)):
         return value  # numbers, booleans, null: untouched
     if depth >= STRUCTURED_SCAN_MAX_DEPTH or budget[0] <= 0:
-        return _scan_subtree_as_block(value, source)
+        return scan_subtree_as_block(value, scan.source)
     budget[0] -= 1
     if isinstance(value, dict):
         out: dict[Any, Any] = {}
         suffixes: dict[str, int] = {}
         for key, item in value.items():
-            out[_scan_key(key, value, out, suffixes, source=source)] = _scan_structured(
-                item, source, depth + 1, budget
+            out[scan_key(key, value, out, suffixes, scan)] = _scan_structured(
+                item, scan, depth + 1, budget
             )
         return out
-    scanned = [_scan_structured(item, source, depth + 1, budget) for item in value]
+    scanned = [_scan_structured(item, scan, depth + 1, budget) for item in value]
     return tuple(scanned) if isinstance(value, tuple) else scanned
 
 
@@ -247,7 +135,9 @@ def scan_structured_content(value: Any, *, source: str) -> Any:
     under the sanitize policy, copied with its strings sanitized through an
     explicit stack — container types never change at any depth. A sanitized
     key that would collide with another key keeps its original text (logged)
-    so no value is ever dropped.
+    so no value is ever dropped. A string that occurs many times (a column's
+    key, a status) is scanned once per call
+    (:class:`~baselith.core.mcp.structured_scan.MemoScan`).
 
     Args:
         value: The ``structuredContent`` value (normally a JSON object).
@@ -256,7 +146,7 @@ def scan_structured_content(value: Any, *, source: str) -> Any:
     Returns:
         A scanned copy of ``value``.
     """
-    return _scan_structured(value, source, 0, [STRUCTURED_SCAN_MAX_NODES])
+    return _scan_structured(value, MemoScan(source), 0, [STRUCTURED_SCAN_MAX_NODES])
 
 
 class OperationsMixin:
@@ -334,15 +224,19 @@ class OperationsMixin:
             if isinstance(t, dict) and isinstance(t.get("name"), str)
         ]
 
-        infos = [MCPToolInfo.from_wire(t) for t in tools]
+        # A tool whose contract changed since it was approved is withheld
+        # before any reviewer or model sees it (see ``tool_pins``).
+        infos = screen_listing(self, [MCPToolInfo.from_wire(t) for t in tools])
+        listed = {info.name for info in infos}
         if has_tool_list_reviewers():
             # Before anything sees the listing: a withheld tool's description
             # must never reach a model, nor its schema the header mirror.
             # The raw listing may come from the result cache; it is reviewed
             # again on every call, so a changed verdict applies at once.
             infos = await review_tool_list(server_ref_of(self), infos)
-            kept = {info.name for info in infos}
-            tools = [t for t in tools if t["name"] in kept]
+        record_served(self, infos, listed)
+        kept = {info.name for info in infos}
+        tools = [t for t in tools if t["name"] in kept]
 
         if self._http is not None:
             # The HTTP transport needs the schemas to mirror `x-mcp-header`
@@ -365,8 +259,14 @@ class OperationsMixin:
 
         Returns:
             Tool result
+
+        Raises:
+            MCPToolError: The tool was withheld from the listing (a reviewer's
+                veto, a contract that changed since it was approved), or is not
+                one the server lists.
         """
         self._ensure_connected()
+        await ensure_callable(self, name)
 
         response = await self._round_trip(
             "tools/call", {"name": name, "arguments": arguments or {}}

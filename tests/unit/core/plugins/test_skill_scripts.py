@@ -172,6 +172,74 @@ class TestRunSkillScript:
             await run_skill_script(loader, "nope", "x.py", [])
 
 
+ENV_SCRIPT = "import json, os\nprint(json.dumps({k: os.environ[k] for k in sorted(os.environ)}))\n"
+
+
+class TestScriptEnvironment:
+    """A skill script is third-party code: it gets a minimal environment, not the
+    ``.env`` secrets this process exported."""
+
+    async def test_secrets_are_not_inherited(
+        self, skill_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        for name, value in {
+            "SECRET_KEY": "sk-top-secret",
+            "DB_PASSWORD": "hunter2",
+            "OPENAI_API_KEY": "sk-openai",
+            "PLUGIN_UPDATE_GITHUB_TOKEN": "ghp_x",
+        }.items():
+            monkeypatch.setenv(name, value)
+        skill_dir = _make_skill(skill_root)
+        _add_script(skill_dir, "env.py", ENV_SCRIPT)
+        loader = DeclarativeSkillLoader([skill_root])
+        result = await run_skill_script(loader, "demo", "env.py", [])
+        assert result.exit_code == 0, result.stderr
+        seen = result.parsed_json
+        assert isinstance(seen, dict)
+        for name in (
+            "SECRET_KEY",
+            "DB_PASSWORD",
+            "OPENAI_API_KEY",
+            "PLUGIN_UPDATE_GITHUB_TOKEN",
+        ):
+            assert name not in seen
+        assert "sk-top-secret" not in result.stdout
+
+    async def test_basic_runtime_variables_survive(
+        self, skill_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("LANG", "C.UTF-8")
+        skill_dir = _make_skill(skill_root)
+        _add_script(skill_dir, "env.py", ENV_SCRIPT)
+        loader = DeclarativeSkillLoader([skill_root])
+        result = await run_skill_script(loader, "demo", "env.py", [])
+        seen = result.parsed_json
+        assert isinstance(seen, dict)
+        assert seen["LANG"] == "C.UTF-8"
+        assert "PATH" in seen
+
+    async def test_ca_bundle_settings_survive_but_proxy_variables_do_not(
+        self, skill_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A script that reaches the network behind a private CA keeps working;
+        proxy variables are dropped because they commonly carry userinfo."""
+        monkeypatch.setenv("SSL_CERT_FILE", "/etc/ssl/corp-ca.pem")
+        monkeypatch.setenv("REQUESTS_CA_BUNDLE", "/etc/ssl/corp-ca.pem")
+        monkeypatch.setenv("HTTPS_PROXY", "http://user:pw@proxy:3128")
+        skill_dir = _make_skill(skill_root)
+        _add_script(skill_dir, "env.py", ENV_SCRIPT)
+        loader = DeclarativeSkillLoader([skill_root])
+
+        result = await run_skill_script(loader, "demo", "env.py", [])
+
+        seen = result.parsed_json
+        assert isinstance(seen, dict)
+        assert seen["SSL_CERT_FILE"] == "/etc/ssl/corp-ca.pem"
+        assert seen["REQUESTS_CA_BUNDLE"] == "/etc/ssl/corp-ca.pem"
+        assert "HTTPS_PROXY" not in seen
+        assert "pw@" not in result.stdout
+
+
 class TestRunSkillScriptTool:
     def test_tool_definition_shape(self, skill_root: Path) -> None:
         _make_skill(skill_root)

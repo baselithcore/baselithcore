@@ -25,21 +25,28 @@ class ApiRoutersPlugin(Plugin):
 
     @staticmethod
     def _register_privacy_providers() -> None:
-        """Register core DSR data providers when privacy + Postgres are enabled.
+        """Register core DSR data providers when privacy is enabled.
 
         Done here (the plugin lifecycle hook) rather than in ``core`` so the
         framework keeps no ``core -> plugins`` edge. Registration is idempotent —
-        the registry replaces a provider by name — so re-init is safe.
+        the registry replaces a provider by name — so re-init is safe. The
+        relational provider additionally needs Postgres; the run-state one
+        follows the configured checkpoint backend.
         """
         from baselith.core.config.privacy import get_privacy_config
         from baselith.core.config.storage import get_storage_config
 
         if not get_privacy_config().enabled:
             return
-        if not get_storage_config().postgres_enabled:
-            return
 
         from baselith.core.privacy import PostgresDataProvider, register_data_provider
+        from baselith.core.privacy.run_state import register_run_state_provider
+
+        # Run state lives in whichever checkpoint backend is configured
+        # (Postgres, a SQLite file, memory), so it does not wait on Postgres.
+        register_run_state_provider()
+        if not get_storage_config().postgres_enabled:
+            return
 
         register_data_provider(PostgresDataProvider())
 

@@ -415,6 +415,12 @@ The storage key is `<user_id>:<conversation_id>` (`anonymous` when there is no
 authenticated user), on top of the history cache's tenant namespace. Inside one
 tenant, a client that reuses or guesses another user's `conversation_id` gets a
 separate, empty conversation. A request without `conversation_id` is stateless.
+The user is the bound user context or, where there is none, the user of the bound
+[agent principal](auth.md#the-agent-principal): a queued run
+([`POST /agent/async`](task-queue.md#async-agent-runs-agentasync)) carries the
+principal but no user context, so it keys its history under the user who enqueued
+it — the same conversation that user's `POST /chat` turns use — and never under
+`anonymous`.
 The helpers live in `baselith/core/services/chat/utils/conversation.py`.
 
 History is on when `ChatDependencyConfig.history_enabled` is true; it defaults to
@@ -425,6 +431,7 @@ follows the other `CHAT_MEMORY_*` settings:
 |----------|---------|--------|
 | `CHAT_MEMORY_ENABLED` | `true` | Load and record conversation turns |
 | `CHAT_MEMORY_MAX_TURNS` | `6` | Recent turns replayed into the prompt |
+| `CHAT_HISTORY_TRIM_STEP` | `1` | Turns dropped at once when that window overflows (see [below](#conversation-history-and-the-prompt-cache)) |
 | `CHAT_MEMORY_TTL` | `3600.0` | Seconds a conversation stays in the history cache |
 | `CHAT_MEMORY_MAX_SESSIONS` | `1024` | Conversations held by the history cache |
 | `CHAT_MEMORY_SUMMARY_ENABLED` | `true` | Fold older turns into a rolling summary |
@@ -464,6 +471,29 @@ silently dropped the first. The cache protocol has no compare-and-set, so
 writers on *different* workers are not serialised; a client that must never
 lose a turn under that race should not fire two turns of one conversation in
 parallel.
+
+### Conversation history and the prompt cache
+
+The window slides by default: once `CHAT_MEMORY_MAX_TURNS` turns are stored, each
+new turn pushes the oldest one out, so the start of the history changes on every
+request. That is invisible to the model and fatal to a provider's prompt cache,
+which can only read back a prefix that is byte-identical to one it already
+stored. With `CHAT_HISTORY_TRIM_STEP=N` (`ChatHistoryManager(trim_step=N)`,
+default `1`, clamped to `1..CHAT_MEMORY_MAX_TURNS - 1`) an overflow drops `N`
+turns at once instead of one, and the rolling summary absorbs the same `N`. The
+window then oscillates between `CHAT_MEMORY_MAX_TURNS - N + 1` and
+`CHAT_MEMORY_MAX_TURNS` turns (never above the maximum), and the start of the
+history stays put for `N` requests in a row.
+
+Leave it at `1` unless the answering model sits behind a prompt cache that can
+use it (Anthropic: the RAG prompt marks its history prefix, see
+[Prompt-cache breakpoints on the text path](services.md#prompt-cache-breakpoints-on-the-text-path)).
+Without a trim step, a conversation that has filled its window never reads its
+prefix back, and each request that carries a breakpoint pays the cache-write
+premium on it; with `N=3` and the default window, a long conversation reads its
+prefix back on two requests out of three. The setting changes how much history
+the model sees on the turns after an overflow, which is why it is not on by
+default.
 
 ---
 
@@ -613,6 +643,16 @@ its device (8 off CUDA, 32 on CUDA) — see
 !!! note "Candidate / top-k counts"
     `INITIAL_SEARCH_K` (`40`) and `FINAL_TOP_K` (`6`) are class-level
     constants on `ChatService`, not `ChatDependencyConfig` fields.
+
+!!! info "How many chunks the default RAG prompt carries"
+    The default `qa_docs` handler (`StandardRagHandler`) never puts more than
+    `CHAT_FINAL_TOP_K` (default `5`) retrieved chunks in the prompt, with or
+    without `CHAT_ENABLE_RERANKING`. It used to ask the store for
+    `CHAT_INITIAL_SEARCH_K` (20) chunks when re-ranking was off and send all of
+    them: four times the retrieved context for the same answer, about 4,000 more
+    input tokens per turn. With re-ranking on, the vector store still widens its
+    own candidate pool (`max(k * 3, 20)`) before narrowing back to `k`;
+    `CHAT_INITIAL_SEARCH_K` is therefore not read by this handler.
 
 !!! tip "Plugin Extension"
     Register custom `FlowHandler`s in your plugin to intercept or augment the RAG pipeline at specific graph nodes without modifying core code.

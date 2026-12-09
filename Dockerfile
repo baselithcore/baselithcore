@@ -724,11 +724,16 @@ EXPOSE 8000
 #
 # --start-period is the fix for a container that was marked unhealthy while it
 # was still perfectly fine: without it the retry budget (3 x 30s = 90s) starts
-# counting at process start, and this app's boot is nowhere near that fast —
-# it imports torch and sentence-transformers, loads the pre-cached embedder and
-# reranker off disk, runs the plugin loader and opens the DB/Redis pools. On a
-# throttled pod that exceeds 90s, the container flips to `unhealthy`, and an
-# orchestrator configured to act on it restarts a process that was seconds from
+# counting at process start, and the boot can be slower than that. It runs the
+# plugin loader and opens the DB/Redis pools, and a deployment that enables a
+# plugin using memory or RAG additionally imports torch and sentence-transformers
+# and loads the pre-cached embedder and reranker off disk. (The shipped plugin
+# set loads none of the ML libraries at boot — measured: after the lifespan
+# neither torch, transformers nor sentence_transformers is imported — so a
+# default container is serving within seconds; the budget stays generous for
+# the ML case and for a throttled pod.) On a slow boot that exceeds 90s the
+# container flips to `unhealthy`, and an orchestrator configured to act on it
+# restarts a process that was seconds from
 # serving. During the start period a failing probe does not count against
 # `--retries`; the FIRST success ends the period early, so a fast boot is not
 # penalised by the generous budget.
@@ -776,4 +781,35 @@ HEALTHCHECK --interval=30s --timeout=10s --retries=3 \
 # sees a WebSocket frame.
 # The `${VAR:+...}` form adds the flag only when the variable is set, so an
 # unset value passes nothing rather than an empty argument.
-CMD ["sh", "-c", "exec uvicorn backend:app --host ${HOST:-0.0.0.0} --port ${PORT:-8000} --workers ${WEB_CONCURRENCY:-1} --proxy-headers --no-server-header --forwarded-allow-ips ${FORWARDED_ALLOW_IPS:-127.0.0.1} --timeout-graceful-shutdown ${GRACEFUL_SHUTDOWN_TIMEOUT:-30} --timeout-keep-alive ${UVICORN_KEEP_ALIVE:-75} --ws-max-size ${UVICORN_WS_MAX_SIZE:-1048576} ${UVICORN_LIMIT_CONCURRENCY:+--limit-concurrency $UVICORN_LIMIT_CONCURRENCY}"]
+# UVICORN_LIMIT_MAX_REQUESTS (+ _JITTER, unset by default): recycle a worker
+# after that many requests, the defence against slow memory growth. Honoured
+# only with WEB_CONCURRENCY > 1 — the supervisor restarts the exited worker; a
+# lone server process would just end the container — and ignored with a line on
+# stderr otherwise. A non-integer value is ignored the same way, not handed to
+# uvicorn to refuse at boot.
+# UVICORN_ACCESS_LOG=false drops uvicorn's per-request line when a gateway
+# already logs every request (on by default).
+# PROMETHEUS_MULTIPROC_DIR: created if missing and emptied of the previous
+# run's *.db files, here in the supervising process — a worker doing it would
+# erase its siblings' metrics, and a restarted container (`docker restart`
+# keeps its writable layer) would otherwise resume the old counters.
+# The script is one instruction: the backslashes join its lines before the JSON
+# is read (tests/unit/test_container_cmd.py runs it against a stand-in uvicorn).
+CMD ["sh", "-c", "\
+RECYCLE=; ACCESS=; \
+case \"$UVICORN_LIMIT_MAX_REQUESTS\" in \
+  '') ;; \
+  0|*[!0-9]*) echo \"UVICORN_LIMIT_MAX_REQUESTS=$UVICORN_LIMIT_MAX_REQUESTS ignored: not a positive integer\" >&2 ;; \
+  *) if [ \"${WEB_CONCURRENCY:-1}\" -gt 1 ] 2>/dev/null; then \
+       RECYCLE=\"--limit-max-requests $UVICORN_LIMIT_MAX_REQUESTS\"; \
+       case \"$UVICORN_LIMIT_MAX_REQUESTS_JITTER\" in \
+         ''|0|*[!0-9]*) ;; \
+         *) RECYCLE=\"$RECYCLE --limit-max-requests-jitter $UVICORN_LIMIT_MAX_REQUESTS_JITTER\" ;; \
+       esac; \
+     else \
+       echo \"UVICORN_LIMIT_MAX_REQUESTS ignored: WEB_CONCURRENCY must be above 1 (a lone process has no supervisor to restart it)\" >&2; \
+     fi ;; \
+esac; \
+case \"$UVICORN_ACCESS_LOG\" in 0|[Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]|[Oo][Ff][Ff]) ACCESS=--no-access-log ;; esac; \
+if [ -n \"$PROMETHEUS_MULTIPROC_DIR\" ]; then mkdir -p \"$PROMETHEUS_MULTIPROC_DIR\" && rm -f \"$PROMETHEUS_MULTIPROC_DIR\"/*.db; fi; \
+exec uvicorn backend:app --host ${HOST:-0.0.0.0} --port ${PORT:-8000} --workers ${WEB_CONCURRENCY:-1} --proxy-headers --no-server-header --forwarded-allow-ips ${FORWARDED_ALLOW_IPS:-127.0.0.1} --timeout-graceful-shutdown ${GRACEFUL_SHUTDOWN_TIMEOUT:-30} --timeout-keep-alive ${UVICORN_KEEP_ALIVE:-75} --ws-max-size ${UVICORN_WS_MAX_SIZE:-1048576} ${UVICORN_LIMIT_CONCURRENCY:+--limit-concurrency $UVICORN_LIMIT_CONCURRENCY} $RECYCLE $ACCESS"]

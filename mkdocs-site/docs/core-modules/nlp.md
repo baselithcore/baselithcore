@@ -143,8 +143,10 @@ gets the plain `predict(pairs)` call its protocol promises.
 by `sha256(f"{model_id}:{text}")` for a prompt-less document, and by
 `sha256(f"{model_id}:{role}:{prompt}:{text}")` for a query or a prefixed
 document (`baselith.core.nlp.roles.cache_key`): a `RedisTTLCache`
-when `CACHE_BACKEND=redis` (key prefix `<CACHE_REDIS_PREFIX>:embed:<dim>`), else
-an in-process `TTLCache`. If the Redis client fails to build, the embedder logs
+when `CACHE_BACKEND=redis` (a `RedisVectorCache`, key prefix
+`<CACHE_REDIS_PREFIX>:embed:v2:<dim>`; vectors are stored as raw `float32` bytes, a
+quarter of the JSON size, see [Cache](cache.md#embedding-vectors-redisvectorcache)),
+else an in-process `TTLCache`. If the Redis client fails to build, the embedder logs
 a warning and runs uncached rather than failing. (An empty in-process cache is
 still a cache: an earlier build tested it for truthiness, and since an empty
 `TTLCache` has length 0 it never stored a vector.)

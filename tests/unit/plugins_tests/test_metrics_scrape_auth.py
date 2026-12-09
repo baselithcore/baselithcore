@@ -23,6 +23,7 @@ class _Manager:
         self.locked = set(locked or ())
         self.failures: list[str] = []
         self.checks: list[str] = []
+        self.remembered: list[str] = []
         self.config = SimpleNamespace(admin_user="admin")
 
     async def check_admin_lockout(self, identifier: str) -> None:
@@ -41,6 +42,9 @@ class _Manager:
 
     async def clear_admin_failures(self, identifier: str) -> None:
         pass
+
+    async def remember_admin_source(self, identifier: str) -> None:
+        self.remembered.append(identifier)
 
 
 def _client(monkeypatch: pytest.MonkeyPatch, manager: _Manager) -> TestClient:
@@ -67,6 +71,26 @@ def test_scrape_credential_is_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
     res = client.get("/metrics", auth=("metrics", "scrape-secret"))
     assert res.status_code == 200
     assert manager.failures == []
+
+
+def test_a_scrape_source_is_remembered_so_the_global_ceiling_spares_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """While the global admin-failure ceiling is tripped, a known operator source
+    keeps being served: a valid scrape credential registers its source."""
+    manager = _Manager()
+    client = _client(monkeypatch, manager)
+    assert client.get("/metrics", auth=("metrics", "scrape-secret")).status_code == 200
+    assert manager.remembered == ["testclient"]
+
+
+def test_a_wrong_scrape_password_is_not_remembered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = _Manager()
+    client = _client(monkeypatch, manager)
+    assert client.get("/metrics", auth=("metrics", "nope")).status_code == 401
+    assert manager.remembered == []
 
 
 def test_locked_source_cannot_confirm_a_correct_scrape_guess(

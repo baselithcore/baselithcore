@@ -145,13 +145,21 @@ class FitnessVector(BaseModel):
 
 
 class GateDecision(BaseModel):
-    """Outcome of gating one skill version against a validation score."""
+    """Outcome of gating one skill version against a validation score.
+
+    ``rolled_back`` is ``True`` when a rejected candidate is no longer on disk
+    in any form: a staged one deleted, a live one restored to its previous
+    version, or a never-accepted first version removed. ``staged`` says the
+    candidate was judged in the staging area, so an accepted one is not in the
+    catalog until it is published.
+    """
 
     skill_name: str
     accepted: bool
     score: float
     previous_best: float | None = None
     rolled_back: bool = False
+    staged: bool = False
 
 
 class SkillImpact(BaseModel):

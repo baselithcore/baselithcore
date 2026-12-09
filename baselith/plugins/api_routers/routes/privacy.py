@@ -143,7 +143,7 @@ async def erase_subject(request: Request, payload: SubjectRequest) -> dict[str, 
     "/retention/sweep",
     status_code=status.HTTP_202_ACCEPTED,
     response_model=RetentionResult,
-    responses=problem_responses(401, 403, 422),
+    responses=problem_responses(401, 403, 422, 500),
 )
 async def retention_sweep(
     request: Request, payload: RetentionRequest
@@ -153,6 +153,13 @@ async def retention_sweep(
     The sweep is deployment-wide — it deletes expired rows of every tenant — so
     it is a platform operation: a credential bound to another tenant, whatever
     its scopes, is refused, and a zero horizon (everything) is not accepted.
+
+    Only a caller that passed that check runs the sweep as the system tenant
+    (the same scope the background scheduler uses): under row-level security
+    the caller's own tenant would reach only its own rows, which is not what
+    "deployment-wide" promises. A provider that could not purge makes the
+    sweep a failure (``500``, code ``retention_sweep_failed``), never a
+    ``202`` that purged nothing.
     """
     user = _enforce(request)
     require_platform_credential(user, "the retention sweep")
@@ -161,9 +168,30 @@ async def retention_sweep(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="older_than_days must be at least 1",
         )
+    from baselith.core.db.connection import system_tenant_scope
+
     service = get_data_subject_service()
-    report = await service.purge_expired(payload.older_than_days * 86400)
-    return {**report.model_dump(), "total": report.total}
+    with system_tenant_scope():
+        report = await service.purge_expired(payload.older_than_days * 86400)
+    if not report.complete:
+        # Provider names only: the driver's message can quote a row or a DSN
+        # and stays in the server log and the audit record.
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={
+                "code": "retention_sweep_failed",
+                "message": (
+                    "The retention sweep did not complete: "
+                    f"{', '.join(sorted(report.failed))} could not purge, so "
+                    "expired data may remain stored. Providers that answered "
+                    f"purged {report.total} record(s). See the server log and "
+                    "the audit trail."
+                ),
+            },
+        )
+    # ``failed`` is empty here by construction (a failure raised above); the
+    # documented success body is unchanged.
+    return {**report.model_dump(exclude={"failed"}), "total": report.total}
 
 
 @router.post("/rectify", responses=problem_responses(401, 403, 422))

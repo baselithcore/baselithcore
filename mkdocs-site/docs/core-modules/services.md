@@ -12,6 +12,13 @@ is documented in [Chat & RAG](chat.md), in particular
 its durable run (a retried stream replays a completed answer, or resumes an
 interrupted run, through `services/chat/stream_session.py`).
 
+A conversation's history is keyed `<user>:<conversation_id>`
+(`services/chat/utils/conversation.py`). The user is the bound user context or,
+where there is none, the user of the bound
+[agent principal](auth.md#the-agent-principal) — which is all a queued run has —
+so two users who send the same `conversation_id` never share a history, in a
+queued run any more than in a request.
+
 ## Overview
 
 ```mermaid
@@ -290,7 +297,7 @@ are charged identically on both paths.
 
 **Streamed message turns.** `generate_messages(on_text=...)` streams a turn's
 text chunk by chunk on providers that declare `supports_streaming_tools`
-(OpenAI, vLLM; `generate_messages_stream`), while still returning the whole
+(OpenAI, vLLM, Anthropic; `generate_messages_stream`), while still returning the whole
 `LLMResult` with exactly one usage record. Coerced tools, structured output,
 other providers and `LLM_STREAM_AGENT_TEXT=false` keep the buffered turn. See
 [Messages](messages.md#streaming-a-turn-on_text).
@@ -539,6 +546,47 @@ See [Neutral Message API](messages.md) for the types themselves, and
 [Reasoning › The turn is a message](reasoning.md#the-turn-is-a-message-not-a-rebuilt-prompt)
 for what the ReAct loop appends between round trips.
 
+### Prompt-cache breakpoints on the text path
+
+A plain-text prompt reaches a provider as one string, which leaves it no way to
+tell the part of a turn that repeats (instructions, older conversation) from the
+part that changes (retrieved chunks, the new question). `SegmentedPrompt`
+(`baselith/core/services/llm/prompt_parts.py`) is a `str` that also carries
+`breakpoints`: character offsets where a reusable prefix ends. It *is* the text,
+so every layer between the caller and the provider handles it as a string; any
+operation that builds a new string from it (concatenation, slicing, `replace`)
+returns a plain `str`, which turns the hint off instead of misplacing it.
+
+`AnthropicProvider` reads the offsets on both the text stream (`stream_text`) and
+`generate`. It splits the user turn into text blocks at the boundaries and puts an
+ephemeral `cache_control` on each block that ends a prefix. The characters on the
+wire are exactly the prompt. A boundary is spent only when the **cumulative**
+prefix (system prompt plus the text up to the boundary) reaches the cacheable
+minimum (`_PROMPT_CACHE_MIN_CHARS`, 4096 characters; the model capability table
+carries no per-model minimum, so it stays one static floor), at most three are
+used per request (the API allows four, the system prompt can take one), and a
+prompt with none eligible is sent as the plain string it always was.
+`BASELITH_LLM_PROMPT_CACHE=false` turns the splitting off. Other providers ignore
+the offsets.
+
+The RAG prompt (`build_rag_user_prompt`) marks two boundaries inside the history
+section: where the **newest turn starts** (what the previous request cached) and
+where the **history ends**, just before its closing tag (what the next request
+will read). History only ever grows at the end, so consecutive requests of a
+conversation share a byte-identical prefix up to the first boundary and the
+second request reads from the cache what the first one wrote. The retrieved
+chunks and the question come after the last boundary and never enter the cached
+prefix.
+
+A breakpoint costs a cache write (1.25x input) on the first request that
+establishes it, and pays back only if a later request reads it. History that is
+trimmed one turn at a time moves the start of the prefix on every request, so a
+conversation that has filled its window never reads anything back. Set
+`CHAT_HISTORY_TRIM_STEP` (Chat configuration; default `1`, the sliding window of
+today) to drop several turns at once when the window overflows, which keeps the
+start fixed until the next drop. See
+[Chat › Conversation history](chat.md#conversation-history-and-the-prompt-cache).
+
 ### Streaming with tool calls
 
 `baselith/core/services/llm/stream_events.py` — stream a structured generation as a
@@ -745,7 +793,12 @@ LLM_VLLM_NATIVE_TOOLS=true                # false without --enable-auto-tool-cho
   (its last good catalog keeps routing), a model on two servers goes to the
   first listed, and a model no reachable server serves fails with the list of
   what is served. `LLM_VLLM_API_BASE` is the one-server form and joins the
-  list; with a single server nothing is probed on the request path. The
+  list; with a single server nothing is probed on the request path. URL
+  handling (`normalize_vllm_base_url`, `VLLM_NO_KEY`) lives in
+  `baselith.core.services.llm._vllm_url`, which imports no provider — the
+  endpoint registry and the startup preflight use it, so a deployment on another
+  provider never imports the OpenAI SDK at boot; `vllm_provider` re-exports both
+  names. The
   startup check probes every server; a model is *missing* only when every
   server answered and none serves it (otherwise it is *unverified*).
 - **The endpoint is required.** There is no default: vLLM's `:8000` is also
@@ -1508,6 +1561,32 @@ baselith/core/services/vectorstore/
     at `create_collection`; the extension must be installable in the target
     database (`CREATE EXTENSION vector`).
 
+!!! info "How a pgvector search goes over the wire"
+    Three things changed in how `PgVectorProvider.search` talks to PostgreSQL, none
+    of which changes what it returns. The query vector appears three times in the
+    statement (score, `ORDER BY`, `score_threshold`); the placeholders are now named,
+    so psycopg sends it **once** (a 1,024-dimension vector is ~20 kB of text, so the
+    request is a third of the size). The `SET LOCAL hnsw.ef_search` / `iterative_scan`
+    statements ride in the message that opens the transaction
+    (`BEGIN; SET LOCAL ...; SET LOCAL ...`, one round trip instead of one per statement:
+    3 round trips instead of 5 against a 10 ms link, measured), and the transaction is
+    committed once the rows are read. When the connection is **already inside a
+    transaction** (`DB_RLS_TENANT_SCOPE=transaction` binds every checkout to one) the
+    settings run in a nested transaction instead and nothing is committed, so the tenant
+    binding survives. No setting is left on the session: a transaction-mode pooler may
+    serve the next statement from another backend.
+
+!!! info "Qdrant: scalar quantization and `hnsw_ef` (opt-in)"
+    `VECTORSTORE_QDRANT_QUANTIZATION=scalar` creates **new** collections with int8
+    scalar quantization (the searched copy of each vector is a quarter of the size,
+    kept in RAM; candidates are rescored against the stored originals). An existing
+    collection keeps the configuration it has: changing it is a deliberate
+    `update_collection` call, never a side effect of boot.
+    `VECTORSTORE_QDRANT_HNSW_EF=<n>` sets the query-time candidate list for every
+    search (more recall for latency, no rebuild); a caller's own `search_params` win.
+    Both default to off and then add nothing to any call. They were checked against the
+    client's models only; no Qdrant server was available to measure recall or memory.
+
 !!! warning "Existing collection width is checked, never auto-dropped"
     `create_collection` is idempotent and leaves an existing collection alone,
     so a changed embedding model or `VECTORSTORE_EMBEDDING_DIM` used to surface
@@ -1558,7 +1637,10 @@ baselith/core/services/vectorstore/
     `VECTORSTORE_EMBEDDING_MODEL`, `VECTORSTORE_EMBEDDING_DIM` or
     `BASELITH_EMBEDDING_DOCUMENT_PREFIX` addresses new entries; the old ones
     expire on their TTL. Upgrading to this key format re-embeds each cached
-    chunk once. Cached embeddings now **expire**
+    chunk once. With `CACHE_BACKEND=redis` the vectors are stored as raw `float32`
+    bytes under `<CACHE_REDIS_PREFIX>:embed:v2:<dim>` (see
+    [Cache](cache.md#embedding-vectors-redisvectorcache)); the entries an earlier
+    release wrote under `...:embed:<dim>` are never read. Cached embeddings now **expire**
     after `VectorStoreConfig.embedding_cache_ttl` (default 7 days, env
     `EMBEDDING_CACHE_TTL`); the backing `RedisCache` applies this as its
     `default_ttl`, so cache keys never accumulate unbounded.
@@ -1729,10 +1811,23 @@ Note `retrieval_limit`, not `k`: a re-ranked search deepens retrieval to
 for.
 
 The re-rank step itself (`baselith/core/services/retrieval/reranker.py`) scores pairs
-through `baselith.core.nlp.rerank.score_pairs` in a worker thread, which picks a
+through `baselith.core.nlp.rerank.score_pairs` on the bounded inference pool
+(`run_inference`, the same pool the embedder uses, with the caller's tenant and
+span carried into the worker), against the process-wide cross-encoder
+(`baselith.core.nlp.get_reranker`, remote client included) rather than a private
+copy of the weights. `score_pairs` picks a
 device-sized batch (8 off CUDA, 32 on CUDA). Batch size changes padding only,
 never scores or order — see
 [Performance Tuning](../advanced/performance-optimizations.md#device-sized-rerank-batches).
+
+The cache **write** does not make the search wait for it. The rows are returned
+first and stored by a tracked background task (it runs in the caller's context, so
+the entry keeps the caller's tenant); at most 64 are in flight per orchestrator,
+and past that a search awaits its own write instead of queueing another. Until a
+write lands, a repeat of the same search is answered from the pending rows, so the
+cache still behaves as read-your-writes inside one process. A failed write only
+logs. `SearchOrchestrator.drain_cache_writes()` waits for what is in flight
+(shutdown, tests).
 
 The previous key hashed the query vector's **first ten components** and omitted
 the provider kwargs entirely. Two distinct embeddings that agreed on their head
@@ -2370,6 +2465,8 @@ BaselithCore supports two types of sandboxing for secure code execution:
 
 1. **Docker (Standard)**: Uses standard Docker containers with `network_mode="none"` (unless `SANDBOX_ENABLE_NETWORK` opts in) and resource limits. It provides a good balance between performance and security for most tasks. Container stdout and stderr are read as a stream against a 1 MiB budget per stream (`sandbox/_logs.py`) and truncated with a notice beyond it, so code that prints until its timeout cannot hand the API process a buffer of its choosing. The one-shot run path also asks the daemon for a `json-file` log capped at one 1 MiB file (`capped_log_config()`), bounding what a `print` loop can write to the host.
 2. **Docker Sandbox (sbx)**: A premium, **MicroVM-based** isolation layer. It uses the `sbx` CLI to spin up lightweight microVMs for every agent session, providing the strongest possible security boundary against "jailbreak" attempts.
+
+**Where the wait runs.** The one-shot Docker run blocks a thread for the whole container run, so it runs on a **dedicated sandbox pool** (`baselith.core.utils.concurrency.run_sandbox_call`, `ORCHESTRATOR_TOOL_THREADS` wide) instead of the interpreter's default executor that DNS resolution and audit appends share; a burst of slow sandbox runs cannot queue those short calls, and the caller's tenant and principal travel with the call. See [Agent › how a tool call runs](agent.md#how-a-tool-call-runs).
 
 - **MicroVM Isolation (sbx)**: Unlike containers that share the host kernel, MicroVMs have their own kernel, offering hardware-level isolation.
 - **Network Isolation**: All sandboxes are launched with networking disabled by default (or strictly limited via `sbx` profiles).

@@ -186,6 +186,11 @@ The scope is declared in `baselith/core/auth/scopes.py` (`SCOPE_MCP_INVOKE`) and
 of `KNOWN_SCOPES`, so it validates like any other capability — see [Auth ›
 Capability Scopes](auth.md#capability-scopes-fine-grained-authorization).
 
+The gate also binds the caller's [agent principal](auth.md#the-agent-principal) once the
+identity is admitted, so the work the request starts (a tool call, a queued job) can say
+which user it is for and which client it goes through. Binding is evidence: admission is
+decided above, as before.
+
 ### Audience binding (RFC 8707) {#audience-binding}
 
 A token is valid **for a resource**. Without that check, a token an authorization
@@ -402,6 +407,19 @@ trust boundary to an external client, so the result reads
 `Tool 'x' failed. Error id: <12 hex>` while `mcp_tool_execution_failed` logs the
 same correlation id alongside the full text and `error_type`. Input-validation
 messages (SEP-1303) stay verbatim — those are the model's to act on.
+
+**What the server logs about a call.** The INFO record `mcp_tool_call` carries
+`tool_name`, `argument_count` and `arguments_digest` (the first 12 hex digits of
+an HMAC-SHA-256 of the key-sorted JSON arguments, keyed with a secret that lives only in
+the process, so a short argument such as a 6-digit code cannot be brute-forced from the
+log); never a value. Arguments are
+caller data and routinely hold credentials, personal data or whole documents,
+and the line leaves the process. Two calls with equal arguments share a digest
+within one process, so repeats can still be correlated; the digest differs across restarts
+and replicas. A tool result that breaks its declared
+output schema is logged (`mcp_tool_output_schema_violation`) with the violated
+`keyword` and the JSON `path`, not the validator's message, which renders the
+offending output value.
 
 ### Tool call limits
 
@@ -1174,6 +1192,19 @@ of the same object gets a free numbered suffix (`"name (2)"`, logged as
 a poisoned key never survives unsanitized just because its clean twin was sent
 alongside it.
 
+**Cost.** A tabular payload repeats itself (5,000 rows of five fields hold the
+same five keys 5,000 times and a few distinct statuses), and each occurrence
+used to be scanned again: 300 ms for 5,000 rows. A string is now scanned once
+per payload (`MemoScan` in `baselith/core/mcp/structured_scan.py`; same source
+label, same sanitize policy, so the same answer: 134 ms before the scan's own
+gates, 96 ms after). Each *distinct* string is still scanned alone. Scanning
+the fields joined into one block first, and each field only when the block is
+flagged, was considered and rejected: the override patterns exempt a benign
+phrase after certain words (a negative lookbehind), and in a block those words
+could be the end of the previous field, so a field the sender controls could
+exempt the next one. A verdict on a text of 64 characters or more is also cached
+across calls ([Guardrails › what the scan costs](guardrails.md#scan-cost)).
+
 ### SSRF guard (Streamable HTTP transport)
 
 `HTTPClientTransport` (the client side of the Streamable HTTP transport)
@@ -1183,6 +1214,27 @@ before it reaches the wire. Private/loopback/link-local/metadata-service hosts
 are rejected by default, and **redirects are never followed**: a 3xx is an
 `MCPTransportError`. Set `MCP_ALLOW_INTERNAL_ENDPOINTS=true` only for trusted
 local development against an MCP server on localhost or an internal network.
+
+### Credentials over plain http {#credentials-over-plain-http}
+
+A bearer token must not cross the network in the clear. `HTTPClientTransport`
+applies the shared rule of
+[`baselith.core.security.cleartext`](security.md#credentials-in-the-clear): when
+the endpoint is plain `http` to a host that may be on the public internet, it
+refuses to attach a credential, and it fails closed before any byte is sent.
+
+- At construction: `headers` holding a credential (`Authorization`, an API key,
+  a token, a cookie ...) or an `auth` provider raises `MCPBlockedError`.
+- Per request: the headers about to be sent are checked as well, so a credential
+  an `auth` provider returns, or the `on_unauthorized` hook returns after a 401,
+  is refused too; the retry that would have carried it is not sent.
+- Allowed over `http`: loopback, a single-label name (a compose service),
+  a cluster-local name (`*.svc`, `*.cluster.local`), a name that points at the local machine (`host.docker.internal`, `host.containers.internal`, `*.localhost`) and, when
+  `MCP_ALLOW_INTERNAL_ENDPOINTS=true` already declares the network trusted, a
+  private address literal. Any `https` endpoint is unaffected. There is no new
+  setting.
+
+The error names the header names and the host, never a value.
 
 ### Third-party servers: the security model
 
@@ -1201,11 +1253,77 @@ server's `readOnlyHint` lower the friction in front of its own tool.
 `spec_hash` is the lowercase hex SHA-256 of the UTF-8 canonical JSON of
 `{"description", "inputSchema", "name", "outputSchema"}` — keys sorted at every
 depth, `separators=(",", ":")`, `ensure_ascii=False`, a missing output schema
-as `null`. `title` and `annotations` are not hashed. Store the hash when a tool
-is approved and treat a different hash as a changed contract (a "rug pull")
-until it is approved again. To keep a tool whose hash changed away from the
-model, withhold it in a [tool-list reviewer](#tool-list-review) rather than
-refusing the call later.
+as `null`. `title` and `annotations` are not hashed.
+
+**The client pins it.** The first listing of a server pins every tool it names
+(trust on first use). A later listing in which a pinned tool's hash differs
+**withholds that tool**: it is not returned from `list_tools()`, `call_tool()`
+refuses it, and its schema is not mirrored into headers, until an operator
+approves the change with `client.approve_tool(name)` (or
+`pool.approve_tool(server, name)`). A server that never changes a tool is served
+exactly as before, a tool the server adds later is pinned on first sight, a server
+that reverts a change is trusted again without approval, and a name listed twice is
+not pinned (a pinned name serves only the copy that matches its pin). The change is
+logged once at WARNING as `mcp_tool_spec_changed` with the server identity and the
+tool name, never the description or the schema. `MCPConnectionPool` keeps a server's
+pins when it is removed and mounted again under the same name, and adopts them only
+when it is the same server (same identity), so a re-mount in a running process is
+compared with what was approved; a name pointed at another server pins afresh.
+
+The pins are held in memory (`client.tool_pins`: `pending()` lists what is
+awaiting approval, `snapshot()` and `restore()` save and load `{name: spec_hash}`),
+so a restarted process pins again. Persist `snapshot()` and `restore()` it before
+the first listing if a change across a restart must be caught.
+`MCPClient(..., pin_tools=False)` turns pinning off for a client.
+
+**A tool that was withheld cannot be called by name.** After a listing,
+`call_tool(name)` refuses a name that was withheld (a pin, a
+[tool-list reviewer](#tool-list-review), an ambiguous listing) and a name no listing
+named (a name added since is looked for in a fresh listing first), with `MCPToolError`
+and without sending the call. A client that never listed calls any name, as it
+always did, except that with a reviewer registered it lists first so that the reviewer
+has seen the name.
+
+#### Tool input schemas
+
+The `inputSchema` of a tool is handed to the model as its parameters, so every
+string in it is text the server chose for the model to read. `make_mcp_tool_fns`
+reduces it to an allowlist (`baselith/core/mcp/schema_clean.py`):
+
+- **Keywords**: `type`, `properties`, `required`, `items`, `prefixItems`,
+  `additionalProperties`, `enum`, `const`, `default`, `examples`, `description`,
+  `title`, `oneOf`, `anyOf`, `allOf`, `not`, `if`/`then`/`else`, `propertyNames`,
+  `dependentSchemas`, `dependentRequired`, `$ref`, `$defs`, `definitions`,
+  `format`, `pattern`, the numeric and count bounds and `uniqueItems`/`nullable`.
+  Every other key (`x-*` extensions, `$comment`, `$id`, `$schema`,
+  `patternProperties`, unknown ones) is dropped; the log counts the drops.
+- **Values**: prose is cleaned like a description and cut to 500 characters;
+  `format` must be a well-known one (`date-time`, `email`, `uri`, `uuid`, ...);
+  `pattern` must be at most 200 characters, compile, carry no instruction and no
+  nested quantifier such as `(a+)+`; `$ref` must be a local pointer; `type` must name
+  a JSON type.
+- **Names**: a property name is at most 64 word characters (letters of any
+  script, digits, `_`) or `-` or `.`, stable under NFKC. The cleaned schema is
+  sent unchanged as the tool's `input_schema` to the model provider, and the
+  providers reject the **whole request** when one property key falls outside that
+  class (the Anthropic API answers 400), so a server that names a parameter
+  `$filter`, `@odata.type`, `filter[status]` or `Content Type` cannot have it
+  shown to the model as is. Such a property is dropped and takes its `required`
+  entry with it, and one WARNING, `mcp_schema_required_dropped`, names the server
+  and tool and how many entries went (never a property name), so a tool that lost
+  a required parameter is visible instead of silently unusable. Offering those
+  tools faithfully needs a reversible alias of the parameter name between what
+  the model sees and what the server receives; that is not implemented.
+- **Size**: at most 8 levels, 2 000 nodes, 64 properties per object, 100 enum
+  values, 16 branches per combinator, and 32 KiB of JSON. A schema over the byte
+  budget is **cut to fit, never blanked**: it is cleaned again with tighter caps
+  (descriptions and titles, enum values, then `default`/`examples`/`pattern`), and
+  what is still too big keeps `type: object` and the root properties that fit, in
+  order, the required ones first. `mcp_schema_over_budget` (WARNING) says what the
+  schema weighed and what was kept.
+
+The header mirror for [`x-mcp-header`](#mirrored-parameters-x-mcp-header) reads
+the schema the server sent, not this one.
 
 Pagination is bounded: `MCP_CLIENT_MAX_PAGES` (20) and `MCP_CLIENT_MAX_ITEMS`
 (1000); a cursor the server repeats, or either bound, raises
@@ -1313,7 +1431,9 @@ stream, on the legacy or the modern path — is answered with a JSON-RPC
 #### stdio environment
 
 A stdio child is spawned with `build_child_env()`, **not** a copy of
-`os.environ` (which carries API keys and database URLs): only `HOME`,
+`os.environ` (which carries API keys and database URLs); the allowlist itself
+is the shared
+[`scrubbed_env`](security.md#child-process-environment). Only `HOME`,
 `USER`, `LOGNAME`, `LANG`, `LANGUAGE`, `LC_*`, `TMPDIR`/`TEMP`/`TMP`, `TZ`,
 `TERM` and the Windows system variables cross, plus the names in
 `MCP_STDIO_ENV_PASSTHROUGH` (comma-separated, trailing `*` for a prefix), plus
@@ -1539,11 +1659,14 @@ it logs the server. The `mcp_client_connected` record of an HTTP server
 carries `server=<identity>` (it carried `url=<the URL>` before), and the OAuth
 client's "OAuth endpoint must use https" error quotes the identity of the
 endpoint instead of the URL. The `mcp_client_connecting` record of a stdio
-server lists the command with each argument passed through
-`mask_urls_in_text`, since a launcher for a remote server often takes the
-capability URL as an argument. What `httpx` itself logs about the request is
-masked by a log filter, described under
-[Observability › URL masking](observability-module.md#url-masking).
+server carries no argument at all: `executable` (the command's file name),
+`arg_count` and `server=<identity>` (the same `stdio:<sha256>` of the argv the
+tool review uses). A launcher for a remote server is handed its credential on
+the command line, as a capability URL (which URL masking covers) or as a bare
+`--api-key <value>` pair (which it cannot recognise), so masking was not
+enough; the record used to list `command` with each argument URL-masked. What
+`httpx` itself logs about the request is masked by a log filter, described
+under [Observability › URL masking](observability-module.md#url-masking).
 
 #### What it covers, and what it does not
 

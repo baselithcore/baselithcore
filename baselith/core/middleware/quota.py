@@ -35,11 +35,18 @@ after the handler ran through its token budget — marks the scope with
 that cannot answer is a ``503`` with ``Retry-After`` (fail closed, but
 honestly): the alternative, letting the exception out, was a ``500`` built
 outside the observability layers.
+
+The middleware sees HTTP scopes only. A long-lived connection (the chat
+WebSocket) takes its units through :func:`consume_quota_turn` and gives them back
+through :func:`refund_quota_turn`: the same store calls, the same
+identity-and-tenant pair, the same "give back what did no work" rule, once per
+turn instead of once per request.
 """
 
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -67,6 +74,23 @@ REFUNDED_STATUSES: frozenset[int] = frozenset({401, 403, 404, 405, 409, 429, 503
 _STORE_DOWN_RETRY_AFTER = 5
 
 
+class QuotaUnavailableError(RuntimeError):
+    """The quota store could not answer: the work is refused, not admitted unmetered."""
+
+
+@dataclass(frozen=True, slots=True)
+class QuotaTicket:
+    """One quota unit taken for a turn that does not go through the middleware.
+
+    ``when`` is the timestamp the unit was consumed with, so a refund hits the
+    same period keys even when the turn straddles midnight.
+    """
+
+    user_id: str
+    tenant_id: str
+    when: datetime
+
+
 def _seconds_to_window_end(window: QuotaWindow, when: datetime) -> int:
     """Seconds until *window* rolls over after *when* (UTC calendar)."""
     if window is QuotaWindow.MONTHLY:
@@ -76,6 +100,69 @@ def _seconds_to_window_end(window: QuotaWindow, when: datetime) -> int:
         rollover = when.replace(hour=0, minute=0, second=0, microsecond=0)
         rollover += timedelta(days=1)
     return max(1, int((rollover - when).total_seconds()))
+
+
+def quota_retry_after(exc: QuotaExceededError) -> int:
+    """Seconds until the window ``exc`` names rolls over: when the caller may retry."""
+    return _seconds_to_window_end(exc.window, datetime.now(UTC))
+
+
+async def consume_quota_turn(user: AuthUser | None) -> QuotaTicket | None:
+    """Take one identity-and-tenant unit for a turn the middleware cannot see.
+
+    The same atomic ``check_and_consume_pair`` the middleware calls: all four
+    windows have room or none is touched.
+
+    Args:
+        user: The verified caller. Anonymous callers are not quota-scoped, as on
+            HTTP.
+
+    Returns:
+        The ticket to hand to :func:`refund_quota_turn`, or ``None`` when nothing
+        was taken (quotas off, or an anonymous caller).
+
+    Raises:
+        QuotaExceededError: A window has no room. Nothing was consumed.
+        QuotaUnavailableError: The store could not answer. Nothing was
+            consumed, and the turn must not run unmetered.
+    """
+    if not get_quota_config().enabled:
+        return None
+    if user is None or not user.is_authenticated:
+        return None
+    when = datetime.now(UTC)
+    try:
+        await get_quota_manager().check_and_consume_pair(
+            user.user_id, user.tenant_id, now=when
+        )
+    except QuotaExceededError:
+        raise
+    except Exception as exc:
+        logger.error("quota_store_unavailable: %s", type(exc).__name__)
+        raise QuotaUnavailableError("quota store unavailable") from exc
+    return QuotaTicket(user.user_id, user.tenant_id, when)
+
+
+async def refund_quota_turn(ticket: QuotaTicket | None) -> None:
+    """Give back a unit from :func:`consume_quota_turn`; best-effort, never raises."""
+    if ticket is None:
+        return
+    try:
+        quotas = get_quota_manager()
+    except Exception as exc:
+        logger.warning("quota_refund_failed: %s", type(exc).__name__)
+        return
+    await _refund_unit(quotas, ticket.user_id, ticket.tenant_id, ticket.when)
+
+
+async def _refund_unit(
+    quotas: QuotaManager, user_id: str, tenant_id: str, when: datetime
+) -> None:
+    """Best-effort give-back; a failure leaves the unit spent."""
+    try:
+        await quotas.refund_pair(user_id, tenant_id, now=when)
+    except Exception as exc:
+        logger.warning("quota_refund_failed: %s", type(exc).__name__)
 
 
 class QuotaMiddleware:
@@ -155,10 +242,7 @@ class QuotaMiddleware:
     @staticmethod
     async def _refund(quotas: QuotaManager, user: AuthUser, when: datetime) -> None:
         """Best-effort give-back; a failure leaves the unit spent."""
-        try:
-            await quotas.refund_pair(user.user_id, user.tenant_id, now=when)
-        except Exception as exc:
-            logger.warning("quota_refund_failed: %s", type(exc).__name__)
+        await _refund_unit(quotas, user.user_id, user.tenant_id, when)
 
     @staticmethod
     async def _too_many(send: Send, exc: QuotaExceededError, when: datetime) -> None:

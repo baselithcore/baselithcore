@@ -53,6 +53,7 @@ class ChatHistoryManager:
         summary_enabled: bool = False,
         summary_max_turns: int = 8,
         summary_max_chars: int = 800,
+        trim_step: int = 1,
     ) -> None:
         """
         Initialize history manager.
@@ -63,9 +64,19 @@ class ChatHistoryManager:
             summary_enabled: Whether to summarize old turns.
             summary_max_turns: Max turns in summary.
             summary_max_chars: Max chars in summary.
+            trim_step: Turns dropped at once when the window overflows. ``1``
+                slides it one turn per request (the start of the history moves
+                every time). A larger step keeps the start fixed until the next
+                drop, so a provider's prompt cache can read the conversation
+                prefix back for the requests in between; the window then
+                oscillates between ``max_turns - trim_step + 1`` and
+                ``max_turns`` turns instead of staying full. Clamped to
+                ``1..max_turns - 1``.
         """
         self._cache = cache
         self._max_turns = max_turns
+        step = min(max(1, trim_step), max(1, max_turns - 1))
+        self._keep_turns = max(1, max_turns - step + 1)
         self._summary_enabled = summary_enabled
         self._summary_max_turns = max(0, summary_max_turns)
         self._summary_max_chars = max(120, summary_max_chars)
@@ -156,14 +167,12 @@ class ChatHistoryManager:
         combined_turns.append(turn_data)
 
         new_summary = existing_summary.strip()
-        if self._summary_enabled and len(combined_turns) > self._max_turns:
-            overflow_count = len(combined_turns) - self._max_turns
-            overflow_turns = combined_turns[:overflow_count]
-            recent_turns = combined_turns[overflow_count:]
-            new_summary = self._merge_summary(existing_summary, overflow_turns)
-            combined_turns = recent_turns
-        else:
-            combined_turns = combined_turns[-self._max_turns :]
+        if len(combined_turns) > self._max_turns:
+            overflow_count = len(combined_turns) - self._keep_turns
+            if self._summary_enabled:
+                overflow_turns = combined_turns[:overflow_count]
+                new_summary = self._merge_summary(existing_summary, overflow_turns)
+            combined_turns = combined_turns[overflow_count:]
 
         payload: dict[str, Any] = {"turns": combined_turns}
         if new_summary:

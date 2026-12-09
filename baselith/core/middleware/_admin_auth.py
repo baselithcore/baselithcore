@@ -76,18 +76,32 @@ def kdf_slot() -> asyncio.Semaphore:
 
 
 async def authenticate_admin_basic(
-    client_ip: str, username: str, password: str
+    client_ip: str,
+    username: str,
+    password: str,
+    *,
+    lockout_checked: bool = False,
+    failures_seen: int | None = None,
 ) -> bool:
     """Verify admin Basic-auth credentials under the per-source lockout.
 
     Raises the lockout's ``429`` (or its fail-closed ``503``) when the source
-    is locked out, before or after waiting for a KDF slot. A failure is
-    recorded against the source; a success clears its counter.
+    is locked out, or when the global failure ceiling is tripped and the source
+    has not authenticated as admin recently, before or after waiting for a KDF
+    slot. A failure is recorded against the source and charged to the global
+    ceiling; a success clears the source's counter and remembers it as the
+    operator's.
 
     Args:
         client_ip: The caller's address; bucketed with :func:`client_bucket`.
         username: The presented username.
         password: The presented password.
+        lockout_checked: The caller already ran ``check_admin_lockout`` for this
+            source in this very request (and nothing awaited in between), so the
+            up-front check is not repeated. The check *inside* the KDF slot is
+            never skipped: it is the guard against a burst.
+        failures_seen: What that earlier check returned. ``0`` lets a success
+            skip deleting a shared counter that does not exist.
 
     Returns:
         ``True`` when both username and password match the configured admin.
@@ -96,7 +110,11 @@ async def authenticate_admin_basic(
 
     manager = get_security_manager()
     identifier = client_bucket(client_ip)
-    await manager.check_admin_lockout(identifier)
+    seen = (
+        failures_seen
+        if lockout_checked
+        else await manager.check_admin_lockout(identifier)
+    )
 
     # Bytes, not str: ``compare_digest`` raises TypeError on non-ASCII str,
     # which turned a UTF-8 username into a 500.
@@ -104,12 +122,13 @@ async def authenticate_admin_basic(
         username.encode("utf-8"), manager.config.admin_user.encode("utf-8")
     )
     if user_ok and manager.admin_credential_cached(password):
-        await manager.clear_admin_failures(identifier)
+        await manager.clear_admin_failures(identifier, known_clean=seen == 0)
+        await manager.remember_admin_source(identifier)
         return True
 
     async with kdf_slot():
         # Failures recorded while this request queued for a slot count now.
-        await manager.check_admin_lockout(identifier)
+        seen = await manager.check_admin_lockout(identifier)
         # The derivation runs even when the username is wrong, so the response
         # time does not reveal which half of the credential was right.
         password_ok = await asyncio.to_thread(manager.verify_admin_password, password)
@@ -119,7 +138,8 @@ async def authenticate_admin_basic(
             await manager.record_admin_failure(identifier)
             return False
 
-    await manager.clear_admin_failures(identifier)
+    await manager.clear_admin_failures(identifier, known_clean=seen == 0)
+    await manager.remember_admin_source(identifier)
     return True
 
 

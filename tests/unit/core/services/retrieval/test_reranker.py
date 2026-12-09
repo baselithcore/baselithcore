@@ -12,8 +12,18 @@ from baselith.core.services.retrieval.reranker import Reranker, get_reranker
 
 @pytest.fixture
 def mock_cross_encoder():
-    with patch("baselith.core.services.retrieval.reranker.CrossEncoder") as m:
-        yield m
+    """The shared model accessor the reranker builds its model through.
+
+    ``CrossEncoder`` is patched too: it is what tells the reranker the
+    ``[rag]`` extra is installed. The model itself comes from
+    ``baselith.core.nlp.models.get_reranker`` (the process-wide instance), so
+    that is the mock a test scripts.
+    """
+    with (
+        patch("baselith.core.services.retrieval.reranker.CrossEncoder"),
+        patch("baselith.core.nlp.models.get_reranker") as accessor,
+    ):
+        yield accessor
 
 
 def test_reranker_initialization(mock_cross_encoder):
@@ -150,3 +160,53 @@ async def test_rerank_loads_model_off_the_event_loop(mock_cross_encoder):
 
     assert len(load_threads) == 1
     assert load_threads[0] != loop_thread
+
+
+@pytest.mark.asyncio
+async def test_two_rerankers_share_one_model_instance(mock_cross_encoder):
+    """No private copy of the weights: the model is the process-wide one."""
+    shared = MagicMock()
+    shared.predict.return_value = [0.5]
+    mock_cross_encoder.return_value = shared
+
+    first, second = Reranker(), Reranker()
+
+    assert await first.aload_model() is shared
+    assert await second.aload_model() is shared
+    mock_cross_encoder.assert_called_with(first.model_name)
+
+
+@pytest.mark.asyncio
+async def test_scoring_runs_on_the_bounded_inference_pool_with_the_callers_context(
+    mock_cross_encoder,
+):
+    """Inference goes through ``run_inference``: bounded pool, tenant carried over."""
+    import contextvars
+    import threading
+
+    marker: contextvars.ContextVar[str] = contextvars.ContextVar("marker", default="")
+    seen: dict[str, object] = {}
+
+    def fake_score_pairs(model, pairs):
+        seen["marker"] = marker.get()
+        seen["thread"] = threading.current_thread().name
+        return [0.2, 0.8]
+
+    model = MagicMock()
+    mock_cross_encoder.return_value = model
+    results = [
+        SearchResult(document=Document(id="0", content="c0"), score=0.5),
+        SearchResult(document=Document(id="1", content="c1"), score=0.5),
+    ]
+    marker.set("tenant-a")
+
+    with patch(
+        "baselith.core.services.retrieval.reranker.score_pairs", fake_score_pairs
+    ):
+        reranked = await Reranker().rerank("q", results, top_k=2)
+
+    assert [r.document.id for r in reranked] == ["1", "0"]
+    assert (
+        seen["marker"] == "tenant-a"
+    )  # asyncio.to_thread copies it; a bare executor would not
+    assert "inference" in str(seen["thread"]).lower()

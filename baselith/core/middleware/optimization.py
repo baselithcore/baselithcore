@@ -139,8 +139,8 @@ class SmartGzipMiddleware(GZipMiddleware):
     def __init__(
         self,
         app: ASGIApp,
-        minimum_size: int = 500,
-        compresslevel: int = 6,
+        minimum_size: int = 1000,
+        compresslevel: int = 3,
         excluded_paths: list[str] | None = None,
     ):
         super().__init__(app, minimum_size=minimum_size, compresslevel=compresslevel)

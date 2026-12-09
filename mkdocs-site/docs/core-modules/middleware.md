@@ -35,6 +35,7 @@ graph TB
         ReqUser[require_user]
         ReqAdmin[require_admin]
         ReqJob[require_admin_or_job]
+        ReqPlatform[require_platform_admin / _or_job]
         Lockout[admin lockout helpers]
     end
 ```
@@ -51,9 +52,14 @@ baselith/core/middleware/
 ├── rate_limiter.py        # RateLimiter (Redis Lua sliding-window + fallback)
 ├── _admin_lockout.py      # AdminLockoutMixin (admin Basic-auth lockout state)
 ├── _admin_credentials.py  # Argon2id / PBKDF2 admin-password check + verified-credential cache
+├── _admin_throttle.py     # AdminGlobalThrottle: the global failure ceiling + known operator sources
+├── platform_guard.py      # platform_admin / platform_admin_or_job: role gate, then the platform tenant
 ├── _security_env.py       # Environment helpers for the security middleware
 ├── security_headers.py    # RequestSizeLimitMiddleware, SecurityHeadersMiddleware
 ├── _security_metrics.py   # SECURITY_EVENTS Prometheus counter (shared)
+├── _audit_budget.py       # AuditBudget: per-source cap and per-outcome ceiling on the audit rows a 401/403 may write
+├── _quiet_log.py          # warn_at_most_once_a_minute: a warning that may repeat once a minute
+├── _reserved_tenant.py    # the reserved-tenant refusal enforce_auth delegates to
 ├── cost_control.py        # CostControlMiddleware, CostController, cost_controller
 ├── optimization.py        # StaticCacheMiddleware, SmartGzipMiddleware
 ├── idempotency.py         # IdempotencyMiddleware (pure ASGI, Idempotency-Key replay)
@@ -412,6 +418,14 @@ the middleware sets the ASGI scope key `baselith.work_done`
 (`WORK_DONE_SCOPE_KEY`). The outer `QuotaMiddleware` reads it and does **not**
 refund the quota unit, although `429` is otherwise a refunded status.
 
+The middleware opens the context for **HTTP scopes only**. Without a context
+`track_tokens`, `track_query` and `track_sql_query` are silent no-ops and no
+ceiling applies, so the chat WebSocket (whose scope the middleware passes
+through) calls `cost_controller.initialize()` itself at the start of every turn;
+a breach there is answered with an `error` frame carrying the same fixed
+`BUDGET_EXCEEDED_DETAIL` text as the `429`. A queued job runs under no
+per-request context either: see [Task Queue](task-queue.md).
+
 ---
 
 ## APIDeprecationMiddleware
@@ -446,7 +460,9 @@ With `API_V1_ENABLED=false` nothing is versioned and nothing is marked.
 - **`StaticCacheMiddleware`** adds `Cache-Control: public, max-age=<n>` to
   `/static` and `/console` responses, but forces `no-store` for `application/json`
   console responses so the SPA shell stays fresh.
-- **`SmartGzipMiddleware`** subclasses Starlette's `GZipMiddleware` but skips
+- **`SmartGzipMiddleware`** subclasses Starlette's `GZipMiddleware` (level **3**,
+  from 6: about a third of the CPU for ~3% more bytes on JSON; bodies under
+  **1000** bytes, from 500, are left alone) but skips
   compression entirely for configured `excluded_paths` (the factory excludes
   both `/chat/stream` and `/v1/chat/stream`) to preserve the streaming
   "typewriter" effect. Requests whose `Accept` names `text/event-stream` are
@@ -622,6 +638,18 @@ post-work `429`. A failed refund is logged and leaves the unit spent; how the
 store gives a unit back is described in
 [Usage Quotas](quotas.md#refunds).
 
+**Turns that are not HTTP requests.** The middleware passes non-HTTP scopes
+through, so a long-lived connection takes its units through two helpers in the
+same module instead: `consume_quota_turn(user)` (the same atomic
+`check_and_consume_pair` on the identity-and-tenant pair; returns a `QuotaTicket`,
+`None` when quotas are off or the caller is anonymous; raises `QuotaExceededError`
+when a window is full and `QuotaUnavailableError` when the store cannot answer,
+consuming nothing in either case) and `refund_quota_turn(ticket)` (the same
+`refund_pair`, with the consumption's timestamp, best-effort). The chat
+WebSocket calls them once per turn and gives the unit back only when the turn did
+no work, the analogue of the refunded statuses above; see
+[REST API › WebSocket Chat](../api/rest.md#websocket-chat-ws-v1chatws).
+
 Infrastructure paths are **exempt from quota metering**: `/health`,
 `/health/ready`, `/docs`, `/redoc`, `/openapi.json` and `/metrics` — plus their
 `/v1/health`, `/v1/health/ready` and `/v1/metrics` aliases — pass straight
@@ -673,14 +701,21 @@ async def chat(...): ...
 | ---------- | ------------- | ------- |
 | `require_user` | `user`, `admin`, `job`, `scoped` | Chat, feedback ingestion |
 | `require_admin` | `admin` | Status, feedback listing, plugin management |
-| `require_admin_or_job` | `admin`, `job` | Indexing, Backstage exporters |
+| `require_admin_or_job` | `admin`, `job` | Tenant-scoped automation routes |
+| `require_platform_admin` / `platform_admin(what)` | `admin` of the platform tenant | Plugin management and updates, `/status` |
+| `require_platform_admin_or_job` / `platform_admin_or_job(what)` | `admin`, `job` of the platform tenant | Indexing, Backstage exporters |
 
 Each enforces authentication (via `X-API-Key` or `Authorization: Bearer`),
 intersects the caller's roles with the allowed set (raising `401`/`403`), and
 applies a per-role rate limit before returning the resolved role string. The
 authenticated `AuthUser` is attached to `request.state.user`; the tenant context
 is set to the user's tenant and the user context to the user's id (both
-identity-derived, never from a request header).
+identity-derived, never from a request header); `TenantMiddleware` binds them for
+every authenticated request and releases them with the request. The user's
+[agent principal](auth.md#the-agent-principal) (the client of an agent delegation
+and the scopes it was granted) is bound beside them, so the code below the gate
+that decides by user id alone, a queued job and a tool call can tell a delegated
+agent from its owner.
 
 `scoped` identities (least-privilege API keys) are admitted only at the coarse
 `require_user` gate so that capability-enforced routes (webhooks, compliance,
@@ -689,6 +724,38 @@ scopes; the `SCOPED` role carries no role-derived scopes, so such a key is
 authorized only where its own scopes cover the requirement. The control-plane
 dependencies `require_admin` / `require_admin_or_job` deliberately omit
 `scoped`.
+
+### Platform-tenant dependencies
+
+`require_admin` and `require_admin_or_job` check the **role** only: an admin
+token bound to tenant `acme` passes them. That is right for a route that stays
+inside the caller's tenant and wrong for one that acts on the whole deployment.
+`baselith.core.middleware.platform_guard` adds the second question:
+
+```python
+from baselith.core.middleware.platform_guard import platform_admin, require_platform_admin_or_job
+
+router = APIRouter(dependencies=[Depends(platform_admin("plugin management"))])
+
+@router.post("/reindex", dependencies=[Depends(require_platform_admin_or_job)])
+async def reindex(): ...
+```
+
+The dependency runs the role gate as a sub-dependency (so
+`app.dependency_overrides[require_admin]` still governs the route, as in the
+[test recipe](../advanced/testing.md)), then requires
+`request.state.user.tenant_id` to equal the platform tenant
+(`PLATFORM_TENANT_ID`, default `default`; the predicate is
+`baselith.core.auth.platform.is_platform_user`). Another tenant's credential gets
+`403 "<surface> spans every tenant; it is limited to platform-level credentials"`,
+which names the surface and never a tenant, is counted
+(`security_events_total{reason="platform_only"}`), logged and written to the
+audit trail under the bounded `403` budget. `require_platform_user(user, what)` is the
+synchronous form for a handler that already holds the principal (the compliance
+and retention routes use it). When an application replaced the role gate through
+`dependency_overrides` and bound no principal, the replacement is trusted; with
+the framework's own gate a missing principal is refused. See
+[Platform tenant](../advanced/security.md#platform-tenant).
 
 Every `401` carries the same fixed detail (`"Authentication required."`) — the
 rejection reason is written to the audit log (sanitized) and never to the
@@ -717,6 +784,88 @@ returning the anonymous identity rather than raising, so the throttle is
 charged on that path too (before the audit write); a request with no
 credential is not charged. The key is `authfail:{client_bucket(ip)}` — IPv6
 clients share one budget per /64 — and the MCP endpoint charges the same one.
+
+### Audit rows are budgeted
+
+Three rejections used to append one durable audit row per request with no limit
+of their own: a request with **no credential** (deliberately not charged to the
+`authfail` window above, since it is not a guess), a **presented credential that
+did not verify** (charged to that window only up to its limit, and not at all
+once it is disabled), and an authenticated principal refused with **`403`**
+(rejected before the per-identity limiter). With a durable audit sink each row is
+an fsync'd transaction, kept for the retention horizon, so a loop of
+unauthenticated requests was a disk and executor amplifier even behind a per-IP
+proxy cap.
+
+`AuditBudget` (`_audit_budget.py`) now sits in front of those writes, on the same
+`RateLimiter` and under its own keys (`auditbudget:{kind}:…` per source,
+`auditbudget-all:{kind}` for the ceiling below), never the `authfail` one. Each
+outcome has **its own** budget: one cannot spend another's.
+
+| Outcome (`kind`) | Budget is per | Rows recorded verbatim |
+| --- | --- | --- |
+| no credential (`unauthorized`, `401`) | client bucket (IPv6 by /64) | `AUTH_FAILURE_LIMIT_PER_MINUTE` (20 when that is unset) |
+| a credential that did not verify (`invalid_credential`, `401`) | client bucket | the same count, separately |
+| authenticated but lacking the role (`forbidden`, `403`) | the credential that authenticated | 5x the above |
+
+A `403` is budgeted per **credential**, not per principal: with
+`API_KEY_PER_KEY_PRINCIPAL=false` every API key of a role class maps to one
+principal (`user-api`, `admin-api`, `job-service`, `scoped-api`), so a budget on
+the principal would let one holder of a user-level key spend all the others'
+(by default each key is its own principal, and the budget stays per credential
+all the same). The key is the SHA-256 credential digest (the same
+function the request limiter's per-key bucket uses, applied to the header that
+*authenticated*, never to a header a caller can vary beside it), so it is never
+the credential itself in a Redis key, a log line or a metric label. A JWT/OIDC
+principal keys on tenant and user, whichever token carries it.
+
+Across all sources of one outcome a **ceiling** of `GLOBAL_BUDGET_FACTOR` (10)
+times the per-source budget bounds the rows per window, so a flood that rotates
+its source cannot write `budget x sources` rows. It is charged only for rows that
+passed their own source's budget, so one noisy source cannot spend it. No setting
+was added: both sizes derive from `AUTH_FAILURE_LIMIT_PER_MINUTE`.
+
+The first events of a burst are written exactly as before, which is the
+evidence an investigation needs. Each event past a budget is counted in
+`security_events_total{reason="audit_suppressed"}` and folded into **one**
+summary row per source and window, written when the window closes (and by the
+shutdown flush, so it is not lost with the process): `AUTH_FAILED`,
+`success=false`, `action` `unauthorized_suppressed`, `invalid_credential_suppressed`
+or `forbidden_suppressed`, with `details.suppressed` (the count),
+`details.window_seconds`, `details.source` (a `403` for an API key names it by an
+8-character digest fingerprint, `default:user-api:api:1a2b3c4d`),
+`details.kind`, `details.scope` (`source`), `details.budget` (the rows allowed),
+`details.paths` (at most five distinct paths) and a `details.summary` sentence
+("N further AUTH_FAILED (unauthorized) events suppressed for <source> within
+60s"). Events held back by the ceiling are one more summary per outcome and
+window, `details.scope = "all_sources"`, `details.source = "*"` and
+`details.sources` (at most five of the suppressed sources). The
+`AUDIT | AUTH | …` log line is still written for every request.
+
+The budget applies only while a sink other than the plain logger is attached
+(`AUDIT_ENABLED` with a database or file sink): the logger sink costs nothing
+per row, and the `AUDIT | AUTH | …` log line is written regardless, so a
+deployment without a durable trail pays no extra limiter round trip per
+rejected request. With one, a request costs **one** limiter round trip
+(`RateLimiter.charge_pair`: the source's window is charged and, only when it
+admits the row, the ceiling's, in one Lua step with a shared hash tag, with the
+verdicts of two `charge` calls in series). A source (or, for the ceiling, the
+whole outcome) already found over budget is not looked up again for one second
+(`OVER_MEMO_SECONDS`, at most 1024 verdicts remembered): its events are folded
+into the summary at memory speed, so a flood from one source costs no limiter
+round trip at all after the first. The memo can only delay re-admission by that
+second; it never admits anything.
+
+The budget decides about an audit row, never about a response or an alert: the
+client gets the same `401`/`403` it always did, and the check
+(`RateLimiter.charge`, below) neither raises nor moves
+`security_events_total{reason="rate_limited"}`, the counter that means a request
+was throttled. With Redis down it counts in the limiter's per-process window
+whatever `RATE_LIMIT_FAIL_MODE` says (a `503` belongs to a request gate), and
+logs the outage at most once a minute rather than once per rejected request; a
+limiter that breaks outright records the event, because losing evidence is the
+worse failure. Rows for a reserved-tenant refusal are not budgeted (they need a
+verified credential).
 
 ### RateLimiter
 
@@ -759,6 +908,32 @@ Unauthenticated identifiers are keyed by `client_bucket(ip)` — the per-role
 alike — so an IPv6 client cannot mint a fresh budget per address: its whole
 /64 shares one. IPv4 addresses are used as-is.
 
+An authenticated request's bucket follows the credential that authenticated it:
+`{tenant}:{role}:jwt:{user_id}` for a bearer token, `{tenant}:{role}:api:{digest}` for an API key,
+whether it arrived as `X-API-Key` or as `Authorization: ApiKey <key>`. The `X-API-Key` header
+is not consulted when `Authorization` carries the key, so a caller cannot get a new bucket per
+request by varying a throwaway header beside a working key.
+
+A Redis client is built only when the deployment **declares** Redis
+(`CACHE_BACKEND=redis`, the same rule as the API-key denylist and the admin
+lockout); otherwise the per-process window is the design and no check dials an
+address nothing listens on (before, every check did, failed, and logged). After a
+Redis failure the limiter does not ask Redis again for 3 seconds
+(`_CIRCUIT_OPEN_SECONDS`): requests in that window get the answer a failure
+gives, the process-local window or, under `RATE_LIMIT_FAIL_MODE=closed`, the same
+`503`, so the configured fail mode is unchanged; a closed deployment can see up to
+3 s of extra `503` after Redis returns.
+
+`check()` is the request gate: it raises `429` (and bumps
+`security_events_total{reason="rate_limited"}`) over the limit, or `503` under
+`RATE_LIMIT_FAIL_MODE=closed` when Redis is down, and warns about a Redis failure
+at most once a minute. `charge(identifier, limit, window_seconds)` is its non-raising sibling
+for a caller that needs an *answer* (the audit budget above): same window and
+counting, returns `True` while within the limit and `False` once over it, never
+raises 429/503, never moves the `rate_limited` counter, falls to the per-process
+window on any Redis problem whatever the fail mode, and logs such an outage at
+most once a minute (`_quiet_log.warn_at_most_once_a_minute`).
+
 ### Admin Basic-Auth helpers & lockout
 
 For the HTTP Basic Auth admin surface, the module exposes module-level helpers
@@ -779,9 +954,21 @@ backed by `SecurityManager`:
   was check-then-act, so a burst of 500 concurrent guesses all passed the
   up-front check; now at most the threshold plus the slot count get a
   derivation. Keyed by `client_bucket(ip)` — IPv4 as-is, IPv6 by /64.
-- `check_admin_lockout(ip)` — raises `429` while a source is locked.
-- `record_admin_failure(ip)` — increments the failure counter.
-- `clear_admin_failures(ip)` — clears it after a successful login.
+- `check_admin_lockout(ip)` — raises `429` while a source is locked, or while
+  the global failure ceiling is tripped and the source has not signed in as
+  admin within the last 12 hours (the same `429` body for both, raised before
+  any credential is compared). The source's counter and the ceiling's flag are
+  read in one `MGET`; the call returns the counter it read (`0`: none; `None`:
+  not read from Redis), which `authenticate_admin_basic(..., lockout_checked=True,
+  failures_seen=...)` uses so a caller that has just checked does not make the
+  same check again, and a success does not `DEL` a counter it has just seen
+  absent. The check inside the KDF slot is never skipped.
+- `record_admin_failure(ip)` — increments the source's failure counter and
+  charges the failure to the global ceiling (only failures are charged).
+- `clear_admin_failures(ip, known_clean=False)` — clears it after a successful
+  login (`known_clean=True` skips the Redis `DEL`).
+- `remember_admin_source(ip)` (on the manager) — marks a source as one that
+  authenticated as admin; `authenticate_admin_basic` calls it on every success.
 
 Lockout policy: **5 failures** within a 60s window locks the account for
 **15 minutes**, tracked in Redis with an in-memory fallback. Recording a
@@ -791,7 +978,18 @@ hit, stretch the TTL to the full lockout at the threshold) rather than an
 round trips per bad login and, if the process died between the two, left a
 counter with **no TTL** — a permanent lockout for that IP. The script also
 re-arms the window on any key it finds without a TTL, healing such
-leftovers. The admin router
+leftovers.
+
+The **global ceiling** (`_admin_throttle.py`) bounds what the per-source lock
+cannot: a guesser with many addresses. Failures from every source feed one
+shared sliding window (the rate limiter's `charge`, Redis across replicas); past
+`5 x 10 = 50` in a window the throttle trips for one window. While tripped,
+sources that signed in as admin within 12 hours (`KNOWN_SOURCE_TTL_SECONDS`, at
+most `KNOWN_SOURCES_MAX` = 1024 held per process, also in Redis when there is
+one) are untouched; any other source gets the lockout's `429` before its
+credential is compared, so the refusal confirms nothing. Neither number is a
+setting. See [Admin Account Lockout](../advanced/security.md#admin-account-lockout)
+for what it does and does not protect. The admin router
 (`baselith/plugins/api_routers/routes/admin.py`) wires these into its `verify_credentials`
 dependency. The lockout state and checks live in `AdminLockoutMixin`
 (`baselith/core/middleware/_admin_lockout.py`), mixed into `SecurityManager` — the

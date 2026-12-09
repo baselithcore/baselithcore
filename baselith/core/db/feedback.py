@@ -20,7 +20,7 @@ from baselith.core.graph import graph_db
 from baselith.core.observability.logging import get_logger
 from baselith.core.resilience.retry import retry
 
-from .connection import get_async_connection
+from .connection import get_async_connection, get_async_read_connection
 from .documents import build_document_stats
 from .serializers import deserialize_sources, serialize_sources
 from .utils import as_iso, now_iso
@@ -37,6 +37,12 @@ ACTIVE_LEARNING_MAX_POSITIVE_RATE = _app_config.active_learning_max_positive_rat
 ACTIVE_LEARNING_LIMIT = _app_config.active_learning_limit
 ANALYTICS_DEFAULT_DAYS = _app_config.feedback_analytics_default_days
 ANALYTICS_DOC_SCAN_LIMIT = _app_config.feedback_analytics_doc_scan_limit
+
+#: Most graph writes in flight for one feedback row. Each cited document is a
+#: blocking call on the default thread pool shared by every ``asyncio.to_thread``
+#: caller in the process; gathered all at once, a row citing N documents held N
+#: threads (and a hung graph held them for the whole timeout).
+GRAPH_FEEDBACK_CONCURRENCY = 8
 
 
 def _now_iso() -> str:
@@ -110,17 +116,21 @@ async def insert_feedback(
         if doc_ids:
             graph_timeout = float(getattr(_app_config, "graph_feedback_timeout", 5.0))
             doc_ids_list = list(doc_ids)
+            # Bounded fan-out: the gather below schedules every document, but
+            # only GRAPH_FEEDBACK_CONCURRENCY of them hold a worker thread.
+            in_flight = asyncio.Semaphore(max(1, GRAPH_FEEDBACK_CONCURRENCY))
 
             async def _record_with_timeout(doc_id: str) -> None:
-                await asyncio.wait_for(
-                    asyncio.to_thread(
-                        graph_db.record_document_feedback,
-                        doc_id,
-                        feedback,
-                        sanitized_comment,
-                    ),
-                    timeout=graph_timeout,
-                )
+                async with in_flight:
+                    await asyncio.wait_for(
+                        asyncio.to_thread(
+                            graph_db.record_document_feedback,
+                            doc_id,
+                            feedback,
+                            sanitized_comment,
+                        ),
+                        timeout=graph_timeout,
+                    )
 
             results = await asyncio.gather(
                 *[_record_with_timeout(doc_id) for doc_id in doc_ids_list],
@@ -259,9 +269,13 @@ async def get_feedback_analytics(
     async def _fetch_all(
         query: sql.Composed, query_params: Iterable[Any]
     ) -> list[dict[str, Any]]:
-        """Run one analytics query on its own pooled connection."""
+        """Run one analytics query on its own pooled connection.
+
+        Aggregations over a window of days: a read-only dashboard that tolerates
+        replica lag, so the read replica serves it when one is configured.
+        """
         async with fetch_gate:
-            async with get_async_connection() as conn:
+            async with get_async_read_connection() as conn:
                 async with conn.cursor(row_factory=dict_row) as cursor:
                     await cursor.execute(query, list(query_params))
                     rows: list[dict[str, Any]] = await cursor.fetchall()

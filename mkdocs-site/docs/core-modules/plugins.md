@@ -1458,7 +1458,7 @@ baselith plugin validate my-plugin
 
 ## Plugin Management API
 
-The REST API at `/api/plugins` exposes plugin lifecycle operations (list, enable, disable, reload, metrics). **All endpoints require the `admin` role** — unauthenticated or unprivileged requests receive `401`/`403`.
+The REST API at `/api/plugins` exposes plugin lifecycle operations (list, enable, disable, reload, metrics). **All endpoints require the `admin` role of the platform tenant** — unauthenticated or unprivileged requests receive `401`/`403`, and so does an admin bound to any other tenant (`PLATFORM_TENANT_ID`, default `default`): plugins are shared by every tenant, so enabling, disabling or reloading one is a deployment-wide act. The same applies to the [plugin update](plugin-updates.md#api) routes under `/api/plugins/updates`. See [Platform tenant](../advanced/security.md#platform-tenant).
 
 Every mutating operation (enable, disable, reload, reset metrics) is written to the application audit log in the format:
 
@@ -1555,7 +1555,7 @@ and integrity/signing requirements.
 | `SkillLoadError` | Frontmatter or content failed validation |
 | `SkillSandboxError` | Path escapes the configured roots |
 | `SkillService` | Registry-backed catalog + gated activation (`SkillResult` envelope); `render_catalog(query=)` BM25-pre-filters large catalogs |
-| `run_skill_script` / `make_run_skill_script_tool` / `SkillScriptResult` | Sandboxed execution of a skill's bundled `.py` helpers — defined in `baselith/core/plugins/skill_scripts.py`, re-exported from `baselith.core.plugins` (see [Declarative Skills](skills.md#bundled-files-scripts-references-assets)) |
+| `run_skill_script` / `make_run_skill_script_tool` / `SkillScriptResult` | Sandboxed execution of a skill's bundled `.py` helpers — defined in `baselith/core/plugins/skill_scripts.py`, re-exported from `baselith.core.plugins` (see [Declarative Skills](skills.md#bundled-files-scripts-references-assets)). The script runs with a [scrubbed environment](skills.md#scripts-run-with-a-scrubbed-environment) (`PATH`, `HOME`, locale, temp dir, encoding switches), not the `.env` secrets the process holds |
 | `split_frontmatter` | Shared SKILL.md frontmatter parser (reusable by plugin-local skill systems) |
 
 The loader also checks a skill's body for the three sections a production skill

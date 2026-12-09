@@ -53,6 +53,7 @@ sys.path.insert(0, str(REPO_ROOT))
 # It is the one import this gate makes; the surface itself is still read
 # without importing a single module of the tree.
 from baselith.core.stability import (  # noqa: E402
+    MODULE_STABILITY,
     PACKAGE_STABILITY,
     Stability,
     stability_of,
@@ -202,6 +203,14 @@ def check_stability_table(root: Path) -> list[str]:
     declared = set(PACKAGE_STABILITY)
     actual = top_level_packages(root)
     violations = [
+        f"baselith/core/stability.py classifies the module {module}, which no longer exists "
+        "— drop the entry"
+        for module in sorted(MODULE_STABILITY)
+        if not (
+            root / "baselith" / "core" / f"{module.rsplit('.', 1)[-1]}.py"
+        ).is_file()
+    ]
+    violations += [
         f"{package} has no stability tier — classify it in baselith/core/stability.py "
         "(stable / beta / experimental / deprecated)"
         for package in sorted(actual - declared)
@@ -218,7 +227,7 @@ def check_tier_ratchet(baseline_tiers: dict[str, str]) -> list[str]:
     """Violations for a package whose promise got weaker."""
     violations = []
     for package, recorded in sorted(baseline_tiers.items()):
-        current = PACKAGE_STABILITY.get(package)
+        current = PACKAGE_STABILITY.get(package) or MODULE_STABILITY.get(package)
         if current is None:
             continue
         try:
@@ -340,7 +349,10 @@ def write_baseline(root: Path, baseline_path: Path) -> int:
         ),
         "packages": surface,
         "stability": {
-            package: str(tier) for package, tier in sorted(PACKAGE_STABILITY.items())
+            package: str(tier)
+            for package, tier in sorted(
+                {**PACKAGE_STABILITY, **MODULE_STABILITY}.items()
+            )
         },
     }
     baseline_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")

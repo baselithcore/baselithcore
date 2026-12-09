@@ -188,9 +188,21 @@ await installer.uninstall("example-plugin")
 5. **Dependencies.** If the cloned plugin has a `pyproject.toml`, its
    dependencies are installed with the running interpreter's pip
    (`sys.executable -m pip install`). A failed install rolls back the directory.
+6. **Scrubbed child environment.** `git clone`, `pip install` and `pip uninstall`
+   run with
+   [`scrubbed_env(PACKAGE_INSTALL_ENV)`](security.md#child-process-environment),
+   not a copy of `os.environ`. `pip install <dir>` executes the cloned tree's
+   build backend, third-party code, and the settings loader has exported every
+   `.env` secret (`SECRET_KEY`, database and LLM credentials) to the process
+   environment; those no longer reach it. What installs need still does: `PATH`,
+   `HOME`, the locale and temp directory, proxy and CA settings
+   (`HTTP(S)_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, ...),
+   `PIP_*` and the usual compiler variables. If a private index needs a
+   variable that is not on that list, put it in `pip.conf`/`PIP_*` rather than
+   in an unrelated name.
 
-`uninstall()` attempts a `pip uninstall` then removes the directory (with the
-same path-containment guard).
+`uninstall()` attempts a `pip uninstall` (same scrubbed environment) then removes
+the directory (with the same path-containment guard).
 
 ---
 

@@ -7,7 +7,7 @@ import asyncio
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
-from baselith.core.middleware.security import require_admin
+from baselith.core.middleware.platform_guard import platform_admin
 
 from .models import CheckReport
 from .preflight import PreflightItem
@@ -16,7 +16,7 @@ from .service import get_plugin_update_service
 router = APIRouter(
     prefix="/api/plugins/updates",
     tags=["Plugin Updates"],
-    dependencies=[Depends(require_admin)],
+    dependencies=[Depends(platform_admin("plugin updates"))],
 )
 
 

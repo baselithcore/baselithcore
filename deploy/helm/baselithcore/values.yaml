@@ -168,6 +168,43 @@ autoscaling:
   # solved by resources above; CPU is the signal that actually tracks load.
   targetMemoryUtilizationPercentage: null
 
+  # Scale on in-flight requests instead of CPU alone (opt-in, off by default;
+  # CPU stays the default and, when this is on, stays as a second trigger).
+  #
+  # Why: an API pod spends most of a chat request waiting on an LLM or a vector
+  # store, not on CPU. A pod saturated with 200 open streams can sit at 20% CPU,
+  # so a CPU-only HPA sees nothing wrong while requests queue — the saturation
+  # that `http_requests_in_progress` measures directly. This mirrors
+  # worker.keda: it needs the KEDA operator in the cluster and a Prometheus that
+  # scrapes the API (serviceMonitor.enabled, or your own scrape config); the
+  # chart renders a ScaledObject in place of the HorizontalPodAutoscaler, never
+  # both (two controllers on one Deployment fight each other).
+  #
+  # Pair it with UVICORN_LIMIT_CONCURRENCY (unset by default; see the "Load
+  # shedding" section of docs/advanced/deployment.md): set inFlightPerReplica
+  # below it, so the autoscaler adds a pod before uvicorn starts answering 503.
+  keda:
+    enabled: false
+    prometheus:
+      # Base URL of the Prometheus (or Thanos query) KEDA queries, e.g.
+      # http://prometheus-operated.monitoring.svc:9090. KEDA connects from the
+      # operator's own pod, so use a fully qualified name. Required when enabled;
+      # the chart refuses to render without it.
+      serverAddress: ""
+      # Total in-flight requests across the API pods. Left empty the chart
+      # sums http_requests_in_progress over this release's API Service in its
+      # namespace — right for the stock ServiceMonitor. Set it when your
+      # scrape config labels the series differently.
+      query: ""
+      # Name of a KEDA TriggerAuthentication for a Prometheus that needs
+      # credentials. Empty for an open one.
+      authenticationRef: ""
+    # In-flight requests one replica should carry: KEDA targets
+    # ceil(total in-flight / this) replicas. A starting point, not a measured
+    # figure — take it from a load test as the in-flight count at which your
+    # p95 stays inside its objective.
+    inFlightPerReplica: 20
+
   # Rendered verbatim into the HPA. The defaults are shaped by this app's cold
   # start: a new pod needs plugin activation plus embedder warmup before it
   # serves anything (up to the startupProbe's 300s budget), and it costs GBs.
@@ -266,12 +303,22 @@ probeHost: ""
 # Covers slow cold starts (plugin activation, embedder warmup): up to
 # periodSeconds * failureThreshold = 300s before the pod is restarted.
 # Liveness/readiness only start once this succeeds.
+#
+# The period is 2s (it was 5s) so a pod that boots in a few seconds is declared
+# started within ~2s of serving instead of up to 5s later; every second between
+# "serving" and "Ready" is a second the rollout and the HPA wait for nothing.
+# failureThreshold is scaled to keep the budget exactly where it was
+# (2s * 150 = 5s * 60 = 300s), so a genuinely slow cold start is no more likely
+# to be killed. The probe is /health, a liveness-grade check that touches no
+# dependency, so the extra calls cost nothing.
 startupProbe:
   path: /health
-  periodSeconds: 5
+  periodSeconds: 2
   timeoutSeconds: 3
-  failureThreshold: 60
+  failureThreshold: 150
 
+# Unchanged: liveness is the probe that restarts the pod, so it is the one that
+# stays conservative. It only runs after the startup probe has passed.
 livenessProbe:
   path: /health
   initialDelaySeconds: 20
@@ -279,10 +326,17 @@ livenessProbe:
   timeoutSeconds: 5
   failureThreshold: 3
 
+# initialDelaySeconds is 0 (it was 10) and the period 5s (it was 10s). The
+# startup probe already holds readiness back until the app answers, so the
+# fixed delay only postponed "Ready" by whatever was left of its 10s after the
+# app was up (~6s of a few-second boot) — and a first check every 10s, rather
+# than 5s, did the same each time the pod went NotReady and came back. The
+# endpoint is cheap, and failureThreshold 3 at 5s still means a pod must be
+# unreachable for ~15s before it is pulled from the Service.
 readinessProbe:
   path: /health/ready
-  initialDelaySeconds: 10
-  periodSeconds: 10
+  initialDelaySeconds: 0
+  periodSeconds: 5
   timeoutSeconds: 5
   failureThreshold: 3
 
@@ -505,10 +559,12 @@ config:
   # NOTE: the secrets backend selector defaults to 'env' in code. It is NOT set
   # here on purpose: its key name ("SECRETS_BACKEND") trips ConfigMap-secret
   # scanners (Trivy KSV-0109) even though the value is a selector, not a secret.
-  # To use mounted K8s secrets, add it via `extraEnv` instead:
+  # SECRETS_BACKEND supplies CONNECTOR credentials only. For the framework's own
+  # credentials from mounted K8s secrets use the `<NAME>_FILE` form, via
+  # `extraEnv` (e.g. SECRET_KEY_FILE=/var/run/secrets/baselith/secret-key).
   #   extraEnv:
-  #     - name: SECRETS_BACKEND
-  #       value: file
+  #     - name: SECRET_KEY_FILE
+  #       value: /var/run/secrets/baselith/secret-key
 
 # Secret environment variables. Two mutually-compatible options:
 #  1) inline:  populated into a chart-managed Secret (base64 at render time).
@@ -856,6 +912,33 @@ migrations:
 # Database roles.
 # -------------------------------------------------------------------------
 database:
+  # Connection budget. The chart deploys no PostgreSQL, so it cannot read the
+  # server's limit: these two numbers let `helm install`/`upgrade` do the
+  # arithmetic once, in NOTES.txt, instead of the first production surge doing
+  # it for you as `FATAL: sorry, too many clients already`.
+  #
+  # Every uvicorn worker is its own process with its own pool of up to
+  # DB_POOL_MAX_SIZE connections, so the demand at full scale-out is
+  #   (autoscaling.maxReplicas x webConcurrency + worker pods) x pool size
+  # (replicaCount instead of maxReplicas when autoscaling is off). With the
+  # defaults (10 API pods x 1 worker x 20) that is 200 against PostgreSQL's
+  # default max_connections of 100 — before the migrations Job, the backup
+  # CronJob or a psql session take theirs. NOTES.txt prints a WARNING when the
+  # demand exceeds `maxConnections` less the 3 connections PostgreSQL keeps for
+  # superusers; nothing is enforced and nothing fails.
+  #
+  # The way out is one of: a smaller pool (`poolMaxSize`), a larger
+  # max_connections on the server, or PgBouncer between the two — see
+  # "Connection pooling" in docs/advanced/deployment.md, including what the
+  # RLS tenant scope requires behind a transaction-mode pooler.
+  #
+  # The server's max_connections (PostgreSQL's own default is 100).
+  maxConnections: 100
+  # DB_POOL_MAX_SIZE each process may open. null leaves the application default
+  # (20) in place and the ConfigMap untouched; a number is exported to the pods
+  # as DB_POOL_MAX_SIZE (an explicit config.DB_POOL_MAX_SIZE still wins).
+  poolMaxSize: null
+
   # Build every enabled plugin's schema at deploy time, as the table owner, in
   # a Job that runs after the migrations.
   #

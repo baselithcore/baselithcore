@@ -14,7 +14,23 @@ from baselith.core.observability.audit_digest import GENESIS_HASH
 
 @dataclass(slots=True)
 class ChainVerification:
-    """Outcome of a :meth:`SQLiteAuditSink.verify_chain` pass."""
+    """Outcome of a :meth:`SQLiteAuditSink.verify_chain` pass.
+
+    Attributes:
+        ok: Every link verified **and** the chain agrees with its checkpoint.
+        checked: Records whose links were recomputed.
+        broken_at: Sequence number of the first broken link, if any.
+        reason: Why ``ok`` is false.
+        anchor_hash: The earliest surviving record's ``prev_hash``.
+        head_hash: ``entry_hash`` of the newest record walked.
+        truncated: The chain is shorter than the checkpoint says it was, or its
+            oldest records vanished outside a retention purge: records were
+            removed, or an older copy of the database was put back.
+        checkpoint: What the keyed checkpoint recorded (``count``, ``min_seq``,
+            ``max_seq``, ``head_hash``), when one exists.
+        observed: What the chain actually holds, in the same shape, reported
+            whenever a checkpoint exists so the two can be compared.
+    """
 
     ok: bool
     checked: int
@@ -22,6 +38,9 @@ class ChainVerification:
     reason: str | None = None
     anchor_hash: str = GENESIS_HASH
     head_hash: str = GENESIS_HASH
+    truncated: bool = False
+    checkpoint: dict[str, Any] | None = None
+    observed: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -31,8 +50,18 @@ class ChainVerification:
             "reason": self.reason,
             "anchor_hash": self.anchor_hash,
             "head_hash": self.head_hash,
+            "truncated": self.truncated,
+            "checkpoint": self.checkpoint,
+            "observed": self.observed,
         }
 
+
+#: The ``audit_log`` columns every read selects, in one place for the sink and
+#: the verifier.
+AUDIT_COLUMNS = (
+    "seq, event_id, timestamp, event_type, user_id, tenant_id, session_id, "
+    "resource, action, success, ip_address, details, prev_hash, entry_hash"
+)
 
 #: Most rows one :meth:`SQLiteAuditSink.query` call returns. An exporter pages
 #: with ``after_seq``; nothing needs the whole trail in one list.
@@ -102,4 +131,10 @@ class _ChainedRow:
     columns: dict[str, Any] = field(default_factory=dict)
 
 
-__all__ = ["MAX_QUERY_LIMIT", "AuditQuery", "ChainVerification", "_ChainedRow"]
+__all__ = [
+    "AUDIT_COLUMNS",
+    "MAX_QUERY_LIMIT",
+    "AuditQuery",
+    "ChainVerification",
+    "_ChainedRow",
+]

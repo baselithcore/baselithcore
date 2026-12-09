@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any
 
 from ._scope import build_scope, render_value
 from .builder import WorkflowNode
+from .node_gate import gate_code_call
 
 if TYPE_CHECKING:
     from .executor import ExecutionContext, WorkflowExecutor
@@ -36,6 +37,16 @@ INPUT_ENV = "WORKFLOW_INPUT"
 #: Largest input payload (an environment variable is not a data channel).
 MAX_INPUT_BYTES = 64 * 1024
 _STDERR_TAIL = 500
+
+
+def _payload(node: WorkflowNode, inputs: dict[str, Any]) -> str:
+    """The inputs as the JSON the snippet reads, bounded."""
+    payload = json.dumps(inputs, default=str)
+    if len(payload.encode("utf-8")) > MAX_INPUT_BYTES:
+        raise ValueError(
+            f"CODE node {node.id!r}: inputs larger than {MAX_INPUT_BYTES} bytes"
+        )
+    return payload
 
 
 async def _sandbox_runner(
@@ -60,6 +71,9 @@ async def handle_code(
         timeout: Seconds the sandbox may run it (clamped by the sandbox's own
             ceiling).
 
+    With ``WORKFLOWS_AUTONOMY_LEVEL`` set, the run passes the approval gate
+    first (see :mod:`baselith.core.workflows.node_gate`).
+
     Raises:
         RuntimeError: Code nodes are disabled, or the code exited non-zero.
         ValueError: Invalid configuration or an oversized input.
@@ -83,11 +97,16 @@ async def handle_code(
     )
     if not isinstance(inputs, dict):
         raise ValueError(f"CODE node {node.id!r}: inputs must be a mapping")
-    payload = json.dumps(inputs, default=str)
-    if len(payload.encode("utf-8")) > MAX_INPUT_BYTES:
-        raise ValueError(
-            f"CODE node {node.id!r}: inputs larger than {MAX_INPUT_BYTES} bytes"
-        )
+    payload = _payload(node, inputs)
+
+    # Approval of the snippet, when the run carries a policy (opt-in:
+    # WORKFLOWS_AUTONOMY_LEVEL). A redaction a hook asked for changes what runs.
+    gated_code, gated_inputs = await gate_code_call(
+        context, node, code=code, inputs=inputs
+    )
+    if gated_inputs is not inputs:
+        payload = _payload(node, gated_inputs)
+    code = gated_code
 
     timeout = config.get("timeout")
     runner = executor._services.get("code_runner") or _sandbox_runner

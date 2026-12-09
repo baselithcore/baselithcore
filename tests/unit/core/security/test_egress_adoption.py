@@ -6,6 +6,7 @@ MCP HTTP transport, finetuning providers, exporters router.
 
 from __future__ import annotations
 
+import contextlib
 import socket
 
 import pytest
@@ -59,8 +60,9 @@ class _FakeHttpxResponse:
 
 def _recording_httpx_client(monkeypatch, responses):
     """Patch ``httpx.Client`` (as used by ``oidc._pinned_get``) to record every
-    ``.get(url, headers=..., extensions=..., timeout=...)`` call and return
-    ``responses`` in order.
+    ``.stream("GET", url, headers=..., extensions=..., timeout=...)`` call and
+    return ``responses`` in order. (The OIDC fetch streams so it can cap the body;
+    ``.get`` is kept for the call sites that still use it.)
 
     Returns the list of recorded calls (populated as the code under test runs).
     """
@@ -81,6 +83,15 @@ def _recording_httpx_client(monkeypatch, responses):
         def get(self, url, *, headers=None, extensions=None, timeout=None):
             calls.append({"url": url, "headers": headers, "extensions": extensions})
             return _FakeHttpxResponse(responses[len(calls) - 1])
+
+        @contextlib.contextmanager
+        def stream(self, method, url, *, headers=None, extensions=None, timeout=None):
+            calls.append({"url": url, "headers": headers, "extensions": extensions})
+            yield httpx_module.Response(
+                200,
+                json=responses[len(calls) - 1],
+                request=httpx_module.Request(method, url),
+            )
 
     monkeypatch.setattr(httpx_module, "Client", _FakeClient)
     return calls
@@ -116,7 +127,13 @@ def test_oidc_discovery_fetch_uses_pinned_path(monkeypatch):
 
     _dns(monkeypatch, {"idp.example.com": ["93.184.216.34"]})
     calls = _recording_httpx_client(
-        monkeypatch, [{"jwks_uri": "https://idp.example.com/jwks"}]
+        monkeypatch,
+        [
+            {
+                "issuer": "https://idp.example.com",
+                "jwks_uri": "https://idp.example.com/jwks",
+            }
+        ],
     )
 
     verifier = oidc.OIDCVerifier(config=_oidc_config())

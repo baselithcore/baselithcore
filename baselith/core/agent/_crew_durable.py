@@ -24,8 +24,15 @@ replays verbatim, so the same call lands on the same key.
 from __future__ import annotations
 
 import hashlib
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
+from baselith.core.agent._handoff import (
+    RAW_HANDOFF,
+    HandoffPolicy,
+    configured_handoff_mode,
+    handoff_for_mode,
+    resolve_handoff,
+)
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.checkpoint_scope import (
     bind_checkpoint,
@@ -38,7 +45,10 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-__all__ = ["crew_scope", "durable_agent_run"]
+__all__ = ["crew_scope", "durable_agent_run", "pinned_handoff"]
+
+#: The step a durable crew records its hand-off mode in, before any task.
+_PIN_STEP: Final = "crew_handoff"
 
 
 def crew_scope(crew: Crew, inputs: dict[str, Any], checkpoint: Any | None) -> Any:
@@ -52,6 +62,49 @@ def crew_scope(crew: Crew, inputs: dict[str, Any], checkpoint: Any | None) -> An
         "inputs": inputs,
     }
     return parent.scope("crew", identity)
+
+
+async def pinned_handoff(crew: Crew, scope: Any | None) -> HandoffPolicy:
+    """The hand-off one run of ``crew`` uses from its first task to its last.
+
+    A durable step is keyed by a hash of its prompt, and the prompt of every
+    task after the first embeds the hand-off. If the deployment setting moved
+    between two passes of a run, those tasks would miss their records and run
+    again, tool effects included. So a durable run records the mode it started
+    under, as a step of its own, and every later pass reads it back.
+
+    * A policy given to the crew is the developer's decision and is never
+      recorded.
+    * Without a checkpoint scope, or in the parallel process (which hands
+      nothing over), the deployment setting applies and nothing is recorded.
+    * A run that has recorded steps but no mode started before the mode was
+      recorded. It keeps what such runs had: the setting if an operator set
+      one, else the raw hand-off. Nothing is recorded, so the pass draws the
+      same steps the original pass did.
+    * Any other run is new: the current setting is recorded and used.
+
+    Args:
+        crew: The crew about to run.
+        scope: The crew's checkpoint scope, or ``None`` (not durable).
+
+    Returns:
+        The policy for the whole run.
+    """
+    if crew.handoff is not None:
+        return crew.handoff
+    if scope is None or crew.process == "parallel":
+        return resolve_handoff(None)
+    if scope.has_recorded_steps() and not scope.has_recorded_steps(_PIN_STEP):
+        mode, explicit = configured_handoff_mode()
+        return handoff_for_mode(mode) if explicit else RAW_HANDOFF
+
+    async def _record() -> dict[str, str]:
+        return {"mode": configured_handoff_mode()[0]}
+
+    record = await scope.run_step(
+        _PIN_STEP, {"version": 1}, _record, category="crew_handoff"
+    )
+    return handoff_for_mode(str(record.get("mode", "")))
 
 
 def _prompt_hash(prompt: str) -> str:

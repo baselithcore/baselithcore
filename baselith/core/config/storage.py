@@ -20,6 +20,7 @@ from pydantic_settings import SettingsConfigDict
 from baselith.core.config._aliased import AliasedSettings
 from baselith.core.config._pg_conninfo import merge_conninfo
 from baselith.core.config._pg_conninfo import transport_params as _transport_params
+from baselith.core.config._secret_files import FileSecretsMixin
 from baselith.core.config.environment import is_production_env
 from baselith.core.config.overrides import overridable
 
@@ -75,7 +76,7 @@ def _redact_url(value: str | None) -> str | None:
         return "[REDACTED]"
 
 
-class StorageConfig(AliasedSettings):
+class StorageConfig(FileSecretsMixin, AliasedSettings):
     """
     Storage configuration.
 

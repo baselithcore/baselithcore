@@ -42,13 +42,17 @@ from collections.abc import AsyncGenerator
 from contextlib import AbstractContextManager, aclosing
 from typing import Any
 
+from baselith.core.auth.principal import AgentPrincipal, bound_stream
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.budget_context import (
     activate_budget,
+    activate_request_gate,
     deactivate_budget,
+    deactivate_request_gate,
 )
 from baselith.core.orchestration.checkpoint_errors import CheckpointConflictError
 from baselith.core.orchestration.checkpoint_lease import end_checkpoint_attempt
+from baselith.core.orchestration.checkpoint_principal import resumed_principal
 from baselith.core.orchestration.checkpoint_scope import bind_checkpoint
 from baselith.core.orchestration.limits import (
     BudgetExceededError,
@@ -58,10 +62,12 @@ from baselith.core.orchestration.limits import (
 from baselith.core.orchestration.mixins._agent_attribution import dispatch_attribution
 from baselith.core.orchestration.mixins._context_assembly import (
     annotate_modality,
+    consumes_memory_context,
     enforce_tenant_isolation,
     inject_capabilities,
     inject_memory_context,
     rag_only_intent,
+    skip_memory_recall,
 )
 from baselith.core.orchestration.mixins._failure_paths import (
     handle_budget_exceeded,
@@ -70,6 +76,10 @@ from baselith.core.orchestration.mixins._failure_paths import (
 from baselith.core.orchestration.mixins._flow_events import (
     build_flow_completed,
     emit_flow_completed,
+)
+from baselith.core.orchestration.mixins._speculative import (
+    SpeculativeRetrieval,
+    speculative_scope,
 )
 
 logger = get_logger(__name__)
@@ -106,13 +116,40 @@ async def run_stream(
         # A resumed run keeps the intent it was classified with.
         recorded = await store.load(run_id)
         intent = recorded.intent if recorded is not None else None
-    # Classify intent if not provided (rag_only pins the default intent)
+    # Classify intent if not provided (rag_only pins the default intent). The
+    # default intent's search may run meanwhile (CHAT_SPECULATIVE_RETRIEVAL); a
+    # request that already knows its intent has nothing to overlap.
     intent = intent or rag_only_intent(orchestrator, context)
-    if not intent:
-        intent = await orchestrator.classify_intent_async(query)
-    context["intent"] = intent
+    async with speculative_scope(
+        orchestrator, query, context, active=not intent and not resume
+    ) as speculation:
+        if not intent:
+            intent = await orchestrator.classify_intent_async(query)
+        context["intent"] = intent
+        async with aclosing(
+            _stream_resolved(
+                orchestrator, query, context, intent, run_id, resume, speculation
+            )
+        ) as resolved:
+            async for chunk in resolved:
+                yield chunk
 
+
+async def _stream_resolved(
+    orchestrator: Any,
+    query: str,
+    context: dict[str, Any],
+    intent: str,
+    run_id: str | None,
+    resume: bool,
+    speculation: SpeculativeRetrieval | None,
+) -> AsyncGenerator[str, None]:
+    """Dispatch a request whose intent is known (second half of :func:`run_stream`)."""
     handler = orchestrator._stream_handlers.get(intent)
+    if speculation is not None and not speculation.matches(intent, handler):
+        # Not the prefetched handler: stop the search now rather than letting it
+        # run for as long as this answer streams.
+        await speculation.aclose()
     if not handler:
         # No streaming handler: run the full non-streaming pipeline (memory,
         # budget, checkpoint, output guard) and emit its final response as one
@@ -255,10 +292,17 @@ async def stream_with_loop_controls(
     budget = LoopBudget(limits=getattr(orchestrator, "loop_limits", LoopLimits()))
     context["loop_budget"] = budget
     token = activate_budget(budget)
+    # The streamed request is gated like a processed one: the orchestrator's
+    # policy (this context carries none) plus the channel and checkpoint that
+    # land on the context below.
+    gate_token = activate_request_gate(
+        context, autonomy_policy=getattr(orchestrator, "autonomy_policy", None)
+    )
     start_time = time.time()
     chunks: list[str] = []
     completed = False
     manager: Any | None = None
+    run_principal: AgentPrincipal | None = None
     bound: AbstractContextManager[Any] | None = None
     # handler → output guard → moderation; closed outermost first on exit,
     # since a wrapper's own close never closes the generator it iterates.
@@ -267,14 +311,17 @@ async def stream_with_loop_controls(
         enforce_tenant_isolation(context)
         annotate_modality(context)
         # The checkpoint write overlaps memory recall instead of adding a
-        # round trip ahead of the first token. Both outcomes are collected
+        # round trip ahead of the first token. A handler that does not read
+        # recalled memory (``consumes_memory_context = False``) skips the recall. Both outcomes are collected
         # before either error is raised, so an opened checkpoint is always
         # handed to the cleanup below (its lease released, its failure kept).
         outcomes: list[Any] = await asyncio.gather(
             _open_checkpoint(
                 orchestrator, query, context, intent, budget, run_id, resume
             ),
-            inject_memory_context(orchestrator, query, context, budget),
+            inject_memory_context(orchestrator, query, context, budget)
+            if consumes_memory_context(handler)
+            else skip_memory_recall(),
             return_exceptions=True,
         )
         opened, recalled = outcomes
@@ -284,12 +331,18 @@ async def stream_with_loop_controls(
         if manager is not None:
             context["checkpoint"] = manager
             run_id = manager.run_id
+            if resume:
+                # Bound around each step, never across a ``yield``: the consumer
+                # is another context, and what it is handed must not carry it.
+                run_principal = resumed_principal(
+                    manager.checkpoint.inputs, manager.checkpoint.tenant_id
+                )
         if isinstance(recalled, BaseException):
             raise recalled
         inject_capabilities(orchestrator, context, query=query)
         with dispatch_attribution(orchestrator, intent):
             bound = _bind(manager)
-            pipeline.append(handler.handle(query, context))
+            pipeline.append(bound_stream(run_principal, handler.handle(query, context)))
             pipeline.append(guard_stream(pipeline[-1]))
             pipeline.append(moderate_stream(pipeline[-1]))
             async for chunk in pipeline[-1]:
@@ -319,13 +372,17 @@ async def stream_with_loop_controls(
             await _close_quietly(stage)
         _unbind(bound)
         await end_checkpoint_attempt(manager)
-        try:
-            deactivate_budget(token)
-        except ValueError:
-            # The generator was closed from another context (a client
-            # disconnect finalised by a different task); the binding died
-            # with the context that set it.
-            pass
+        for restore, binding in (
+            (deactivate_request_gate, gate_token),
+            (deactivate_budget, token),
+        ):
+            try:
+                restore(binding)
+            except ValueError:
+                # The generator was closed from another context (a client
+                # disconnect finalised by a different task); the binding died
+                # with the context that set it.
+                pass
 
     if not completed:
         return

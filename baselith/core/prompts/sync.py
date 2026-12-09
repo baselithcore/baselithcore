@@ -15,6 +15,11 @@ Failure policy is fail-open: a broken refresh logs and retries next tick; a
 broken backend write raises (the caller must know a promotion did not
 persist). Opt-in via ``BASELITH_PROMPT_SYNC=postgres`` (wired in the app
 lifespan); the admin surface is ``baselith/plugins/api_routers/routes/prompts.py``.
+
+A version is immutable: pushing ``name@version`` again with other text raises
+:class:`~baselith.core.prompts.types.PromptConflictError` (the backend enforces it
+across replicas), and the attempt is audited. The labels a version is pushed
+with are persisted with it, so every replica, and a restart, resolves them.
 """
 
 from __future__ import annotations
@@ -25,12 +30,19 @@ import os
 from typing import Any, Protocol, runtime_checkable
 
 from baselith.core.observability.logging import get_logger
+from baselith.core.prompts.content_audit import content_changed, refused_overwrite
 from baselith.core.prompts.registry import PromptRegistry, get_prompt_registry
-from baselith.core.prompts.types import PromptNotFoundError, PromptVersion
+from baselith.core.prompts.types import (
+    PromptConflictError,
+    PromptNotFoundError,
+    PromptVersion,
+)
 
 logger = get_logger(__name__)
 
 DEFAULT_REFRESH_INTERVAL_SECONDS = 30.0
+#: Who a record names when the synchronizer, not a person, changed a prompt.
+SYNC_ACTOR = "system:prompt-sync"
 
 
 @runtime_checkable
@@ -64,16 +76,66 @@ class PromptSynchronizer:
         self._interval = interval_seconds
         self._task: asyncio.Task[None] | None = None
 
-    async def push_version(self, version: PromptVersion) -> None:
-        """Persist a prompt version and register it locally."""
-        await self._backend.upsert_version(version)
+    async def push_version(
+        self, version: PromptVersion, *, actor: str | None = None
+    ) -> None:
+        """Persist a prompt version, its labels, and register it locally.
+
+        Args:
+            version: The version to write. A label in ``version.labels`` is
+                persisted to the backend too, so that other replicas and a
+                restart resolve it; a label that moves is audited.
+            actor: Who writes, for the audit records (the admin identity, or
+                ``"system:<component>"``). ``None`` takes the user bound to the
+                request.
+
+        Raises:
+            PromptConflictError: ``name@version`` already exists, here or in
+                the backend, with a different template. The attempt is audited
+                and nothing is written.
+        """
+        self._registry.ensure_unchanged(version, actor=actor, via="push_version")
+        try:
+            await self._backend.upsert_version(version)
+        except PromptConflictError:
+            # Another replica wrote this version first, with other text.
+            refused_overwrite(
+                self._registry.store,
+                version.name,
+                version.version,
+                "(backend)",
+                version.checksum,
+                actor=actor,
+                via="push_version",
+            )
+            raise
+        for label in sorted(version.labels):
+            await self._backend.set_label(version.name, label, version.version)
         moves = self._registry._label_moves(version)
         self._registry.store.put(version)
         # A version pushed with labels moves them; that is a promotion.
-        self._registry._audit_label_moves(version, moves, via="push_version")
+        self._registry._audit_label_moves(
+            version, moves, via="push_version", actor=actor
+        )
 
-    async def push_label(self, name: str, label: str, version: str) -> None:
+    async def push_label(
+        self,
+        name: str,
+        label: str,
+        version: str,
+        *,
+        actor: str | None = None,
+        reason: str | None = None,
+    ) -> None:
         """Persist a label promotion and apply it locally.
+
+        Args:
+            name: Prompt name.
+            label: Label to move.
+            version: Version it should point at.
+            actor: Who decided, for the audit record. ``None`` takes the user
+                bound to the request.
+            reason: Why, for the audit record.
 
         Raises:
             PromptNotFoundError: When ``name@version`` is not registered.
@@ -85,7 +147,7 @@ class PromptSynchronizer:
         # the admin route takes. ``refresh`` below stays on the store directly,
         # because a label imported from another replica was already audited by
         # the replica that decided it.
-        self._registry.promote(name, version, label)
+        self._registry.promote(name, version, label, actor=actor, reason=reason)
 
     async def refresh(self) -> None:
         """Import the backend's versions and labels into the local registry.
@@ -103,6 +165,7 @@ class PromptSynchronizer:
             return
         for version in versions:
             try:
+                self._note_content_change(version)
                 self._registry.store.put(version)
             except Exception as exc:
                 logger.warning(
@@ -126,6 +189,26 @@ class PromptSynchronizer:
                         "error": str(exc),
                     },
                 )
+
+    def _note_content_change(self, version: PromptVersion) -> None:
+        """Audit an imported version whose text differs from the one held here.
+
+        The backend wins, as it always did; what changed is that it is said:
+        a replica whose ``production`` prompt is replaced by an import leaves a
+        record of the checksums, not a silent ``put``.
+        """
+        held = self._registry.store.get(version.name, version.version)
+        if held is None or held.checksum == version.checksum:
+            return
+        content_changed(
+            self._registry.store,
+            version.name,
+            version.version,
+            held.checksum,
+            version.checksum,
+            actor=SYNC_ACTOR,
+            via="refresh",
+        )
 
     async def start(self) -> None:
         """Start the periodic refresh loop (idempotent)."""
@@ -199,6 +282,7 @@ async def start_prompt_sync_from_env() -> PromptSynchronizer | None:
 
 __all__ = [
     "DEFAULT_REFRESH_INTERVAL_SECONDS",
+    "SYNC_ACTOR",
     "PromptBackend",
     "PromptSynchronizer",
     "get_prompt_synchronizer",

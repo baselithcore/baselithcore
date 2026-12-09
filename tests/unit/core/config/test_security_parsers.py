@@ -9,12 +9,25 @@ cannot stop a deployment, and every credential comes back wrapped in `SecretStr`
 from pydantic import SecretStr
 
 from baselith.core.config._security_parsers import (
+    blank_is_unset,
     coerce_to_secret_set,
     parse_algorithms,
     parse_encryption_keys,
     parse_role_map,
     parse_scoped_keys,
 )
+
+
+class TestBlankIsUnset:
+    def test_empty_and_blank_strings_are_unset(self):
+        assert blank_is_unset("") is None
+        assert blank_is_unset("  \t\n") is None
+
+    def test_a_real_value_and_non_strings_pass_through(self):
+        assert blank_is_unset(" s3cret ") == " s3cret "
+        assert blank_is_unset(None) is None
+        secret = SecretStr("x")
+        assert blank_is_unset(secret) is secret
 
 
 class TestCoerceToSecretSet:

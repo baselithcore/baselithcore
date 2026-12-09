@@ -13,9 +13,24 @@ credentials), and a rejected handshake is closed with **4401**/**4403**/
 **4429** before any model spend. The gate runs again on *every turn*, so one
 WebSocket turn is metered exactly like one REST request: a rate-limited turn
 costs an error frame (the connection survives), while a credential that
-expired or was revoked mid-session closes the socket. The HTTP body-size and
-quota middlewares do not see WebSocket scopes, so the per-turn gate is what
-keeps a long-lived connection from becoming an unmetered channel.
+expired or was revoked mid-session closes the socket. The HTTP body-size,
+quota and cost-control middlewares do not see WebSocket scopes, so the per-turn
+gate is what keeps a long-lived connection from becoming an unmetered channel.
+It therefore does what those middlewares do for a request, once per turn:
+
+* **Quota.** With ``QUOTAS_ENABLED`` a turn takes one unit from the caller's
+  identity *and* tenant budgets (the middleware's own atomic store call). A turn
+  over budget costs an ``error`` frame carrying ``retry_after`` (the connection
+  survives, as for a rate-limited turn); a quota store that cannot answer refuses
+  the turn rather than admitting it unmetered. The unit is given back when the
+  turn did no work (the chat service failed before it produced a stream) and kept
+  otherwise, however the turn ends.
+* **Cost budget.** A fresh per-turn cost context is opened, so the token,
+  graph-query and hop ceilings apply to a socket as they do to a request; a turn
+  that breaches one ends with a generic ``error`` frame (never the thresholds).
+
+An inbound frame is bounded (:data:`MAX_FRAME_CHARS`) *before* it is parsed, and
+a frame that is not a JSON object costs an ``error`` frame, not the connection.
 Cross-site WebSocket hijacking is rejected upstream by the CSWSH origin guard
 in :mod:`baselith.core.middleware.csrf`. Each turn's stream goes through the same
 size guards and the same wall-clock budget (``CHAT_STREAM_TIMEOUT_SECONDS``)
@@ -26,6 +41,7 @@ the LLM call behind it is released.
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from collections.abc import AsyncIterator
 from typing import Any
@@ -34,8 +50,21 @@ from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 
 from baselith.core.auth import InsufficientScopeError
 from baselith.core.auth.scopes import SCOPE_CHAT_WRITE
+from baselith.core.middleware.cost_control import (
+    BUDGET_EXCEEDED_DETAIL,
+    BudgetExceededError,
+    cost_controller,
+)
+from baselith.core.middleware.quota import (
+    QuotaTicket,
+    QuotaUnavailableError,
+    consume_quota_turn,
+    quota_retry_after,
+    refund_quota_turn,
+)
 from baselith.core.middleware.scope_gate import enforce_scoped_capability
 from baselith.core.observability.logging import get_logger
+from baselith.core.quotas.manager import QuotaExceededError
 
 logger = get_logger(__name__)
 
@@ -58,6 +87,21 @@ _CHAT_ROLES = frozenset({"user", "admin", "job", "scoped"})
 #: an oversized frame is rejected with an error frame (REST parity: never
 #: silently truncated).
 MAX_QUERY_CHARS = 8000
+
+#: Cap on one inbound frame, checked before the JSON parser sees it. A legitimate
+#: frame is a ``query`` of at most :data:`MAX_QUERY_CHARS` (a character can cost
+#: up to twelve bytes escaped as a surrogate pair) plus a short ``conversation_id``,
+#: so this is generous; anything larger is refused outright (close code 1009).
+#: The ASGI server's own ``--ws-max-size`` (``UVICORN_WS_MAX_SIZE``) bounds what
+#: is *read*; this bounds what is *parsed*, whatever the deployment passed.
+MAX_FRAME_CHARS = 128 * 1024
+
+#: WebSocket "Message Too Big" close code (RFC 6455).
+WS_CLOSE_TOO_BIG = 1009
+
+#: ``retry_after`` of a turn refused because the quota store is down (the
+#: middleware's ``Retry-After`` for the same condition).
+_QUOTA_STORE_RETRY_AFTER = "5"
 
 
 def _get_security_manager() -> Any:
@@ -171,6 +215,110 @@ def _user_id(websocket: WebSocket) -> str:
     return getattr(user, "user_id", "anonymous")
 
 
+async def _receive_frame(websocket: WebSocket) -> str | bytes:
+    """The next inbound frame, raw: nothing is parsed or decoded here.
+
+    Raises:
+        WebSocketDisconnect: The peer closed the connection.
+    """
+    message = await websocket.receive()
+    if message["type"] == "websocket.disconnect":
+        raise WebSocketDisconnect(message.get("code", 1000), message.get("reason"))
+    text: str | None = message.get("text")
+    return text if text is not None else (message.get("bytes") or b"")
+
+
+def _parse_frame(raw: str) -> dict[str, Any] | None:
+    """``raw`` as a JSON object, or ``None`` when it is anything else."""
+    try:
+        payload = json.loads(raw)
+    except (ValueError, RecursionError):
+        # RecursionError: a frame of 100 000 ``[`` is under the size cap yet
+        # nests deeper than the parser's stack allows.
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _error_frame(detail: Any, retry_after: Any = None) -> dict[str, Any]:
+    """An ``error`` frame; ``retry_after`` (seconds, as a string) when known."""
+    frame: dict[str, Any] = {"type": "error", "detail": detail}
+    if retry_after is not None:
+        frame["retry_after"] = retry_after
+    return frame
+
+
+async def _take_quota(websocket: WebSocket) -> tuple[bool, QuotaTicket | None]:
+    """Take this turn's quota unit; returns ``(admitted, ticket)``.
+
+    A refusal has already been answered with an ``error`` frame, and nothing was
+    consumed.
+    """
+    try:
+        return True, await consume_quota_turn(getattr(websocket.state, "user", None))
+    except QuotaExceededError as exc:
+        await websocket.send_json(
+            _error_frame(
+                f"Quota exceeded for the {exc.window.value} window",
+                str(quota_retry_after(exc)),
+            )
+        )
+    except QuotaUnavailableError:
+        await websocket.send_json(
+            _error_frame("Quota service unavailable", _QUOTA_STORE_RETRY_AFTER)
+        )
+    return False, None
+
+
+async def _stream_turn(
+    websocket: WebSocket,
+    chat_service: Any,
+    request: Any,
+    ticket: QuotaTicket | None,
+) -> None:
+    """Run one admitted turn: chunks, then ``final`` (or an ``error`` frame).
+
+    Opens the turn's cost context first, so the budget ceilings apply. A breach
+    ends the turn with a generic frame and keeps the quota unit (the budget was
+    spent). A failure before the service produced a stream did no work: the unit
+    is given back and the failure propagates as it always has.
+    """
+    from baselith.plugins.api_routers.routes.chat import (
+        STREAM_MAX_BYTES,
+        STREAM_MAX_CHUNK_BYTES,
+        bounded_stream,
+    )
+
+    cost_controller.initialize()
+    try:
+        stream = await chat_service.handle_chat_stream_async(request)
+    except BudgetExceededError as exc:
+        await _refuse_over_budget(websocket, exc)
+        return
+    except BaseException:
+        await refund_quota_turn(ticket)
+        raise
+    try:
+        await _relay_turn(
+            websocket,
+            bounded_stream(stream, STREAM_MAX_BYTES, STREAM_MAX_CHUNK_BYTES),
+            _stream_timeout_seconds(),
+        )
+    except BudgetExceededError as exc:
+        await _refuse_over_budget(websocket, exc)
+        return
+    finally:
+        # Closing the size-guard wrapper does not close the generator it
+        # iterates, so the upstream is closed explicitly.
+        await _aclose_quietly(stream)
+    await websocket.send_json({"type": "final"})
+
+
+async def _refuse_over_budget(websocket: WebSocket, exc: BudgetExceededError) -> None:
+    """End a turn that breached a cost ceiling, without naming the threshold."""
+    logger.warning("chat_ws_budget_exceeded", extra={"reason": str(exc)})
+    await websocket.send_json(_error_frame(BUDGET_EXCEEDED_DETAIL))
+
+
 @router.websocket("/chat/ws")
 async def chat_ws(websocket: WebSocket) -> None:
     """Conversational WebSocket: one authenticated connection, many turns."""
@@ -186,16 +334,16 @@ async def chat_ws(websocket: WebSocket) -> None:
     from pydantic import ValidationError
 
     from baselith.core.models.chat import ChatRequest
-    from baselith.plugins.api_routers.routes.chat import (
-        STREAM_MAX_BYTES,
-        STREAM_MAX_CHUNK_BYTES,
-        bounded_stream,
-    )
 
     chat_service = _get_chat_service()
     try:
         while True:
-            payload = await websocket.receive_json()
+            raw = await _receive_frame(websocket)
+            # Size first, parse never: an oversized frame is refused on its
+            # length alone, before it costs a gate check or a parse.
+            if len(raw) > MAX_FRAME_CHARS:
+                await websocket.close(code=WS_CLOSE_TOO_BIG, reason="frame too large")
+                return
             # Re-run the gate per turn: one turn is metered like one REST
             # request (per-identity limit), and a credential revoked or
             # expired mid-session stops being honoured at the next turn.
@@ -204,27 +352,28 @@ async def chat_ws(websocket: WebSocket) -> None:
             except HTTPException as exc:
                 if exc.status_code == 429:
                     retry_after = (exc.headers or {}).get("Retry-After")
-                    frame: dict[str, Any] = {"type": "error", "detail": exc.detail}
-                    if retry_after is not None:
-                        frame["retry_after"] = retry_after
-                    await websocket.send_json(frame)
+                    await websocket.send_json(_error_frame(exc.detail, retry_after))
                     continue
                 await websocket.close(
                     code=_close_code(exc.status_code), reason=str(exc.detail)
                 )
                 return
+            if isinstance(raw, bytes):
+                await websocket.send_json(
+                    _error_frame("binary frames are not supported")
+                )
+                continue
+            payload = _parse_frame(raw)
+            if payload is None:
+                await websocket.send_json(_error_frame("frame must be a JSON object"))
+                continue
             query = str(payload.get("query") or "").strip()
             if not query:
-                await websocket.send_json(
-                    {"type": "error", "detail": "query is required"}
-                )
+                await websocket.send_json(_error_frame("query is required"))
                 continue
             if len(query) > MAX_QUERY_CHARS:
                 await websocket.send_json(
-                    {
-                        "type": "error",
-                        "detail": f"query exceeds {MAX_QUERY_CHARS} characters",
-                    }
+                    _error_frame(f"query exceeds {MAX_QUERY_CHARS} characters")
                 )
                 continue
             try:
@@ -236,24 +385,15 @@ async def chat_ws(websocket: WebSocket) -> None:
                 # A malformed frame must cost one error frame, never the
                 # connection.
                 await websocket.send_json(
-                    {
-                        "type": "error",
-                        "detail": f"invalid request: {exc.error_count()} field error(s)",
-                    }
+                    _error_frame(f"invalid request: {exc.error_count()} field error(s)")
                 )
                 continue
-            stream = await chat_service.handle_chat_stream_async(request)
-            try:
-                await _relay_turn(
-                    websocket,
-                    bounded_stream(stream, STREAM_MAX_BYTES, STREAM_MAX_CHUNK_BYTES),
-                    _stream_timeout_seconds(),
-                )
-            finally:
-                # Closing the size-guard wrapper does not close the generator
-                # it iterates, so the upstream is closed explicitly.
-                await _aclose_quietly(stream)
-            await websocket.send_json({"type": "final"})
+            # Last, so a frame that does no work burns no budget: the unit is
+            # taken for a turn that is about to run.
+            admitted, ticket = await _take_quota(websocket)
+            if not admitted:
+                continue
+            await _stream_turn(websocket, chat_service, request, ticket)
     except WebSocketDisconnect:
         logger.debug("chat_ws_disconnected", extra={"user_id": _user_id(websocket)})
 

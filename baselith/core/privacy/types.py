@@ -53,15 +53,27 @@ class ErasureReport(BaseModel):
 
 
 class RetentionReport(BaseModel):
-    """Per-provider record counts purged by a retention sweep."""
+    """Per-provider record counts purged by a retention sweep.
+
+    A provider that raised is listed in ``failed`` (name to exception class,
+    never its message, which can quote the row it stopped on) and absent from
+    ``purged``: reporting it as ``0`` would read as "nothing had expired" while
+    the expired data is still stored.
+    """
 
     older_than_seconds: int
     completed_at: float = Field(default_factory=time.time)
     purged: dict[str, int] = Field(default_factory=dict)
+    failed: dict[str, str] = Field(default_factory=dict)
 
     @property
     def total(self) -> int:
         return sum(self.purged.values())
+
+    @property
+    def complete(self) -> bool:
+        """True only when every retention provider answered."""
+        return not self.failed
 
 
 class RectificationReport(BaseModel):

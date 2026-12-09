@@ -351,7 +351,8 @@ class Agent[OutputT]:
                 durable ledger — and continues from the first turn that was
                 never recorded (see :mod:`baselith.core.agent._durable_turns`).
                 A replayed turn charges no cost or tokens; it still counts as
-                an iteration. Turns then run their calls sequentially.
+                an iteration. A turn's calls run in sequence unless
+                ``ORCHESTRATOR_DURABLE_PARALLEL`` is on.
                 ``None`` changes nothing.
 
         Raises:

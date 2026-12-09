@@ -11,6 +11,7 @@ from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.autonomy import ApprovalPendingError
 from baselith.core.orchestration.checkpoint_errors import CheckpointConflictError
 from baselith.core.orchestration.checkpoint_lease import end_checkpoint_attempt
+from baselith.core.orchestration.checkpoint_principal import RunPrincipalScope
 from baselith.core.orchestration.checkpoint_scope import bind_checkpoint
 from baselith.core.orchestration.limits import (
     BudgetExceededError,
@@ -163,7 +164,9 @@ class ExecutionMixin:
         """
         from baselith.core.orchestration.budget_context import (
             activate_budget,
+            activate_request_gate,
             deactivate_budget,
+            deactivate_request_gate,
         )
         from baselith.core.orchestration.guard_pipeline import (
             guard_input_async,
@@ -187,11 +190,16 @@ class ExecutionMixin:
         budget = LoopBudget(limits=getattr(self, "loop_limits", LoopLimits()))
         context["loop_budget"] = budget
         token = activate_budget(budget)
+        # The request's approval controls, for a typed ``Agent`` a handler
+        # builds without passing them on (read lazily: the policy, the channel
+        # and the checkpoint are added to ``context`` while the request starts).
+        gate_token = activate_request_gate(context)
         guarded: dict[str, Any] | None = None
         prior_checkpoint = context.get("checkpoint")
+        identity = RunPrincipalScope()
         try:
             result = await self._process_with_budget(
-                query, context, intent, budget, run_id, resume
+                query, context, intent, budget, run_id, resume, identity
             )
             # Output guardrails (PII redaction, harmful-content filter, and
             # opt-in content moderation) on the final response text before it
@@ -204,8 +212,10 @@ class ExecutionMixin:
         finally:
             # Stop this attempt's lease heartbeat and hand the run back —
             # only for a manager this call created, never a caller's.
+            identity.release()
             if context.get("checkpoint") is not prior_checkpoint:
                 await end_checkpoint_attempt(context.get("checkpoint"))
+            deactivate_request_gate(gate_token)
             deactivate_budget(token)
             emit_staged_flow_completed(context, guarded)
 
@@ -239,6 +249,7 @@ class ExecutionMixin:
         budget: LoopBudget,
         run_id: str | None = None,
         resume: bool = False,
+        identity: RunPrincipalScope | None = None,
     ) -> dict[str, Any]:
         """Body of :meth:`process`, run with the budget bound as ambient."""
         if getattr(self, "contract_validator", None) is not None:
@@ -265,6 +276,11 @@ class ExecutionMixin:
                 store, query, context, intent, budget, run_id, resume
             )
             context["checkpoint"] = checkpoint_mgr
+            # A resumed run continues under the identity it started with: a
+            # delegation's scope cap must outlive the restart that resumed it.
+            if resume and identity is not None:
+                checkpoint = checkpoint_mgr.checkpoint
+                identity.rebind(checkpoint.inputs, checkpoint.tenant_id)
             # Resume restores the previously-classified intent, skipping a
             # redundant (and possibly nondeterministic) re-classification.
             if checkpoint_mgr.checkpoint.intent:

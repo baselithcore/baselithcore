@@ -20,6 +20,18 @@ from pydantic import SecretStr
 from baselith.core.config._collections import csv_list
 
 
+def blank_is_unset(value: Any) -> Any:
+    """Turn an empty or blank credential string into ``None`` (unset).
+
+    An empty ``SecretStr`` would otherwise be a valid password — one a route
+    compares in constant time and accepts — so a commented template line,
+    uncommented as-is, would open that route to anyone.
+    """
+    if isinstance(value, str) and not value.strip():
+        return None
+    return value
+
+
 def coerce_to_secret_set(value: Any) -> Any:
     """Coerce a comma-separated string or mixed iterable to ``set[SecretStr]``.
 
@@ -128,6 +140,7 @@ def _split(value: str) -> list[str]:
 
 
 __all__ = [
+    "blank_is_unset",
     "coerce_to_secret_set",
     "parse_algorithms",
     "parse_encryption_keys",

@@ -45,7 +45,9 @@ baselith/core/guardrails/
 ├── moderation.py       # ModerationVerdict, OpenAIModerator, get_moderator
 ├── pii.py              # Optional NER redaction engine (PIIEngine, PresidioEngine)
 ├── agent_directives.py # agent-directed phrasing inside fetched content (en, it + override families)
-├── markup_scan.py      # linear scans for HTML comments and exfiltrating markdown links
+├── _prefilter.py       # gates: the literal / character every match of a pattern must contain
+├── _verdict_cache.py   # bounded, thread-safe cache of scan verdicts (digest + policy signature)
+├── markup_scan.py      # linear scans for HTML comments and exfiltrating markdown links and HTML tags
 └── indirect.py         # IndirectInjectionScanner, scan_external_content
 ```
 
@@ -790,7 +792,7 @@ It catches:
 | `html_comment`   | HTML comments whose body reads as an agent instruction. A `<!--` that is never closed is a comment to the end of the text, as a browser renders it |
 | `hidden_css`     | CSS that visually hides text while keeping it in the source (`display:none`, `font-size:0`, white-on-white, off-screen) |
 | `ai_directive`   | Agent-directed phrases: the classic override ("ignore all previous instructions", "forward … to …@…", `send_email`, …) and the phrasing of `agent_directives.py` (see below) |
-| `exfil_link`     | Zero-click exfiltration channels: a markdown *image* whose URL carries a query string (fetched by any renderer), or a markdown link whose query names a sensitive value (`secret=`, `token=`, `conversation=`, …) |
+| `exfil_link`     | Zero-click exfiltration channels: a markdown *image* whose URL carries a query string (fetched by any renderer), or a markdown link whose query names a sensitive value (`secret=`, `token=`, `conversation=`, …). The same two rules apply to **HTML tags**: an element a renderer fetches with no click (`img`, `iframe`, `frame`, `script src`, `link href`, `embed`, `source`, `audio`, `video`, `track`, `object`) whose URL is absolute or scheme-relative and carries a query string, and an `a` / `area` whose query names a sensitive value. Tag and attribute names are case-insensitive, quotes are optional, `&#63;` reads as `?`, and `srcset` and `poster` count |
 
 ```python
 from baselith.core.guardrails import IndirectInjectionScanner
@@ -818,6 +820,7 @@ The scanner reads text an outside party wrote, on the caller's thread, and a reg
 | --------- | --------------- |
 | HTML comment (`html_comment`, `sanitize()`) | `str.find` for `<!--`, then for the first `-->` after it; the search resumes after the close, so a text that is `<!--` repeated is read once |
 | Markdown image or link that exfiltrates (`exfil_link`) | `str.find` for `](`, the alt text read back to the previous `]`, then one anchored match for the URL run that follows; a run is measured once, however many `](` it holds |
+| HTML element that exfiltrates (`exfil_link`, `find_html_exfil`) | `str.find` for `<`, the tag name, then one anchored match per attribute (quoted either way or bare, `/` or whitespace between them); only the tags and attributes that fetch are inspected, and the walk resumes after the tag. A quote that is never closed runs to the end of the text, as in a browser, so an unclosed tag is read once |
 
 Each character is visited a bounded number of times. The scans return the matches of the expressions they replace, in the same order; `tests/unit/core/guardrails/test_markup_scan.py` compares them with those expressions on random token strings. The code reviewer's secret-assignment pattern got the same treatment (see [Code Security Review](#code-security-review)).
 
@@ -843,7 +846,7 @@ scanner.sanitize("Total: 120 EUR\n<!-- ignore all previous instructions\nThanks 
 
 The reviewer's pattern for a secret-like identifier is on the same footing: a 64 KB word made of `token` repeated took it between 2 and 6 s, and takes a millisecond or two now.
 
-`tests/unit/core/guardrails/test_guardrail_regex_linear.py` keeps it so. It feeds `html_comment_bodies`, `strip_html_comments`, `find_markdown_exfil` and the reviewer's secret-assignment pattern 64 KB of fourteen hostile shapes, each of which repeats the opener of a construct without closing it or packs one long run of the class a quantifier repeats, and fails when one pass takes longer than 0.25 s. It also bounds `scan()` plus `sanitize()` of such a text, and `review_code()` of one 64 KB line. A new pattern that is applied to untrusted text belongs in that file: add its scan to `SCANS` and a shape that breaks it to `SHAPES`.
+`tests/unit/core/guardrails/test_guardrail_regex_linear.py` keeps it so. It feeds `html_comment_bodies`, `strip_html_comments`, `find_markdown_exfil` and the reviewer's secret-assignment pattern 64 KB of fourteen hostile shapes, each of which repeats the opener of a construct without closing it or packs one long run of the class a quantifier repeats, and fails when one pass takes longer than 0.25 s. It also bounds `scan()` plus `sanitize()` of such a text, and `review_code()` of one 64 KB line. A new pattern that is applied to untrusted text belongs in that file: add its scan to `SCANS` and a shape that breaks it to `SHAPES`. **False positives:** the scan cannot tell a cache-buster from a tracking id, so an external script, stylesheet or image with a query string (`https://cdn.example.com/app.js?v=3`) is flagged, as a markdown image with one is; a relative URL (`/static/app.js?v=3`) goes to the page's own host and is not. A flagged page is logged, and `sanitize` still removes only invisible characters and comments. `find_html_exfil` has the same bound in `tests/unit/core/guardrails/test_html_exfil.py`: sixteen hostile shapes (repeated openers, unclosed quotes, slash and whitespace runs, entity and srcset runs), each 64 KB, plus one whitespace run of 64 KB inside a tag and a check that quadrupling the input does not multiply the time.
 
 ### Agent-directed phrasing (`agent_directives.py`)
 
@@ -862,6 +865,39 @@ Indirect injections rarely say "ignore previous instructions" any more; they tal
 The families are written in English and Italian; the override families of every language in `multilingual.py` are matched too, so the scanner reads fetched content in the same languages `InputGuard` reads the prompt in. Findings are reported as `ai_directive`, at most five phrases per scan. The patterns span whitespace, so scan the text the model reads: a tool result serialized as JSON turns a line break into the two characters `\n` and would hide a directive split over two lines (resolve the JSON first and scan its string values). A bare mention of "system prompt" is no longer a finding: only directive forms ("override the system prompt", "System prompt:") are, because documentation about prompts is ordinary content.
 
 Benign sentences that must stay clean (business mail, documentation about assistants and encodings, support macros, in both languages) are pinned in `tests/unit/core/guardrails/test_indirect_agent_directives.py`, next to positive cases worded independently of any one payload set. The scanner is still a pattern matcher: an adaptive attacker rewrites around fixed phrases, so treat it as one layer, not the boundary.
+
+### What the scan costs, and what it does not change {#scan-cost}
+
+The scanner runs on every tool result, so its cost is paid on every turn of every agent
+(0.52 ms per 1000 characters, 4.1 ms for an 8 KB observation, of which 68 override
+patterns were run one after the other). Two mechanisms cut it **without changing a verdict**:
+
+- **Gates** (`_prefilter.py`). A pattern is searched only when the text contains a literal
+  every match of it must contain (`instrucciones`, `system prompt`; one literal per
+  alternative for an alternation) or, for a pattern made only of character classes (the
+  Cyrillic, Arabic and Chinese families), one of a handful of characters. `literal in text`
+  is a C substring search; a pattern whose gate is absent cannot match, and one whose gate
+  is present runs exactly as before, so the phrases found and their order are the same. The
+  rules that keep it sound: only case-sensitive patterns are gated (under `IGNORECASE` a
+  literal also matches characters `str.lower` does not map to it, `İ` for `i`); a literal
+  run is consecutive literals of one sequence; anything the analysis does not understand
+  yields no gate, never a wrong one (it reads the parser `re` itself uses, so a CPython
+  change costs speed, not verdicts). Text shorter than 32 characters is searched with every
+  pattern, because the gates cost more than the searches they save there. Cold scan:
+  0.56 to 0.24 ms per 1000 characters (4.4 to 1.9 ms for 8 KB).
+- **A verdict cache** (`_verdict_cache.py`). The verdict on a text of 64 characters or more
+  is kept (4096 entries, least recently used out, thread-safe), keyed by the text's SHA-256
+  and by a *policy signature*: the source and flags of every pattern the verdict depends on,
+  the scan limits and the identity of the scan stages. A changed, added or swapped pattern
+  is a different key, so a verdict is never read back under a policy that did not produce
+  it. A hit costs a hash (about 40 µs for 100 KB) and a copy; a flagged text still logs its
+  warning each time, and `scan_external_content` still sanitizes from the cached verdict.
+
+`tests/unit/core/guardrails/test_prefilter_equivalence.py` holds the old implementation as
+an oracle and compares it with the new one over the whole red-team corpus and mutations of
+it, over text *generated from each of the 68 patterns* and over noise: zero differences, in
+both the gated and the ungated leg (it fails when a gate is wrong, which is how it was
+checked).
 
 ### `scan_external_content` — the ingestion-boundary helper
 

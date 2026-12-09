@@ -6,6 +6,7 @@ from pathlib import Path
 
 from baselith.core.context import reset_tenant_context, set_tenant_context
 from baselith.core.events import EventNames, get_event_bus
+from baselith.core.orchestration.autonomy import AutonomyLevel, AutonomyPolicy
 from baselith.core.skill_evolution.gating import SkillGate
 from baselith.core.skill_evolution.impact import SkillImpactTracker
 from baselith.core.skill_evolution.maintainer import WikiMaintainer
@@ -48,6 +49,10 @@ FAILURE_EVENT = {
 
 async def _validate_ok(_name: str) -> float:
     return 0.9
+
+
+#: A new skill needs a person unless the caller opts out with a policy of its own.
+OPT_OUT = AutonomyPolicy(level=AutonomyLevel.FULLY_AUTONOMOUS)
 
 
 def _service(tmp_path: Path) -> tuple[SkillEvolutionService, InMemoryPatternStore]:
@@ -108,7 +113,7 @@ async def test_evolve_promotes_only_after_gate_accepts(tmp_path: Path) -> None:
     pattern = await WikiMaintainer(store).distill_evaluation(FAILURE_EVENT)
     assert pattern is not None
 
-    decision = await service.evolve(_validate_ok)
+    decision = await service.evolve(_validate_ok, autonomy_policy=OPT_OUT)
     assert decision is not None and decision.accepted is True
     assert decision.skill_name == "avoid-utf8-assumption"
     assert (tmp_path / "avoid-utf8-assumption" / "SKILL.md").exists()
@@ -145,14 +150,33 @@ async def test_evolve_without_proposer_returns_none(tmp_path: Path) -> None:
 
 async def test_evolve_refused_for_non_default_tenant(tmp_path: Path) -> None:
     service, store = _service(tmp_path)
-    assert await WikiMaintainer(store).distill_evaluation(FAILURE_EVENT) is not None
     token = set_tenant_context("acme")
     try:
+        # The tenant's own patterns: a store is tenant-aware, so only these
+        # are visible under this context.
+        assert await WikiMaintainer(store).distill_evaluation(FAILURE_EVENT) is not None
         assert await service.evolve(_validate_ok) is None
-        decision = await service.evolve(_validate_ok, allow_tenant_synthesis=True)
+        decision = await service.evolve(
+            _validate_ok, allow_tenant_synthesis=True, autonomy_policy=OPT_OUT
+        )
         assert decision is not None
     finally:
         reset_tenant_context(token)
+
+
+async def test_a_tenants_patterns_are_not_what_the_default_tenant_synthesizes_from(
+    tmp_path: Path,
+) -> None:
+    service, store = _service(tmp_path)
+    token = set_tenant_context("acme")
+    try:
+        assert await WikiMaintainer(store).distill_evaluation(FAILURE_EVENT) is not None
+    finally:
+        reset_tenant_context(token)
+
+    assert await store.list_patterns() == []
+    assert await service.evolve(_validate_ok, autonomy_policy=OPT_OUT) is None
+    assert not (tmp_path / "avoid-utf8-assumption").exists()
 
 
 def test_factory_builds_service(tmp_path: Path) -> None:

@@ -48,7 +48,10 @@ async def dispatch_parallel_post(
         run_id: The executor's run-level id; the ambient hook scope's when
             None (:func:`~baselith.core.orchestration.hook_identity.resolve_hook_identity`).
     """
-    from baselith.core.orchestration.hook_identity import resolve_hook_identity
+    from baselith.core.orchestration.hook_identity import (
+        principal_identity,
+        resolve_hook_identity,
+    )
     from baselith.core.orchestration.hook_views import args_digest
     from baselith.core.orchestration.hooks import (
         ToolHookEvent,
@@ -58,6 +61,7 @@ async def dispatch_parallel_post(
 
     registry = hooks if hooks is not None else get_tool_hook_registry()
     agent_id, run_id = resolve_hook_identity(agent_id, run_id)
+    user_id, client_id = principal_identity()
     try:
         await dispatch_post_event(
             registry,
@@ -70,6 +74,8 @@ async def dispatch_parallel_post(
                 metadata={"ok": ok, "elapsed_ms": round(elapsed_ms, 3)},
                 agent_id=agent_id,
                 run_id=run_id,
+                user_id=user_id,
+                client_id=client_id,
             ),
             args=args,
             result=result,

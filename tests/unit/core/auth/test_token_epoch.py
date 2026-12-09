@@ -31,6 +31,11 @@ class _FakeRedis:
             raise ConnectionError("redis down")
         return self.store.get(key)
 
+    async def mget(self, keys):
+        if self.fail:
+            raise ConnectionError("redis down")
+        return [self.store.get(key) for key in keys]
+
     async def incr(self, key):
         if self.fail:
             raise ConnectionError("redis down")
@@ -40,6 +45,14 @@ class _FakeRedis:
 
     async def setex(self, key, ttl, value):
         self.store[key] = value
+
+    async def set(self, key, value, nx=False, ex=None):
+        if self.fail:
+            raise ConnectionError("redis down")
+        if nx and key in self.store:
+            return None
+        self.store[key] = value if isinstance(value, bytes) else str(value).encode()
+        return True
 
 
 @pytest.fixture

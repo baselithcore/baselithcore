@@ -7,7 +7,7 @@ Provides task status monitoring and persistence for RQ jobs.
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
-from typing import Any
+from typing import Any, cast
 
 from redis import Redis
 from rq import get_current_job
@@ -29,6 +29,19 @@ class TaskStatus(str, Enum):
     COMPLETED = "completed"
     FAILED = "failed"
     CANCELLED = "cancelled"
+
+
+_TERMINAL = frozenset({TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED})
+
+
+def _tenant_cap_enabled() -> bool:
+    """Whether ``TASK_QUEUE_MAX_TENANT_INFLIGHT`` asks for in-flight counting."""
+    try:
+        from baselith.core.config import get_task_queue_config
+
+        return get_task_queue_config().max_tenant_inflight > 0
+    except Exception:  # silent-ok: an unreadable config means no cap, as by default
+        return False
 
 
 @dataclass
@@ -131,6 +144,23 @@ class TaskTracker:
             pipe.hset(self._key(task_id), mapping=data)
             pipe.expire(self._key(task_id), self.ttl)
             pipe.execute()
+        if status in _TERMINAL and _tenant_cap_enabled():
+            self._release_inflight(task_id)
+
+    def _release_inflight(self, task_id: str) -> None:
+        """The job ended: it stops counting against its tenant's in-flight cap."""
+        from baselith.core.task_queue.admission import release
+
+        try:
+            # A synchronous client: redis-py types ``hget`` as sync-or-awaitable.
+            tenant = cast(
+                "str | bytes | None", self._conn.hget(self._key(task_id), "tenant_id")
+            )
+            release(self._conn, tenant, task_id)
+        except (
+            Exception
+        ):  # silent-ok: the slot also expires with the job's own deadline
+            logger.debug("inflight_release_failed task=%s", task_id, exc_info=True)
 
     def get_status(self, task_id: str) -> dict[str, Any] | None:
         """Get task status."""

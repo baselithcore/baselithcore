@@ -27,6 +27,7 @@ from baselith.core.services.llm.exceptions import describe_exception
 from baselith.core.services.llm.providers._anthropic_mapping import (
     _apply_tool_cache_control,
     _build_system_param,
+    _build_user_content,
     _to_anthropic_tool_choice,
     _to_anthropic_tools,
 )
@@ -240,10 +241,16 @@ async def stream_text(
     final value is what was actually billed rather than a tokenizer guess.
     """
     api, extra = provider._messages_api(kwargs)
+    system = kwargs.get("system", "")
     create_kwargs: dict[str, Any] = {
         "model": model,
-        "messages": [{"role": "user", "content": prompt}],
-        "system": _build_system_param(kwargs.get("system", "")),
+        "messages": [
+            {
+                "role": "user",
+                "content": _build_user_content(prompt, prefix_chars=len(system or "")),
+            }
+        ],
+        "system": _build_system_param(system),
         **build_request_kwargs(model, kwargs, streaming=True),
         **forwardable_kwargs(kwargs),
     }

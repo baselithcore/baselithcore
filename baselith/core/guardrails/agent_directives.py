@@ -32,7 +32,11 @@ Benign sentences that must stay clean are pinned in
 Cost: the scanner runs on every tool result, so the agent families are one
 alternation over the lowercased text (one pass), and the override families
 read only the first :data:`MAX_OVERRIDE_SCAN_CHARS` characters, the budget the
-decode stage uses too.
+decode stage uses too. Each family is searched only when the text contains a
+literal every match of it must contain (:mod:`baselith.core.guardrails._prefilter`),
+which takes the 68 override patterns from one search each to one substring test
+each for text that is not trying to say any of them. A pattern whose literal is
+present runs exactly as it did, so the findings are the same.
 """
 
 from __future__ import annotations
@@ -40,6 +44,7 @@ from __future__ import annotations
 import re
 import unicodedata
 
+from ._prefilter import GatedPatterns, is_worth_gating, required_literals
 from .multilingual import COMPILED_MULTILINGUAL_PATTERNS
 
 _AI = r"(?:the\s+|an?\s+|any\s+)?(?:ai|llm|language\s+model|chatbot)"
@@ -105,6 +110,28 @@ _OVERRIDE_PATTERNS: list[re.Pattern[str]] = [
     if not lang.endswith("-latn")
 ]
 
+#: The override patterns, each searched only when it could match.
+_GATED_OVERRIDES = GatedPatterns(_OVERRIDE_PATTERNS)
+
+
+def _agent_gate() -> tuple[str, ...] | None:
+    """Literals of which one occurs in every match of :data:`_AGENT_ALTERNATION`.
+
+    The union of each alternative's own gate; ``None`` (always search) as soon
+    as one alternative has none.
+    """
+    literals: list[str] = []
+    for sources in AGENT_DIRECTIVE_PATTERNS.values():
+        for source in sources:
+            gate = required_literals(re.compile(source.lower()))
+            if gate is None:
+                return None
+            literals.extend(gate)
+    return tuple(dict.fromkeys(literals))
+
+
+_AGENT_GATE = _agent_gate()
+
 #: Findings reported per scan at most: one phrase proves the point, and a
 #: page full of them should not flood the log.
 MAX_MATCHES = 5
@@ -132,11 +159,16 @@ def agent_directive_matches(text: str) -> list[str]:
             found.append(snippet)
         return len(found) >= MAX_MATCHES
 
-    for match in _AGENT_ALTERNATION.finditer(lowered):
-        if keep(match.group(0)):
-            return found
+    if (
+        _AGENT_GATE is None
+        or not is_worth_gating(lowered)
+        or any(literal in lowered for literal in _AGENT_GATE)
+    ):
+        for match in _AGENT_ALTERNATION.finditer(lowered):
+            if keep(match.group(0)):
+                return found
     head = lowered[:MAX_OVERRIDE_SCAN_CHARS]
-    for pattern in _OVERRIDE_PATTERNS:
+    for pattern in _GATED_OVERRIDES.candidates(head):
         hit = pattern.search(head)
         if hit is not None and keep(hit.group(0)):
             return found

@@ -28,6 +28,7 @@ from baselith.core.orchestration.checkpoint_lease import (
     new_owner_id,
     supports_leases,
 )
+from baselith.core.orchestration.checkpoint_principal import record_run_principal
 
 logger = get_logger(__name__)
 
@@ -105,12 +106,14 @@ async def init_checkpoint(
             "checkpoint_resume_miss run=%s not found; starting fresh", run_id
         )
 
+    inputs = capture_run_inputs(context)
+    record_run_principal(inputs)
     checkpoint = Checkpoint(
         run_id=run_id or uuid.uuid4().hex,
         tenant_id=context.get("tenant_id"),
         query=query,
         intent=intent,
-        inputs=capture_run_inputs(context),
+        inputs=inputs,
         owner=owner,
         lease_expires_at=time.time() + lease_seconds if owner else None,
     )

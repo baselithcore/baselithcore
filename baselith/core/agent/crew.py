@@ -42,6 +42,7 @@ from typing import TYPE_CHECKING, Any, Final, cast
 
 from baselith.core.agent._handoff import (
     HandoffPolicy,
+    check_handoff_setting,
     render_handoff_context,
     resolve_handoff,
 )
@@ -127,6 +128,13 @@ class TaskResult:
             ``"approved"`` (first output accepted, or fail-open) or
             ``"revised"`` (one feedback round happened). ``None`` for
             sequential/parallel runs.
+        reviewed: Whether the manager actually judged the deliverable.
+            ``False`` when the review could not run (the manager failed or
+            answered something unreadable) and the task was approved by
+            default: the crew keeps going, since a model reviewing a model is
+            not an approval gate, but ``review == "approved"`` alone cannot
+            tell the two cases apart. ``None`` outside the hierarchical
+            process.
     """
 
     name: str
@@ -136,6 +144,7 @@ class TaskResult:
     latency_ms: int = 0
     cost_usd: float = 0.0
     review: str | None = None
+    reviewed: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -238,6 +247,9 @@ class Crew:
         ValueError: Empty task list, unknown ``process``, hierarchical
             process without a ``manager``, or a task without an agent in a
             multi-agent crew.
+        HandoffConfigError: No ``handoff`` was given and
+            ``ORCHESTRATOR_CREW_HANDOFF`` is set to a value that names no mode
+            (a ``ValueError``). An unset variable is the default.
     """
 
     def __init__(
@@ -256,6 +268,8 @@ class Crew:
             raise TypeError(
                 f"handoff must be a HandoffPolicy or None, not {type(handoff).__name__}"
             )
+        if handoff is None:
+            check_handoff_setting()
         if not tasks:
             raise ValueError("Crew needs at least one task.")
         if process not in _PROCESSES:
@@ -289,12 +303,19 @@ class Crew:
     # -- internals ---------------------------------------------------------
 
     def _task_prompt(
-        self, task: Task, inputs: dict[str, Any], context: list[tuple[str, str]]
+        self,
+        task: Task,
+        inputs: dict[str, Any],
+        context: list[tuple[str, str]],
+        policy: HandoffPolicy | None = None,
     ) -> str:
+        """The prompt of ``task``; ``policy`` is the run's hand-off, when known."""
         prompt = task.description.format_map(_SafeFormatDict(inputs))
         if task.expected_output:
             prompt += f"\n\nExpected output: {task.expected_output}"
-        return prompt + render_handoff_context(context, resolve_handoff(self.handoff))
+        if policy is None:
+            policy = resolve_handoff(self.handoff)
+        return prompt + render_handoff_context(context, policy)
 
     def _agent_index(self, agent: Agent) -> int:
         for index, member in enumerate(self.agents):
@@ -329,10 +350,11 @@ class Crew:
         inputs: dict[str, Any],
         context: list[tuple[str, str]],
         scope: Any = None,
+        policy: HandoffPolicy | None = None,
     ) -> TaskResult:
         assert task.agent is not None  # guaranteed by __init__
         name = task.name or f"task-{index}"
-        prompt = self._task_prompt(task, inputs, context)
+        prompt = self._task_prompt(task, inputs, context, policy)
         logger.debug("crew_task_start name=%s", name)
         result, latency_ms = await self._timed_agent_run(task, prompt, scope, index)
         return TaskResult(
@@ -380,18 +402,24 @@ class Crew:
                 too (see :mod:`baselith.core.agent._crew_durable`). Without
                 one nothing changes.
         """
-        from baselith.core.agent._crew_durable import crew_scope
+        from baselith.core.agent._crew_durable import crew_scope, pinned_handoff
 
         resolved = inputs or {}
         scope = crew_scope(self, resolved, checkpoint)
+        policy = await pinned_handoff(self, scope)
         with standalone_budget(self._crew_limits()):
-            return await self._run(resolved, scope)
+            return await self._run(resolved, scope, policy)
 
-    async def _run(self, inputs: dict[str, Any], scope: Any = None) -> CrewResult:
+    async def _run(
+        self,
+        inputs: dict[str, Any],
+        scope: Any = None,
+        policy: HandoffPolicy | None = None,
+    ) -> CrewResult:
         if self.process == "hierarchical":
             from baselith.core.agent.crew_hierarchical import run_hierarchical
 
-            return await run_hierarchical(self, inputs, scope)
+            return await run_hierarchical(self, inputs, scope, policy)
         if self.process == "parallel":
             # Bounded, not a bare gather: every task is a full LLM call, so a
             # caller-sized task list would otherwise open that many
@@ -403,7 +431,7 @@ class Crew:
             )
             results = await bounded_gather(
                 [
-                    self._run_task(i, task, inputs, [], scope)
+                    self._run_task(i, task, inputs, [], scope, policy)
                     for i, task in enumerate(self.tasks)
                 ],
                 limit=limit,
@@ -413,7 +441,9 @@ class Crew:
         context: list[tuple[str, str]] = []
         task_results: list[TaskResult] = []
         for index, task in enumerate(self.tasks):
-            task_result = await self._run_task(index, task, inputs, context, scope)
+            task_result = await self._run_task(
+                index, task, inputs, context, scope, policy
+            )
             task_results.append(task_result)
             context.append((task_result.name, task_result.text))
         return CrewResult(task_results=task_results)

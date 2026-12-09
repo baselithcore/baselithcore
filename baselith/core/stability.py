@@ -49,6 +49,7 @@ from enum import StrEnum
 from typing import Any, Final, TypeVar
 
 __all__ = [
+    "MODULE_STABILITY",
     "PACKAGE_STABILITY",
     "STABILITY_ATTRIBUTE",
     "Stability",
@@ -165,6 +166,21 @@ PACKAGE_STABILITY: Final[Mapping[str, Stability]] = {
     "baselith.core.scraper": Stability.DEPRECATED,
 }
 
+#: Tier of the few single-module surfaces that are not packages but that other
+#: code builds on as if they were. The table above classifies packages and the
+#: gate demands it match the tree; a module is classified here on purpose, one
+#: by one, and the gate checks that each one still exists and never weakens.
+#:
+#: ``context`` is the request context: the tenant, user and plugin that the
+#: current task works for, and the seams that resolve a plugin's tenant from
+#: them. 31 plugins import it 134 times and its functions have kept their
+#: signatures since the namespace move, so it carries the promise it already
+#: keeps. Its own ``_version`` and ``_core_version`` siblings are data the
+#: release job writes, not surface.
+MODULE_STABILITY: Final[Mapping[str, Stability]] = {
+    "baselith.core.context": Stability.STABLE,
+}
+
 #: Tier assumed for a dotted name whose package is not in the table. Only
 #: reachable for a module outside the scanned roots, since the gate asserts
 #: the table is complete.
@@ -196,7 +212,8 @@ def stability_of(dotted_name: str) -> Stability:
     # package but are not the facade: they never inherit its tier.
     floor = 2 if parts[:2] in (["baselith", "core"], ["baselith", "plugins"]) else 0
     for stop in range(len(parts), floor, -1):
-        tier = PACKAGE_STABILITY.get(".".join(parts[:stop]))
+        prefix = ".".join(parts[:stop])
+        tier = PACKAGE_STABILITY.get(prefix) or MODULE_STABILITY.get(prefix)
         if tier is not None:
             return tier
     return DEFAULT_STABILITY

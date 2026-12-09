@@ -15,7 +15,9 @@ if TYPE_CHECKING:
 
 from baselith.core.config.services import get_chat_config
 from baselith.core.orchestration.handlers import BaseFlowHandler
+from baselith.core.orchestration.tool_output import UNTRUSTED_CLOSE_TAG
 from baselith.core.services.llm import get_llm_service
+from baselith.core.services.llm.prompt_parts import SegmentedPrompt
 from baselith.core.services.vectorstore import get_vectorstore_service
 
 logger = get_logger(__name__)
@@ -101,8 +103,51 @@ def render_rag_context(results: list[Any]) -> str:
     )
 
 
-def build_rag_user_prompt(context_text: str, query: str, history: str = "") -> str:
+#: Opens the history section of the user prompt.
+_HISTORY_LABEL = "Conversation so far:\n"
+#: Where one turn ends and the next begins in the formatted history
+#: (``ChatHistoryManager.load``): a blank line, then the user's label.
+_TURN_SEPARATOR = "\n\nUser: "
+
+
+def _history_cache_boundaries(rendered: str) -> list[int]:
+    """Offsets, inside the enveloped history, where a reusable prefix ends.
+
+    History is the only part of this prompt that repeats from one turn of a
+    conversation to the next (the retrieved chunks and the question change
+    every time), and it only ever grows at the end. Two boundaries therefore
+    make consecutive requests share a cacheable prefix: the end of the history
+    (just before the closing tag, which the next request moves) is what this
+    request lets the provider cache, and the start of the newest turn is the
+    point the *previous* request cached, so this one reads it back.
+
+    A turn separator that appears inside an answer only moves a boundary; the
+    text sent is the same wherever the boundaries fall, so the worst outcome
+    is a prefix that does not repeat.
+
+    Args:
+        rendered: The history as :func:`render_history_context` returned it.
+
+    Returns:
+        Offsets into ``rendered`` (the caller shifts them to the prompt).
+    """
+    marks: list[int] = []
+    newest = rendered.rfind(_TURN_SEPARATOR)
+    if newest > 0:
+        marks.append(newest)
+    if rendered.endswith(UNTRUSTED_CLOSE_TAG):
+        marks.append(len(rendered) - len(UNTRUSTED_CLOSE_TAG))
+    return marks
+
+
+def build_rag_user_prompt(
+    context_text: str, query: str, history: str = ""
+) -> SegmentedPrompt:
     """Compose the user prompt from the context block, prior turns and the query.
+
+    The result is the prompt string, character for character, plus the offsets
+    where its history prefix ends (see :func:`_history_cache_boundaries`) so a
+    provider with prompt caching can reuse that prefix across a conversation.
 
     Args:
         context_text: The retrieved document fragments, already enveloped by
@@ -120,8 +165,12 @@ def build_rag_user_prompt(context_text: str, query: str, history: str = "") -> s
     from baselith.core.orchestration.history_context import render_history_context
 
     rendered = render_history_context(history)
-    history_block = f"Conversation so far:\n{rendered}\n\n" if rendered else ""
-    return f"{history_block}Context:\n{context_text}\n\nQuestion: {query}\n\nAnswer:"
+    history_block = f"{_HISTORY_LABEL}{rendered}\n\n" if rendered else ""
+    boundaries = [len(_HISTORY_LABEL) + m for m in _history_cache_boundaries(rendered)]
+    return SegmentedPrompt(
+        f"{history_block}Context:\n{context_text}\n\nQuestion: {query}\n\nAnswer:",
+        boundaries,
+    )
 
 
 #: Characters of untrusted text above which the injection scan leaves the
@@ -142,7 +191,7 @@ async def render_rag_context_async(results: list[Any]) -> str:
 
 async def build_rag_user_prompt_async(
     context_text: str, query: str, history: str = ""
-) -> str:
+) -> SegmentedPrompt:
     """:func:`build_rag_user_prompt`, off the event loop when history is large.
 
     Only the history is scanned here (the context block already was), so its
@@ -158,6 +207,10 @@ class StandardRagHandler(BaseFlowHandler):
     Standard RAG handler for 'qa_docs' intent.
     Retrieves documents, reranks them (if enabled), and generates an answer.
     """
+
+    #: The prompt is built from retrieved chunks and the chat history; recalled
+    #: long-term memory is never read, so the orchestrator may skip the recall.
+    consumes_memory_context = False
 
     def __init__(
         self,
@@ -270,15 +323,24 @@ class StandardRagHandler(BaseFlowHandler):
         rerank = getattr(self.config, "enable_reranking", False)
         kb_label = context.get("kb_label")
 
+        # The prompt never carries more than ``final_top_k`` chunks, re-ranked or
+        # not. Without the re-ranker nothing else consumes a wider candidate
+        # pool, so asking for ``initial_search_k`` (20 by default) only sent four
+        # times the context to the model for the same answer quality. With it,
+        # the vector store widens the candidate pool itself before narrowing
+        # back to ``k``.
+        limit = self.config.final_top_k
         results = await self.vector_store.search(
             query_vector=query_vector,
             query_text=query,
             rerank=rerank,
-            k=self.config.final_top_k if rerank else self.config.initial_search_k,
+            k=limit,
             collection_name=kb_label,  # Filter by specific KB if label provided
         )
         if not results:
             return [], "", []
+        # Best-first, so a store that over-returns costs nothing but the slice.
+        results = results[:limit]
 
         context_text = await render_rag_context_async(results)
         sources = [r.document.metadata.get("source", r.document.id) for r in results]

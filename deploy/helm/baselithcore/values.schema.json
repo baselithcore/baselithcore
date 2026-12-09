@@ -326,6 +326,35 @@
         },
         "behavior": {
           "type": ["object", "null"]
+        },
+        "keda": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Opt-in scaling on in-flight requests through a KEDA ScaledObject, which replaces the HorizontalPodAutoscaler. Off by default; CPU stays the default signal.",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "prometheus": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "serverAddress": {
+                  "type": "string"
+                },
+                "query": {
+                  "type": "string"
+                },
+                "authenticationRef": {
+                  "type": "string"
+                }
+              }
+            },
+            "inFlightPerReplica": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
         }
       }
     },
@@ -747,6 +776,16 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "maxConnections": {
+          "type": "integer",
+          "minimum": 4,
+          "description": "The PostgreSQL server's max_connections, used only for the connection-budget warning in NOTES.txt. Nothing is enforced."
+        },
+        "poolMaxSize": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "description": "DB_POOL_MAX_SIZE for each API/worker process. Null keeps the application default (20) and leaves the ConfigMap untouched."
+        },
         "pluginSchemaInit": {
           "type": "object",
           "additionalProperties": false,

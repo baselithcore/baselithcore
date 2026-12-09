@@ -149,7 +149,9 @@ class TestRunRecoveryCycle:
 
             async def list_resumable(self, tenant_id=None, **kwargs):
                 self.calls += 1
-                if self.calls == 1:
+                # The shared listing and the resume pass's own both hit the
+                # hiccup; the stale sweep's retry is what must still get through.
+                if self.calls <= 2:
                     raise RuntimeError("store hiccup")
                 return await self._inner.list_resumable(tenant_id, **kwargs)
 

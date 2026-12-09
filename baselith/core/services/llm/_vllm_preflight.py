@@ -155,8 +155,10 @@ def vllm_targets(config: LLMConfig) -> dict[str, set[str]]:
     from baselith.core.services.llm.vllm_endpoints import vllm_endpoints
 
     models = set(_required_models(config))
+    if not models:
+        return {}
     endpoints = vllm_endpoints(config)
-    if not models or not endpoints:
+    if not endpoints:
         return {}
     return {endpoint: set(models) for endpoint in endpoints}
 

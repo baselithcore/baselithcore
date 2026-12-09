@@ -16,6 +16,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from baselith.core.exceptions import DuplicateRegistrationError
+
 
 class PromptError(Exception):
     """Base class for prompt registry errors."""
@@ -27,6 +29,16 @@ class PromptNotFoundError(PromptError):
 
 class PromptRenderError(PromptError):
     """Rendering failed (e.g. a required variable was missing)."""
+
+
+class PromptConflictError(PromptError, DuplicateRegistrationError):
+    """A version that already exists was written again with different content.
+
+    A version is immutable: the text behind ``name@version`` is what every
+    replica that resolves it renders, and a label may point at it. New text
+    goes under a new version. Being a :class:`DuplicateRegistrationError` it is
+    answered as a ``409 conflict`` by the API's error handler.
+    """
 
 
 def compute_checksum(template: str) -> str:

@@ -201,7 +201,9 @@ class TestPurge:
         sql, params = cursor.execute.call_args.args
         assert "DELETE FROM tool_invocations" in sql
         assert "status = 'completed'" in sql
-        assert params == (3600, 3600)
+        # Both retention bounds, then the batch size as the final bind.
+        assert params[:2] == (3600, 3600)
+        assert "LIMIT %s" in sql and len(params) == 3
         assert deleted == 3
 
     async def test_purge_bounds_created_at_so_the_index_serves_it(self):

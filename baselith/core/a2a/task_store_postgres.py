@@ -30,6 +30,7 @@ from baselith.core.a2a.server import TaskStore
 from baselith.core.a2a.task_orphans import DEFAULT_SWEEP_LIMIT, mark_orphaned
 from baselith.core.a2a.types import Task, TaskState
 from baselith.core.context import get_current_tenant_id
+from baselith.core.db.batched_delete import delete_in_batches
 from baselith.core.db.connection import get_async_cursor, system_tenant_scope
 from baselith.core.db.ddl import skip_runtime_ddl
 from baselith.core.observability.logging import get_logger
@@ -70,10 +71,32 @@ LIMIT %s
 """
 
 # Conditional: a task that moved since the sweep read it (a live worker saved
-# progress, or another replica's sweep won) is left alone.
-_FAIL_ORPHAN = """
-UPDATE a2a_tasks SET status = %s, data = %s::jsonb, updated_at = %s
-WHERE task_id = %s AND tenant_id = %s AND status = %s AND updated_at = %s
+# progress, or another replica's sweep won) is left alone. All the tasks of one
+# sweep are failed in ONE statement: each row carries the (status, updated_at)
+# it was read with in the ``unnest`` arrays and matches only while the stored
+# row still equals them, so the per-row compare-and-swap is kept and the sweep
+# costs a single round trip instead of one per task. ``RETURNING`` names the
+# tasks that were actually failed.
+_FAIL_ORPHANS = """
+UPDATE a2a_tasks AS t
+SET status = %s, data = v.data::jsonb, updated_at = %s
+FROM unnest(%s::text[], %s::text[], %s::text[], %s::float8[], %s::text[])
+    AS v(task_id, tenant_id, status, updated_at, data)
+WHERE t.task_id = v.task_id AND t.tenant_id = v.tenant_id
+  AND t.status = v.status AND t.updated_at = v.updated_at
+RETURNING t.task_id
+"""
+
+# Retention (``RETENTION_A2A_TASK_DAYS``): terminal tasks only, one bounded batch
+# per statement (the batch size is the final ``LIMIT %s``). A task that is
+# ``submitted``, ``working`` or waiting on its client is state, not history.
+_PURGE_TERMINAL = """
+DELETE FROM a2a_tasks WHERE task_id IN (
+    SELECT task_id FROM a2a_tasks
+    WHERE status IN ('completed', 'canceled', 'failed', 'rejected')
+      AND updated_at < %s
+    LIMIT %s
+)
 """
 _DELETE = "DELETE FROM a2a_tasks WHERE task_id = %s AND tenant_id = %s"
 
@@ -155,40 +178,67 @@ class PostgresTaskStore(TaskStore):
             Ids of the tasks this call failed.
         """
         current = time.time() if now is None else now
-        failed: list[str] = []
         with system_tenant_scope():
             async with get_async_cursor(row_factory=dict_row) as cur:  # type: ignore[arg-type]
                 await cur.execute(_SELECT_ORPHANS, (current - max_age_seconds, limit))
                 rows = await cur.fetchall()
-            for row in rows:
-                if await self._fail_orphan_row(row, max_age_seconds, current):
-                    failed.append(str(row["task_id"]))
-        return failed
+            if not rows:
+                return []
+            return await self._fail_orphan_rows(rows, max_age_seconds, current)
 
-    async def _fail_orphan_row(
-        self, row: dict[str, Any], max_age_seconds: float, now: float
-    ) -> bool:
-        data = row["data"]
-        if isinstance(data, str):
-            data = orjson.loads(data)
-        task = Task.from_dict(data)
-        mark_orphaned(task, now - float(row["updated_at"]), max_age_seconds)
+    async def _fail_orphan_rows(
+        self, rows: list[dict[str, Any]], max_age_seconds: float, now: float
+    ) -> list[str]:
+        """Fail every candidate in one conditional statement; ids that were failed."""
+        task_ids: list[str] = []
+        tenant_ids: list[str] = []
+        statuses: list[str] = []
+        read_at: list[float] = []
+        documents: list[str] = []
+        for row in rows:
+            data = row["data"]
+            if isinstance(data, str):
+                data = orjson.loads(data)
+            task = Task.from_dict(data)
+            mark_orphaned(task, now - float(row["updated_at"]), max_age_seconds)
+            task_ids.append(str(row["task_id"]))
+            tenant_ids.append(str(row["tenant_id"]))
+            statuses.append(str(row["status"]))
+            read_at.append(float(row["updated_at"]))
+            documents.append(orjson.dumps(task.to_dict()).decode())
         async with get_async_cursor() as cur:
             await cur.execute(
-                _FAIL_ORPHAN,
+                _FAIL_ORPHANS,
                 (
                     TaskState.FAILED.value,
-                    orjson.dumps(task.to_dict()).decode(),
                     now,
-                    row["task_id"],
-                    row["tenant_id"],
-                    row["status"],
-                    row["updated_at"],
+                    task_ids,
+                    tenant_ids,
+                    statuses,
+                    read_at,
+                    documents,
                 ),
             )
-            moved = not cur.rowcount
-        if moved:
-            logger.debug("a2a_orphan_skip_moved task_id=%s", row["task_id"])
-        else:
-            logger.warning("a2a_task_orphaned task_id=%s", row["task_id"])
-        return not moved
+            failed = [str(row[0]) for row in await cur.fetchall()]
+        for task_id in task_ids:
+            if task_id in failed:
+                logger.warning("a2a_task_orphaned task_id=%s", task_id)
+            else:
+                logger.debug("a2a_orphan_skip_moved task_id=%s", task_id)
+        return [task_id for task_id in task_ids if task_id in failed]
+
+    async def purge_terminal(
+        self, older_than_seconds: float, *, now: float | None = None
+    ) -> int:
+        """Delete terminal tasks not updated for ``older_than_seconds``.
+
+        Only ``completed``, ``canceled``, ``failed`` and ``rejected`` tasks are
+        selected: a task a worker or a client is still waiting on is never
+        touched. Bounded batches (``RETENTION_DELETE_BATCH_ROWS``), one commit
+        each, as the ``system`` maintenance identity (retention spans tenants).
+        """
+        cutoff = (time.time() if now is None else now) - older_than_seconds
+        with system_tenant_scope():
+            return await delete_in_batches(
+                _PURGE_TERMINAL, (cutoff,), cursor_factory=get_async_cursor
+            )

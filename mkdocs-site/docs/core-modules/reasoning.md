@@ -213,6 +213,14 @@ keyword arguments, multi-tool turns, no text parsing.
   service exposing only `generate_messages()` is native-capable, and demanding
   a `generate()` would have routed it into the regex text parser — the weakest
   path available — instead.
+- **Argument validation is compiled once per tool** — the model's arguments
+  are checked against the tool's schema with a `jsonschema` validator built on
+  the first call and kept on the `ToolDefinition`
+  (`baselith/core/reasoning/react_schema.py`): 446 µs a call became 6.5 µs. It is
+  keyed on the callable (held by reference) and on the declared `parameters`
+  by value, so reassigning *or editing in place* `parameters`, or replacing
+  `fn`, rebuilds it on the next call; the message the model sees is the one
+  `jsonschema.validate` gave.
 - **Tool schemas** — `ToolDefinition.parameters` takes an explicit JSON-Schema
   object; when omitted, the schema is inferred from the callable's signature
   (annotations → JSON types, parameters without defaults → `required`).
@@ -260,7 +268,10 @@ apart, or one whose `tool_use` has no answering `tool_result` at all.
     `Error`. That prefix is one a tool cannot forge: the loop's own narration is
     the only part of an observation *outside* the
     [untrusted-output envelope](orchestration.md#untrusted-output-envelope),
-    while tool-controlled text is sealed inside it with its markers escaped.
+    while tool-controlled text is sealed inside it with its markers escaped —
+    including what a tool says about its own failure
+    (`Error executing 'fetch': <untrusted_tool_output …>…</untrusted_tool_output>`,
+    bounded to 300 characters and scanned; `baselith/core/reasoning/react_failure.py`).
     The idempotency ledger already decided success this way; single-sourcing the
     convention keeps the flag the model sees and the outcome the ledger records
     from disagreeing.
@@ -304,16 +315,34 @@ slots at once. Text-parsed turns are unaffected — the legacy loop emits one
     already in flight for that turn are not cancelled. The escalation ends the
     *loop*, not the turn that tripped it.
 
-!!! note "Durable runs execute the turn sequentially"
+!!! note "Durable runs execute the turn sequentially, unless asked"
     With a checkpoint attached, `_execute_tool_calls` runs the approved calls
-    of a turn **sequentially** instead of concurrently: concurrent per-step
-    saves would interleave version bumps in the store. (Step keys no longer
-    depend on order — they are content-addressed — so this is about the
-    store, not about matching keys.) Correctness of resume beats intra-turn latency.
-    Without a checkpoint the concurrent path is unchanged. See
-    [Durable tool execution](#durable-tool-execution-checkpoint-replay).
+    of a turn **sequentially** by default. Step keys do not depend on order —
+    they are content-addressed — and the store serialises every step save under
+    one lock, so what holds the default is conservatism about the cursor
+    (below), not correctness of replay. With
+    **`ORCHESTRATOR_DURABLE_PARALLEL=true`** the calls overlap as they do
+    without a checkpoint (at most `MAX_PARALLEL_TOOL_CALLS`): occurrences are
+    drawn up front in emission order, the semaphore is held around the call
+    itself (a replayed step takes no slot, and every step takes its replay
+    cursor in emission order), and a checkpoint that still holds a positional
+    (`<cursor>:<tool>:<hash>`) step keeps the turn sequential, because such a
+    step is matched only at the position it was recorded at. The first call to
+    fail hard cancels the others and the turn waits for them to stop. See
+    [Durable tool execution](#durable-tool-execution-checkpoint-replay) and
+    [Workflows › concurrent durable fan-out](workflows.md#concurrent-durable-fan-out).
+
+!!! note "A synchronous tool runs on the tool pool"
+    A synchronous `ToolDefinition.fn` runs on the dedicated, bounded tool pool
+    (`ORCHESTRATOR_TOOL_THREADS`), with the caller's tenant and principal,
+    never on the interpreter's default executor
+    ([Agent › how a tool call runs](agent.md#how-a-tool-call-runs)).
 
 ### Gated tool execution
+
+The post-hook event of a ReAct tool call carries the same `user_id` and `client_id` as
+its pre-hook event (the [agent principal](auth.md#the-agent-principal) the loop runs
+under), so a hook can pair the two.
 
 Every tool call — text-parsed and native alike — passes through the same
 runtime gates as the parallel executor before it runs:
@@ -401,6 +430,10 @@ indirect-injection smuggling at the same chokepoint (on by default;
 [untrusted-output envelope](orchestration.md#untrusted-output-envelope) so the
 model reads it as data rather than instruction — see
 [Guardrails › Indirect Injection Scanning](guardrails.md#indirect-injection-scanning).
+The text of a *failure* gets the same three steps, cut shorter (300 characters,
+head and tail kept, the cut announced), with the `Error executing '<tool>':`
+prefix and the tool name left outside: an exception that carries an HTTP body
+reaches the model as data, not as runtime narration.
 
 **Early escalation on consecutive failures** — after
 `max_consecutive_tool_failures` failed tool observations in a row (default

@@ -15,6 +15,15 @@ from baselith.core.middleware.security import (
 
 
 class TestRateLimiter:
+    @pytest.fixture(autouse=True)
+    def _redis_declared(self):
+        """These tests exercise the Redis path, which exists only when declared."""
+        with patch(
+            "baselith.core.middleware.rate_limiter._redis_backend_declared",
+            return_value=True,
+        ):
+            yield
+
     @staticmethod
     def _mock_redis_with_script(script: AsyncMock) -> AsyncMock:
         """Redis mock whose register_script returns the given Lua-script stub."""
@@ -27,7 +36,7 @@ class TestRateLimiter:
         with patch(
             "baselith.core.middleware.rate_limiter.create_redis_client"
         ) as mock_redis_factory:
-            script = AsyncMock(return_value=1)
+            script = AsyncMock(return_value=[1, 0])  # (current, previous)
             mock_redis_factory.return_value = self._mock_redis_with_script(script)
 
             limiter = RateLimiter()

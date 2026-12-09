@@ -11,7 +11,8 @@ module supplies the two pieces both routes need:
 * :class:`HeartbeatSource` — waits for the next item of an async iterator in
   slices of the heartbeat interval **without cancelling it**, so a quiet
   period yields :data:`HEARTBEAT` (send a keepalive) instead of either
-  blocking or abandoning the in-flight read.
+  blocking or abandoning the in-flight read. One reader task serves the whole
+  stream.
 """
 
 from __future__ import annotations
@@ -58,31 +59,51 @@ def heartbeat_seconds() -> float:
     return seconds if seconds > 0 else DEFAULT_HEARTBEAT_SECONDS
 
 
-async def _anext(iterator: AsyncIterator[Any]) -> Any:
-    return await iterator.__anext__()
+#: What the pump puts on the queue: an item, the end of the source, a failure.
+_ITEM, _DONE, _FAILED = 0, 1, 2
 
 
 class HeartbeatSource:
     """Pull items from ``source``, surfacing quiet periods as :data:`HEARTBEAT`.
 
-    The pending read runs as a task that survives a timed-out wait, so no item
-    is lost and the upstream generator is never cancelled mid-step just
-    because the stream was quiet. :meth:`aclose` cancels the pending read and
-    then closes the source — in that order, since closing an async generator
-    while another task is inside it raises.
+    One reader task per stream pumps ``source`` into a one-slot queue, and
+    :meth:`next` waits on the queue for at most the heartbeat interval. The
+    pump is **never** cancelled by a quiet period, so no item is lost and the
+    upstream generator is not interrupted mid-step because the stream was quiet
+    (a task per read, as this used to do, cost ~37 µs of scheduling per chunk).
+    The one-slot queue is the back-pressure: the source runs at most one item
+    ahead of the consumer plus the one the pump is holding, and what was read
+    ahead is dropped on close. :meth:`aclose` cancels the pump and then closes
+    the source — in that order, since closing an async generator while another
+    task is inside it raises.
 
-    Every read (and the final close) runs in **one** context copied at
-    construction. A task per read would otherwise start from a fresh copy
-    each time, so a context variable the source sets on one step (the
-    request's ``LoopBudget``, the plugin attribution) would be gone on the
-    next, and resetting its token in the source's ``finally`` would raise.
+    Every step of the source (and the final close) runs in **one** context
+    copied at construction, so a context variable the source sets on one step
+    (the request's ``LoopBudget``, the plugin attribution) is still set on the
+    next, and resetting its token in the source's ``finally`` does not raise.
     """
 
     def __init__(self, source: AsyncIterator[Any], interval: float) -> None:
         self._iterator = source.__aiter__()
         self._interval = interval
-        self._pending: asyncio.Task[Any] | None = None
+        self._queue: asyncio.Queue[tuple[int, Any]] = asyncio.Queue(maxsize=1)
+        self._reader: asyncio.Task[None] | None = None
+        self._ended = False
         self._context = contextvars.copy_context()
+
+    async def _pump(self) -> None:
+        """Move the source's items to the queue, then its end or its failure."""
+        put = self._queue.put
+        step = self._iterator.__anext__
+        try:
+            while True:
+                await put((_ITEM, await step()))
+        except StopAsyncIteration:
+            await put((_DONE, None))
+        except asyncio.CancelledError:
+            raise
+        except BaseException as exc:
+            await put((_FAILED, exc))
 
     async def next(self, timeout: float | None = None) -> Any:
         """Return the next item, or :data:`HEARTBEAT` after a quiet interval.
@@ -93,32 +114,44 @@ class HeartbeatSource:
 
         Raises:
             StopAsyncIteration: The source is exhausted.
-            Exception: Whatever the source raised.
+            Exception: Whatever the source raised (once; then the stream is over).
         """
-        if self._pending is None:
-            self._pending = asyncio.get_running_loop().create_task(
-                _anext(self._iterator), context=self._context
+        if self._ended:
+            raise StopAsyncIteration
+        if self._reader is None:
+            self._reader = asyncio.get_running_loop().create_task(
+                self._pump(), context=self._context
             )
-        wait = self._interval if timeout is None else min(self._interval, timeout)
-        done, _ = await asyncio.wait({self._pending}, timeout=max(wait, 0.0))
-        if not done:
-            return HEARTBEAT
-        task, self._pending = self._pending, None
-        return task.result()
+        queue = self._queue
+        if queue.empty():
+            wait = self._interval if timeout is None else min(self._interval, timeout)
+            try:
+                async with asyncio.timeout(max(wait, 0.0)):
+                    kind, payload = await queue.get()
+            except TimeoutError:
+                return HEARTBEAT
+        else:
+            kind, payload = queue.get_nowait()
+        if kind == _ITEM:
+            return payload
+        self._ended = True
+        if kind == _DONE:
+            raise StopAsyncIteration
+        raise payload
 
     async def aclose(self) -> None:
-        """Cancel any in-flight read, then close the source (never raises)."""
-        pending, self._pending = self._pending, None
-        if pending is not None:
-            if not pending.done():
-                pending.cancel()
+        """Cancel the reader, then close the source (never raises)."""
+        reader, self._reader = self._reader, None
+        if reader is not None:
+            if not reader.done():
+                reader.cancel()
                 # ``wait`` never raises the task's own outcome, but does let a
                 # cancellation of *this* task through.
-                await asyncio.wait({pending})
-            if not pending.cancelled():
+                await asyncio.wait({reader})
+            if not reader.cancelled():
                 # Mark the outcome retrieved: no "exception never retrieved".
                 with contextlib.suppress(BaseException):
-                    pending.exception()
+                    reader.exception()
         aclose = getattr(self._iterator, "aclose", None)
         if aclose is not None:
             try:

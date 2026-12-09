@@ -120,10 +120,19 @@ class TestRegistry:
 
     def test_register_is_idempotent_on_version(self):
         r = self._reg()
-        r.register("greet", "Hello {{ name }} updated", version="1")
-        # Same version key updates in place; still two versions total.
+        before = r.get("greet", version="1")
+        r.register("greet", before.template, version="1")
+        # The same text under the same version is a no-op; still two versions.
         assert len(r.list_versions("greet")) == 2
-        assert r.get("greet", version="1").template == "Hello {{ name }} updated"
+        assert r.get("greet", version="1").template == before.template
+
+    def test_a_version_is_immutable(self):
+        from baselith.core.prompts.types import PromptConflictError
+
+        r = self._reg()
+        with pytest.raises(PromptConflictError):
+            r.register("greet", "Hello {{ name }} updated", version="1")
+        assert r.get("greet", version="1").template != "Hello {{ name }} updated"
 
 
 # === A/B selection ===

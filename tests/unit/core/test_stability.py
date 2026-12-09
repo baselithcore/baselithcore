@@ -28,6 +28,17 @@ class TestStabilityResolution:
         assert stability_of("baselith.core.swarm") is Stability.EXPERIMENTAL
         assert stability_of("baselith.core.scraper") is Stability.DEPRECATED
 
+    def test_a_classified_module_has_its_declared_tier(self):
+        """``context`` is a module, not a package, and 31 plugins build on it."""
+        assert stability_of("baselith.core.context") is Stability.STABLE
+        assert (
+            stability_of("baselith.core.context.get_current_tenant_id")
+            is Stability.STABLE
+        )
+
+    def test_an_unclassified_module_still_falls_to_the_default(self):
+        assert stability_of("baselith.core._lazy") is Stability.EXPERIMENTAL
+
     def test_a_submodule_inherits_its_package(self) -> None:
         assert stability_of("baselith.core.memory.hybrid_search") is Stability.BETA
 

@@ -47,6 +47,14 @@ import uuid
 
 from pydantic import SecretStr
 
+from baselith.core.a2a._nonce_ledger import (
+    _NONCE_KEY_PREFIX as _NONCE_KEY_PREFIX,
+)
+from baselith.core.a2a._nonce_ledger import (
+    _build_nonce_ledger,
+    _NonceLedger,
+    _RedisNonceLedger,
+)
 from baselith.core.observability.logging import get_logger
 from baselith.core.utils.logsafe import sanitize_log_value
 
@@ -64,91 +72,6 @@ _PEER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 #: Maximum accepted clock skew between signer and verifier, in seconds.
 DEFAULT_MAX_SKEW_SECONDS = 300
-
-
-class _NonceLedger:
-    """Process-local single-use ledger with lazy TTL pruning."""
-
-    def __init__(self) -> None:
-        self._seen: dict[str, float] = {}
-
-    def register_once(self, nonce: str, ttl_seconds: float) -> bool:
-        """Record ``nonce``; False when it was already seen (replay)."""
-        now = time.time()
-        # Lazy prune: the ledger is bounded by the request rate × window.
-        if len(self._seen) > 10_000:
-            self._seen = {n: exp for n, exp in self._seen.items() if exp > now}
-        if self._seen.get(nonce, 0.0) > now:
-            return False
-        self._seen[nonce] = now + ttl_seconds
-        return True
-
-
-_NONCE_KEY_PREFIX = "baselith:a2a:nonce:"
-
-
-class _RedisNonceLedger:
-    """Cross-replica single-use ledger backed by Redis ``SET NX EX``.
-
-    Falls back to the process-local ledger for a call whose Redis round-trip
-    fails: the per-replica posture is the documented degradation, and A2A
-    availability must not hinge on the cache tier.
-    """
-
-    def __init__(self, client: object, fallback: _NonceLedger) -> None:
-        self._client = client
-        self._fallback = fallback
-        self._warned = False
-
-    def register_once(self, nonce: str, ttl_seconds: float) -> bool:
-        try:
-            created = self._client.set(  # type: ignore[attr-defined]
-                f"{_NONCE_KEY_PREFIX}{nonce}",
-                b"1",
-                nx=True,
-                ex=max(1, int(ttl_seconds) + 1),
-            )
-        except Exception as exc:
-            if not self._warned:
-                logger.warning(
-                    "A2A nonce ledger: Redis unavailable (%s); degrading to "
-                    "the per-process ledger (single-use per replica only).",
-                    type(exc).__name__,
-                )
-                self._warned = True
-            return self._fallback.register_once(nonce, ttl_seconds)
-        # redis-py: True on a successful NX write, None when the key existed.
-        return bool(created)
-
-
-def _build_nonce_ledger() -> _NonceLedger | _RedisNonceLedger:
-    """Pick the strongest nonce ledger the deployment supports.
-
-    Same selection rule as the AP2 replay guard: Redis only when the cache
-    backend is genuinely Redis (URL alone would match the stock default with
-    no Redis deployed).
-    """
-    fallback = _NonceLedger()
-    try:
-        from baselith.core.config import get_storage_config
-
-        storage = get_storage_config()
-        if getattr(storage, "cache_backend", "") != "redis":
-            return fallback
-        redis_url = getattr(storage, "cache_redis_url", "") or ""
-        if not redis_url:
-            return fallback
-        from baselith.core.cache.redis_sync import create_sync_redis_client
-
-        return _RedisNonceLedger(create_sync_redis_client(redis_url), fallback=fallback)
-    except Exception as exc:  # pragma: no cover - config/redis unavailable
-        # Type name only: a Redis error message can echo the credentialed URL.
-        logger.warning(
-            "a2a_nonce_ledger_redis_unavailable: falling back to the "
-            "process-local ledger (%s)",
-            type(exc).__name__,
-        )
-        return fallback
 
 
 _nonce_ledger: _NonceLedger | _RedisNonceLedger | None = None
@@ -346,37 +269,20 @@ def build_signature_headers(body: bytes, secret: SecretStr) -> dict[str, str]:
     return headers
 
 
-def verify_signature(
+def _verify_mac(
     body: bytes,
     timestamp_header: str | None,
     signature_header: str | None,
     secret: SecretStr | None,
     *,
-    nonce_header: str | None = None,
-    peer_header: str | None = None,
-    max_skew_seconds: int = DEFAULT_MAX_SKEW_SECONDS,
+    nonce_header: str | None,
+    peer_header: str | None,
+    max_skew_seconds: int,
 ) -> bool:
-    """Verify an incoming A2A request against the shared or per-peer secret.
+    """Everything :func:`verify_signature` checks except the nonce claim.
 
-    Args:
-        body: Raw request body bytes, exactly as received.
-        timestamp_header: Value of ``X-A2A-Timestamp``, or None if absent.
-        signature_header: Value of ``X-A2A-Signature``, or None if absent.
-        secret: The mesh-wide shared secret (legacy path). May be None when
-            only per-peer secrets are configured.
-        nonce_header: Value of ``X-A2A-Nonce``. Bound into the MAC and
-            enforced single-use within the skew window. Required by default;
-            absent (legacy peer) is accepted only under the deprecated
-            ``BASELITH_A2A_ALLOW_LEGACY_NONCELESS=true`` opt-in.
-        peer_header: Value of ``X-A2A-Peer``. When present, the request MUST
-            verify with that peer's entry in ``BASELITH_A2A_PEER_SECRETS``
-            and with the peer id MAC-bound — an unknown peer or a relabeled
-            capture is rejected; there is no fallback to the shared secret
-            (that would make the header decorative).
-        max_skew_seconds: Accepted clock skew / replay window.
-
-    Returns:
-        True when the signature is present, fresh, valid, and not a replay.
+    Pure CPU, no I/O: shared by the sync and async entry points so the two can
+    only differ in how they wait for the single-use ledger.
     """
     if not timestamp_header or not signature_header:
         return False
@@ -416,8 +322,51 @@ def verify_signature(
     )
     # Bytes: ``compare_digest`` raises TypeError on a non-ASCII str, and the
     # header is peer-supplied.
-    if not hmac.compare_digest(
+    return hmac.compare_digest(
         expected.encode("utf-8"), signature_header.encode("utf-8")
+    )
+
+
+def verify_signature(
+    body: bytes,
+    timestamp_header: str | None,
+    signature_header: str | None,
+    secret: SecretStr | None,
+    *,
+    nonce_header: str | None = None,
+    peer_header: str | None = None,
+    max_skew_seconds: int = DEFAULT_MAX_SKEW_SECONDS,
+) -> bool:
+    """Verify an incoming A2A request against the shared or per-peer secret.
+
+    Args:
+        body: Raw request body bytes, exactly as received.
+        timestamp_header: Value of ``X-A2A-Timestamp``, or None if absent.
+        signature_header: Value of ``X-A2A-Signature``, or None if absent.
+        secret: The mesh-wide shared secret (legacy path). May be None when
+            only per-peer secrets are configured.
+        nonce_header: Value of ``X-A2A-Nonce``. Bound into the MAC and
+            enforced single-use within the skew window. Required by default;
+            absent (legacy peer) is accepted only under the deprecated
+            ``BASELITH_A2A_ALLOW_LEGACY_NONCELESS=true`` opt-in.
+        peer_header: Value of ``X-A2A-Peer``. When present, the request MUST
+            verify with that peer's entry in ``BASELITH_A2A_PEER_SECRETS``
+            and with the peer id MAC-bound — an unknown peer or a relabeled
+            capture is rejected; there is no fallback to the shared secret
+            (that would make the header decorative).
+        max_skew_seconds: Accepted clock skew / replay window.
+
+    Returns:
+        True when the signature is present, fresh, valid, and not a replay.
+    """
+    if not _verify_mac(
+        body,
+        timestamp_header,
+        signature_header,
+        secret,
+        nonce_header=nonce_header,
+        peer_header=peer_header,
+        max_skew_seconds=max_skew_seconds,
     ):
         return False
     if nonce_header:
@@ -425,6 +374,41 @@ def verify_signature(
         # a repeat here is a genuine replay of a captured request. Keep the
         # entry alive for both skew directions plus slack.
         if not _get_nonce_ledger().register_once(
+            nonce_header, ttl_seconds=max_skew_seconds * 2 + 1
+        ):
+            logger.warning("Rejected A2A request: nonce replay detected")
+            return False
+    return True
+
+
+async def averify_signature(
+    body: bytes,
+    timestamp_header: str | None,
+    signature_header: str | None,
+    secret: SecretStr | None,
+    *,
+    nonce_header: str | None = None,
+    peer_header: str | None = None,
+    max_skew_seconds: int = DEFAULT_MAX_SKEW_SECONDS,
+) -> bool:
+    """:func:`verify_signature` for an async route.
+
+    Identical decisions; the only difference is that the single-use nonce claim
+    against a Redis ledger (a synchronous client) runs in a worker thread, so a
+    slow or distant Redis cannot freeze the event loop for every other request.
+    """
+    if not _verify_mac(
+        body,
+        timestamp_header,
+        signature_header,
+        secret,
+        nonce_header=nonce_header,
+        peer_header=peer_header,
+        max_skew_seconds=max_skew_seconds,
+    ):
+        return False
+    if nonce_header:
+        if not await _get_nonce_ledger().aregister_once(
             nonce_header, ttl_seconds=max_skew_seconds * 2 + 1
         ):
             logger.warning("Rejected A2A request: nonce replay detected")

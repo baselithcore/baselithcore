@@ -8,11 +8,12 @@ state it literally, so a change that alters it has to say so.
 
 from __future__ import annotations
 
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
 
-from baselith.core.agent import Agent, Crew, Task
+from baselith.core.agent import RAW_HANDOFF, Agent, Crew, Task
 from baselith.core.services.llm.tool_calling import LLMResult
 
 pytestmark = [pytest.mark.unit]
@@ -34,10 +35,28 @@ def _prompts(svc: AsyncMock) -> list[str]:
     return [call.args[0] for call in svc.generate.await_args_list]
 
 
-class TestPromptsArePinned:
-    """Characterization: today's prompts, which the default must keep."""
+@pytest.fixture(params=["argument", "setting"])
+def raw(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> dict[str, Any]:
+    """Keyword arguments that ask for the raw hand-off, spelled both ways.
 
-    async def test_sequential_prompts(self):
+    The prompts below are pinned under an explicit ``raw``, so they stay true
+    whatever the default of the deployment setting becomes.
+    """
+    if request.param == "argument":
+        return {"handoff": RAW_HANDOFF}
+    from baselith.core.config import orchestration as cfg
+
+    monkeypatch.setenv("ORCHESTRATOR_CREW_HANDOFF", "raw")
+    monkeypatch.setattr(cfg, "_orchestration_config", None)
+    return {}
+
+
+class TestPromptsArePinned:
+    """Characterization: today's prompts, kept under an explicit ``raw``."""
+
+    async def test_sequential_prompts(self, raw):
         svc = _svc("ALPHA", "BETA", "GAMMA")
         crew = Crew(
             agents=[Agent(llm_service=svc)],
@@ -46,6 +65,7 @@ class TestPromptsArePinned:
                 Task("two"),
                 Task("three"),
             ],
+            **raw,
         )
 
         await crew.run(inputs={"x": "X"})
@@ -57,13 +77,14 @@ class TestPromptsArePinned:
             "\n\n[task-1]\nBETA",
         ]
 
-    async def test_hierarchical_prompts(self):
+    async def test_hierarchical_prompts(self, raw):
         worker, manager = _svc("draft", "final"), _svc("brief1", REVISE_JSON)
         crew = Crew(
             agents=[Agent(llm_service=worker)],
             tasks=[Task("write")],
             process="hierarchical",
             manager=Agent(llm_service=manager),
+            **raw,
         )
 
         await crew.run()
@@ -89,7 +110,7 @@ class TestPromptsArePinned:
             '"feedback": "<what to change — required when verdict is REVISE>"}'
         )
 
-    async def test_hierarchical_second_task_sees_the_first_output_raw(self):
+    async def test_hierarchical_second_task_sees_the_first_output_raw(self, raw):
         worker = _svc("one", "two")
         manager = _svc("b1", APPROVED_JSON, "b2", APPROVED_JSON)
         crew = Crew(
@@ -97,6 +118,7 @@ class TestPromptsArePinned:
             tasks=[Task("t1"), Task("t2")],
             process="hierarchical",
             manager=Agent(llm_service=manager),
+            **raw,
         )
 
         await crew.run()
@@ -106,12 +128,13 @@ class TestPromptsArePinned:
             "\n\nDelegation brief from the crew manager:\nb2"
         )
 
-    async def test_parallel_prompts_carry_no_context(self):
+    async def test_parallel_prompts_carry_no_context(self, raw):
         svc = _svc("a", "b")
         crew = Crew(
             agents=[Agent(llm_service=svc)],
             tasks=[Task("p1"), Task("p2")],
             process="parallel",
+            **raw,
         )
 
         await crew.run()

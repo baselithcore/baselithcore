@@ -1,20 +1,31 @@
 """Validation gate for evolved skills.
 
 The loop's key invariant lives here: a skill version that does not beat
-the previous best validation score is rolled back, but the wiki (pattern
-store) is never touched — knowledge persists even when the skill built
-from it regresses. The validator is an injected async callable
+the previous best validation score never reaches the catalog, but the wiki
+(pattern store) is never touched — knowledge persists even when the skill
+built from it regresses. The validator is an injected async callable
 (``skill_name -> score``); production callers can adapt
 ``baselith/core/evaluation/regression_runner.py``.
 
+A candidate is judged while it is *staged* (see
+:mod:`baselith.core.skill_evolution.staging`): outside the catalog, so no tenant
+reads it while it is scored or while a person decides about it, and a rejected
+one is deleted — a first version included, which has no earlier version to
+restore. Only :meth:`SkillGate.publish` moves an accepted candidate into the
+catalog. A version written straight into the catalog (the older flow) is still
+reviewed, and rolled back, or removed when it was a first version.
+
 Failure posture is strictly fail-closed: a raising validator REJECTS the
-version under review (rolled back, best score untouched) — including the
-very first version of a skill, which would otherwise slip through
-unvalidated.
+version under review (best score untouched) — including the very first version
+of a skill, which would otherwise slip through unvalidated — and so does a
+score that is not a finite number. A first version must also reach a real
+minimum score: with no earlier version to beat, "anything above nothing" would
+accept a skill that scored zero.
 """
 
 from __future__ import annotations
 
+import math
 from collections.abc import Awaitable, Callable
 
 from baselith.core.observability.logging import get_logger
@@ -23,11 +34,15 @@ from baselith.core.skill_evolution.writer import ManagedSkillWriter
 
 logger = get_logger(__name__)
 
-__all__ = ["SkillGate"]
+__all__ = ["DEFAULT_MIN_FIRST_SCORE", "SkillGate"]
 
 #: A validator returns either a scalar score or a multi-objective
 #: :class:`FitnessVector` (scalarized for the gate comparison).
 ValidateFn = Callable[[str], Awaitable[float | FitnessVector]]
+
+#: The score a skill with no earlier version has to reach. Later versions are
+#: held to the best score of the one before them, which is at least this.
+DEFAULT_MIN_FIRST_SCORE = 0.5
 
 
 async def _audit_gate(
@@ -49,34 +64,63 @@ async def _audit_gate(
 
 
 class SkillGate:
-    """Accept or roll back the current version of a managed skill."""
+    """Accept or reject a candidate version of a managed skill."""
 
-    def __init__(self, writer: ManagedSkillWriter) -> None:
+    def __init__(
+        self,
+        writer: ManagedSkillWriter,
+        *,
+        min_first_score: float = DEFAULT_MIN_FIRST_SCORE,
+    ) -> None:
+        """Create the gate.
+
+        Args:
+            writer: The managed-skill writer holding the candidates.
+            min_first_score: The score a skill with no accepted version must
+                reach, in ``(0, 1]``.
+
+        Raises:
+            ValueError: ``min_first_score`` is not in ``(0, 1]``.
+        """
+        if not 0.0 < min_first_score <= 1.0:
+            raise ValueError("min_first_score must be in (0, 1]")
         self._writer = writer
+        self._min_first_score = min_first_score
 
     async def review(
         self,
         skill_name: str,
         validate: ValidateFn,
+        *,
+        publish: bool = True,
     ) -> GateDecision:
-        """Gate the currently written version of ``skill_name``.
+        """Judge the candidate ``skill_name``: the staged one, else the live one.
 
-        Accept iff the skill exists, the validator succeeds, and its score
-        strictly beats the recorded best (or no best exists yet). Any other
-        outcome — unknown skill, raising validator, non-improving score —
-        rejects and rolls the skill back to its previous version.
+        Accept iff the candidate exists, the validator succeeds, the score is
+        a finite number, it reaches ``min_first_score`` when no earlier version
+        was accepted, and it strictly beats the recorded best otherwise. Any
+        other outcome rejects: a staged candidate is deleted, a live one rolled
+        back (or removed, when it was a first version).
 
         Args:
             skill_name: Managed skill to review.
-            validate: Async validator returning a score in ``[0, 1]``.
+            validate: Async validator returning a score in ``[0, 1]``. While
+                it runs, a staged candidate is readable at
+                ``writer.staged_path(skill_name)`` and is in no catalog.
+            publish: For a staged candidate that is accepted, move it into the
+                catalog now. Pass ``False`` to decide first (a person has to
+                approve) and call :meth:`publish` afterwards; a candidate that
+                is not published is the caller's to discard (``writer.discard``).
 
         Returns:
             The :class:`GateDecision` taken.
         """
+        staged = await self._writer.has_staged(skill_name)
         meta = await self._writer.read_meta(skill_name)
         best = meta["best_score"]
+        version = meta["version"]
 
-        if meta["version"] < 1:
+        if not staged and version < 1:
             logger.warning("Gate review of nonexistent skill '%s'", skill_name)
             return GateDecision(
                 skill_name=skill_name, accepted=False, score=0.0, previous_best=best
@@ -96,30 +140,19 @@ class SkillGate:
                 skill_name,
                 exc,
             )
-            rolled_back = await self._writer.rollback(skill_name)
-            await _audit_gate(
-                "self_modify.reject",
+            return await self._reject(
                 skill_name,
-                {
-                    "reason": f"validator failed: {exc}",
-                    "previous_best": best,
-                    "rolled_back": rolled_back,
-                    "version": meta["version"],
-                },
-                success=False,
-            )
-            return GateDecision(
-                skill_name=skill_name,
-                accepted=False,
+                staged=staged,
                 score=0.0,
-                previous_best=best,
-                rolled_back=rolled_back,
+                best=best,
+                details={"reason": f"validator failed: {exc}", "version": version},
             )
 
         details: dict[str, object] = {
             "score": score,
             "previous_best": best,
-            "version": meta["version"],
+            "version": version,
+            "staged": staged,
         }
         if fitness is not None:
             details["fitness"] = {
@@ -128,28 +161,106 @@ class SkillGate:
                 "cost_usd": fitness.cost_usd,
             }
 
-        if best is None or score > best:
-            await self._writer.update_best_score(skill_name, score)
-            await _audit_gate("self_modify.apply", skill_name, details, success=True)
-            return GateDecision(
-                skill_name=skill_name,
-                accepted=True,
+        reason = self._refusal(score, best)
+        if reason is not None:
+            logger.info(
+                "Skill '%s' rejected (%s; score %s, best %s)",
+                skill_name,
+                reason,
+                score,
+                best,
+            )
+            return await self._reject(
+                skill_name,
+                staged=staged,
                 score=score,
-                previous_best=best,
+                best=best,
+                details={**details, "reason": reason},
             )
 
-        rolled_back = await self._writer.rollback(skill_name)
-        logger.info(
-            "Skill '%s' rejected (score %.3f <= best %.3f), rolled back: %s",
-            skill_name,
-            score,
-            best,
-            rolled_back,
+        decision = GateDecision(
+            skill_name=skill_name,
+            accepted=True,
+            score=score,
+            previous_best=best,
+            staged=staged,
+        )
+        if not staged:  # already live: the score is the record of its acceptance
+            await self._writer.update_best_score(skill_name, score)
+            await _audit_gate("self_modify.apply", skill_name, details, success=True)
+            return decision
+        if not publish:
+            return decision
+        return await self.publish(decision)
+
+    async def publish(self, decision: GateDecision) -> GateDecision:
+        """Move an accepted, staged candidate into the catalog.
+
+        Anything that goes wrong (the skill changed since it was staged, the
+        file no longer matches its pinned digest, the move failed) makes the
+        decision a rejection and deletes the candidate.
+
+        Args:
+            decision: What :meth:`review` returned for the candidate.
+
+        Returns:
+            The decision, accepted when the candidate is now in the catalog.
+        """
+        if not decision.accepted or not decision.staged:
+            return decision
+        name = decision.skill_name
+        details: dict[str, object] = {
+            "score": decision.score,
+            "previous_best": decision.previous_best,
+        }
+        try:
+            await self._writer.publish(name, score=decision.score)
+        except (ValueError, OSError) as exc:
+            logger.warning("Skill '%s' could not be published: %s", name, exc)
+            return await self._reject(
+                name,
+                staged=True,
+                score=decision.score,
+                best=decision.previous_best,
+                details={**details, "reason": f"publish failed: {exc}"},
+            )
+        await _audit_gate("self_modify.apply", name, details, success=True)
+        return decision
+
+    def _refusal(self, score: float, best: float | None) -> str | None:
+        """Why ``score`` does not stand, or ``None`` when it does."""
+        if not math.isfinite(score):
+            return "the score is not a finite number"
+        if best is None:
+            if score < self._min_first_score:
+                return (
+                    f"a first version must score at least {self._min_first_score:.2f}"
+                )
+            return None
+        if score <= best:
+            return "the score does not beat the best so far"
+        return None
+
+    async def _reject(
+        self,
+        skill_name: str,
+        *,
+        staged: bool,
+        score: float,
+        best: float | None,
+        details: dict[str, object],
+    ) -> GateDecision:
+        # A staged candidate is deleted and nothing else: the live skill, if there
+        # is one, is what earlier cycles proved and is not to be rolled back.
+        gone = await (
+            self._writer.discard(skill_name)
+            if staged
+            else self._writer.withdraw(skill_name)
         )
         await _audit_gate(
             "self_modify.reject",
             skill_name,
-            {**details, "rolled_back": rolled_back},
+            {**details, "previous_best": best, "rolled_back": gone},
             success=False,
         )
         return GateDecision(
@@ -157,5 +268,6 @@ class SkillGate:
             accepted=False,
             score=score,
             previous_best=best,
-            rolled_back=rolled_back,
+            rolled_back=gone,
+            staged=staged,
         )

@@ -203,3 +203,77 @@ async def test_text_without_word_spaces_keeps_streaming():
     pieces = [c async for c in guard_stream(_agen(_split(text, 20)))]
     assert "".join(pieces) == text
     assert len(pieces) > 20
+
+
+# --- first emission point ----------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [1, 4, 16])
+async def test_the_first_byte_leaves_one_holdback_window_in(size):
+    """The stride paces later passes; it must not also delay the first one.
+
+    Before the first emission there is nothing to amortise: the first byte
+    leaves as soon as it is a full holdback window behind the live edge, not
+    a window plus a stride.
+    """
+    from baselith.core.orchestration.stream_guard import (
+        DEFAULT_FILTER_STRIDE,
+        DEFAULT_HOLDBACK,
+    )
+
+    text = "word " * 200
+    fed = 0
+
+    async def counted() -> AsyncIterator[str]:
+        nonlocal fed
+        for piece in _split(text, size):
+            fed += len(piece)
+            yield piece
+
+    fed_at_first = None
+    async for _ in guard_stream(counted()):
+        fed_at_first = fed
+        break
+    assert fed_at_first is not None
+    assert fed_at_first <= DEFAULT_HOLDBACK + size
+    assert fed_at_first < DEFAULT_HOLDBACK + DEFAULT_FILTER_STRIDE
+
+
+@pytest.mark.asyncio
+async def test_the_stride_still_paces_the_passes_after_the_first_emission(monkeypatch):
+    from baselith.core.orchestration import guard_pipeline
+
+    _, output_guard = guard_pipeline._guards()
+    calls = 0
+    original = output_guard.filter
+
+    def counting(text):
+        nonlocal calls
+        calls += 1
+        return original(text)
+
+    monkeypatch.setattr(output_guard, "filter", counting)
+    _ = [c async for c in guard_stream(_agen(["word "] * 400))]
+    # 2000 chars: one early pass, then one per stride, plus the closing pass.
+    assert calls <= 2000 // 64 + 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [1, 3, 7])
+@pytest.mark.parametrize("offset", range(100, 200, 7))
+async def test_a_secret_at_the_first_emission_point_is_never_emitted(size, offset):
+    """An address that straddles the point where the first byte leaves stays hidden."""
+    from baselith.core.orchestration import guard_pipeline
+
+    _, output_guard = guard_pipeline._guards()
+    secret = "leak.person@example.com"
+    prefix = ("lorem ipsum " * 30)[:offset] + " "
+    text = f"{prefix}{secret} and then some trailing prose to flush. " * 2
+
+    out = "".join([c async for c in guard_stream(_agen(_split(text, size)))])
+
+    assert "leak" not in out and "person@" not in out and "example.com" not in out
+    assert out.startswith(prefix)
+    assert "[EMAIL_REDACTED]" in out
+    assert len(out) <= len(output_guard.filter(text).filtered_output) + 16

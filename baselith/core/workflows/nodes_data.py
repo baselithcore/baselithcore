@@ -7,14 +7,17 @@ executor.
 
 from __future__ import annotations
 
-import asyncio
 import re
+from collections.abc import Awaitable, Callable
+from functools import partial
 from typing import TYPE_CHECKING, Any
+
+from baselith.core.utils.fanout import Halt, run_fanout
 
 from ._scope import RESERVED_NAMES, TemplateError, build_scope, render_value
 from ._scope import resolve_path as _resolve
 from .builder import WorkflowDefinition, WorkflowNode
-from .durable import NODE_CHECKPOINT_KEY
+from .durable import current_node_scope
 
 if TYPE_CHECKING:
     from .executor import ExecutionContext, WorkflowExecutor
@@ -120,8 +123,11 @@ async def handle_iteration(
     Returns:
         The nested outputs, in item order.
 
-    In durable mode the items run one at a time and each gets its own child
-    scope of the node visit, so a resumed run replays the finished items.
+    In durable mode each item gets its own child scope of the node visit, so a
+    resumed run replays the finished items. The items run one at a time there,
+    unless ``ORCHESTRATOR_DURABLE_PARALLEL`` is on: then ``concurrency`` applies
+    as it does without a checkpoint (an item that needs an approval lets the
+    ones in flight finish, and none starts after it).
     """
     from .executor import ExecutionStatus
 
@@ -141,24 +147,24 @@ async def handle_iteration(
         raise ValueError(f"ITERATION node {node.id!r}: on_error must be fail|continue")
     sub = _nested_workflow(node)
 
-    node_scope = context.__dict__.get(NODE_CHECKPOINT_KEY)
+    node_scope = current_node_scope(context)
     make_scope = getattr(node_scope, "scope", None)
-    concurrency = 1 if make_scope is not None else _concurrency(config)
-    gate = asyncio.Semaphore(concurrency)
+    concurrency = _concurrency(config)
+    if make_scope is not None and not _overlaps_durably(node_scope):
+        concurrency = 1
 
     async def _one(index: int, item: Any) -> Any:
-        async with gate:
-            scope = (
-                make_scope("iteration_item", {"node_id": node.id, "index": index})
-                if make_scope is not None
-                else None
-            )
-            result = await executor.execute(
-                sub,
-                initial_input=item,
-                checkpoint=scope,
-                gate_context=context.gate_context,
-            )
+        scope = (
+            make_scope("iteration_item", {"node_id": node.id, "index": index})
+            if make_scope is not None
+            else None
+        )
+        result = await executor.execute(
+            sub,
+            initial_input=item,
+            checkpoint=scope,
+            gate_context=context.gate_context,
+        )
         if result.status is ExecutionStatus.COMPLETED:
             return result.output
         message = f"item {index} failed: {result.error or result.status.value}"
@@ -168,15 +174,26 @@ async def handle_iteration(
 
     if concurrency == 1:
         return [await _one(i, item) for i, item in enumerate(items)]
-    tasks = [asyncio.ensure_future(_one(i, item)) for i, item in enumerate(items)]
-    try:
-        return list(await asyncio.gather(*tasks))
-    except BaseException:
-        # One failed item must not leave its siblings running unobserved.
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        raise
+    units = [partial(_run_item, _one, i, item) for i, item in enumerate(items)]
+    # One failed item must not leave its siblings running unobserved.
+    if node_scope is None:
+        return await run_fanout(units, limit=concurrency)
+    from baselith.core.orchestration.durable_fanout import run_durable_fanout
+
+    return await run_durable_fanout(node_scope, units, limit=concurrency)
+
+
+async def _run_item(
+    one: Callable[[int, Any], Awaitable[Any]], index: int, item: Any, _halt: Halt
+) -> Any:
+    return await one(index, item)
+
+
+def _overlaps_durably(node_scope: Any) -> bool:
+    """Whether a durable run's ITERATION items may run at the same time."""
+    from baselith.core.orchestration.durable_fanout import concurrent_steps_allowed
+
+    return concurrent_steps_allowed(node_scope)
 
 
 def _concurrency(config: dict[str, Any]) -> int:

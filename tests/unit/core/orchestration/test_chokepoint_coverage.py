@@ -13,6 +13,10 @@ It also keeps :data:`KNOWN_UNGATED_EXECUTORS` honest: a documented list of the
 model-driven executors that do not pass the chokepoint today. It is
 documentation, not detection; the test only checks that each listed file
 still exists, so a deleted file forces the entry to be cleaned up.
+
+The workflow HTTP and CODE nodes left that list: with ``WORKFLOWS_AUTONOMY_LEVEL``
+set they pass the chokepoint through ``node_gate``, and
+:data:`PINNED_NODE_GATE_CALLERS` pins that each handler still calls its gate.
 """
 
 from __future__ import annotations
@@ -45,6 +49,20 @@ PINNED_CHOKEPOINT_CALL_SITES: frozenset[tuple[str, str]] = frozenset(
         ("baselith/core/reasoning/tot/execution.py", "run_thought_code"),
         # Workflow ``TOOL`` nodes.
         ("baselith/core/workflows/node_handlers.py", "_enforce_tool_gate"),
+        # Workflow ``HTTP`` writes and ``CODE`` nodes (opt-in, see
+        # ``WORKFLOWS_AUTONOMY_LEVEL``): both reach the chokepoint here, and
+        # ``PINNED_NODE_GATE_CALLERS`` pins who calls this.
+        ("baselith/core/workflows/node_gate.py", "_through_chokepoint"),
+    }
+)
+
+#: The workflow node handlers that must call their gate helper. The helper is
+#: the one place the chokepoint is reached, so dropping the call in a handler
+#: would silently take that node out of the approval gate: this pins it.
+PINNED_NODE_GATE_CALLERS: frozenset[tuple[str, str, str]] = frozenset(
+    {
+        ("baselith/core/workflows/nodes_http.py", "handle_http", "gate_http_call"),
+        ("baselith/core/workflows/nodes_code.py", "handle_code", "gate_code_call"),
     }
 )
 
@@ -52,14 +70,6 @@ PINNED_CHOKEPOINT_CALL_SITES: frozenset[tuple[str, str]] = frozenset(
 #: ones the framework itself ships; a deployment's plugins list their own in
 #: their own tests).
 KNOWN_UNGATED_EXECUTORS: tuple[tuple[str, str], ...] = (
-    (
-        "baselith/core/workflows/nodes_http.py",
-        "workflow-authored HTTP node: the author, not a model, chose the call",
-    ),
-    (
-        "baselith/core/workflows/nodes_code.py",
-        "workflow-authored code node: the author, not a model, chose the code",
-    ),
     (
         "baselith/core/mcp/tool_handlers.py",
         "inbound tools/call of the platform's own MCP server: own autonomy refusal",
@@ -145,6 +155,35 @@ def test_chokepoint_call_sites_are_pinned() -> None:
         "the chokepoint: route it through enforce_tool_invocation again. A new "
         "site, or a renamed function, is added to PINNED_CHOKEPOINT_CALL_SITES "
         "deliberately, in the same change."
+    )
+
+
+def _calls_in_function(path: Path, function: str) -> set[str]:
+    """Names called, by plain name, anywhere inside ``function`` of ``path``."""
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    called: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and (
+            node.name == function
+        ):
+            called.update(
+                call.func.id
+                for call in ast.walk(node)
+                if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+            )
+    return called
+
+
+def test_http_and_code_nodes_still_call_their_gate() -> None:
+    missing = [
+        (path, function, helper)
+        for path, function, helper in sorted(PINNED_NODE_GATE_CALLERS)
+        if helper not in _calls_in_function(REPO_ROOT / path, function)
+    ]
+    assert not missing, (
+        f"Workflow node handlers stopped calling their approval gate: {missing}. "
+        "An HTTP write or a CODE node then runs under no policy even with "
+        "WORKFLOWS_AUTONOMY_LEVEL set."
     )
 
 

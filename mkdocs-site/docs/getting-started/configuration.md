@@ -40,9 +40,14 @@ Later sources win:
 1. field defaults (this page);
 2. the repository `.env`, loaded once at import time;
 3. the process environment;
-4. a secret read through the secrets provider, when the variable names one
-   (`SECRETS_BACKEND=file` plus `SECRETS_DIR` resolves `NAME` from
-   `<SECRETS_DIR>/NAME`, the Docker/Kubernetes convention).
+4. a mounted file named by `<NAME>_FILE`, for a credential of `SecurityConfig` or
+   `StorageConfig` (`SECRET_KEY_FILE=/run/secrets/secret_key` supplies
+   `SECRET_KEY`, the Docker/Kubernetes convention). It applies only while the
+   variable itself is unset or empty, so the process environment still wins.
+
+`SECRETS_BACKEND` / `SECRETS_DIR` choose where connector credentials and plugin
+secrets are read through `get_secret()`; they do not supply the settings on this
+page.
 
 Keep `.env` for local development. In production prefer real environment
 variables for configuration and mounted files for secrets, so credentials never
@@ -150,6 +155,16 @@ Declared in `baselith.core.config.audit`.
 | `AUDIT_MAX_DETAIL_CHARS` | `int` | `2000` | Truncation guard for free-form event details, so an audit record can never grow unbounded from a caller-supplied payload. |
 | `AUDIT_RETENTION_DAYS` | `int` | `180` | Retention. 0 disables purging entirely (keep forever); any positive value is enforced by a daily sweep over the durable sink. |
 
+## Write path of the durable audit sink: group commit
+
+Declared in `baselith.core.config.audit_sink`.
+
+| Variable | Type | Default | Description |
+| --- | --- | --- | --- |
+| `AUDIT_BATCH_LINGER_MS` | `float` | `0.0` | How long the writer waits for a batch to fill before it commits. 0 (the default) never delays an event: batches form from the events that arrive while the previous commit is in flight. A few milliseconds trades latency for fewer commits on a slow disk. |
+| `AUDIT_BATCH_SIZE` | `int` | `64` | Most audit events committed in one transaction (one fsync for the chain, one for its checkpoint). 1 restores a transaction per event. |
+| `AUDIT_QUEUE_SIZE` | `int` | `10000` | Audit events waiting for the writer. When it is full callers wait for room (back-pressure) instead of dropping events or growing memory without bound. |
+
 ## Core configuration settings
 
 Declared in `baselith.core.config.base`.
@@ -200,6 +215,7 @@ Declared in `baselith.core.config.chat`.
 | `CHAT_ENABLE_RERANKING` | `bool` | `True` | Enable document reranking |
 | `CHAT_ENABLE_RESPONSE_CACHE` | `bool` | `True` | Deprecated, no effect: nothing reads it; the chat answer cache is CHAT_RESPONSE_CACHE_ENABLED |
 | `CHAT_FINAL_TOP_K` | `int` | `5` | Final number of documents after reranking |
+| `CHAT_HISTORY_TRIM_STEP` | `int` | `1` | Turns of conversation history dropped at once when the window (CHAT_MEMORY_MAX_TURNS) overflows. 1 slides it one turn per request; a larger value keeps the start of the history fixed between drops so a provider's prompt cache can read it back. |
 | `CHAT_INITIAL_SEARCH_K` | `int` | `20` | Initial number of documents to retrieve |
 | `CHAT_LONG_TERM_MEMORY_ENABLED` | `bool` | `False` | Give the chat Orchestrator an AgentMemory so runs recall past interactions and write new ones back. Off by default: it adds an embedding + store round-trip per request. Distinct from CHAT_MEMORY_ENABLED, which governs per-conversation history. |
 | `CHAT_MAX_HISTORY_LENGTH` | `int` | `10` | Deprecated, no effect: nothing reads it; conversation history is sized by CHAT_MEMORY_MAX_TURNS |
@@ -207,6 +223,7 @@ Declared in `baselith.core.config.chat`.
 | `CHAT_RERANK_MAX_CANDIDATES` | `int` | `50` | Maximum number of candidates to rerank |
 | `CHAT_SERVICE_CONFIG_FILE` | `str \| None` | *empty* | Path to an external YAML/JSON chat config file |
 | `CHAT_SERVICE_FACTORY` | `str \| None` | *empty* | Import path to a custom chat service factory |
+| `CHAT_SPECULATIVE_RETRIEVAL` | `bool` | `False` | Start the default intent's query embedding and vector search while the intent is still being classified, and use the result when the intent resolves to retrieval; otherwise the search is cancelled. Cuts time to first token by the classifier's latency; costs one wasted search per turn that is not a retrieval turn. |
 | `CHAT_STREAMING_ENABLED` | `bool` | `True` | Enable streaming responses |
 
 ## AI-governance configuration (EU AI Act inventory and posture)
@@ -218,6 +235,15 @@ Declared in `baselith.core.config.compliance`.
 | `COMPLIANCE_BLOCK_PROHIBITED_PRACTICES` | `bool` | `False` | : Refuse to register a system that declares an Art. 5 prohibited practice, : instead of recording it as PROHIBITED and continuing. Off by default so : an operator can inventory a system *before* deciding to retire it. |
 | `COMPLIANCE_ENABLED` | `bool` | `False` |  |
 | `COMPLIANCE_REGISTRY_DB_PATH` | `str \| None` | *empty* | : Durable store of the AI system registry. Unset keeps the non-durable : in-memory reference store, so behaviour is unchanged unless a path is : provided. |
+
+## Overload and liveness-check tuning of the database connection pools
+
+Declared in `baselith.core.config.db_pool`.
+
+| Variable | Type | Default | Description |
+| --- | --- | --- | --- |
+| `DB_POOL_CHECK_SKIP_SECONDS` | `float` | `0.0` | With DB_POOL_CHECK on, skip the liveness probe (one round trip per checkout) for a connection handed back to the pool less than this many seconds ago. 0, the default, probes every checkout. Under load every pooled connection is 'recent', so a database failover is then noticed by the first query on each connection instead of by the probe: keep it small (1-2 s) and only where the probe is a measured cost. |
+| `DB_POOL_MAX_WAITING` | `int \| None` | *empty* | Requests allowed to queue for a pooled connection when all are in use; one more is refused at once (503 with Retry-After) instead of waiting out DB_POOL_TIMEOUT. Unset means 4 x DB_POOL_MAX_SIZE, which an ordinary burst never reaches; 0 removes the bound, so every request waits its full timeout however deep the queue. |
 
 ## Evaluation configuration (`EVAL_`)
 
@@ -521,9 +547,10 @@ Declared in `baselith.core.config.orchestration`.
 | `ORCHESTRATOR_COMPACTION_SUMMARY_TIMEOUT_SECONDS` | `float` | `30.0` | Timeout for one compaction summary call; on expiry the loop falls back to deterministic truncation. |
 | `ORCHESTRATOR_CONFIDENCE_THRESHOLD` | `float` | `0.6` | Minimum confidence for LLM classification |
 | `ORCHESTRATOR_CONTEXT_WINDOW_TOKENS` | `int` | `200000` | Assumed model context window, used as the denominator of LoopBudget.token_pressure() when no token cap is set so context auto-tuning still has a signal. 0 disables that fallback. |
-| `ORCHESTRATOR_CREW_HANDOFF` | `Literal['raw', 'protected', 'strict']` | `raw` | How a crew hands one task's output to the next. 'raw' pastes it into the next prompt unchanged (today's behaviour); 'protected' bounds it to the tool-output budget, runs the indirect-injection scan (a finding is logged, the text is not rewritten) and wraps it in the untrusted-content envelope, which marks it as data and says so to the receiving model. That narrows what an output can do; it does not guarantee a model will not follow an instruction inside it. 'strict' is 'protected' plus withholding every paragraph the scan flags as an instruction to the model, which is the only mode that keeps such text from reaching it (a legitimate paragraph that quotes an injection phrase is lost). A crew can also choose with Crew(..., handoff=...). Durable crews: changing it while runs are in flight makes the resumed tasks after the first re-run, because their prompts differ. |
+| `ORCHESTRATOR_CREW_HANDOFF` | `Literal['raw', 'protected', 'strict']` | `raw` | How a crew hands one task's output to the next. 'raw' pastes it into the next prompt unchanged (the default until 2.0, when 'protected' becomes the default; leaving it unset logs a warning that says so); 'protected' bounds it to the tool-output budget, runs the indirect-injection scan (a finding is logged, the text is not rewritten) and wraps it in the untrusted-content envelope, which marks it as data and says so to the receiving model. That narrows what an output can do; it does not guarantee a model will not follow an instruction inside it. 'strict' is 'protected' plus withholding every paragraph the scan flags as an instruction to the model, which is the only mode that keeps such text from reaching it (a legitimate paragraph that quotes an injection phrase is lost). A crew can also choose with Crew(..., handoff=...). A durable crew records the mode it starts under and resumes under it, so changing this setting never changes a run in flight. |
 | `ORCHESTRATOR_CREW_MAX_PARALLEL` | `int` | `8` | Maximum crew tasks executed concurrently under process='parallel'. Each task is a full LLM call, so an unbounded fan-out over a caller-supplied task list would open that many simultaneous provider calls (429 storm + unmetered cost spike). |
 | `ORCHESTRATOR_DEFAULT_INTENT` | `str` | `qa_docs` | Default intent when classification fails |
+| `ORCHESTRATOR_DURABLE_PARALLEL` | `bool` | `False` | Run the independent units of a durable (checkpointed) run concurrently: the branches of a workflow PARALLEL node, the tool calls of one model turn in the Agent and ReAct loops, and the items of an ITERATION node that asks for concurrency. Off (the default until 2.0, when it becomes the default), a durable run executes them one after the other as before. Replay is unchanged either way: steps are keyed by their content and occurrence, never by when they ran, so a run recorded under one setting resumes under the other. |
 | `ORCHESTRATOR_ENABLE_TELEMETRY` | `bool` | `False` | Whether to record telemetry metrics |
 | `ORCHESTRATOR_HITL_CALLBACK_THREADS` | `int` | `8` | Worker threads for blocking human-in-the-loop callbacks. They run on a dedicated pool, never the interpreter default one: a callback waits on a person, and a timed-out one never returns its thread, so sharing would starve short latency-critical tasks. |
 | `ORCHESTRATOR_LOOP_MAX_SECONDS` | `float` | `600.0` | Wall-clock deadline in seconds for one orchestrated request; also shrinks per-tool/LLM timeouts so a single slow call cannot outlive it. 0 disables the deadline. |
@@ -536,9 +563,18 @@ Declared in `baselith.core.config.orchestration`.
 | `ORCHESTRATOR_TOOL_RATE_LIMIT_ENABLED` | `bool` | `False` | Enforce a sliding-window burst limit on side-effecting tool invocations (categories destructive/external_side_effect), keyed (tenant, tool). In-process; off by default. |
 | `ORCHESTRATOR_TOOL_RATE_LIMIT_MAX_CALLS` | `int` | `30` | Invocations allowed per (tenant, tool) inside one window. |
 | `ORCHESTRATOR_TOOL_RATE_LIMIT_WINDOW_SECONDS` | `float` | `60.0` | Sliding-window length in seconds for the tool rate limit. |
+| `ORCHESTRATOR_TOOL_THREADS` | `int \| None` | *empty* | Worker threads of each dedicated pool a blocking tool call (a synchronous tool of the agent or ReAct loop, a workflow TOOL node) and a blocking sandbox run execute on. Unset sizes both like the interpreter's default pool (cpu_count + 4, at most 32). They never use that default pool: a burst of one-second tools there delays every short infrastructure call in the process (DNS, audit appends) by the length of the queue. |
 | `ROUTER_MAX_CANDIDATES` | `int` | `5` | Maximum number of agents to return |
 | `ROUTER_RETRIEVAL_LIMIT` | `int` | `50` | Number of entities to retrieve from vector store (N >> K) |
 | `ROUTER_SCORE_THRESHOLD` | `float` | `0.7` | Minimum similarity score for tool retrieval |
+
+## Platform tenant configuration
+
+Declared in `baselith.core.config.platform_tenant`.
+
+| Variable | Type | Default | Description |
+| --- | --- | --- | --- |
+| `PLATFORM_TENANT_ID` | `str` | `default` | Tenant whose credentials may operate the deployment-wide control plane. A credential bound to any other tenant gets 403 there, whatever its role. The default 'default' is where API keys and tokens without a tenant claim land, which suits a single-tenant deployment. In a multi-tenant one set a dedicated id (for example 'platform'): a claim-less token then falls back to 'default' and is an ordinary tenant with no platform power. Credentials must carry the id (a JWT or OIDC tenant claim equal to it); the framework-reserved 'system' tenant is refused. |
 
 ## One-click plugin update (host installs): the updater's and the console's settings
 
@@ -731,6 +767,19 @@ Declared in `baselith.core.config.resilience`.
 | `RESILIENCE_RETRY_MAX_ATTEMPTS` | `int` | `3` | Maximum retry attempts |
 | `RESILIENCE_RETRY_MAX_DELAY` | `float` | `60.0` | Maximum delay for retries |
 
+## Retention of runtime state: how long finished runs and their records are kept
+
+Declared in `baselith.core.config.retention`.
+
+| Variable | Type | Default | Description |
+| --- | --- | --- | --- |
+| `RETENTION_A2A_TASK_DAYS` | `int` | `0` | Delete terminal A2A tasks (completed, canceled, failed, rejected) not updated for this many days. 0 keeps them forever. |
+| `RETENTION_CHECKPOINT_DAYS` | `int` | `0` | Delete completed/failed checkpoints (and their history snapshots) not updated for this many days. Runs that are running or awaiting approval are never deleted. 0 keeps them forever. |
+| `RETENTION_DELETE_BATCH_ROWS` | `int` | `5000` | Rows removed per DELETE statement by every retention sweep (privacy retention, tenant purge, the runtime retention below). Each batch commits on its own, so a large table never holds one long statement under DB_STATEMENT_TIMEOUT_MS. |
+| `RETENTION_TOOL_LEDGER_DAYS` | `int` | `0` | Delete completed tool-call ledger rows older than this many days. Keep it above the longest redelivery window of the task queue. In-flight and failed rows are kept. 0 keeps them forever. |
+| `RETENTION_WEBHOOK_DELIVERY_DAYS` | `int` | `0` | Delete finished (success/failed) webhook delivery records older than this many days. Pending deliveries are kept. 0 keeps them forever. |
+| `RETENTION_WEBHOOK_OUTBOX_DAYS` | `int` | `0` | Delete dead-lettered webhook outbox entries older than this many days (delivered entries are removed on delivery; pending ones are never touched). 0 keeps them forever. |
+
 ## Sandbox configuration (`SANDBOX_`)
 
 Declared in `baselith.core.config.sandbox`.
@@ -800,6 +849,7 @@ Declared in `baselith.core.config.security`.
 | `API_KEYS_SCOPED` :material-key: | `Annotated[dict[SecretStr, set[str]], NoDecode]` | *computed* | Least-privilege scoped API keys: map of key -> set of capability scopes (see baselith.core.auth.scopes). Supplied as "key1=chat:read\|chat:write,key2=webhooks:write" — entries comma-separated, key and scope-list split on the first '=', and scopes within a list pipe-separated (scopes themselves contain ':'). Keys are SecretStr like every other credential field: a repr()/Sentry capture of the config prints '**********', never the key material. NoDecode: keep pydantic-settings from JSON-decoding the raw env string so the validator below receives it verbatim. |
 | `API_KEYS_USER` :material-key: | `Annotated[set[SecretStr], NoDecode]` | *computed* | API Keys (wrapped in SecretStr to prevent accidental leakage via repr/logs/Sentry) |
 | `API_KEY_ENABLED`<br>also accepts `SECURITY_API_KEY_ENABLED` | `bool` | `True` | Master switch for API-key authentication. When false, API keys are rejected entirely. |
+| `API_KEY_PER_KEY_PRINCIPAL` | `bool` | `True` | Give each configured API key its own principal id, '&lt;class>:&lt;12 hex of its digest>', so history, quota and audit separate per key. False restores one shared id per key class (user-api, admin-api, job-service, scoped-api). |
 | `API_KEY_REVOCATION_FAIL_MODE` | `Literal['closed', 'open']` | `closed` | What to do when the shared API-key revocation denylist is unreadable: 'closed' (default) rejects the key, 'open' accepts it on process-local state. |
 | `AUTH_ACCESS_TOKEN_LIFETIME`<br>also accepts `AUTH_SESSION_LIFETIME` | `int` | `3600` | Access-token lifetime in seconds (default 1h; legacy alias AUTH_SESSION_LIFETIME). Refresh tokens keep the JWTHandler default of 7 days. |
 | `AUTH_FAILURE_LIMIT_PER_MINUTE` | `int \| None` | `20` | Per-source-IP budget for *failed* authentication attempts within the rate-limit window. Unlike the per-role limits above (which meter only already-authenticated traffic), this throttles credential brute-force / stuffing on every `require_*` route: once an IP exceeds this many rejected auth attempts it receives 429 instead of an unmetered stream of 401s. Successful auth never touches this counter, so a generous default does not penalise a mistyped token or a NAT'd client. Set to None to disable (not recommended — leaves authenticated routes brute-forceable). |
@@ -841,7 +891,7 @@ Declared in `baselith.core.config.security`.
 | `RATE_LIMIT_JOB_PER_MINUTE` | `int \| None` | *empty* |  |
 | `RATE_LIMIT_USER_PER_MINUTE` | `int \| None` | `60` |  |
 | `RATE_LIMIT_WINDOW_SECONDS` | `int` | `60` |  |
-| `SECRETS_BACKEND` | `str` | `env` | 'env' (default, current behaviour) or 'file' (Docker/K8s mounted secrets), plus any backend an installed package declares under the baselith.secrets_providers entry-point group (or registered in-process). |
+| `SECRETS_BACKEND` | `str` | `env` | Where get_secret() reads CONNECTOR credentials: 'env' (default), 'file' (Docker/K8s mounted secrets) or a backend an installed package declares under the baselith.secrets_providers entry point. It does NOT supply the settings in this class — those take &lt;NAME>_FILE (documented in the config reference). |
 | `SECRETS_DIR` | `str \| None` | *empty* |  |
 | `SECRET_KEY` :material-key: | `SecretStr \| None` | *empty* |  |
 | `SECURITY_HEADERS_ENABLED` | `bool` | `True` |  |
@@ -974,6 +1024,8 @@ Declared in `baselith.core.config.task_queue`.
 | `TASK_QUEUE_HEALTH_CHECK_INTERVAL` | `float` | `30.0` |  |
 | `TASK_QUEUE_JOB_TIMEOUT` | `int` | `3600` | Task execution settings |
 | `TASK_QUEUE_MAX_CONNECTIONS` | `int` | `50` | Connection pool settings |
+| `TASK_QUEUE_MAX_QUEUE_DEPTH` | `int` | `0` | Refuse an enqueue (503, Retry-After) while the target queue already holds this many waiting jobs. 0 disables the cap. |
+| `TASK_QUEUE_MAX_TENANT_INFLIGHT` | `int` | `0` | Refuse an enqueue (429, Retry-After) while the tenant already has this many jobs queued or running. A job counts until it reaches a terminal status, or until its own timeout (with retries) has passed, so a job lost with its worker cannot hold a slot forever. 0 disables the cap. |
 | `TASK_QUEUE_QUEUES` | `Annotated[list[str], NoDecode]` | `['default', 'documents', 'analysis']` | NoDecode + csv_list, same reason as dlq_replay_allowed_modules below: `TASK_QUEUE_QUEUES=default,documents` must configure the queues, not raise a SettingsError out of the whole task-queue configuration. |
 | `TASK_QUEUE_REDIS_URL` | `str \| None` | *empty* | TASK_QUEUE_REDIS_URL — the most specific name, so it wins. |
 | `TASK_QUEUE_RESULT_TTL` | `int` | `86400` |  |
@@ -987,6 +1039,17 @@ Declared in `baselith.core.config.thirdparty`.
 | Variable | Type | Default | Description |
 | --- | --- | --- | --- |
 | `THIRDPARTY_REGISTER_DB_PATH` | `str \| None` | *empty* |  |
+
+## Token-lifecycle configuration: refresh-token lifetime, HMAC ring posture, JWKS age
+
+Declared in `baselith.core.config.token_lifecycle`.
+
+| Variable | Type | Default | Description |
+| --- | --- | --- | --- |
+| `AUTH_REVOCATION_CACHE_SECONDS` | `float` | `5.0` | Seconds a worker remembers that an API key / JWT / OIDC token was not revoked before it asks Redis again: the staleness bound of a cross-worker revocation (0 disables the cache; maximum 5). |
+| `JWT_ACCEPT_LEGACY_SECRET_KEY` | `bool` | `True` | With a JWT_KEYS ring configured, keep verifying kid-less tokens against SECRET_KEY (default). Set false once the tokens minted before the ring have expired, so a leaked SECRET_KEY is retired by rotating through the ring. No effect without a ring. |
+| `JWT_REFRESH_ABSOLUTE_LIFETIME_DAYS` | `int` | `30` | Absolute lifetime of a refresh-token family in days, counted from the login that started it; rotation past it is refused and the user signs in again. 0 disables the cap. |
+| `OIDC_JWKS_MAX_AGE_SECONDS` | `int` | `3600` | Maximum age in seconds of the cached OIDC JWKS before it is re-fetched (single flight). If the provider cannot be reached the last known set keeps serving and the fetch is retried shortly. |
 
 ## AI-transparency configuration (EU AI Act Article 50)
 
@@ -1027,7 +1090,9 @@ Declared in `baselith.core.config.vectorstore`.
 | `VECTORSTORE_HOST`<br>also accepts `VECTORSTORE_QDRANT_HOST` | `str` | `localhost` | Vector store server host |
 | `VECTORSTORE_PORT` | `int` | `6333` | Vector store HTTP/REST port |
 | `VECTORSTORE_PROVIDER` | `Literal['qdrant', 'pgvector']` | `qdrant` | Vector store provider: 'qdrant' (dedicated vector DB) or 'pgvector' (PostgreSQL + vector extension, reuses the shared pool). |
+| `VECTORSTORE_QDRANT_HNSW_EF` | `int` | `0` | Qdrant query-time HNSW candidate list size ('hnsw_ef'), applied to every search. 0 leaves Qdrant's default. |
 | `VECTORSTORE_QDRANT_MODE`<br>also accepts `QDRANT_MODE` | `str` | `server` | Qdrant deployment mode: 'server' for cluster/docker, 'local' for in-memory/disk. |
+| `VECTORSTORE_QDRANT_QUANTIZATION` | `Literal['none', 'scalar']` | `none` | Scalar (int8) quantization for NEW Qdrant collections: the searched copy of every vector is a quarter of the size, candidates are rescored against the originals. 'none' (default) changes nothing; an existing collection keeps its configuration. |
 | `VECTORSTORE_SEARCH_CACHE_ENABLED` | `bool` | `True` | Cache vector search results in Redis (keyed per tenant, vector, filter and re-rank question). |
 | `VECTORSTORE_SEARCH_CACHE_TTL` | `int` | `300` | Lifetime of a cached search result, in seconds. |
 | `VECTORSTORE_SEARCH_LIMIT` | `int` | `10` | Default number of search results |
@@ -1060,6 +1125,7 @@ Declared in `baselith.core.config.workflows`.
 
 | Variable | Type | Default | Description |
 | --- | --- | --- | --- |
+| `WORKFLOWS_AUTONOMY_LEVEL` | `str` | *empty* | Approval policy of catalog workflow runs: supervised \| semi_autonomous \| fully_autonomous. Empty (the default) keeps today's behaviour: no node is held for approval, because a run carries no policy. When set, a run carries one at that level, with the run's durable checkpoint as the approval channel (decide through /approvals, then resume), and HTTP nodes whose method writes (anything but GET/HEAD/OPTIONS) and CODE nodes go through the same approval gate TOOL nodes use. A value that is not one of the three is read as `supervised`, never as "off". |
 | `WORKFLOWS_CODE_ENABLED` | `bool` | `False` | Allow CODE nodes, which run a Python snippet in the sandbox (Docker or microVM). Off by default: a definition can be uploaded through the API, so a node that runs code turns "may save a workflow" into "may run code". |
 | `WORKFLOWS_DIR` | `str \| None` | *empty* | Directory of `*.yaml` / `*.yml` / `*.json` definitions loaded at startup. Definitions saved through the API are written back here; without it the catalog is memory-only and an API upload is lost on restart. |
 | `WORKFLOWS_ENABLED` | `bool` | `False` | Master switch: loads the catalog, mounts the /workflows router and registers opted-in workflows as MCP tools. |
@@ -1111,4 +1177,4 @@ baselith config env        # unknown or misspelled variables in the environment
 baselith doctor            # connectivity and configuration diagnostics
 ```
 
-749 settings documented.
+775 settings documented.

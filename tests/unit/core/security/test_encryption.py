@@ -53,13 +53,47 @@ class TestRoundTrip:
             enc.decrypt_bytes(token, aad=b"tenant-99")
 
 
-class TestIdempotenceAndPassthrough:
-    def test_encrypt_is_idempotent(self):
+class TestAlwaysEncrypts:
+    def test_value_starting_with_the_prefix_is_still_encrypted(self):
+        # The old shortcut stored ``enc:hello`` in clear and a later read raised.
+        enc = _enc()
+        token = enc.encrypt("enc:hello")
+        assert token != "enc:hello"
+        assert enc.decrypt(token) == "enc:hello"
+
+    def test_encrypting_a_token_wraps_it(self):
         enc = _enc()
         once = enc.encrypt("v")
         twice = enc.encrypt(once)
-        assert once == twice
+        assert twice != once
+        assert enc.decrypt(enc.decrypt(twice)) == "v"
 
+    def test_encrypt_if_plain_leaves_our_own_token_alone(self):
+        enc = _enc()
+        token = enc.encrypt("v")
+        assert enc.encrypt_if_plain(token) == token
+
+    def test_encrypt_if_plain_encrypts_plaintext(self):
+        enc = _enc()
+        assert enc.decrypt(enc.encrypt_if_plain("v")) == "v"
+
+    def test_encrypt_if_plain_encrypts_a_lookalike(self):
+        # Prefix alone is not proof: this does not authenticate under any key.
+        enc = _enc()
+        lookalike = "enc:v1:v1:" + "A" * 40
+        wrapped = enc.encrypt_if_plain(lookalike)
+        assert wrapped != lookalike
+        assert enc.decrypt(wrapped) == lookalike
+
+    def test_encrypt_if_plain_respects_the_context(self):
+        enc = _enc()
+        bound = enc.encrypt("v", context="row-1")
+        assert enc.encrypt_if_plain(bound, context="row-1") == bound
+        # Authenticates under a different binding -> not "ours" for this row.
+        assert enc.encrypt_if_plain(bound, context="row-2") != bound
+
+
+class TestPassthrough:
     def test_decrypt_passes_through_plaintext(self):
         enc = _enc()
         assert enc.decrypt("not-a-token") == "not-a-token"

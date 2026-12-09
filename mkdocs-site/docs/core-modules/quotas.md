@@ -32,6 +32,12 @@ refused, not admitted unmetered. It self-authenticates from the bearer token, so
 depend on its position in the stack. A complete no-op unless `QUOTAS_ENABLED`;
 unauthenticated requests are not quota-scoped and pass through.
 
+The middleware sees HTTP scopes only. The chat WebSocket therefore meters itself,
+**per turn**, with the helpers `consume_quota_turn` / `refund_quota_turn` in the
+same module (the same store call, the same refund rule): an over-budget turn is
+an `error` frame, not a free message on an open socket. See
+[QuotaMiddleware](middleware.md#quotamiddleware).
+
 ## How it works
 
 Counters are keyed by `identity:window:period` where `period` embeds the

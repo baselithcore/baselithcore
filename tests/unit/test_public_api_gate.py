@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from baselith.core.stability import PACKAGE_STABILITY, Stability
 from scripts.check_public_api import (
     BASELINE_PATH,
@@ -182,6 +184,33 @@ class TestStabilityTable:
         assert any(
             "baselith.core.brandnew has no stability tier" in v for v in violations
         )
+
+    def test_a_classified_module_must_exist(self, tmp_path: Path) -> None:
+        """A module entry is accepted while its file exists and flagged after."""
+        core = tmp_path / "baselith" / "core"
+        core.mkdir(parents=True)
+        (core / "context.py").write_text("x = 1\n", encoding="utf-8")
+
+        present = check_stability_table(tmp_path)
+        (core / "context.py").unlink()
+        gone = check_stability_table(tmp_path)
+
+        assert not any("baselith.core.context" in v for v in present)
+        assert any(
+            "baselith.core.context" in v and "no longer exists" in v for v in gone
+        )
+
+    def test_a_module_tier_cannot_weaken(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import scripts.check_public_api as gate
+
+        assert check_tier_ratchet({"baselith.core.context": "stable"}) == []
+
+        monkeypatch.setattr(
+            gate, "MODULE_STABILITY", {"baselith.core.context": Stability.BETA}
+        )
+
+        (violation,) = check_tier_ratchet({"baselith.core.context": "stable"})
+        assert "baselith.core.context" in violation
 
     def test_an_entry_without_a_package_is_a_violation(self, tmp_path: Path) -> None:
         """The table cannot describe packages that were deleted."""

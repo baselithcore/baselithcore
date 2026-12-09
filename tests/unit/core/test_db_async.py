@@ -114,7 +114,7 @@ async def test_get_feedback_analytics_always_applies_time_bound():
         yield mock_conn
 
     with patch(
-        "baselith.core.db.feedback.get_async_connection", side_effect=get_conn_gen
+        "baselith.core.db.feedback.get_async_read_connection", side_effect=get_conn_gen
     ):
         result = await feedback.get_feedback_analytics(days=None)
 

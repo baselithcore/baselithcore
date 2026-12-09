@@ -1,4 +1,9 @@
-{{- if .Values.autoscaling.enabled }}
+{{- /*
+With autoscaling.keda.enabled the ScaledObject (keda-scaledobject-api.yaml)
+creates and owns the HorizontalPodAutoscaler; a second one on the same
+Deployment would fight it.
+*/ -}}
+{{- if and .Values.autoscaling.enabled (not .Values.autoscaling.keda.enabled) }}
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:

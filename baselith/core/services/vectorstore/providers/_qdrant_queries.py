@@ -16,6 +16,9 @@ from qdrant_client.models import FieldCondition, Filter, MatchAny, MatchValue
 
 from baselith.core.observability.logging import get_logger
 from baselith.core.services.vectorstore.exceptions import VectorStoreError
+from baselith.core.services.vectorstore.providers._qdrant_options import (
+    apply_search_defaults,
+)
 
 if TYPE_CHECKING:
     from baselith.core.services.vectorstore.providers.qdrant_provider import (
@@ -63,7 +66,7 @@ async def query_points_impl(
 ) -> Any:
     """See ``QdrantProvider.query_points``."""
     try:
-        kwargs = merge_tenant_filter(kwargs)
+        kwargs = apply_search_defaults(merge_tenant_filter(kwargs))
         return await provider.client.query_points(
             collection_name=collection_name,
             query=list(query_vector),
@@ -86,7 +89,7 @@ async def query_points_groups_impl(
 ) -> Any:
     """See ``QdrantProvider.query_points_groups``."""
     try:
-        kwargs = merge_tenant_filter(kwargs)
+        kwargs = apply_search_defaults(merge_tenant_filter(kwargs))
         return await provider.client.query_points_groups(
             collection_name=collection_name,
             query=list(query_vector),

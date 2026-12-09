@@ -41,7 +41,11 @@ from collections.abc import Awaitable, Callable, Iterator
 from contextvars import ContextVar
 from typing import Any
 
-from baselith.core.orchestration.call_keys import CallOccurrences, canonical_arguments
+from baselith.core.orchestration.call_keys import (
+    KEY_SCHEME_VERSION,
+    CallOccurrences,
+    canonical_arguments,
+)
 
 __all__ = [
     "CheckpointScope",
@@ -157,6 +161,24 @@ class ScopeHost(_ScopeFactory):
             else:
                 await self.store.save(self.checkpoint)
 
+    async def restore_pause(self) -> None:
+        """Persist ``awaiting_approval`` again if later steps marked the run running.
+
+        A unit of a concurrent fan-out that paused for approval leaves the
+        others to finish their in-flight step, and each recorded step sets the
+        status back to ``running``. Called once they settled, so the run that
+        has a pending approval is also the run that is listed as awaiting it.
+        """
+        from baselith.core.orchestration.checkpoint import (
+            STATUS_AWAITING_APPROVAL,
+            STATUS_RUNNING,
+        )
+
+        state = self.checkpoint
+        if state.pending_approval is not None and state.status == STATUS_RUNNING:
+            state.status = STATUS_AWAITING_APPROVAL
+            await self._persist()
+
 
 class CheckpointScope(_ScopeFactory):
     """A namespaced view of a run's checkpoint manager (see module docstring).
@@ -208,6 +230,26 @@ class CheckpointScope(_ScopeFactory):
     def resumed(self) -> bool:
         return bool(self.root.resumed)
 
+    def has_recorded_steps(self, tool_name: str | None = None) -> bool:
+        """Whether the run's checkpoint already holds a step recorded under this scope.
+
+        A resumed pass asks this *before* deciding whether a unit of work is new,
+        because recording a step is itself a change to what a later pass finds.
+        Steps of child scopes count: they live under this scope's path.
+
+        Args:
+            tool_name: Only a step recorded by this scope under this name (a
+                step of a child scope never matches). ``None`` takes any step
+                under the scope.
+
+        Returns:
+            ``True`` when such a step is recorded.
+        """
+        prefix = f"{KEY_SCHEME_VERSION}:{self.path}/"
+        if tool_name is not None:
+            prefix += f"{tool_name}:"
+        return any(key.startswith(prefix) for key in self.root.checkpoint.steps)
+
     def next_occurrence(self, tool_name: str, args: Any) -> int:
         """Occurrence of the next ``(tool_name, args)`` step in this scope."""
         return self._occurrences.next(tool_name, args)
@@ -220,16 +262,23 @@ class CheckpointScope(_ScopeFactory):
         *,
         category: str = "tool",
         occurrence: int | None = None,
+        persisted_args: Any | None = None,
     ) -> Any:
-        """Execute or replay one step under this scope's prefix."""
+        """Execute or replay one step under this scope's prefix.
+
+        ``persisted_args`` is what the step stores as its arguments when that
+        is not what keys it (see ``CheckpointManager.run_step``).
+        """
         if occurrence is None:
             occurrence = self._occurrences.next(tool_name, args)
+        stored = {} if persisted_args is None else {"persisted_args": persisted_args}
         return await self.root.run_step(
             f"{self.path}/{tool_name}",
             args,
             fn,
             category=category,
             occurrence=occurrence,
+            **stored,
         )
 
     def approval_decision(
@@ -254,6 +303,9 @@ class CheckpointScope(_ScopeFactory):
 
     async def ensure_lease(self) -> None:
         await self.root.ensure_lease()
+
+    async def restore_pause(self) -> None:
+        await self.root.restore_pause()
 
 
 async def durable_step(

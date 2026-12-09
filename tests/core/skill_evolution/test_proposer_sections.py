@@ -71,6 +71,9 @@ async def test_a_new_skill_is_written_byte_for_byte(tmp_path: Path) -> None:
     proposer, _ = await _proposer(tmp_path, COMPLETE_SKILL)
 
     assert await proposer.propose() is not None
+    # Staged, not live: the catalog sees nothing until the gate publishes.
+    assert not (tmp_path / "avoid-utf8-assumption").exists()
+    await ManagedSkillWriter(tmp_path).publish("avoid-utf8-assumption")
 
     skill = tmp_path / "avoid-utf8-assumption"
     assert (skill / "SKILL.md").read_text(encoding="utf-8") == (
@@ -138,7 +141,7 @@ async def test_require_sections_false_keeps_the_old_behaviour(
     proposal = await proposer.propose()
 
     assert proposal is not None
-    assert (tmp_path / "avoid-utf8-assumption" / "SKILL.md").exists()
+    assert await ManagedSkillWriter(tmp_path).has_staged("avoid-utf8-assumption")
 
 
 async def test_the_writer_alone_still_accepts_any_body(tmp_path: Path) -> None:

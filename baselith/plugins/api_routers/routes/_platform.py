@@ -6,17 +6,21 @@ systems, FRIA, RoPA, post-market plans, the audit chain) have no tenant column
 at all. A scope on a credential bound to *another* tenant must not reach them:
 that holder would read and change the operator's own records. Such surfaces are
 limited to credentials of the platform tenant.
+
+The rule itself is core's (:mod:`baselith.core.auth.platform`, with the platform
+tenant configurable through ``PLATFORM_TENANT_ID``); this module keeps the names
+the routers here have always used.
 """
 
 from __future__ import annotations
 
-from fastapi import HTTPException, status
-
 from baselith.core.auth.types import AuthUser
+from baselith.core.config.platform_tenant import DEFAULT_PLATFORM_TENANT_ID
+from baselith.core.middleware.platform_guard import require_platform_user
 
-#: The tenant platform-level credentials are bound to (the unauthenticated and
-#: single-tenant default). Deployment-wide operations are limited to it.
-PLATFORM_TENANT = "default"
+#: The platform tenant of a deployment that never set ``PLATFORM_TENANT_ID``.
+#: The live value is :func:`baselith.core.auth.platform.platform_tenant_id`.
+PLATFORM_TENANT = DEFAULT_PLATFORM_TENANT_ID
 
 
 def require_platform_credential(user: AuthUser, what: str) -> None:
@@ -29,12 +33,7 @@ def require_platform_credential(user: AuthUser, what: str) -> None:
     Raises:
         HTTPException: 403 when ``user`` belongs to another tenant.
     """
-    if user.tenant_id != PLATFORM_TENANT:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"{what} spans every tenant; "
-            "it is limited to platform-level credentials",
-        )
+    require_platform_user(user, what)
 
 
 __all__ = ["PLATFORM_TENANT", "require_platform_credential"]

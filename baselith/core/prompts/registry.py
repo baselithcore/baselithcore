@@ -18,8 +18,10 @@ from typing import Protocol, runtime_checkable
 from baselith.core.observability.audit import AuditEventType
 from baselith.core.observability.logging import get_logger
 from baselith.core.observability.self_modify import audit_self_modification
+from baselith.core.prompts.content_audit import refused_overwrite
 from baselith.core.prompts.rendering import render_template
 from baselith.core.prompts.types import (
+    PromptConflictError,
     PromptNotFoundError,
     PromptVersion,
     RenderedPrompt,
@@ -120,6 +122,7 @@ class PromptRegistry:
         variables: list[str] | None = None,
         metadata: Mapping[str, object] | None = None,
         audit_label_moves: bool = True,
+        actor: str | None = None,
     ) -> PromptVersion:
         """Register a prompt version (idempotent for identical content).
 
@@ -129,10 +132,21 @@ class PromptRegistry:
         a label with no previous target (a catalog loaded at boot) is not a
         change of decision and records nothing.
 
+        A version is immutable. Registering ``name@version`` again with the same
+        text is a no-op; with different text it is refused, because the text
+        behind a version is what every caller that resolves it renders, and a
+        label such as ``production`` may point at it. The refusal is recorded
+        on the audit trail.
+
         Args:
             audit_label_moves: ``False`` when the caller records the decision
                 itself, so the same change is not written twice (the automatic
                 prompt tuner does).
+            actor: Who registers, for the audit records (``"system:<component>"``
+                for automation). ``None`` takes the user bound to the request.
+
+        Raises:
+            PromptConflictError: ``name@version`` exists with a different template.
         """
         pv = PromptVersion(
             name=name,
@@ -143,14 +157,53 @@ class PromptRegistry:
             variables=list(variables or []),
             metadata=dict(metadata or {}),
         )
+        self.ensure_unchanged(pv, actor=actor, via="register")
         moves = self._label_moves(pv) if audit_label_moves else []
         self._store.put(pv)
         logger.info(
             "prompt_registered",
             extra={"prompt": pv.key(), "labels": sorted(pv.labels)},
         )
-        self._audit_label_moves(pv, moves, via="register")
+        self._audit_label_moves(pv, moves, via="register", actor=actor)
         return pv
+
+    def ensure_unchanged(
+        self, pv: PromptVersion, *, actor: str | None, via: str
+    ) -> None:
+        """Refuse to replace the text behind an existing ``name@version``.
+
+        A re-post with the text it already has passes. One with another text
+        changes the system prompt of every caller that resolves the version (a
+        ``production`` label may point at it) and is the one write that no
+        promotion record would show, so it is refused and the attempt is
+        recorded.
+
+        Args:
+            pv: The version about to be written.
+            actor: Who writes, for the audit record.
+            via: The write path (``"register"``, ``"push_version"``).
+
+        Raises:
+            PromptConflictError: ``pv.name@pv.version`` exists with a different
+                template.
+        """
+        existing = self._store.get(pv.name, pv.version)
+        if existing is None or existing.checksum == pv.checksum:
+            return
+        refused_overwrite(
+            self._store,
+            pv.name,
+            pv.version,
+            existing.checksum,
+            pv.checksum,
+            actor=actor,
+            via=via,
+        )
+        raise PromptConflictError(
+            f"{pv.key()} already exists with different content "
+            f"(checksum {existing.checksum}, offered {pv.checksum}); "
+            "register the new text under a new version"
+        )
 
     def _label_moves(self, pv: PromptVersion) -> list[tuple[str, str]]:
         """``(label, previous version)`` for each label ``pv`` would move."""
@@ -162,11 +215,16 @@ class PromptRegistry:
         return moves
 
     def _audit_label_moves(
-        self, pv: PromptVersion, moves: list[tuple[str, str]], *, via: str
+        self,
+        pv: PromptVersion,
+        moves: list[tuple[str, str]],
+        *,
+        via: str,
+        actor: str | None = None,
     ) -> None:
         for label, previous in moves:
             self._audit_label_move(
-                pv.name, label, previous, pv.version, actor=None, reason=None, via=via
+                pv.name, label, previous, pv.version, actor=actor, reason=None, via=via
             )
 
     @staticmethod

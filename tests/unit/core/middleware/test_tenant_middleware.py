@@ -299,12 +299,14 @@ class TestReservedTenantIsRefused:
         """One label, so one query answers "is anyone trying this?"."""
         import inspect
 
-        from baselith.core.middleware import security as security_module
+        from baselith.core.middleware import _reserved_tenant as security_half
         from baselith.core.middleware import tenant as tenant_module
 
         marker = 'SECURITY_EVENTS.labels(reason="reserved_tenant").inc()'
         assert marker in inspect.getsource(tenant_module)
-        assert marker in inspect.getsource(security_module)
+        # The ``enforce_auth`` half lives in its own module (size cap); the
+        # manager's ``_refuse_reserved_tenant`` delegates to it.
+        assert marker in inspect.getsource(security_half)
 
     @pytest.mark.asyncio
     async def test_an_ordinary_tenant_is_untouched(self):

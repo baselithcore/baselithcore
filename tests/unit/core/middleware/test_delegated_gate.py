@@ -88,3 +88,58 @@ class TestCoarseGate:
                 self._request(), allowed_roles={"admin"}, limit_per_minute=10
             )
             assert resolved == "admin"
+
+
+class TestThePrincipalIsBound:
+    """The identity a request authenticated is bound for the work it starts.
+
+    The tenant and the user were already; the client a delegation acts through,
+    and what it was granted, were not, so nothing downstream of the request could
+    tell an agent from the user it acts for.
+    """
+
+    _gate = TestCoarseGate()  # the harness, not its tests
+
+    def _manager(self, config):
+        return self._gate._manager(config)
+
+    def _request(self):
+        return self._gate._request()
+
+    def _auth_returning(self, user):
+        return self._gate._auth_returning(user)
+
+    async def test_a_delegation_binds_its_client_and_scopes(self, mock_security_config):
+        from baselith.core.auth import current_principal
+
+        manager = self._manager(mock_security_config)
+        with patch("baselith.core.auth.manager.get_auth_manager") as mock_get_auth:
+            mock_get_auth.return_value = self._auth_returning(_delegated_user())
+            await manager.enforce_auth(
+                self._request(),
+                allowed_roles={"user", "admin", "job", "scoped"},
+                limit_per_minute=10,
+            )
+
+        principal = current_principal()
+        assert principal is not None
+        assert principal.user_id == "alice" and principal.client_id == "agent-1"
+        assert principal.scopes == frozenset({"chat:read"})
+
+    async def test_a_session_binds_a_principal_that_is_not_a_delegation(
+        self, mock_security_config
+    ):
+        from baselith.core.auth import current_principal
+
+        manager = self._manager(mock_security_config)
+        user = AuthUser(user_id="alice", roles={AuthRole.USER})
+        with patch("baselith.core.auth.manager.get_auth_manager") as mock_get_auth:
+            mock_get_auth.return_value = self._auth_returning(user)
+            await manager.enforce_auth(
+                self._request(),
+                allowed_roles={"user", "admin", "job", "scoped"},
+                limit_per_minute=10,
+            )
+
+        principal = current_principal()
+        assert principal is not None and principal.delegated is False

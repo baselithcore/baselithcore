@@ -34,7 +34,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field, SecretStr
 
 from baselith.core.marketplace.publisher import PluginPublisher
-from baselith.core.middleware.security import require_admin_or_job
+from baselith.core.middleware.platform_guard import platform_admin_or_job
 from baselith.core.plugins.registry import PluginRegistry
 from baselith.core.security.http import create_hardened_async_client
 from baselith.core.security.ssrf import SsrfError
@@ -42,6 +42,10 @@ from baselith.core.security.ssrf import SsrfError
 from .backstage_provider import BackstageProvider
 
 router = APIRouter(prefix="/api/backstage", tags=["Backstage Integration"])
+
+# The export lists and publishes the whole deployment's plugin catalog: limited to
+# platform-level credentials, not to an admin of one tenant.
+_PLATFORM_GATE = platform_admin_or_job("the Backstage export")
 
 # The Scaffolder templates live in the repository's top-level ``templates/``
 # tree, beside ``baselith/core/``. Resolved from this file, so a source checkout (or an
@@ -125,7 +129,7 @@ def _get_registry() -> PluginRegistry:
 )
 async def get_all_entities(
     request: Request,
-    _: str = Depends(require_admin_or_job),
+    _: str = Depends(_PLATFORM_GATE),
 ) -> Response:
     """
     Return the full Backstage Entity Provider payload for all plugins.
@@ -165,7 +169,7 @@ async def get_all_entities(
 )
 async def get_entity(
     plugin_name: str,
-    _: str = Depends(require_admin_or_job),
+    _: str = Depends(_PLATFORM_GATE),
 ) -> dict[str, Any]:
     """
     Return the Backstage catalog-info entity for a single plugin.
@@ -196,7 +200,7 @@ async def get_entity(
 )
 async def get_plugin_patterns(
     plugin_name: str,
-    _: str = Depends(require_admin_or_job),
+    _: str = Depends(_PLATFORM_GATE),
 ) -> list[str]:
     """
     Return the detected Agentic Design Pattern labels for a plugin.
@@ -222,7 +226,7 @@ async def get_plugin_patterns(
     description="Returns the operational status of the Backstage exporter.",
 )
 async def get_backstage_health(
-    _: str = Depends(require_admin_or_job),
+    _: str = Depends(_PLATFORM_GATE),
 ) -> dict[str, Any]:
     """
     Return a health summary for the Backstage integration module.
@@ -246,7 +250,7 @@ async def get_backstage_health(
     description="Returns the standard Baselith plugin scaffolding template for Backstage.",
 )
 async def get_software_template(
-    _: str = Depends(require_admin_or_job),
+    _: str = Depends(_PLATFORM_GATE),
 ) -> Response:
     """
     Return the Backstage Software Template YAML.
@@ -265,7 +269,7 @@ async def get_software_template(
     ),
 )
 async def get_publish_template(
-    _: str = Depends(require_admin_or_job),
+    _: str = Depends(_PLATFORM_GATE),
 ) -> Response:
     """Return the Backstage publish-template YAML."""
     return await _template_response(_PUBLISH_TEMPLATE_PATH)
@@ -333,7 +337,7 @@ class PublishRequest(BaseModel):
 )
 async def submit_to_marketplace(
     body: PublishRequest,
-    _: str = Depends(require_admin_or_job),
+    _: str = Depends(_PLATFORM_GATE),
 ) -> dict[str, Any]:
     """Validate + zip + POST the plugin to the marketplace hub."""
     if not (body.auth_token or body.admin_key or body.github_token):

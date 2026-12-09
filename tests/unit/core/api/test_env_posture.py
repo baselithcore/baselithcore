@@ -58,3 +58,54 @@ def test_no_auth_keeps_permissive_default(monkeypatch):
     app = _create_app(monkeypatch, auth_required=False)
     assert runtime_env.is_production_env() is False
     assert app.docs_url == "/docs"
+
+
+def _security_stub_with(**credentials) -> SimpleNamespace:
+    stub = _security_stub(True)
+    for name, value in credentials.items():
+        setattr(stub, name, value)
+    return stub
+
+
+def _create_app_with(monkeypatch, security):
+    from baselith.core.api import factory
+
+    monkeypatch.delenv("APP_ENV", raising=False)
+    monkeypatch.delenv("ENVIRONMENT", raising=False)
+    monkeypatch.delenv("DOCS_ENABLED", raising=False)
+    monkeypatch.setattr(factory, "get_security_config", lambda: security)
+    return factory.create_app()
+
+
+def test_a_template_credential_refuses_the_boot_once_production_is_assumed(monkeypatch):
+    """SecurityConfig was built while the environment still read as development,
+    so its own check only warned; the factory re-runs it after arming."""
+    from pydantic import SecretStr
+
+    security = _security_stub_with(api_keys_admin={SecretStr("__CHANGE_ME__")})
+
+    with pytest.raises(ValueError, match="API_KEYS_ADMIN"):
+        _create_app_with(monkeypatch, security)
+
+
+def test_real_credentials_boot_under_the_assumed_production_posture(monkeypatch):
+    from pydantic import SecretStr
+
+    security = _security_stub_with(api_keys_admin={SecretStr("k" * 48)})
+
+    _create_app_with(monkeypatch, security)
+
+    assert runtime_env.is_production_env() is True
+
+
+def test_a_short_plaintext_admin_password_refuses_the_boot_once_production_is_assumed(
+    monkeypatch,
+):
+    """Same seam as the placeholder check: the config was built while the
+    environment still read as development."""
+    from pydantic import SecretStr
+
+    security = _security_stub_with(admin_pass=SecretStr("short"))
+
+    with pytest.raises(ValueError, match="ADMIN_PASS"):
+        _create_app_with(monkeypatch, security)

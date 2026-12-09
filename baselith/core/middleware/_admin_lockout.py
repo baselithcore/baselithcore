@@ -17,6 +17,10 @@ from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException, status
 
+from baselith.core.middleware._admin_throttle import (
+    GLOBAL_FAILURE_FACTOR,
+    AdminGlobalThrottle,
+)
 from baselith.core.middleware._security_env import (
     _is_production_env,
     _lockout_fail_open,
@@ -29,6 +33,10 @@ if TYPE_CHECKING:
     from baselith.core.middleware.rate_limiter import RateLimiter
 
 logger = get_logger(__name__)
+
+#: The 429 body of every lockout refusal. The per-source lock and the global
+#: ceiling answer with the same one, so a refusal does not say which fired.
+LOCKED_DETAIL = "Account temporarily locked. Try again later."
 
 # Atomic failure step: INCR the per-IP counter, arm the failure window on the
 # first hit, and stretch the TTL to the full lockout once the threshold is
@@ -58,6 +66,10 @@ class AdminLockoutMixin:
     Keys on the client **IP**, not the attacker-supplied username: keying on the
     username lets anyone lock out the real admin by hammering the (guessable)
     admin name; keying on the source IP throttles the attacker instead.
+
+    A global soft ceiling on failures (:class:`AdminGlobalThrottle`) backs the
+    per-source lock for the guesser who has many sources: see
+    :meth:`check_admin_lockout`.
     """
 
     # Populated by SecurityManager.__init__; declared here for the type checker.
@@ -96,18 +108,77 @@ class AdminLockoutMixin:
             detail="Authentication temporarily unavailable.",
         )
 
-    async def check_admin_lockout(self, identifier: str) -> None:
+    def _global_throttle(self) -> AdminGlobalThrottle:
+        """The global failure ceiling, built on first use (the mixin has no ``__init__``)."""
+        throttle: AdminGlobalThrottle | None = getattr(
+            self, "_admin_global_throttle", None
+        )
+        if throttle is None:
+            throttle = AdminGlobalThrottle(
+                ceiling=self._LOCKOUT_MAX_FAILURES * GLOBAL_FAILURE_FACTOR,
+                window_seconds=self._LOCKOUT_WINDOW_SECONDS,
+            )
+            self._admin_global_throttle = throttle
+        return throttle
+
+    async def check_admin_lockout(self, identifier: str) -> int | None:
         """
         Raise HTTP 429 if this source is currently locked out.
+
+        Two things lock a source out: its own failures (five in a minute lock it
+        for 15), and the **global ceiling** — failures across every source past
+        ``5 x 10`` in a minute — which, while it holds, refuses every source that
+        has not authenticated as admin recently. Both answer the same 429,
+        before any credential is compared, so neither can be used to confirm a
+        guess.
 
         Args:
             identifier: Lockout key — the client **IP**, not the attacker-supplied
                 username. Keying on the username lets anyone lock out the real
                 admin by hammering the (guessable) admin name; keying on the
                 source IP throttles the attacker instead.
+
+        Returns:
+            The source's failure counter as read from the shared store (``0``:
+            none on record), or ``None`` when it was not read there (no shared
+            store, or it failed). A caller that then succeeds uses it to skip
+            clearing a counter that does not exist.
+        """
+        throttle = self._global_throttle()
+        failures, shared_tripped = await self._check_source_lockout(identifier)
+        if await throttle.tripped(
+            self.rate_limiter, shared=shared_tripped
+        ) and not await throttle.is_known(self.rate_limiter, identifier):
+            SECURITY_EVENTS.labels(reason="admin_global_throttle").inc()
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=LOCKED_DETAIL
+            )
+        return failures
+
+    async def remember_admin_source(self, identifier: str) -> None:
+        """Record that ``identifier`` just authenticated as admin.
+
+        Such a source keeps being verified while the global ceiling is tripped.
+        """
+        await self._global_throttle().remember(self.rate_limiter, identifier)
+
+    async def _check_source_lockout(
+        self, identifier: str
+    ) -> tuple[int | None, bool | None]:
+        """The per-source half of :meth:`check_admin_lockout`.
+
+        The source's counter and the global throttle's flag are read in ONE
+        round trip (``MGET``), since a lockout check always needs both.
+
+        Returns:
+            ``(failures, throttle_flag)``: the counter (``0`` when absent) and
+            whether the shared throttle key exists. ``(None, None)`` when the
+            shared store was not read; ``(None, False)`` when the read failed
+            (an unreadable flag counts as "not tripped", as it always has).
         """
         key = f"{self.rate_limiter._prefix}admin_lockout:{identifier}"
         redis_client = self.rate_limiter._redis
+        unreadable = False
 
         if redis_client is None:
             # The counter was never built. Redis unreachable at limiter
@@ -119,14 +190,16 @@ class AdminLockoutMixin:
 
         if redis_client:
             try:
-                failures = await redis_client.get(key)
+                failures, flag = await redis_client.mget(
+                    [key, self._global_throttle().tripped_key(self.rate_limiter)]
+                )
                 if failures and int(failures) >= self._LOCKOUT_MAX_FAILURES:
                     SECURITY_EVENTS.labels(reason="admin_lockout").inc()
                     raise HTTPException(
                         status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                        detail="Account temporarily locked. Try again later.",
+                        detail=LOCKED_DETAIL,
                     )
-                return
+                return int(failures or 0), flag is not None
             except HTTPException:
                 raise
             except Exception:
@@ -139,6 +212,7 @@ class AdminLockoutMixin:
                 logger.warning(
                     "Redis failure during admin lockout check — using in-memory fallback"
                 )
+                unreadable = True
 
         # Fallback
         count, deadline = self._lockout_fallback.get(identifier, (0, 0.0))
@@ -146,17 +220,26 @@ class AdminLockoutMixin:
             SECURITY_EVENTS.labels(reason="admin_lockout").inc()
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Account temporarily locked. Try again later.",
+                detail=LOCKED_DETAIL,
             )
+        return None, (False if unreadable else None)
 
     async def record_admin_failure(self, identifier: str) -> None:
         """
         Increment the failure counter for a failed admin login.
 
+        The failure is also charged to the global ceiling. Only failed
+        verifications are: a correct credential never moves it.
+
         Args:
             identifier: Lockout key — the client **IP** (see
                 :meth:`check_admin_lockout`).
         """
+        await self._record_source_failure(identifier)
+        await self._global_throttle().record_failure(self.rate_limiter)
+
+    async def _record_source_failure(self, identifier: str) -> None:
+        """The per-source half of :meth:`record_admin_failure`."""
         key = f"{self.rate_limiter._prefix}admin_lockout:{identifier}"
         redis_client = self.rate_limiter._redis
 
@@ -226,12 +309,22 @@ class AdminLockoutMixin:
             self._lockout_script_client = redis_client
         return int(await script(keys=[key], args=list(args)))
 
-    async def clear_admin_failures(self, identifier: str) -> None:
-        """Clear failure counter after a successful admin login."""
+    async def clear_admin_failures(
+        self, identifier: str, *, known_clean: bool = False
+    ) -> None:
+        """Clear failure counter after a successful admin login.
+
+        Args:
+            identifier: Lockout key — the client **IP**.
+            known_clean: The caller just read the shared counter and it was
+                absent (:meth:`check_admin_lockout` returned ``0``), so there
+                is nothing to delete and the round trip is skipped. The
+                process-local counter is cleared regardless.
+        """
         key = f"{self.rate_limiter._prefix}admin_lockout:{identifier}"
         self._lockout_fallback.pop(identifier, None)
         redis_client = self.rate_limiter._redis
-        if redis_client:
+        if redis_client and not known_clean:
             try:
                 await redis_client.delete(key)
             except Exception:
@@ -242,4 +335,4 @@ class AdminLockoutMixin:
                 )
 
 
-__all__ = ["AdminLockoutMixin"]
+__all__ = ["LOCKED_DETAIL", "AdminLockoutMixin"]

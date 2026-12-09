@@ -417,9 +417,13 @@ def build_gate(
             )
 
         # Bind identity so tenant-scoped tools resolve the tenant.
+        from baselith.core.auth.principal import bind_principal, principal_from_user
         from baselith.core.context import set_user_context
 
         set_user_context(user.user_id)
+        # The client a delegation acts through travels with the call, for the
+        # tool calls this session makes.
+        bind_principal(principal_from_user(user))
 
         owner = str(user.user_id)
         tenant = getattr(user, "tenant_id", None) or "default"

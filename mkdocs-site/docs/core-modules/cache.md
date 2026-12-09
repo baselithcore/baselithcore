@@ -10,6 +10,7 @@ baselith/core/cache/
 ├── local_cache.py     # TTLCache — in-memory async TTL + LRU cache
 ├── ttl_cache.py       # Backward-compat re-export of TTLCache
 ├── redis_cache.py     # RedisTTLCache — Redis-backed async cache + async pools
+├── redis_vector.py    # RedisVectorCache — embedding vectors as raw float32 bytes
 ├── redis_sync.py      # Shared bounded pools for the *synchronous* client
 ├── semantic_cache.py  # SemanticLLMCache — exact → fingerprint → embedding LLM cache
 ├── semantic_embedding.py   # PromptEmbeddingMixin — lazy embedder + embedding memo
@@ -94,6 +95,28 @@ than failing at once with "Too many connections". `StorageConfig.cache_redis_url
 same default and is what
 `baselith/core/bootstrap/lazy_init.py` and `baselith/core/chat/dependencies.py` use for the
 bootstrap client — set the variable and both agree.
+
+### Embedding vectors: `RedisVectorCache`
+
+`RedisTTLCache` stores JSON, the right shape for the chat and rerank caches and the
+wrong one for a vector: a 1,024-dimension embedding was `tolist()`-ed into 1,024
+`float64` and written as ~20 kB of decimal text (21,707 bytes for a normalized
+`float32` vector, measured), then parsed back on every hit. `RedisVectorCache`
+(`baselith/core/cache/redis_vector.py`, used by the embedder's cache) stores it as
+**one marker byte `0x00` plus little-endian `float32`: 4,097 bytes** (5.3 times
+smaller, so a quarter of the Redis memory and network), with no precision lost (the
+model produced `float32`); serializing a vector went from 21 µs to 0.2 µs and
+parsing it from 14 µs to 0.4 µs. A hit is a writable `float32` `numpy` array
+(`numpy` is imported on first use).
+
+A JSON document never starts with `0x00`, so the format is self-describing, and the
+reader still accepts a JSON entry. The embedder writes under a **versioned key
+prefix** (`<CACHE_REDIS_PREFIX>:embed:v2:<dim>`), so entries an earlier release wrote
+as JSON (`...:embed:<dim>`) are simply never read: the embedding cache starts cold
+once, TTL-bounded. In a rolling deploy a replica still on the JSON-only cache that
+reads a binary entry treats it as a corrupt entry (it logs, deletes it and
+recomputes), never as a wrong answer. A value that is not a one-dimensional
+numeric vector keeps the generic JSON form.
 
 ### XFetch probabilistic early refresh
 
@@ -250,7 +273,13 @@ and return something `np.asarray` can consume.
 - **`SingleFlight`** — in-process: only the first caller for a key runs the
   factory; concurrent callers share the result (or exception). Wired into
   `LLMService.generate_response` miss handling, `SemanticLLMCache.get_or_compute`
-  and `CachedEmbedder.encode`.
+  and `CachedEmbedder.encode`. Cancellation stays with the caller it hits: a
+  cancelled waiter leaves the flight running for the owner and the other
+  waiters, and a cancelled owner hands the flight to the first waiter, which
+  runs its own factory instead of inheriting a cancellation it never asked for.
+  The owner's failure is re-raised to the owner and delivered to the waiters;
+  it is never left unread on the shared future, so asyncio does not log
+  `Future exception was never retrieved` for it.
 - **`RedisSingleFlight`** — **cross-worker**: elects one owner per key via a
   Redis `SET NX EX` lock; other workers poll with exponential backoff,
   re-reading the caller's cache via the `recheck` callable until the owner

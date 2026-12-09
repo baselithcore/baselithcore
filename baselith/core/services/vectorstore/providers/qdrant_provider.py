@@ -26,6 +26,10 @@ from baselith.core.services.vectorstore._dimension import (
     assert_qdrant_dimension,
 )
 from baselith.core.services.vectorstore.exceptions import VectorStoreError
+from baselith.core.services.vectorstore.providers._qdrant_options import (
+    apply_search_defaults,
+    collection_options,
+)
 from baselith.core.services.vectorstore.providers._qdrant_queries import (
     is_missing_collection as _is_missing_collection,
 )
@@ -138,6 +142,7 @@ class QdrantProvider:
                 collection_name=collection_name,
                 vectors_config=VectorParams(size=vector_size, distance=distance),
                 on_disk_payload=on_disk_payload,
+                **collection_options(),  # opt-in scalar quantization
             )
             await self._ensure_payload_indexes(collection_name)
             logger.info(
@@ -259,7 +264,7 @@ class QdrantProvider:
                 collection_name=collection_name,
                 query=list(query_vector),
                 limit=limit,
-                **kwargs,
+                **apply_search_defaults(kwargs),  # opt-in hnsw_ef
             )
             logger.debug(
                 f"Search in '{collection_name}' returned {len(response.points)} results"
@@ -347,14 +352,14 @@ class QdrantProvider:
         try:
             tenant_id = kwargs.pop("tenant_id", None)
 
-            # qdrant's point-id type also admits UUID, and list is invariant:
-            # a list[int | str] is not a list[int | str | UUID].
-            ids: list[int | str | UUID] = list(point_ids)
-
             if tenant_id:
                 scroll_filter = Filter(
                     must=[
-                        HasIdCondition(has_id=ids),
+                        # A fresh list takes the element type the installed
+                        # client declares for ``has_id``, which has changed
+                        # between releases; a pre-typed variable would pin
+                        # one of them, and list is invariant.
+                        HasIdCondition(has_id=list(point_ids)),
                         FieldCondition(
                             key="tenant_id", match=MatchValue(value=tenant_id)
                         ),

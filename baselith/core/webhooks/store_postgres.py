@@ -25,6 +25,7 @@ from typing import Any
 from psycopg.rows import dict_row
 from pydantic import SecretStr
 
+from baselith.core.db.batched_delete import delete_in_batches
 from baselith.core.db.connection import get_async_cursor
 from baselith.core.observability.logging import get_logger
 from baselith.core.webhooks.types import (
@@ -36,6 +37,19 @@ from baselith.core.webhooks.types import (
 logger = get_logger(__name__)
 
 __all__ = ["PostgresWebhookStore"]
+
+# Retention deletes, one bounded batch per statement: the batch size is bound as
+# the final ``LIMIT %s`` (see ``baselith.core.db.batched_delete``). Rows are
+# picked by primary key off ``ix_webhook_deliveries_created_at`` (migration 012).
+_PURGE_DELIVERIES = (
+    "DELETE FROM webhook_deliveries WHERE id IN ("
+    "SELECT id FROM webhook_deliveries WHERE created_at < %s LIMIT %s)"
+)
+_PURGE_FINISHED_DELIVERIES = (
+    "DELETE FROM webhook_deliveries WHERE id IN ("
+    "SELECT id FROM webhook_deliveries "
+    "WHERE created_at < %s AND status IN ('success', 'failed') LIMIT %s)"
+)
 
 _UPSERT_ENDPOINT = """
 INSERT INTO webhook_endpoints
@@ -250,19 +264,29 @@ class PostgresWebhookStore:
     async def list_deliveries(
         self, tenant_id: str, *, limit: int = 50
     ) -> list[WebhookDelivery]:
-        async with get_async_cursor(row_factory=dict_row) as cur:
+        # A listing for operators: served by the read replica when configured.
+        async with get_async_cursor(row_factory=dict_row, read_only=True) as cur:
             await cur.execute(_DELIVERIES_BY_TENANT, (tenant_id, limit))
             rows = await cur.fetchall()
         return [self._delivery_from_row(row) for row in rows]
 
-    async def purge_deliveries_before(self, cutoff: float) -> int:
+    async def purge_deliveries_before(
+        self, cutoff: float, *, finished_only: bool = False
+    ) -> int:
         """Drop delivery records created before *cutoff* (unix seconds).
 
         Deliveries are an operator's replay window, not an audit log; this is
-        the retention hook a scheduler or ``baselith`` command calls.
+        the retention hook a scheduler or ``baselith`` command calls. The delete
+        runs in bounded batches (``RETENTION_DELETE_BATCH_ROWS``, one commit
+        each), so a large backlog never outlives the statement timeout.
+
+        Args:
+            cutoff: Unix seconds; records created earlier are candidates.
+            finished_only: Keep deliveries that are still ``pending``. The
+                runtime retention sweep passes it: an unfinished delivery is
+                state, not history.
         """
-        async with get_async_cursor() as cur:
-            await cur.execute(
-                "DELETE FROM webhook_deliveries WHERE created_at < %s", (cutoff,)
-            )
-            return int(cur.rowcount or 0)
+        statement = _PURGE_FINISHED_DELIVERIES if finished_only else _PURGE_DELIVERIES
+        return await delete_in_batches(
+            statement, (cutoff,), cursor_factory=get_async_cursor
+        )

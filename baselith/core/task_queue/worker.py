@@ -42,6 +42,11 @@ from typing import Any, Protocol
 from redis import Redis
 from rq import Queue, Worker
 
+from baselith.core.auth.principal import (
+    AgentPrincipal,
+    bind_principal,
+    reset_principal,
+)
 from baselith.core.config import get_task_queue_config
 from baselith.core.context import (
     reset_tenant_context,
@@ -76,6 +81,18 @@ def _system_tenant_scope() -> AbstractContextManager[Any] | None:
     except ImportError:  # pragma: no cover - depends on the installed core
         return None
     return system_tenant_scope()
+
+
+def _bind_job_principal(meta: dict[str, Any]) -> Any:
+    """Bind the principal a job was enqueued under, or ``None`` when it carried none.
+
+    Only the absence of the record means "no cap". A record that is present and
+    cannot be understood is a principal that holds nothing, never a guess: a cap
+    that has gone unreadable must not turn into the owner's whole authority.
+    """
+    if "principal" not in meta:
+        return None
+    return bind_principal(AgentPrincipal.from_dict(meta["principal"]))
 
 
 def _tenant_for(
@@ -144,6 +161,7 @@ class TenantAwareWorker(Worker):
 
         token = set_tenant_context(tenant_id) if tenant_id else None
         user_token = set_user_context(user_id) if user_id else None
+        principal_token = _bind_job_principal(meta)
         plugin_token = set_plugin_context(plugin) if plugin else None
         # Bound, not resolved: this process has no policy resolver installed.
         policy_token = bind_llm_policy(policy) if policy is not None else None
@@ -164,6 +182,8 @@ class TenantAwareWorker(Worker):
                 reset_tenant_context(token)
             if user_token is not None:
                 reset_user_context(user_token)
+            if principal_token is not None:
+                reset_principal(principal_token)
             if plugin_token is not None:
                 reset_plugin_context(plugin_token)
             if policy_token is not None:
