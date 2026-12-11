@@ -20,6 +20,8 @@ ADAPTIVE_NO_SAMPLING = [
     "claude-opus-4-8",
     "claude-opus-4-7",
     "claude-sonnet-5",
+    "claude-sonnet-5-5",
+    "claude-haiku-5-5",
 ]
 
 
@@ -105,6 +107,16 @@ class TestForcedToolChoice:
         assert rejects_forced_tool_choice("claude-opus-5") is False
         assert rejects_forced_tool_choice("gpt-4o") is False
 
+    def test_haiku_5_5_accepts_it(self):
+        # Unlike Sonnet 5.5 and Opus 5.5, Haiku 5.5 takes a forced tool_choice.
+        assert rejects_forced_tool_choice("claude-haiku-5-5") is False
+
+    def test_sonnet_5_5_rejects_it_and_sonnet_5_still_accepts_it(self):
+        # ``claude-sonnet-5-5`` starts with ``claude-sonnet-5``: without a row of
+        # its own it inherits Sonnet 5's permissive one and a forced choice 400s.
+        assert rejects_forced_tool_choice("claude-sonnet-5-5") is True
+        assert rejects_forced_tool_choice("claude-sonnet-5") is False
+
 
 class TestMaxTokenDefaults:
     def test_non_streaming_default(self):
@@ -167,7 +179,14 @@ class TestUnlistedModernIds:
 
     @pytest.mark.parametrize(
         "model",
-        ["claude-opus-5", "claude-fable-5-1", "claude-mythos-5", "claude-sonnet-5"],
+        [
+            "claude-opus-5",
+            "claude-fable-5-1",
+            "claude-mythos-5",
+            "claude-sonnet-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+        ],
     )
     def test_listed_rows_keep_their_explicit_tiers(self, model):
         assert clamp_effort(model, "xhigh") == "xhigh"

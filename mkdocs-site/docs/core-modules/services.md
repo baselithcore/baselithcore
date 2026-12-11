@@ -165,6 +165,14 @@ for call in result.tool_calls:
 print(result.text)                     # any assistant text
 ```
 
+A forced choice (`ANY` or `forced(...)`) is relaxed to `auto`, with an
+`anthropic_forced_tool_choice_downgraded` warning, on the Anthropic models that
+reject it with a 400: Fable 5.1, Mythos 5.1 and Sonnet 5.5 (Haiku 5.5 accepts
+it). The list lives in
+`model_capabilities.py`, and a newer model id needs its own row there (and in
+`models/pricing.py`), because the longest-prefix match would otherwise give it
+the settings of the shorter family id.
+
 Structured JSON output uses `response_format=ResponseFormat(schema={...})`. Tool
 specs are provider-agnostic; an MCP tool converts directly via
 `tool_spec_from_mcp(mcp_tool)` (the MCP `input_schema` maps to `parameters`).
