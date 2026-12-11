@@ -108,7 +108,8 @@ Every API error is now emitted as
 including `HTTPException` and request-validation failures (previously the API
 served two shapes). The document carries `type` (a stable `urn:baselith:error:*`
 classifier), `title`, `status`, `detail`, `instance`, plus the `code` and
-`request_id` extension members; validation errors add an `errors` array.
+`request_id` extension members, plus `trace_id` when the request was traced;
+validation errors add an `errors` array.
 
 **Back-compat:** `detail` is a first-class RFC 9457 field, so consumers reading
 `response["detail"]` keep working. `HTTPException` response headers (e.g.

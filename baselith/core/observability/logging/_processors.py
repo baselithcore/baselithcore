@@ -17,21 +17,21 @@ def add_otel_context(
     """
     structlog processor that injects the active OpenTelemetry trace context.
 
-    Adds ``trace_id``/``span_id`` (zero-padded hex, W3C format) to every log
-    entry when a span is recording, enabling trace↔log correlation in
-    backends like Grafana/Tempo/Loki. No-op when the OTel SDK is absent or no
-    span is active, so it is always safe to keep in the processor chain.
+    Adds ``trace_id``/``span_id`` (zero-padded hex, W3C format) and
+    ``trace_flags`` (``01`` sampled, ``00`` not) to every log entry made inside
+    a span — the field names of the OpenTelemetry convention for trace context
+    in non-OTLP log formats — enabling trace↔log correlation in backends like
+    Grafana/Tempo/Loki. ``trace_flags`` tells a reader whether the trace was
+    kept: a line from an unsampled request can still be grouped by its
+    ``trace_id``, but there is no waterfall to open. No-op when the OTel SDK is
+    absent or no span is active, so it is always safe to keep in the chain.
     """
-    try:
-        from opentelemetry import trace
+    from ._correlation import current_trace_context
 
-        span = trace.get_current_span()
-        ctx = span.get_span_context()
-        if ctx.is_valid:
-            event_dict["trace_id"] = f"{ctx.trace_id:032x}"
-            event_dict["span_id"] = f"{ctx.span_id:016x}"
-    except Exception:  # silent-ok: structlog processor; logging here recurses
-        pass
+    ctx = current_trace_context()
+    if ctx is not None:
+        event_dict["trace_id"], event_dict["span_id"], sampled = ctx
+        event_dict["trace_flags"] = "01" if sampled else "00"
     return event_dict
 
 

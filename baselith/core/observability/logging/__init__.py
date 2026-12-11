@@ -27,6 +27,12 @@ from typing import Any
 
 from baselith.core.config import get_app_config
 
+from ._correlation import (
+    add_record_correlation,
+    current_trace_context,
+    install_correlation_record_factory,
+    record_correlation,
+)
 from ._levels import get_log_level, set_log_level
 from ._processors import _count_log_record, add_otel_context
 from ._safe_logger import SafeLogger
@@ -54,6 +60,9 @@ _log_context: ContextVar[dict[str, Any] | None] = ContextVar(
 # scope so a re-invocation of configure_logging can stop the previous one
 # (no thread leak) and atexit can flush it on shutdown.
 _log_listener: QueueListener | None = None
+# The pre-chain foreign records go through, kept so a sink added later
+# (:func:`add_log_sink`) renders exactly like the console.
+_foreign_pre_chain: list[Any] | None = None
 
 
 def _stop_log_listener() -> None:
@@ -128,6 +137,9 @@ def configure_logging(
     log_level = getattr(logging, log_level_str.upper(), logging.INFO)
     # HTTP client libraries log full request URLs; mask them on every path.
     install_url_masking_filter()
+    # Capture trace + request context where a record is made: the formatter
+    # runs on the listener thread, where neither exists any more.
+    install_correlation_record_factory()
 
     if not STRUCTLOG_AVAILABLE:
         # Resilient fallback to basic logging to avoid system failure.
@@ -146,13 +158,16 @@ def configure_logging(
     fmt = "iso" if use_json else "%Y-%m-%d %H:%M:%S"
     utc = True if use_json else False
 
-    # Define the shared pipeline for non-structlog (foreign) logs.
+    # Define the shared pipeline for non-structlog (foreign) logs. It runs on
+    # the listener thread, so request/trace context cannot be read from the
+    # context there (``merge_contextvars``/``add_otel_context`` would find
+    # nothing): ``add_record_correlation`` takes what the record factory
+    # captured on the caller instead.
     common_processors: list[Any] = [
         structlog.stdlib.add_log_level,
         structlog.stdlib.add_logger_name,
         structlog.stdlib.PositionalArgumentsFormatter(),
-        structlog.contextvars.merge_contextvars,
-        add_otel_context,
+        add_record_correlation,
         _count_log_record,
         structlog.processors.TimeStamper(fmt=fmt, utc=utc),
         # Redact secrets/PII from foreign (uvicorn/fastapi/3rd-party) logs.
@@ -227,7 +242,8 @@ def configure_logging(
     root_l.addHandler(_EventDictQueueHandler(log_queue))
     root_l.setLevel(log_level)
 
-    global _log_listener
+    global _log_listener, _foreign_pre_chain
+    _foreign_pre_chain = common_processors
     _log_listener = QueueListener(log_queue, stream_handler, respect_handler_level=True)
     _log_listener.start()
     atexit.register(_stop_log_listener)
@@ -411,18 +427,26 @@ def ensure_configured(stream: Any = sys.stdout) -> None:
         _configured = True
 
 
+from ._sinks import add_log_sink, log_sinks  # noqa: E402
+
 __all__ = [
     "STRUCTLOG_AVAILABLE",
     "SafeLogger",
     "add_context",
+    "add_log_sink",
     "add_otel_context",
+    "add_record_correlation",
     "bind_context",
     "clear_context",
     "configure_logging",
+    "current_trace_context",
     "ensure_configured",
     "get_log_config",
     "get_log_level",
     "get_logger",
+    "install_correlation_record_factory",
+    "log_sinks",
+    "record_correlation",
     "redact_sensitive",
     "redact_url_credentials",
     "set_log_level",

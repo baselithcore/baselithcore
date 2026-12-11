@@ -133,9 +133,12 @@ credential that authenticates and that match a route are stored; `404`, `405`,
 `5xx` and retryable statuses never are. See
 [IdempotencyMiddleware](../core-modules/middleware.md#idempotencymiddleware).
 
-Six response headers are **exposed** to the calling script, since a browser
+Seven response headers are **exposed** to the calling script, since a browser
 cannot read any other: `X-Request-ID` (the correlation id to quote in a bug
-report), `Idempotency-Replayed`, `Retry-After`, `Mcp-Session-Id` (how an
+report), `traceresponse` (the W3C trace of the call, present when the request
+was traced — see
+[RequestIdMiddleware](../core-modules/middleware.md#requestidmiddleware)),
+`Idempotency-Replayed`, `Retry-After`, `Mcp-Session-Id` (how an
 MCP browser client learns its session id from the `initialize` response), and
 `Deprecation` / `Link` (the [deprecated-path signal](#api-versioning)).
 
@@ -157,7 +160,9 @@ Every error — framework exceptions, `HTTPException`, request-validation
 failures and uncaught exceptions alike — is rendered by `baselith/core/api/errors.py`
 as an [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem document
 (`Content-Type: application/problem+json`), so the API never emits two error
-shapes. The `request_id` matches the `X-Request-ID` response header:
+shapes. The `request_id` matches the `X-Request-ID` response header; when the
+request was traced, `trace_id` matches the trace id in the `traceresponse`
+header, so the error leads straight to the request's waterfall and log lines:
 
 ```json
 {
@@ -167,7 +172,8 @@ shapes. The `request_id` matches the `X-Request-ID` response header:
   "detail": "Run 'abc' not found.",
   "instance": "/runs/abc/history",
   "code": "not_found",
-  "request_id": "…"
+  "request_id": "…",
+  "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736"
 }
 ```
 
@@ -180,6 +186,7 @@ shapes. The `request_id` matches the `X-Request-ID` response header:
 | `instance` | Request path |
 | `code` | Stable error code (extension member) |
 | `request_id` | Correlation id (extension member) |
+| `trace_id` | W3C trace id, 32 hex digits (extension member; present only when the request was traced) |
 | `error_type` | Server-side exception class name (extension; omitted for uncaught exceptions and framework errors mapped to 5xx, so internals are not fingerprinted) |
 | `errors` | Per-field `{type, loc, msg}` list — request-validation failures only |
 

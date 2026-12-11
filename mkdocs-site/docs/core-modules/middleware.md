@@ -177,6 +177,23 @@ adds, in order:
 generates a UUID), sets the `request_id` contextvar, binds it to the structured
 logging context, and echoes it back on the response.
 
+It also joins the request id to the trace, so either id leads to the other:
+
+- the id is set as the **`baselith.request_id`** attribute of the server span
+  (when a span is recording), so a tracing backend finds the trace from the id
+  a caller quotes in a bug report;
+- a traced request is answered with a **`traceresponse`** header (W3C Trace
+  Context Level 2): `00-<trace-id>-<span-id>-<flags>`, flags `01` sampled or
+  `00` not. A client — a browser app, an SDK, `curl -i` — can name the trace
+  of the call it just made. CORS exposes the header. A `traceresponse` or
+  `X-Request-ID` set by an inner layer is replaced, never duplicated. Without
+  a valid span the header is absent.
+
+The same trace id lands in every log line of the request (see
+[Observability › Log ↔ trace correlation](observability-module.md)) and in
+the `trace_id` member of an error document
+([Error Envelope](../api/rest.md#error-envelope)).
+
 An incoming id is honoured only when it is a bounded ASCII token —
 `[A-Za-z0-9._-]{1,128}` (UUIDs, ULIDs, trace ids, short opaque tokens all
 fit). Anything else — CR/LF, whitespace, `;`, non-ASCII, an 8 KiB blob — is

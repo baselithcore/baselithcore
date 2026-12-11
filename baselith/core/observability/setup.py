@@ -64,6 +64,13 @@ class SensitiveDataFilter(logging.Filter):
     ) -> bool:  # pragma: no cover - logging filter
         if not getattr(_app_config, "log_masking_enabled", False):
             return True
+        # A structlog record's message is its event dict, already redacted by
+        # the ``redact_sensitive`` processor. Stringifying it here replaced
+        # the dict the formatter needs with its ``repr``, and the formatter
+        # then failed on every structlog line ("--- Logging error ---"): the
+        # line was lost, not masked.
+        if isinstance(record.msg, dict):
+            return True
 
         try:
             msg = str(record.getMessage())
@@ -123,23 +130,32 @@ def ensure_logging_configured(stream: Any = sys.stdout) -> None:
         handler.addFilter(RequestIdFilter())
         handler.addFilter(SensitiveDataFilter())
 
+    from baselith.core.observability.logging import add_log_sink, log_sinks
+
     # Check if a file handler already exists
     has_file_handler = any(
-        isinstance(h, logging.FileHandler) for h in root_logger.handlers
+        isinstance(h, logging.FileHandler)
+        for h in (*root_logger.handlers, *log_sinks())
     )
 
     # 2. Add File Handler if needed
     if not has_file_handler:
         try:
-            # We must use the message formatting that accepts structlog's full output
-            formatter = logging.Formatter("%(message)s")
-
             file_handler = logging.FileHandler(os.path.join(log_dir, "app.log"))
             file_handler.setLevel(level_file)
-            file_handler.setFormatter(formatter)
-            file_handler.addFilter(RequestIdFilter())
-            file_handler.addFilter(SensitiveDataFilter())
-            root_logger.addHandler(file_handler)
+            # One JSON object per line, behind the non-blocking listener, with
+            # the same redaction and trace/request correlation as the console.
+            # Masking already happened on the caller (the filters above sit
+            # on the queue handler), and a RequestIdFilter here would run on
+            # the listener thread and overwrite the id with "-".
+            if not add_log_sink(file_handler):
+                # No structured pipeline (structlog absent or not configured):
+                # a plain line, masked and stamped on the caller.
+                file_handler.setFormatter(
+                    logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
+                )
+                file_handler.addFilter(RequestIdFilter())
+                file_handler.addFilter(SensitiveDataFilter())
         except Exception as exc:
             print(
                 f"[observability] WARNING: file logging disabled "

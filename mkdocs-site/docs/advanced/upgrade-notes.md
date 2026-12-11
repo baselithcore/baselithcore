@@ -15,6 +15,33 @@ v0.4.0 module moves, see the [Migration Guide](migration-guide.md).
 
 ---
 
+## Logs and traces: every line correlated, the file sink writes JSON, responses name their trace
+
+**What changes.** Log lines, error bodies and responses now carry the ids that join
+them to a trace. See
+[Observability › Log ↔ trace correlation](../core-modules/observability-module.md).
+
+1. **Library lines carry the trace and the request id.** uvicorn's access line,
+   `httpx` and any third-party logger used to be written with no `trace_id`,
+   `span_id` or `request_id`, because the console pipeline rendered them on the
+   listener thread. They now carry the context they were logged in. Every line made
+   inside a span also gains `trace_flags` (`01` sampled, `00` not).
+2. **`app.log` is JSON lines.** The file sink `ensure_logging_configured()` installs
+   under `BASELITH_LOG_DIR` writes one JSON object per line (it wrote the event dict's
+   Python `repr`), and no longer writes on the event loop. A shipper that parsed the
+   old format needs a JSON parser instead. On that path every structlog line used to
+   be lost with `--- Logging error ---`; it is written now.
+3. **OTLP log records have a body and attributes.** With `TELEMETRY_LOGS_ENABLED=true`
+   the body is the event text and each bound field is its own attribute (cut at 4096
+   characters), instead of one body holding the whole event dict. A collector query
+   that matched inside the body string must match the attribute.
+4. **Responses and errors name their trace.** A traced request is answered with a
+   `traceresponse` header (`00-<trace-id>-<span-id>-<flags>`, exposed to CORS
+   clients), its server span carries the `baselith.request_id` attribute, and an
+   RFC 9457 error body gains a `trace_id` member. Untraced requests are unchanged.
+
+---
+
 ## Storage and data access: migrations that do not lock, bounded deletes, opt-in retention, grouped audit commits
 
 **What changes.** Operator-visible changes of the data layer's performance pass.
