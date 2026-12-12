@@ -20,13 +20,13 @@
 [Quick start](#quick-start) · [Plugins](#plugins) · [Operating it](#operating-it) · [Architecture](#architecture) · [Docs](https://docs.baselithcore.xyz) · [Marketplace](https://marketplace.baselithcore.xyz) · [Changelog](https://github.com/baselithcore/baselithcore/blob/main/CHANGELOG.md)
 
 <p align="center">
-  <a href="https://github.com/baselithcore/baselithcore/blob/main/media/baselithcore-overview.mp4">
+  <a href="https://docs.baselithcore.xyz/getting-started/overview-video/">
     <img src="https://raw.githubusercontent.com/baselithcore/baselithcore/main/media/baselithcore-overview-poster.jpg"
          alt="Play the BaselithCore overview video. Title card: Agents work in the demo. They break in production."
          width="860">
   </a>
   <br>
-  <a href="https://github.com/baselithcore/baselithcore/blob/main/media/baselithcore-overview.mp4">Watch the 49-second overview</a> (no audio):
+  <a href="https://docs.baselithcore.xyz/getting-started/overview-video/">Watch the 49-second overview</a> (no audio):
   durable execution, budgets and approvals, guardrails, observability, interoperability and compliance evidence.
 </p>
 

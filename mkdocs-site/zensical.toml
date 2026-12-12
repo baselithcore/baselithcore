@@ -35,6 +35,7 @@ nav = [
 
   { "Getting Started" = [
       "getting-started/index.md",
+      { "Overview Video"       = "getting-started/overview-video.md" },
       { "Installation"         = "getting-started/installation.md" },
       { "Quick Start"          = "getting-started/quickstart.md" },
       { "Admin Console"        = "getting-started/console.md" },

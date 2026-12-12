@@ -365,3 +365,16 @@
   padding: var(--bl-space-4);
   margin: var(--bl-space-5) 0;
 }
+
+/* --------------------------------------------------------------------------
+   Self-hosted video (getting-started/overview-video.md)
+   -------------------------------------------------------------------------- */
+.md-typeset video.doc-video {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 16 / 9;
+  background: var(--bl-surface);
+  border: 1px solid var(--bl-border);
+  border-radius: var(--bl-r-md);
+}
