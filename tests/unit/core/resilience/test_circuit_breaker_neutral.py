@@ -38,7 +38,8 @@ def test_neutral_failures_never_open_the_circuit():
     assert cb.get_stats()["total_failures"] == 0
 
 
-def test_a_neutral_answer_breaks_a_streak_of_real_failures():
+def test_a_neutral_answer_does_not_clear_a_streak_of_real_failures():
+    """A caller's bad requests must not keep a degraded provider's breaker shut."""
     cb = CircuitBreaker(name="streak", fail_max=2)
     with pytest.raises(RuntimeError):
         cb.call(_raise, RuntimeError("down"))
@@ -46,20 +47,39 @@ def test_a_neutral_answer_breaks_a_streak_of_real_failures():
         cb.call(_raise, _Neutral())
     with pytest.raises(RuntimeError):
         cb.call(_raise, RuntimeError("down"))
-    assert cb.state == CircuitState.CLOSED
+    assert cb.state == CircuitState.OPEN
 
 
-def test_a_neutral_answer_closes_a_half_open_circuit():
-    cb = CircuitBreaker(name="probe", fail_max=1, reset_timeout=1)
+def _half_open(name: str) -> CircuitBreaker:
+    cb = CircuitBreaker(name=name, fail_max=1, reset_timeout=1, half_open_max=1)
     with pytest.raises(RuntimeError):
         cb.call(_raise, RuntimeError("down"))
     with pytest.raises(CircuitBreakerError):
         cb.call(lambda: None)
     cb._stats.last_failure_time = time.time() - 2
     assert cb.state == CircuitState.HALF_OPEN
+    return cb
+
+
+def test_a_neutral_probe_neither_closes_nor_strands_a_half_open_circuit():
+    cb = _half_open("probe")
+    # The probe slot is handed back each time: were it kept, the second call
+    # would be refused ("half-open limit") and the circuit never recover.
+    for _ in range(3):
+        with pytest.raises(_Neutral):
+            cb.call(_raise, _Neutral())
+        assert cb.state == CircuitState.HALF_OPEN
+    assert cb.call(lambda: "up") == "up"
+    assert cb.state == CircuitState.CLOSED
+
+
+def test_a_real_failure_after_a_neutral_probe_reopens_the_circuit():
+    cb = _half_open("probe-fail")
     with pytest.raises(_Neutral):
         cb.call(_raise, _Neutral())
-    assert cb.state == CircuitState.CLOSED
+    with pytest.raises(RuntimeError):
+        cb.call(_raise, RuntimeError("still down"))
+    assert cb.state == CircuitState.OPEN
 
 
 @pytest.mark.asyncio

@@ -144,10 +144,11 @@ class CircuitBreaker:
         one request (a malformed payload, a policy refusal). Counting it would
         let one caller's bad request open the breaker for every caller — five
         rejected schemas from one page took a healthy LLM provider out for the
-        whole deployment. It counts as the service answering instead.
+        whole deployment. It is not a sign of health either, so it is
+        invisible to the breaker (see :meth:`_record_neutral`).
         """
         if getattr(exc, "breaker_neutral", False):
-            self._record_answered()
+            self._record_neutral()
             return
         with self._sync_lock:
             self._stats.failures += 1
@@ -162,18 +163,24 @@ class CircuitBreaker:
                 logger.warning(f"Circuit {self.name}: HALF_OPEN -> OPEN")
                 self._state = CircuitState.OPEN
 
-    def _record_answered(self) -> None:
-        """The dependency answered, though the call raised: proof it is up.
+    def _record_neutral(self) -> None:
+        """A call the dependency answered with "no": neither failure nor health.
 
-        Clears the consecutive-failure streak and closes a half-open circuit,
-        exactly as a success would, but leaves the success tally alone so the
-        statistics still say what the callers got.
+        An answer to one request proves nothing about the others — a
+        validation layer in front of a degraded backend rejects a malformed
+        payload as fast as ever — and the caller chose that input. So it must
+        not clear the failure streak (one caller sending bad requests would
+        keep a degraded provider's breaker shut for everybody), nor close a
+        half-open circuit on a probe that never reached the model.
+
+        In HALF_OPEN the probe slot taken at admission is handed back, so a
+        real call decides whether the dependency recovered. Keeping it would
+        strand the circuit: slots are only replenished on leaving OPEN, so a
+        half-open circuit with none left rejects every call indefinitely.
         """
         with self._sync_lock:
-            self._stats.failures = 0
-            if self._state == CircuitState.HALF_OPEN:
-                logger.info(f"Circuit {self.name}: HALF_OPEN -> CLOSED")
-                self._state = CircuitState.CLOSED
+            if self._state == CircuitState.HALF_OPEN and self._half_open_attempts > 0:
+                self._half_open_attempts -= 1
 
     def __call__(self, func: Callable[..., T]) -> Callable[..., Any]:
         """Decorator usage — supports sync, async, and async-generator functions."""
