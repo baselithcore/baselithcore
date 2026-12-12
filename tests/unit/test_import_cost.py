@@ -118,6 +118,36 @@ def test_importing_the_facade_touches_no_engine() -> None:
     assert result.stdout.strip() == "[]"
 
 
+def test_opt_in_logging_modules_load_on_first_use() -> None:
+    """A log sink and OTLP log export are opt-in: their modules load when used.
+
+    Both were once imported by the package itself, which put them (plus the
+    correlation module, now folded into ``_processors``) on every entry point
+    and every started app for features a default deployment never turns on.
+    ``benchmarks/baseline.json`` counts them exactly, but only at push time.
+    """
+    pkg = "baselith.core.observability"
+    probe = (
+        "import sys\n"
+        f"import {pkg}.logging as pipeline\n"
+        f"import {pkg}.otel_logs\n"
+        f"opt_in = ('{pkg}.logging._sinks', '{pkg}.otel_log_records')\n"
+        "print([m for m in opt_in if m in sys.modules])\n"
+        "pipeline.log_sinks()\n"
+        "print(opt_in[0] in sys.modules)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        text=True,
+        cwd=REPO_ROOT,
+        timeout=120,
+        check=True,
+    )
+
+    assert result.stdout.splitlines() == ["[]", "True"]
+
+
 # --------------------------------------------------------------------------
 # A started app, not just an import: the lifespan loads things too.
 # --------------------------------------------------------------------------

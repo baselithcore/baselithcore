@@ -23,20 +23,25 @@ from collections.abc import MutableMapping
 from contextvars import ContextVar
 from functools import lru_cache
 from logging.handlers import QueueHandler, QueueListener
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from baselith.core._lazy import lazy_exports
 from baselith.core.config import get_app_config
 
-from ._correlation import (
+from ._levels import get_log_level, set_log_level
+from ._processors import (
+    _count_log_record,
+    add_otel_context,
     add_record_correlation,
     current_trace_context,
     install_correlation_record_factory,
     record_correlation,
 )
-from ._levels import get_log_level, set_log_level
-from ._processors import _count_log_record, add_otel_context
 from ._safe_logger import SafeLogger
 from ._url_filter import install_url_masking_filter
+
+if TYPE_CHECKING:  # pragma: no cover - the eager view, for type checkers
+    from ._sinks import add_log_sink, log_sinks
 
 # Check if structlog is available (soft dependency for lean environments).
 try:
@@ -427,7 +432,10 @@ def ensure_configured(stream: Any = sys.stdout) -> None:
         _configured = True
 
 
-from ._sinks import add_log_sink, log_sinks  # noqa: E402
+# Sinks are an opt-in extension of the pipeline: resolved on first access, so a
+# process that never adds one does not import the module (see benchmarks/).
+_EXPORTS = {"add_log_sink": "_sinks", "log_sinks": "_sinks"}
+__getattr__ = lazy_exports(__name__, _EXPORTS)
 
 __all__ = [
     "STRUCTLOG_AVAILABLE",

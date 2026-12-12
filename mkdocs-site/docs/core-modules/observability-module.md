@@ -7,8 +7,8 @@ The `baselith/core/observability/` module provides structured logging, OpenTelem
 ```txt
 baselith/core/observability/
 ├── logging/      # Structured logging (structlog / stdlib fallback) + trace↔log correlation
-│                 #   _correlation.py: trace + request context stamped on every record
-│                 #   _sinks.py: add_log_sink — extra JSON sinks behind the listener
+│                 #   _processors.py: structlog processors + trace/request context stamped on every record
+│                 #   _sinks.py: add_log_sink — extra JSON sinks behind the listener (loaded on first use)
 │                 #   _url_filter.py: masks the URLs httpx / httpcore log
 ├── url_masking.py # mask_url, mask_urls_in_text: URLs made safe for a log line or an identity
 ├── tracing.py    # Tracer API (homegrown spans bridged into the OTel SDK)
@@ -18,7 +18,7 @@ baselith/core/observability/
 ├── otel.py       # OpenTelemetry backbone — providers, sampling, OTLP, shutdown
 ├── otel_exporters.py        # OTLP protocol selection (gRPC / HTTP) + endpoint shaping
 ├── otel_logs.py             # LoggerProvider — log records exported over OTLP
-├── otel_log_records.py      # structlog record → OTel log data model (body, attributes)
+├── otel_log_records.py      # structlog record → OTel log data model (loaded when log export starts)
 ├── otel_swap.py             # Swappable span pipeline: re-setup after shutdown
 ├── otel_instrumentation.py  # what gets instrumented, and the propagators
 ├── openinference.py  # Opt-in OpenInference attributes on LLM spans (Phoenix/Arize)

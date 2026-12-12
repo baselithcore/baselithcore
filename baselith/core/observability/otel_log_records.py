@@ -23,7 +23,7 @@ import copy
 import logging
 from typing import Any, Final
 
-from baselith.core.observability.logging._correlation import CORRELATION_ATTRS
+from baselith.core.observability.logging._processors import CORRELATION_ATTRS
 
 #: Event-dict keys that the data model carries elsewhere (body, severity,
 #: timestamp, scope name, trace context), so they are not attributes.

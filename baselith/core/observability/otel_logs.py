@@ -34,7 +34,6 @@ from typing import Any, Final
 
 from baselith.core.observability.logging import get_logger
 from baselith.core.observability.otel_exporters import build_log_exporter
-from baselith.core.observability.otel_log_records import structured_handler_class
 
 logger = get_logger(__name__)
 
@@ -128,6 +127,8 @@ def setup_log_export(
         ConsoleLogExporter,
         SimpleLogRecordProcessor,
     )
+
+    from baselith.core.observability.otel_log_records import structured_handler_class
 
     LoggingHandler = structured_handler_class(_resolve_logging_handler())
 
