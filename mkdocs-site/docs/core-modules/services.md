@@ -220,6 +220,29 @@ typed `X | None` keeps its `null` branch, which is the provider's own
 recommended way to express "optional". The adaptation is skipped for
 `ResponseFormat(strict=False)`, where the caller's schema is the contract.
 
+**Anthropic's dialect.** `output_config.format` compiles the schema into a
+grammar and refuses a different set of keywords: every object must set
+`additionalProperties: false`, and numeric, string and most array constraints
+(`minimum`, `maxLength`, `maxItems`, `minItems` above 1, …) are rejected
+outright. A plain Pydantic model with a nested object or a `Field(max_length=…)`
+was therefore a 400 before generation:
+
+```text
+output_config.format.schema: For 'object' type, 'additionalProperties' must be
+explicitly set to false
+```
+
+`baselith/core/services/llm/providers/_anthropic_schema.py::to_anthropic_schema`
+adapts every Anthropic request on both paths (`generate_structured` and the
+message API) the way Anthropic's own SDK helpers do. It closes every object. It
+moves each refused constraint out of the schema and into the field's
+description (`{maxLength: 200}`), so the model still reads it. It also turns
+`oneOf` into `anyOf` and reduces a `$ref` to stand alone. The caller still
+validates the answer against the original model, so a constraint taken out of
+the schema is still enforced, on the client side. Unlike the OpenAI dialect,
+optional properties stay optional: Anthropic accepts them, and each one counts
+against the request's limit of 24 optional parameters.
+
 **Images (`generate_image`).** Illustration is an ordinary model call, so it
 sits next to the text seams rather than in each caller:
 

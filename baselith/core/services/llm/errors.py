@@ -27,7 +27,7 @@ would silently match nothing.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, ClassVar
 
 from baselith.core.observability.logging import get_logger
 from baselith.core.services.llm.exceptions import (
@@ -110,12 +110,15 @@ class LLMClientError(LLMProviderError):
     """The request itself was rejected (4xx other than 429). Not retryable.
 
     A bad key, an unknown model, a malformed payload — resending it produces
-    the same answer while spending another attempt and another slot in the
-    circuit breaker.
+    the same answer while spending another attempt. It is ``breaker_neutral``:
+    the provider answered, so it says nothing about the provider's health and
+    never opens its circuit breaker for the other callers.
 
     Attributes:
         status_code: The upstream status, when one was reported.
     """
+
+    breaker_neutral: ClassVar[bool] = True
 
     def __init__(self, *args: object, status_code: int | None = None) -> None:
         super().__init__(*args)
@@ -128,11 +131,15 @@ class LLMRefusalError(LLMProviderError):
     Distinct from a content-filter *error*: the request succeeded and was
     billed, the model simply refused to produce the completion. Callers that
     want to inspect the refusal instead of failing pass ``allow_refusal=True``.
+    ``breaker_neutral`` for the same reason: a refusal is an answer, not an
+    outage.
 
     Attributes:
         category: Provider-reported refusal category, when given.
         explanation: Provider-reported explanation, when given.
     """
+
+    breaker_neutral: ClassVar[bool] = True
 
     def __init__(
         self,

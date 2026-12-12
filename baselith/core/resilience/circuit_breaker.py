@@ -136,8 +136,19 @@ class CircuitBreaker:
                 logger.info(f"Circuit {self.name}: HALF_OPEN -> CLOSED")
                 self._state = CircuitState.CLOSED
 
-    def _record_failure(self, _exc: BaseException) -> None:
-        """Record failed call."""
+    def _record_failure(self, exc: BaseException) -> None:
+        """Record failed call.
+
+        An exception that marks itself ``breaker_neutral`` is not a failure of
+        the dependency: the service answered, and the answer was "no" to this
+        one request (a malformed payload, a policy refusal). Counting it would
+        let one caller's bad request open the breaker for every caller — five
+        rejected schemas from one page took a healthy LLM provider out for the
+        whole deployment. It counts as the service answering instead.
+        """
+        if getattr(exc, "breaker_neutral", False):
+            self._record_answered()
+            return
         with self._sync_lock:
             self._stats.failures += 1
             self._stats.total_failures += 1
@@ -150,6 +161,19 @@ class CircuitBreaker:
             elif self._state == CircuitState.HALF_OPEN:
                 logger.warning(f"Circuit {self.name}: HALF_OPEN -> OPEN")
                 self._state = CircuitState.OPEN
+
+    def _record_answered(self) -> None:
+        """The dependency answered, though the call raised: proof it is up.
+
+        Clears the consecutive-failure streak and closes a half-open circuit,
+        exactly as a success would, but leaves the success tally alone so the
+        statistics still say what the callers got.
+        """
+        with self._sync_lock:
+            self._stats.failures = 0
+            if self._state == CircuitState.HALF_OPEN:
+                logger.info(f"Circuit {self.name}: HALF_OPEN -> CLOSED")
+                self._state = CircuitState.CLOSED
 
     def __call__(self, func: Callable[..., T]) -> Callable[..., Any]:
         """Decorator usage — supports sync, async, and async-generator functions."""

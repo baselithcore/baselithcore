@@ -78,6 +78,20 @@ success at generator construction and any mid-stream error was a silent no-op, s
 a failing streaming LLM call never tripped the breaker. A fully consumed stream
 records a success; a stream abandoned before completion records nothing.
 
+### Answers are not outages
+
+An exception class that sets `breaker_neutral = True` is not counted as a
+failure. Such an error means the dependency answered, and the answer was "no"
+for this one request, so it counts as a sign of health. It clears the streak of
+consecutive failures and closes a half-open circuit, but it is not added to the
+success count. The LLM taxonomy marks `LLMClientError` (a 4xx other than 429: a
+malformed payload, an unknown model, a bad key) and `LLMRefusalError` this way.
+Without it, one caller's bad requests opened the provider's breaker for every
+caller. In production, five rejected structured-output schemas from one page
+tripped the Anthropic breaker, and the next user's chat turn failed with
+`circuit_open` on a healthy provider. Outages (5xx, timeouts, connection errors,
+rate limits) still count as before.
+
 ### Circuit States
 
 ```mermaid

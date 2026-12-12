@@ -41,6 +41,9 @@ from baselith.core.services.llm.providers._anthropic_request import (
     build_request_kwargs,
     resolve_tool_choice,
 )
+from baselith.core.services.llm.providers._anthropic_schema import (
+    json_schema_format,
+)
 from baselith.core.services.llm.stop_reasons import stop_details_from
 from baselith.core.services.llm.tool_calling import (
     LLMResult,
@@ -144,10 +147,7 @@ def _build_create_kwargs(
         # Merged, not assigned: adaptive thinking may already have put an
         # effort tier in output_config, and a caller may have added keys.
         output_config = dict(create_kwargs.get("output_config") or {})
-        output_config["format"] = {
-            "type": "json_schema",
-            "schema": response_format.schema,
-        }
+        output_config["format"] = json_schema_format(response_format.schema)
         create_kwargs["output_config"] = output_config
     return create_kwargs
 

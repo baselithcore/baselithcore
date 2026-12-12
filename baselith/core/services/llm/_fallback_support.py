@@ -24,6 +24,7 @@ from baselith.core.resilience.circuit_breaker import CircuitState, get_circuit_b
 from baselith.core.services.llm.policy import SUPPORTED_PROVIDERS
 
 if TYPE_CHECKING:
+    from baselith.core.config.services import LLMConfig
     from baselith.core.services.llm.service import LLMService
 
 logger = get_logger(__name__)
@@ -63,6 +64,37 @@ def _breaker_open(provider: str) -> bool:
     return get_circuit_breaker(f"{provider}_provider").state == CircuitState.OPEN
 
 
+def _credential_source(base: LLMService, provider: str) -> LLMConfig:
+    """The config a fallback stage on *provider* takes its key and endpoint from.
+
+    Normally the base service's own config. But a base built for a per-plugin
+    pin is a clone whose primary ``api_key`` was replaced with the pinned
+    provider's key, and on a deployment whose default provider reads its key
+    from that primary field (``LLM_OPENAI_API_KEY`` is an alias of
+    ``LLM_API_KEY``) the default provider's credential is gone from the clone.
+    The chain itself is the deployment's (``LLM_FALLBACK_CHAIN``), so a stage
+    on the deployment's default provider then failed with "API key is
+    required" while the key sat in the environment, and an outage of the
+    pinned provider became a total one. Such a stage reads the central config
+    — only when the base inherited the deployment's chain unchanged, so a
+    service built from a config of its own never borrows the central key.
+    """
+    from baselith.core.config import get_llm_config
+    from baselith.core.services.llm.runtime import api_key_from_config
+
+    own = base.config
+    if own.provider == provider or api_key_from_config(own, provider) is not None:
+        return own
+    central = get_llm_config()
+    if (
+        central.provider == provider
+        and own.fallback_chain == central.fallback_chain
+        and api_key_from_config(central, provider) is not None
+    ):
+        return central
+    return own
+
+
 def _clone_service(base: LLMService, provider: str, model: str) -> LLMService:
     """A cached LLMService clone for a fallback stage (built on first use)."""
     key = (provider, model)
@@ -76,17 +108,18 @@ def _clone_service(base: LLMService, provider: str, model: str) -> LLMService:
         from baselith.core.services.llm.runtime import api_base_for, api_key_for
         from baselith.core.services.llm.service import LLMService
 
+        source = _credential_source(base, provider)
         config = base.config.model_copy(
             update={
                 "provider": provider,
                 "model": model,
-                "api_key": api_key_for(base.config, provider),
+                "api_key": api_key_for(source, provider),
                 # Endpoints are per-provider. Carrying the primary's URL into a
                 # fallback stage aims it at the wrong server — the classic
                 # shape being a hosted default with ``ollama:…`` behind it,
                 # where the local stage would dial the hosted gateway and
                 # stall until the read timeout.
-                "api_base": api_base_for(base.config, provider),
+                "api_base": api_base_for(source, provider),
                 # A clone must never recurse into its own fallback chain.
                 "fallback_chain": "",
             }
