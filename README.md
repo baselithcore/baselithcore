@@ -19,15 +19,27 @@
 
 [Quick start](#quick-start) · [Plugins](#plugins) · [Operating it](#operating-it) · [Architecture](#architecture) · [Docs](https://docs.baselithcore.xyz) · [Marketplace](https://marketplace.baselithcore.xyz) · [Changelog](https://github.com/baselithcore/baselithcore/blob/main/CHANGELOG.md)
 
-BaselithCore is a Python orchestration engine for agentic AI. Execution is
-checkpointed as a run proceeds, so an interrupted process resumes from its last
-completed step instead of replaying side effects. Every request carries a budget
-for iterations, tool calls, tokens and USD, and every step emits OpenTelemetry
-spans and Prometheus metrics with real cost attached.
+<p align="center">
+  <a href="https://github.com/baselithcore/baselithcore/blob/main/media/baselithcore-overview.mp4">
+    <img src="https://raw.githubusercontent.com/baselithcore/baselithcore/main/media/baselithcore-overview-poster.jpg"
+         alt="Play the BaselithCore overview video. Title card: Agents work in the demo. They break in production."
+         width="860">
+  </a>
+  <br>
+  <a href="https://github.com/baselithcore/baselithcore/blob/main/media/baselithcore-overview.mp4">Watch the 49-second overview</a> (no audio):
+  durable execution, budgets and approvals, guardrails, observability, interoperability and compliance evidence.
+</p>
 
-- **Durable.** Checkpoint/resume, replayable tool steps, state history and fork/rewind. A `SIGKILL` mid-run recovers without repeating a side effect.
-- **Controlled.** Autonomy gating, durable human approvals, per-request budgets, prompt-injection guardrails and sandboxed code execution, fail-closed by default.
-- **Complete and self-hosted.** Evaluation, LLM-as-judge, red-teaming, tracing, metrics, Helm and Terraform are built in. Opt-in EU AI Act, GDPR, NIS2 and DORA primitives write their evidence while the system runs.
+BaselithCore is a Python orchestration engine for agentic AI that has to keep
+working outside a demo. It builds the properties a production agent needs into
+the runtime (surviving a crash, staying inside a budget, treating tool output as
+untrusted, and leaving evidence of what it did) instead of leaving every team to
+write them again.
+
+- **Durable.** Execution is checkpointed as a run proceeds, so an interrupted process resumes from its last completed step instead of replaying side effects. Checkpoint/resume, replayable tool steps, state history and fork/rewind; a `SIGKILL` mid-run recovers without repeating a side effect.
+- **Controlled.** Every request carries a budget for iterations, tool calls, tokens and USD. Autonomy gating, durable human approvals, prompt-injection guardrails and sandboxed code execution are fail-closed by default.
+- **Observable.** Every step emits OpenTelemetry spans and Prometheus metrics with the real cost attached, so a slow or expensive run is one query away.
+- **Complete and self-hosted.** Evaluation, LLM-as-judge, red-teaming, Helm and Terraform are built in. Opt-in EU AI Act, GDPR, NIS2 and DORA primitives write their evidence while the system runs.
 
 > **Stable since 1.0.** The public `baselith` API follows Semantic Versioning:
 > a breaking change waits for a major release and a deprecation cycle. Coming
@@ -76,11 +88,8 @@ docker compose --env-file configs/.env.docker.core -f docker-compose.core.yml up
 baselith doctor && curl --fail http://localhost:8000/health
 ```
 
-<p align="center">
-  <img src="https://raw.githubusercontent.com/baselithcore/baselithcore/main/media/demo-runtime.gif"
-       alt="The Compose stack coming up: each container reaching Healthy, then /health answering ok"
-       width="720">
-</p>
+`--wait` returns once every container reports healthy, and the final
+`curl --fail` prints `{"status":"ok"}` from the liveness probe.
 
 In a project created by `baselith init`, `baselith up` does the same in one
 command. Optional capabilities (RAG, browser automation, OCR, extra providers
