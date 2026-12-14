@@ -27,9 +27,13 @@ MASKED_HEADER_VALUE = "***"
 #: Fixed codes a delivery record's ``last_error`` may carry. The guard's own
 #: wording ("resolves to a blocked address (10.0.0.5)") is an internal-network
 #: oracle for whoever can read the record; it goes to the operator log only.
+#: A transport failure is recorded as its class name (``ConnectError``), never
+#: its message, for the same reason.
 ERROR_SSRF_BLOCKED = "ssrf_blocked"
 ERROR_INSECURE_CREDENTIAL = "insecure_credential_transport"
-_FIXED_ERROR_CODES = (ERROR_SSRF_BLOCKED, ERROR_INSECURE_CREDENTIAL)
+#: One attempt ran past its deadline (``WEBHOOK_TIMEOUT_SECONDS``, all phases).
+ERROR_TIMEOUT = "timeout"
+_FIXED_ERROR_CODES = (ERROR_SSRF_BLOCKED, ERROR_INSECURE_CREDENTIAL, ERROR_TIMEOUT)
 _HTTP_STATUS_ERROR = re.compile(r"^http_\d{3}$")
 #: A transport error's text is cut to this many characters in a view.
 _MAX_ERROR_CHARS = 200

@@ -48,6 +48,34 @@ dependency audit failed on them, and no version could be pinned to avoid them.
 
 ---
 
+## Webhook delivery: one deadline per attempt, the response body is not read, transport errors store their class
+
+**What changes.** See [Webhooks › Delivery, retries & dead-lettering](../core-modules/webhooks.md#delivery-retries-dead-lettering).
+
+1. **`WEBHOOK_TIMEOUT_SECONDS` is the whole attempt.** It used to be handed to the
+   HTTP client as a per-read timeout, so an endpoint that answered one byte at a
+   time never ran out. It now bounds connect, TLS, the request and the response
+   headers together (default 10 s), and an attempt that runs past it is recorded
+   with `last_error = "timeout"`. A receiver that legitimately needs longer than
+   that to send its status line must be given a larger value.
+2. **The response body is never read, and no cookie is kept.** Only the status line
+   is used; the connection is closed with whatever the receiver was still sending,
+   so a receiver can no longer make the relay buffer a large or endless body. The
+   relay's client used to store every `Set-Cookie` and send it to the next receiver
+   at the same address; it now keeps none.
+3. **`last_error` of a transport failure is the exception class** (`ConnectError`,
+   `ReadError`), no longer `ConnectError: <message>`. The message named the
+   address that was tried and why it failed; it is in the operator log
+   (`webhook_delivery_attempt_failed`). A consumer that matched on the text after
+   the colon must match the class, or read the log.
+
+**Restore the old behaviour.** For 1, raise `WEBHOOK_TIMEOUT_SECONDS` (it is also the
+bound that sizes `WEBHOOK_OUTBOX_LEASE_SECONDS`). Items 2 and 3 have no switch: reading
+a receiver's body was never used, a cookie between tenants was never intended, and
+the message is a leak of the network layout.
+
+---
+
 ## Logs and traces: every line correlated, the file sink writes JSON, responses name their trace
 
 **What changes.** Log lines, error bodies and responses now carry the ids that join
