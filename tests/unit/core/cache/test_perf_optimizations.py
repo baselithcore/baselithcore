@@ -1,8 +1,8 @@
 """Regression tests for cache-layer performance optimizations.
 
 Locks two behaviors:
-- Redis cache keys (now orjson-serialized) stay deterministic regardless of
-  dict insertion order.
+- Redis cache keys (serialized with sorted keys) stay deterministic regardless
+  of dict insertion order.
 - The semantic cache memoizes query embeddings, so a repeated prompt does not
   re-run sentence-transformer inference.
 """
@@ -49,15 +49,15 @@ class TestRedisKeySerialization:
         value = {"a": [1, 2, 3], "b": "text"}
         assert cache._deserialize_value(cache._serialize_value(value)) == value
 
-    def test_value_serialized_with_orjson_bytes(self, cache: RedisTTLCache) -> None:
-        # Values now use orjson (returns bytes) instead of stdlib json, matching
-        # the serializer already used for keys.
-        import orjson
+    def test_value_serialized_as_codec_bytes(self, cache: RedisTTLCache) -> None:
+        # Values are written by the JSON codec (bytes), the serializer already
+        # used for keys.
+        from baselith.core.utils import jsoncodec
 
         value = {"nested": {"k": [1, 2, 3]}, "txt": "x"}
         payload = cache._serialize_value(value)
         assert isinstance(payload, bytes)
-        assert payload == orjson.dumps(value)
+        assert payload == jsoncodec.dumps(value)
         assert cache._deserialize_value(payload) == value
 
 

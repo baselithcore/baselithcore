@@ -647,12 +647,16 @@ Representative single-machine run (Python 3.12):
 | cursor paginate (1k seq) | 832,747 | 1.201 |
 | per-tenant key derive (HKDF) | 105,422 | 9.486 |
 | field encrypt+decrypt (AES-GCM) | 293,325 | 3.409 |
-| orjson dumps | 2,978,784 | 0.336 |
-| stdlib json.dumps | 274,173 | 3.647 |
+| JSON codec dumps | 395,269 | 2.530 |
+| stdlib json.dumps | 410,574 | 2.436 |
 
 Every request-path primitive is **sub-10µs**; most are well under 1µs. The
-`orjson`-vs-stdlib row (≈10× faster) is why response serialization uses `orjson`
-throughout. Numbers are **indicative and machine-specific** — run the harness on
+JSON codec row is the stdlib C encoder behind a thin wrapper (native `datetime`,
+`UUID`, `Enum` and dataclass support, `NaN` written as `null`), so it tracks plain
+`json.dumps`. A native JSON extension is several times faster, but the one the
+framework used had four memory-safety advisories with no fixed release (see the
+[upgrade notes](upgrade-notes.md)), and the cost is microseconds on a response
+payload. Numbers are **indicative and machine-specific** — run the harness on
 your own hardware before quoting; use them for relative comparison and
 regression spotting. See `benchmarks/README.md`.
 

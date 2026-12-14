@@ -29,7 +29,6 @@ import os
 from pathlib import Path
 from typing import Any
 
-import orjson
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field, SecretStr
 
@@ -38,6 +37,7 @@ from baselith.core.middleware.platform_guard import platform_admin_or_job
 from baselith.core.plugins.registry import PluginRegistry
 from baselith.core.security.http import create_hardened_async_client
 from baselith.core.security.ssrf import SsrfError
+from baselith.core.utils import jsoncodec
 
 from .backstage_provider import BackstageProvider
 
@@ -145,9 +145,9 @@ async def get_all_entities(
     # pattern) also export an API entity built from their own OpenAPI (see .mounts).
     payload = await provider.get_provider_payload(registry, routes=request.app.routes)
 
-    # Serialize once with orjson: the same canonical bytes feed both the ETag
-    # digest and the response body (the old stdlib-json path serialized twice).
-    body = orjson.dumps(payload, option=orjson.OPT_SORT_KEYS, default=str)
+    # Serialize once: the same canonical bytes feed both the ETag digest and
+    # the response body (an earlier path serialized twice).
+    body = jsoncodec.dumps(payload, sort_keys=True, default=str)
     digest = hashlib.sha256(body).hexdigest()
     etag = f'W/"{digest[:32]}"'
     if request.headers.get("if-none-match") == etag:

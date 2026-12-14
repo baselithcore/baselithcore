@@ -30,11 +30,11 @@ import hashlib
 from dataclasses import dataclass
 from typing import Any
 
-import orjson
 from starlette.types import Message, Receive, Scope, Send
 
 from baselith.core.auth import AuthUser
 from baselith.core.middleware._auth_memo import resolve_user
+from baselith.core.utils import jsoncodec
 
 
 async def idempotency_problem(
@@ -154,7 +154,7 @@ def encode_entry(
     target_sha256: str | None = None,
 ) -> bytes:
     """Serialise a captured response (and its request fingerprint) for Redis."""
-    encoded: bytes = orjson.dumps(
+    encoded: bytes = jsoncodec.dumps(
         {
             "status": status,
             "headers": [[k.decode("latin-1"), v.decode("latin-1")] for k, v in headers],
@@ -169,7 +169,7 @@ def encode_entry(
 def decode_entry(stored: Any) -> StoredResponse | None:
     """Parse a stored entry (bytes or str); ``None`` when it is corrupt."""
     try:
-        payload = orjson.loads(stored)
+        payload = jsoncodec.loads(stored)
         digest = payload.get("body_sha256")
         target = payload.get("target_sha256")
         return StoredResponse(

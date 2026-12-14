@@ -87,8 +87,8 @@ def _cases() -> list[Case]:
     def _encrypt_roundtrip() -> None:
         enc.decrypt(enc.encrypt("sensitive-field-value"))
 
-    # JSON serialization (orjson vs stdlib) on a representative payload
-    import orjson
+    # JSON serialization (the framework's codec vs plain stdlib) on a representative payload
+    from baselith.core.utils import jsoncodec
 
     payload = {"answer": "x" * 200, "sources": [{"id": i} for i in range(20)]}
 
@@ -124,7 +124,7 @@ def _cases() -> list[Case]:
             50_000,
         ),
         Case("field encrypt+decrypt (AES-GCM)", _encrypt_roundtrip, 100_000),
-        Case("orjson dumps", lambda: orjson.dumps(payload), 200_000),
+        Case("JSON codec dumps", lambda: jsoncodec.dumps(payload), 200_000),
         Case("stdlib json.dumps", lambda: json.dumps(payload), 200_000),
         Case(
             "event stream append+read+ack (in-memory)",

@@ -12,12 +12,12 @@ import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import orjson
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from baselith.core.middleware.idempotency import IdempotencyMiddleware, _jwt_exp
+from baselith.core.utils import jsoncodec
 
 # Replay/storage require a credential that verifies; see the conftest fixture.
 pytestmark = pytest.mark.usefixtures("idem_verified_credentials")
@@ -48,7 +48,7 @@ class _RecordingRedis:
 
 def _jwt(claims: dict) -> str:
     def b64(obj: dict) -> str:
-        return base64.urlsafe_b64encode(orjson.dumps(obj)).decode().rstrip("=")
+        return base64.urlsafe_b64encode(jsoncodec.dumps(obj)).decode().rstrip("=")
 
     return f"{b64({'alg': 'HS256', 'typ': 'JWT'})}.{b64(claims)}.sig"
 

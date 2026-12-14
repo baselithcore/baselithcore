@@ -253,11 +253,10 @@ behavior-preserving:
 
 ## Checkpoint serialization
 
-`PostgresCheckpointStore.save` uses **orjson** (~10–20× faster than stdlib
-`json`) and, once the payload exceeds **256 KB**, pushes the dump off the
-event loop with `asyncio.to_thread`. Serialization stays strict (no
-`default=` fallback): a non-JSON-serializable step result fails loudly,
-exactly as before.
+`PostgresCheckpointStore.save` serializes with the JSON codec and, once the
+payload exceeds **256 KB**, pushes the dump off the event loop with
+`asyncio.to_thread`. Serialization stays strict (no `default=` fallback): a
+non-JSON-serializable step result fails loudly, exactly as before.
 
 On top of that, per-tool-step persistence is now **incremental**:
 `CheckpointManager.run_step` calls the store's optional `save_step()`
@@ -433,9 +432,9 @@ attribute table and the deprecation notes are in
   on bulk replies such as `mget` of cached LLM payloads). RESP3 (`protocol=3`)
   is deliberately NOT enabled — it changes some reply shapes and buys nothing
   without client-side caching.
-- **Idempotency replay via orjson.** The `Idempotency-Key` middleware
-  serializes/parses stored responses with orjson; entries written by the
-  previous stdlib-json code still parse.
+- **Idempotency replay.** The `Idempotency-Key` middleware serializes/parses
+  stored responses with the JSON codec; entries written by an earlier encoder
+  still parse.
 - **Token estimation off-loop.** `estimate_tokens_async` mirrors
   `estimate_tokens` but runs the exact tiktoken encode in a worker thread for
   texts over 64 KiB (the LLM service uses it on all request paths); small

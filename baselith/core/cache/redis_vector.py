@@ -28,9 +28,8 @@ from __future__ import annotations
 
 from typing import Any, cast
 
-import orjson
-
 from baselith.core.cache.redis_cache import RedisTTLCache, _json_default
+from baselith.core.utils import jsoncodec
 
 __all__ = ["RedisVectorCache"]
 
@@ -52,10 +51,10 @@ class RedisVectorCache(RedisTTLCache[Any, Any]):
         except (TypeError, ValueError):
             # Not a vector (a stray non-numeric value): keep the generic format
             # rather than refuse to cache it.
-            payload: bytes = orjson.dumps(value, default=_json_default)
+            payload: bytes = jsoncodec.dumps(value, default=_json_default)
             return payload
         if vector.ndim != 1:
-            payload = orjson.dumps(value, default=_json_default)
+            payload = jsoncodec.dumps(value, default=_json_default)
             return payload
         body: bytes = vector.tobytes()
         return _BINARY_MARKER + body
@@ -68,4 +67,4 @@ class RedisVectorCache(RedisTTLCache[Any, Any]):
             # ``copy()``: ``frombuffer`` is read-only and callers may normalize
             # in place.
             return np.frombuffer(data, dtype=_DTYPE, offset=1).copy()
-        return cast(Any, orjson.loads(data))
+        return cast(Any, jsoncodec.loads(data))

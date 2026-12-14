@@ -206,9 +206,8 @@ async def test_budget_exceeded_handler_renders_429_problem_document():
     """A BudgetExceededError raised deep in application code must surface as a
     429 problem+json, not the catch-all 500 (Starlette's ExceptionMiddleware
     intercepts it before CostControlMiddleware's own except branch)."""
-    import orjson
-
     from baselith.core.api.errors import budget_exceeded_handler
+    from baselith.core.utils import jsoncodec
 
     request = MagicMock()
     request.url.path = "/chat"
@@ -216,7 +215,7 @@ async def test_budget_exceeded_handler_renders_429_problem_document():
         request, BudgetExceededError("SQL query limit exceeded: 51/50")
     )
     assert response.status_code == 429
-    body = orjson.loads(response.body)
+    body = jsoncodec.loads(response.body)
     assert body["code"] == "budget_exceeded"
     assert body["type"] == "urn:baselith:error:budget_exceeded"
     # The configured thresholds are operator information, not the caller's.

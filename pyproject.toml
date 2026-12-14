@@ -78,7 +78,6 @@ dependencies = [
   # the version that shapes the emitted telemetry was whatever the resolver
   # happened to pick — a dashboard breaking on an unrelated dependency bump.
   "opentelemetry-semantic-conventions>=0.42b0",
-  "orjson>=3.11.7,<4.0",
   # Direct import in baselith/core/plugins/version.py: PEP 440 parsing is what orders
   # plugin prereleases correctly (a string compare put `beta.10` before
   # `beta.2`). It arrives transitively via several deps today — declare it so a

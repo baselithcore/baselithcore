@@ -1891,9 +1891,10 @@ Embeddings are produced through an `EmbedderProtocol` implementation passed to
 embeddings transparently via its model-scoped `embedding_cache`. There is no
 `EmbeddingService` export in `baselith.core.services.vectorstore`.
 
-That cache (`RedisCache`) serialises with orjson, falling back to the stdlib
-encoder for what orjson refuses; the stored text is plain JSON either way, so
-existing entries stay readable. `PgVectorProvider` encodes a vector for the
+That cache (`RedisCache`) serialises with the JSON codec
+(`baselith.core.utils.jsoncodec`); the stored text is plain JSON, and it is
+read back with the stdlib parser, so entries any earlier encoder wrote stay
+readable. `PgVectorProvider` encodes a vector for the
 `vector` type the same way — a JSON array of floats is the pgvector literal.
 Both used to format every float in Python on the event loop, ~0.2 ms per
 1024-dimension vector.

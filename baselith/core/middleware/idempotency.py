@@ -470,7 +470,7 @@ class IdempotencyMiddleware:
         """Persist the entry and drop the lock; ``False`` when nothing was stored."""
         ttl = ttl or self.ttl_seconds
         try:
-            # orjson emits bytes — Redis accepts them directly, and decoding
+            # The codec emits bytes — Redis accepts them directly, and decoding
             # replayed entries accepts bytes and str alike, so entries written
             # by the previous stdlib-json code still parse.
             payload = encode_entry(status, headers, body, body_sha256, target_sha256)

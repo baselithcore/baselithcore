@@ -40,10 +40,10 @@ def _copy_json_shaped(value: Any) -> Any:
     dict/list subclass) is handed to ``deepcopy`` untouched, which keeps the
     result value- and type-identical to a plain ``deepcopy`` of the input.
 
-    A JSON round-trip (``orjson.loads(orjson.dumps(x))``) is ~1.5x faster still
-    but is *not* a deepcopy substitute: orjson silently rewrites tuples to
-    lists, ``datetime``/``UUID`` to strings and NaN/Infinity to ``null``, which
-    would corrupt run state instead of failing loudly.
+    A JSON round-trip (``loads(dumps(x))``) is *not* a deepcopy substitute: it
+    silently rewrites tuples to lists, ``datetime``/``UUID`` to strings and
+    NaN/Infinity to ``null``, which would corrupt run state instead of failing
+    loudly.
     """
     kind = type(value)
     if kind is dict:

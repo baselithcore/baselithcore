@@ -16,7 +16,6 @@ import random
 import time
 
 import httpx
-import orjson
 
 from baselith.core.config.webhooks import WebhookConfig, get_webhook_config
 from baselith.core.observability.logging import get_logger
@@ -25,6 +24,7 @@ from baselith.core.security.cleartext import (
     assert_credentials_may_travel,
 )
 from baselith.core.security.ssrf import SsrfError, SsrfPolicy, resolve_pinned_target
+from baselith.core.utils import jsoncodec
 from baselith.core.utils.logsafe import sanitize_log_value
 from baselith.core.webhooks.signing import (
     RESERVED_DELIVERY_HEADERS,
@@ -97,7 +97,7 @@ class WebhookDispatcher:
         Always returns a recorded :class:`WebhookDelivery` (SUCCESS or FAILED);
         it does not raise on delivery failure — the outcome is on the record.
         """
-        body = orjson.dumps(event.envelope())
+        body = jsoncodec.dumps(event.envelope())
         delivery = WebhookDelivery(
             endpoint_id=endpoint.id,
             event_id=event.id,
