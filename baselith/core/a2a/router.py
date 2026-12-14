@@ -19,12 +19,11 @@ from baselith.core.observability.logging import get_logger
 
 try:
     from fastapi import APIRouter, Request
-    from fastapi.responses import ORJSONResponse, StreamingResponse
+    from fastapi.responses import StreamingResponse
 except ImportError:
     # FastAPI is optional
     APIRouter = None  # type: ignore[assignment, misc]
     Request = None  # type: ignore[assignment, misc]
-    ORJSONResponse = None  # type: ignore[assignment, misc]
     StreamingResponse = None  # type: ignore[assignment, misc]
 
 from baselith.core.auth.principal import acting_as, bound_stream
@@ -33,6 +32,7 @@ from .agent_card import AgentCard
 from .guards import (
     A2A_ERROR_PAYLOAD_TOO_LARGE,
     A2ARateLimitGuard,
+    CodecResponse,
     a2a_max_body_bytes,
     jsonrpc_error_response,
     read_capped_body,
@@ -332,7 +332,7 @@ def create_a2a_router(
             body = _json.loads(raw_body)
         except Exception as e:
             logger.warning(f"Failed to parse request body: {e}")
-            return ORJSONResponse(
+            return CodecResponse(
                 status_code=400,
                 content={
                     "jsonrpc": "2.0",
@@ -366,7 +366,7 @@ def create_a2a_router(
 
         with acting_as(peer):
             response = await server.dispatch(body)
-        return ORJSONResponse(content=response)
+        return CodecResponse(content=response)
 
     @router.get("/health", response_model=A2AHealthResponse)
     async def health() -> dict[str, Any]:

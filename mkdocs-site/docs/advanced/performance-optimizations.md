@@ -520,7 +520,7 @@ aggregation can no longer grow into an unbounded full-table scan.
 - Learning loop: a running score-sum instead of summing the buffer per sample, an
   id→experience index for O(1) feedback lookup, `heapq.nlargest` for top-k
   actions, and a bounded `deque` for the episode history.
-- A2A responses use `ORJSONResponse`; MCP tool-result frames drop pretty-print
+- A2A responses are rendered by the shared JSON codec; MCP tool-result frames drop pretty-print
   indentation and compile each tool's JSON-schema validator once at registration.
 - Marketplace registry indexes plugins by id (O(1) `get_plugin`).
 - Background evaluation fan-out is bounded by a semaphore
