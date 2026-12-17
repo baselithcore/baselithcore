@@ -45,6 +45,9 @@ Opt-in via `COMPLIANCE_ENABLED` (default off); Sacred Core, domain-agnostic.
 | `profile.py` | Deployment posture check across every subsystem |
 | `profile_sources.py` | The posture-requirement seam: `register_profile_requirements`, `unregister_profile_requirements` and `registered_profile_sources`. Core asks for what it provides; a plugin that provides further obligations adds its own requirements at start-up |
 | `evidence.py` | The evidence-collector seam: `EvidenceDraft`, `EvidenceOutcome`, `CollectorSpec`, `register_evidence_collector` and `registered_collectors`. Core ships no collector; a plugin that owns evidence registers its own at start-up |
+| `records_policy.py` | The records-policy seam: `register_records_policy_resolver`, `resolve_records_policy`, `register_policy_consumer` and the `RecordsPolicy` an institution assigns to a plugin. Core keeps no assignment; the plugin that does registers a resolver at start-up |
+| `records_intake.py` | The records-request intake seam: `submit_records_request`, `records_requests_of`, `register_records_intake`, `IntakeUnavailable` and the `RecordsRequestReceipt` a person sees of their own request. Core keeps no register; whatever does registers an intake for a regime at start-up |
+| `egress.py` | Where a call to a model can go and whether a records policy lets it: `Hop`, `model_hops`, `embedding_hop`, `internal_host`, `hop_state`, `check_egress`, `EgressRefused` |
 | `persistence.py` | `RecordExistsError`, `SQLiteAiSystemStore` and `SQLiteJsonStore`, the public base class of the durable stores: subclass it rather than copying the connection setup |
 
 ## Registering a system
@@ -331,6 +334,157 @@ first) and core registers nothing itself: a plugin that owns evidence registers
 its collectors from `initialize`, and core never imports a plugin.
 `registered_collectors()` returns a copy, so a caller cannot mutate the registry
 by editing the result.
+
+## The records-policy seam
+
+A regime that governs a body of records (an education-records law, a health-records
+law) is not a property of the deployment: one deployment can serve several
+institutions, each under a different regime, and each regime reaches some plugins
+and not others. The compliance profile above answers a different question (how the
+*deployment* is configured) and is global. The records-policy seam answers: **for
+this institution and this plugin, which rules apply?**
+
+Core keeps no assignment. Whatever does registers a *resolver* for a regime; a
+plugin subject to the regime registers as a *consumer* and resolves the policy
+before it acts.
+
+```python
+from baselith.core.compliance import (
+    PolicyStatus, register_policy_consumer, register_records_policy_resolver,
+    resolve_records_policy,
+)
+
+# the plugin that stores assignments, at initialize
+register_records_policy_resolver("my-regime", lookup)   # async (plugin, tenant) -> RecordsPolicy | None
+
+# a plugin that applies the regime, at initialize
+register_policy_consumer("my-plugin", "my-regime", reporter=report_for_tenant)
+
+# ... and before it acts
+resolution = await resolve_records_policy("my-regime", "my-plugin", tenant_id)
+if resolution.enforced:           # ASSIGNED, or UNAVAILABLE
+    ...
+```
+
+The four answers are distinct because a consumer acts differently on each:
+
+| Status | Meaning | The consumer |
+| ------ | ------- | ------------ |
+| `ABSENT` | no resolver is registered for the regime | proceeds unchanged: the regime cannot apply here |
+| `UNASSIGNED` | the resolver answered; nothing is assigned to this plugin | proceeds unchanged |
+| `ASSIGNED` | a policy applies (`stale=True` when the resolver could not be reached and the last policy it gave is used) | applies it |
+| `UNAVAILABLE` | a resolver is registered, did not answer, and no earlier answer is known | **refuses** the action rather than assume nothing applies |
+
+`RecordsPolicy` carries what every records regime needs: `access_window_days`,
+`correction_decision_days`, `require_purpose`, the approved `egress` destinations
+(provider and optional host, who approved them, and the basis they cite; empty
+means the records stay on infrastructure the operator runs) and a `version` a
+decision record can cite. Anything one regime adds stays in the plugin that owns
+it. Answers are reused for `CACHE_TTL_SECONDS` (15); call
+`invalidate_records_policy(regime, plugin, tenant)` after a change so the next
+call asks the resolver. An invalidation also wins over an answer still in
+flight: a resolution that began before it discards what it received, writes
+nothing back (neither to the cache nor to the last-known policy) and asks again,
+so a withdrawn policy is never kept alive by a slow resolver.
+
+### Where a call to a model can go
+
+A plugin that sends a person's records to a model needs two answers: where can this
+call end up, and has the institution approved that. `baselith.core.compliance.egress`
+gives both, so every plugin judges "local" the same way.
+
+```python
+from baselith.core.compliance.egress import EgressRefused, check_egress, model_hops
+
+hops = model_hops(llm_service, local_providers=("ollama", "vllm"))
+try:
+    await check_egress(hops, regime="ferpa", plugin="my-plugin", tenant=institution)
+except EgressRefused as refused:      # .code, .provider
+    ...                               # records_policy_unavailable | provider_not_approved
+```
+
+- **`model_hops(service, local_providers)`** lists every hop of a call: the pinned
+  model, then each provider of its fallback chain. A hop is local only when its provider
+  is on the operator's list **and** its endpoint is on the operator's own network. The
+  endpoint is the one the funnel itself would dial (`api_base_for`, `vllm_endpoints`,
+  `OLLAMA_HOST`), and a fallback stage is read on the configuration the funnel builds that
+  stage from (the funnel's own `_credential_source` and `_stage_overrides`, applied to the
+  same base, and its stage cache is keyed by the endpoints a stage dials, so a stage built
+  for another base is never served instead), so a provider *called* `vllm` pointed at a hosted server is not local, and a
+  local model with a hosted fallback is stopped at the fallback. A hop with **no**
+  endpoint is local only for the providers that run here by default (`ollama`, `vllm`,
+  `huggingface_local`, `local`): an allow-listed provider whose SDK default is its
+  vendor's host is not shown to be on the operator's network. A stage that cannot be
+  resolved is not local.
+- **`internal_host(host)`** decides the operator's network. An IP address is judged by the
+  address alone, against an explicit list: loopback, `10/8`, `172.16/12`, `192.168/16`,
+  link-local, `fc00::/7`, `fe80::/10` and "this host" (an IPv4-mapped IPv6 address counts as
+  its IPv4 address). A name counts when it is `localhost`, a single label or ends in
+  `.svc`, `.cluster.local` or `.local`. A spelling the resolver would read as an address in
+  a form that is not read here (`2130706433`, `0x7f.1`, `0177.0.0.1`, a malformed IPv6
+  literal) is **never** taken for a service name: it is not local.
+- **`embedding_hop()`** is the `embeddings` hop of a plugin that ranks text with the
+  deployment's embedding service: local for a model loaded in this process or a server on
+  the operator's network, `None` when none is configured, and *not local* when the
+  configuration cannot be read (never `None`: "could not tell" is not "nowhere"). Append it
+  to the model hops before `check_egress`.
+- **`check_egress(hops, regime=, plugin=, tenant=)`** applies the policy of the
+  institution that owns the records. Nothing is checked when no policy applies. When one
+  does, a local hop is open and every other hop must be one of the policy's approved
+  destinations (provider, and host when the approval names one), or the call is refused
+  with `provider_not_approved` naming the provider. A policy that cannot be read and was
+  never known refuses with `records_policy_unavailable`; one that was known is used,
+  marked stale, while the resolver is down.
+- The approval is the institution's own determination (a contract, a school-official
+  designation). The module records nothing about it and judges nothing about it.
+
+### The records-request intake seam
+
+A regime that gives a person the right to see the records an institution keeps about
+them also obliges the institution to answer within a fixed time counted **from
+receipt**. The register that keeps that clock is one plugin; the person is in another
+one, the product they use every day. `baselith.core.compliance.records_intake` is the
+door between them, and it is a seam rather than an event on purpose: the event bus
+delivers to every subscriber and swallows what a handler raises, so a request whose
+handler failed would look sent while nothing existed and no clock was running.
+
+```python
+from baselith.core.compliance import (
+    IntakeUnavailable, records_requests_of, register_records_intake,
+    submit_records_request,
+)
+
+# the plugin that keeps the register, at initialize (an object with two coroutines)
+register_records_intake("my-regime", intake)
+#   submit(tenant_id, subject_id, *, channel, actor) -> RecordsRequestReceipt
+#   requests_of(tenant_id, subject_id) -> Sequence[RecordsRequestReceipt]
+
+# a plugin the person uses, from a route behind its own sign-in
+try:
+    receipt = await submit_records_request(
+        "my-regime", user_id, channel="my-plugin", actor=user_id
+    )
+except IntakeUnavailable:
+    ...   # the request was NOT received: say so, and say where else to send it
+```
+
+- **The institution is never an argument.** It is the tenant the platform resolved for
+  the caller (`get_tenant_or_default()`), so a plugin cannot open a request in another
+  institution's register.
+- **The subject is the caller's to state and the plugin's to get right.** Pass the id of
+  the person who is signed in, never a value taken from a request body. The seam checks
+  only that it is present and at most `SUBJECT_MAX` characters.
+- **Not answering is an error, never a receipt.** No intake registered, an intake that
+  raises, or one that takes longer than `INTAKE_TIMEOUT_SECONDS` (10) is
+  `IntakeUnavailable` with a machine `reason` (`no_intake`, `timeout`, `failed`); the
+  text of the underlying error, which can quote a row, is neither kept in the error nor
+  logged. `records_intake_available(regime)` says without I/O whether anything listens.
+- **A receipt shows what the person is entitled to see**: the state, the dates, whether it
+  is overdue, whether identity was confirmed, and (on a submission) `already_open` when an
+  earlier request of theirs still stood. Nothing the institution wrote for itself.
+
+Core imports neither side, so a checkout with no register has no intake, and a plugin
+that asks gets `IntakeUnavailable("no_intake")`.
 
 ## What this module does not do
 

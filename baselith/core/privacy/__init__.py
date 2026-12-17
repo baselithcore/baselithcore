@@ -32,6 +32,16 @@ from baselith.core.privacy.consent import (
     get_consent_service,
     reset_consent_service,
 )
+from baselith.core.privacy.holds import (
+    DestructionHold,
+    HoldQuery,
+    HoldReport,
+    HoldStatus,
+    active_holds,
+    register_hold_source,
+    registered_hold_sources,
+    unregister_hold_source,
+)
 from baselith.core.privacy.postgres import PostgresDataProvider
 from baselith.core.privacy.provider import (
     DataProvider,
@@ -40,6 +50,8 @@ from baselith.core.privacy.provider import (
     RectificationProvider,
     RestrictionProvider,
     RetentionProvider,
+    ScopedExportProvider,
+    ScopedRectificationProvider,
 )
 from baselith.core.privacy.request_service import (
     DsrRequestService,
@@ -83,8 +95,12 @@ __all__ = [
     "DataProvider",
     "DataProviderRegistry",
     "DataSubjectService",
+    "DestructionHold",
     "DictDataProvider",
     "ErasureReport",
+    "HoldQuery",
+    "HoldReport",
+    "HoldStatus",
     "InMemoryAutomatedDecisionStore",
     "InMemoryConsentStore",
     "ObjectionOutcome",
@@ -98,9 +114,12 @@ __all__ = [
     "RetentionProvider",
     "RetentionReport",
     "RetentionScheduler",
+    "ScopedExportProvider",
+    "ScopedRectificationProvider",
     "SQLiteAutomatedDecisionStore",
     "SQLiteConsentStore",
     "SubjectExport",
+    "active_holds",
     "get_automated_decision_registry",
     "get_consent_service",
     "DsrRequest",
@@ -115,6 +134,9 @@ __all__ = [
     "reset_dsr_request_service",
     "get_data_subject_service",
     "register_data_provider",
+    "register_hold_source",
+    "registered_hold_sources",
     "reset_automated_decision_registry",
     "reset_consent_service",
+    "unregister_hold_source",
 ]

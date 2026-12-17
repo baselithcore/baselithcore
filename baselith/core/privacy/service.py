@@ -10,16 +10,20 @@ provider is recorded and does not abort the others.
 from __future__ import annotations
 
 import time
+from collections.abc import Collection, Mapping
 from typing import Any
 
 from baselith.core.observability.audit import AuditEventType, get_audit_logger
 from baselith.core.observability.logging import get_logger
 from baselith.core.privacy._metrics import PRIVACY_RETENTION_SWEEPS_TOTAL
+from baselith.core.privacy.holds import active_holds
 from baselith.core.privacy.provider import (
     DataProviderRegistry,
     RectificationProvider,
     RestrictionProvider,
     RetentionProvider,
+    ScopedExportProvider,
+    ScopedRectificationProvider,
 )
 from baselith.core.privacy.types import (
     ErasureReport,
@@ -69,9 +73,81 @@ class DataSubjectService:
         )
         return bundle
 
+    async def export_subject_scoped(
+        self,
+        subject_id: str,
+        *,
+        tenant_id: str,
+        categories: Collection[str] | None = None,
+    ) -> SubjectExport:
+        """Aggregate what each provider holds for ``subject_id`` in ``tenant_id`` only.
+
+        For an institution answering a request about its own records: a provider
+        that cannot limit its export to one tenant is not asked (it would hand
+        over the other institutions' records too) and is listed in
+        :attr:`SubjectExport.skipped`, so the gap is visible instead of reading
+        as "nothing held".
+        """
+        bundle = SubjectExport(subject_id=subject_id)
+        for provider in self._registry.all():
+            if not isinstance(provider, ScopedExportProvider):
+                bundle.skipped.append(provider.name)
+                continue
+            try:
+                bundle.data[provider.name] = await provider.export_scoped(
+                    subject_id, tenant_id=tenant_id, categories=categories
+                )
+            except Exception as exc:
+                logger.error(
+                    "privacy_export_provider_failed",
+                    extra={"provider": provider.name, "error": type(exc).__name__},
+                )
+                bundle.data[provider.name] = {"error": "export_failed"}
+        await get_audit_logger().log(
+            AuditEventType.PRIVACY_EXPORT,
+            tenant_id=tenant_id,
+            resource=subject_id,
+            action="export_scoped",
+            details={
+                "providers": sorted(bundle.data),
+                "skipped": sorted(bundle.skipped),
+                "categories": sorted(categories) if categories is not None else None,
+            },
+        )
+        return bundle
+
     async def erase_subject(self, subject_id: str) -> ErasureReport:
-        """Erase ``subject_id`` from every provider (right to erasure)."""
+        """Erase ``subject_id`` from every provider (right to erasure).
+
+        A destruction hold on the subject stops the erasure before any provider
+        is reached: the report names the holds and the request stays open until
+        they are released. When the holds cannot be read the erasure stops the
+        same way -- not knowing whether a request is open is not a reason to
+        destroy what it is about.
+        """
         report = ErasureReport(subject_id=subject_id)
+        holds = await active_holds(subject_id=subject_id)
+        if holds.unavailable or holds.holds:
+            report.held = list(holds.hold_ids)
+            report.hold_check_failed = holds.unavailable
+            logger.warning(
+                "AUDIT | PRIVACY | subject erasure DEFERRED | subject=%s holds=%d "
+                "hold_check_failed=%s",
+                subject_id,
+                len(report.held),
+                holds.unavailable,
+            )
+            await get_audit_logger().log(
+                AuditEventType.PRIVACY_ERASE,
+                resource=subject_id,
+                action="erase_deferred",
+                success=False,
+                details={
+                    "held": list(report.held),
+                    "hold_check_failed": report.hold_check_failed,
+                },
+            )
+            return report
         for provider in self._registry.all():
             try:
                 report.erased[provider.name] = await provider.erase(subject_id)
@@ -124,11 +200,14 @@ class DataSubjectService:
                     extra={"provider": provider.name, "error": str(exc)},
                 )
                 report.rectified[provider.name] = 0
+                report.failed.append(provider.name)
         logger.info(
-            "AUDIT | PRIVACY | subject rectification | subject=%s changed=%d unsupported=%d",
+            "AUDIT | PRIVACY | subject rectification | subject=%s changed=%d "
+            "unsupported=%d failed=%d",
             subject_id,
             report.total,
             len(report.unsupported),
+            len(report.failed),
         )
         await get_audit_logger().log(
             AuditEventType.PRIVACY_RECTIFY,
@@ -138,6 +217,71 @@ class DataSubjectService:
                 "fields": sorted(corrections),
                 "rectified": dict(report.rectified),
                 "unsupported": report.unsupported,
+                "failed": report.failed,
+            },
+        )
+        return report
+
+    async def rectify_subject_scoped(
+        self,
+        subject_id: str,
+        corrections: Mapping[str, dict[str, Any]],
+        *,
+        tenant_id: str,
+    ) -> RectificationReport:
+        """Apply corrections an institution decided for its own records.
+
+        ``corrections`` maps a provider name to the change that provider
+        understands (a record and what is wrong with it), so a decision about one
+        record in one plugin reaches that plugin and nothing else. Only the
+        providers named are addressed; the others are not "unsupported", they are
+        simply not part of the decision.
+
+        A named provider that is not registered, or that cannot limit itself to
+        a tenant, is listed in ``unsupported`` (the change was *not* made); one
+        that raised is listed in ``failed``. Neither is reported as a count of
+        zero, because "nothing needed changing" and "could not change it" are
+        different answers to the person who asked.
+        """
+        report = RectificationReport(
+            subject_id=subject_id,
+            corrections={name: dict(change) for name, change in corrections.items()},
+        )
+        for name, change in corrections.items():
+            provider = self._registry.get(name)
+            if not isinstance(provider, ScopedRectificationProvider):
+                report.unsupported.append(name)
+                continue
+            try:
+                report.rectified[name] = await provider.rectify_scoped(
+                    subject_id, dict(change), tenant_id=tenant_id
+                )
+            except Exception as exc:
+                logger.error(
+                    "privacy_rectify_provider_failed",
+                    extra={"provider": name, "error": type(exc).__name__},
+                )
+                report.failed.append(name)
+        logger.info(
+            "AUDIT | PRIVACY | subject rectification (scoped) | subject=%s tenant=%s "
+            "changed=%d unsupported=%d failed=%d",
+            subject_id,
+            tenant_id,
+            report.total,
+            len(report.unsupported),
+            len(report.failed),
+        )
+        await get_audit_logger().log(
+            AuditEventType.PRIVACY_RECTIFY,
+            tenant_id=tenant_id,
+            resource=subject_id,
+            action="rectify_scoped",
+            # Field names only: a corrected value is the personal data itself.
+            details={
+                "providers": {n: sorted(c) for n, c in corrections.items()},
+                "rectified": dict(report.rectified),
+                "unsupported": report.unsupported,
+                "failed": report.failed,
             },
         )
         return report

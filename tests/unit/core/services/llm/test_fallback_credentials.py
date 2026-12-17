@@ -102,3 +102,74 @@ def test_a_base_with_a_chain_of_its_own_never_borrows_the_central_key():
     with patch("baselith.core.config.get_llm_config", return_value=central):
         clone = _clone(_service(own), "openai", "gpt-other")
     assert clone.config.api_key is None
+
+
+# -- a stage is cached by where it dials, and the egress check reads the same place ----------
+
+
+def _two_bases():
+    """Two bases that resolve ``openai:gpt-6-luna`` to different servers.
+
+    The central one has a gateway of the deployment's own; the pinned one (a plugin on
+    Ollama with a key of its own for OpenAI) has no endpoint for it, so its stage dials the
+    vendor's host.
+    """
+    central = _config(
+        **{
+            **CENTRAL,
+            "api_base": "http://gateway.corp.local/v1",
+            "ollama_api_base": None,
+        }
+    )
+    pinned = central.model_copy(
+        update={
+            "provider": "ollama",
+            "model": "qwen",
+            "api_base": None,
+            "openai_api_key": SecretStr("sk-dedicated"),
+        }
+    )
+    return central, pinned
+
+
+def test_two_bases_never_share_a_stage_that_dials_different_servers():
+    central, pinned = _two_bases()
+    _fallback_support._fallback_services.clear()
+    try:
+        with (
+            patch("baselith.core.config.get_llm_config", return_value=central),
+            patch.object(LLMService, "_create_provider", return_value=AsyncMock()),
+        ):
+            first = _fallback_support._clone_service(
+                _service(central), "openai", "gpt-6-luna"
+            )
+            second = _fallback_support._clone_service(
+                _service(pinned), "openai", "gpt-6-luna"
+            )
+            again = _fallback_support._clone_service(
+                _service(central), "openai", "gpt-6-luna"
+            )
+    finally:
+        _fallback_support._fallback_services.clear()
+    assert first.config.api_base == "http://gateway.corp.local/v1"
+    assert second.config.api_base is None
+    assert second is not first
+    assert again is first  # the same base still finds its own stage
+
+
+def test_the_egress_check_reads_the_endpoint_the_stage_dials():
+    from baselith.core.compliance.egress import model_hops
+
+    central, pinned = _two_bases()
+    with patch("baselith.core.config.get_llm_config", return_value=central):
+        on_gateway = model_hops(_service(central), ("openai",))[-1]
+        on_vendor = model_hops(_service(pinned), ("ollama", "openai"))[-1]
+        dialed = {
+            "central": _clone(
+                _service(central), "openai", "gpt-6-luna"
+            ).config.api_base,
+            "pinned": _clone(_service(pinned), "openai", "gpt-6-luna").config.api_base,
+        }
+    assert (on_gateway.host, on_gateway.local) == ("gateway.corp.local", True)
+    assert (on_vendor.host, on_vendor.local) == (None, False)
+    assert dialed == {"central": "http://gateway.corp.local/v1", "pinned": None}

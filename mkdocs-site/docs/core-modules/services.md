@@ -340,7 +340,10 @@ provider fails or its circuit breaker is open — e.g.
 fallback, the default). Each stage is a cached `LLMService` clone with the
 provider's dedicated credentials (`baselith.core.services.llm.fallback_runtime`, whose
 shared machinery lives in `_fallback_support`); a clone never recurses into its
-own chain. The span records `gen_ai.baselith.serving_provider` and
+own chain. The cache is keyed by `(provider, model, endpoints)`: two bases that
+resolve the same `provider:model` to different servers (a gateway of the
+deployment's own, the vendor's host) each get a stage that dials theirs, so
+where a call goes never depends on which base asked first. The span records `gen_ai.baselith.serving_provider` and
 `gen_ai.response.model`, and GenAI metrics are attributed to the provider that
 actually served the call.
 

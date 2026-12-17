@@ -9,6 +9,7 @@ retention sweeps (checked at runtime — it is optional).
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from typing import Any, Protocol, runtime_checkable
 
 from baselith.core.observability.logging import get_logger
@@ -69,6 +70,60 @@ class RestrictionProvider(Protocol):
     def name(self) -> str: ...
 
     async def restrict(self, subject_id: str, restricted: bool) -> int: ...
+
+
+@runtime_checkable
+class ScopedExportProvider(Protocol):
+    """A provider that can export one subject's data from one tenant only.
+
+    :meth:`DataProvider.export` answers for the subject everywhere the provider
+    holds them, which for a deployment with several institutions is every
+    institution. A request an institution answers for its own records must not
+    carry another's, so a provider that can limit itself says so by implementing
+    this method. ``categories`` narrows what is returned to the named kinds of
+    record (the provider's own vocabulary); ``None`` means all of them.
+
+    The provider scopes by the ``tenant_id`` it is given, never by the ambient
+    request tenant: the caller may be a platform operator acting for an
+    institution.
+    """
+
+    @property
+    def name(self) -> str: ...
+
+    async def export_scoped(
+        self,
+        subject_id: str,
+        *,
+        tenant_id: str,
+        categories: Collection[str] | None = None,
+    ) -> Any: ...
+
+
+@runtime_checkable
+class ScopedRectificationProvider(Protocol):
+    """A provider that can correct one subject's records in one tenant only.
+
+    :meth:`RectificationProvider.rectify` applies one flat ``corrections`` map to
+    every record the provider holds for the subject, in every tenant. A
+    correction an institution decides for its own records is narrower: it names
+    a record and a change that only that provider understands, and it must not
+    reach another institution's copy. ``corrections`` is therefore the
+    provider's own vocabulary, addressed to it by name through
+    :meth:`DataSubjectService.rectify_subject_scoped`.
+
+    The provider scopes by the ``tenant_id`` it is given, never by the ambient
+    request tenant, and returns how many records it changed. It raises when it
+    cannot apply the change, which the service reports as a failure rather than
+    as "nothing to change".
+    """
+
+    @property
+    def name(self) -> str: ...
+
+    async def rectify_scoped(
+        self, subject_id: str, corrections: dict[str, Any], *, tenant_id: str
+    ) -> int: ...
 
 
 class DataProviderRegistry:

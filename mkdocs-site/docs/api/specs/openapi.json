@@ -873,7 +873,7 @@
         "type": "string"
       },
       "ErasureResult": {
-        "description": "``POST /privacy/erase`` \u2014 per-provider erased counts.\n\nA provider that failed is listed in ``failed`` and absent from ``erased``.",
+        "description": "``POST /privacy/erase`` \u2014 per-provider erased counts.\n\nA provider that failed is listed in ``failed`` and absent from ``erased``.\nAn erasure stopped by a destruction hold reached no provider: ``deferred`` is\ntrue, ``held`` names the holds, and ``hold_check_failed`` says the holds could\nnot be read at all. The response is then ``202``, never a ``200`` that read as\n\"nothing was held\".",
         "properties": {
           "completed_at": {
             "anyOf": [
@@ -885,6 +885,11 @@
               }
             ],
             "title": "Completed At"
+          },
+          "deferred": {
+            "default": false,
+            "title": "Deferred",
+            "type": "boolean"
           },
           "erased": {
             "additionalProperties": {
@@ -899,6 +904,19 @@
             },
             "title": "Failed",
             "type": "array"
+          },
+          "held": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Held",
+            "type": "array"
+          },
+          "hold_check_failed": {
+            "default": false,
+            "title": "Hold Check Failed",
+            "type": "boolean"
           },
           "subject_id": {
             "title": "Subject Id",
@@ -3266,6 +3284,13 @@
           "generated_at": {
             "title": "Generated At",
             "type": "number"
+          },
+          "skipped": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Skipped",
+            "type": "array"
           },
           "subject_id": {
             "title": "Subject Id",
@@ -8531,7 +8556,7 @@
     "/privacy/erase": {
       "post": {
         "deprecated": true,
-        "description": "Erase all data held for a subject (right to erasure).",
+        "description": "Erase all data held for a subject (right to erasure).\n\n``202`` when a destruction hold stopped the erasure: nothing was erased and\nthe request stays open until the hold is released.",
         "operationId": "erase_subject_privacy_erase_post",
         "requestBody": {
           "content": {
@@ -13258,7 +13283,7 @@
     },
     "/v1/privacy/erase": {
       "post": {
-        "description": "Erase all data held for a subject (right to erasure).",
+        "description": "Erase all data held for a subject (right to erasure).\n\n``202`` when a destruction hold stopped the erasure: nothing was erased and\nthe request stays open until the hold is released.",
         "operationId": "erase_subject_v1_privacy_erase_post",
         "requestBody": {
           "content": {

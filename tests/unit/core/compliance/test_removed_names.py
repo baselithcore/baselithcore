@@ -32,15 +32,21 @@ STAYING = frozenset(
         "ComplianceProfile",
         "ComplianceProfileError",
         "ConformityRecord",
+        "ConsumerCheck",
+        "EgressDestination",
         "EvidenceDraft",
         "EvidenceOutcome",
         "InMemoryAiSystemStore",
         "LifecycleStage",
         "OperatorRole",
+        "PolicyConsumer",
+        "PolicyResolution",
+        "PolicyStatus",
         "ProfileReport",
         "ProhibitedPractice",
         "ProhibitedPracticeError",
         "ProhibitionScreening",
+        "RecordsPolicy",
         "Requirement",
         "RiskCategory",
         "classify_system",
@@ -48,14 +54,21 @@ STAYING = frozenset(
         "enforce_profile",
         "evaluate_profile",
         "get_ai_system_registry",
+        "invalidate_records_policy",
         "obligations_for",
         "register_evidence_collector",
+        "register_policy_consumer",
         "register_profile_requirements",
+        "register_records_policy_resolver",
         "registered_collectors",
+        "registered_policy_consumers",
         "registered_profile_sources",
         "reset_ai_system_registry",
+        "resolve_records_policy",
         "screen_practices",
+        "unregister_policy_consumer",
         "unregister_profile_requirements",
+        "unregister_records_policy_resolver",
     }
 )
 
@@ -129,11 +142,13 @@ REMOVED_MODULES = (
 FINAL_LAYOUT = frozenset(
     {
         "classification",
+        "egress",
         "evidence",
         "persistence",
         "profile",
         "profile_sources",
         "prohibited",
+        "records_policy",
         "registry",
         "types",
     }
@@ -205,7 +220,7 @@ def test_core_compliance_has_no_governance_modules() -> None:
 
 
 def test_all_is_exactly_the_staying_names() -> None:
-    assert len(compliance.__all__) == len(set(compliance.__all__)) == 35
+    assert len(compliance.__all__) == len(set(compliance.__all__)) == 48
     assert set(compliance.__all__) == STAYING
     for name in compliance.__all__:
         assert getattr(compliance, name) is not None
