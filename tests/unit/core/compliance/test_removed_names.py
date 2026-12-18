@@ -37,6 +37,7 @@ STAYING = frozenset(
         "EvidenceDraft",
         "EvidenceOutcome",
         "InMemoryAiSystemStore",
+        "IntakeUnavailable",
         "LifecycleStage",
         "OperatorRole",
         "PolicyConsumer",
@@ -46,7 +47,9 @@ STAYING = frozenset(
         "ProhibitedPractice",
         "ProhibitedPracticeError",
         "ProhibitionScreening",
+        "RecordsIntake",
         "RecordsPolicy",
+        "RecordsRequestReceipt",
         "Requirement",
         "RiskCategory",
         "classify_system",
@@ -56,18 +59,24 @@ STAYING = frozenset(
         "get_ai_system_registry",
         "invalidate_records_policy",
         "obligations_for",
+        "records_intake_available",
+        "records_requests_of",
         "register_evidence_collector",
         "register_policy_consumer",
         "register_profile_requirements",
+        "register_records_intake",
         "register_records_policy_resolver",
         "registered_collectors",
         "registered_policy_consumers",
         "registered_profile_sources",
+        "registered_records_intakes",
         "reset_ai_system_registry",
         "resolve_records_policy",
         "screen_practices",
+        "submit_records_request",
         "unregister_policy_consumer",
         "unregister_profile_requirements",
+        "unregister_records_intake",
         "unregister_records_policy_resolver",
     }
 )
@@ -148,6 +157,7 @@ FINAL_LAYOUT = frozenset(
         "profile",
         "profile_sources",
         "prohibited",
+        "records_intake",
         "records_policy",
         "registry",
         "types",
@@ -220,7 +230,7 @@ def test_core_compliance_has_no_governance_modules() -> None:
 
 
 def test_all_is_exactly_the_staying_names() -> None:
-    assert len(compliance.__all__) == len(set(compliance.__all__)) == 48
+    assert len(compliance.__all__) == len(set(compliance.__all__)) == 57
     assert set(compliance.__all__) == STAYING
     for name in compliance.__all__:
         assert getattr(compliance, name) is not None
