@@ -14,6 +14,8 @@ from __future__ import annotations
 import asyncio
 import random
 import time
+import urllib.request
+from http.cookiejar import Cookie, CookieJar, CookiePolicy
 
 import httpx
 
@@ -35,6 +37,7 @@ from baselith.core.webhooks.store import WebhookStore
 from baselith.core.webhooks.types import (
     ERROR_INSECURE_CREDENTIAL,
     ERROR_SSRF_BLOCKED,
+    ERROR_TIMEOUT,
     DeliveryStatus,
     WebhookDelivery,
     WebhookEndpoint,
@@ -42,6 +45,27 @@ from baselith.core.webhooks.types import (
 )
 
 logger = get_logger(__name__)
+
+
+class _NoCookies(CookiePolicy):
+    """A cookie policy that stores nothing and returns nothing."""
+
+    netscape = True
+    rfc2965 = False
+    hide_cookie2 = False
+
+    def set_ok(self, cookie: Cookie, request: urllib.request.Request) -> bool:
+        return False
+
+    def return_ok(self, cookie: Cookie, request: urllib.request.Request) -> bool:
+        return False
+
+    def domain_return_ok(self, domain: str, request: urllib.request.Request) -> bool:
+        return False
+
+    def path_return_ok(self, path: str, request: urllib.request.Request) -> bool:
+        return False
+
 
 #: Retry jitter only needs to desynchronise clients; SystemRandom keeps
 #: the security scanners quiet without a suppression.
@@ -73,9 +97,14 @@ class WebhookDispatcher:
             # for one hostname could be reused for a different hostname that
             # resolves to the same address (shared CDN edge). One handshake per
             # delivery is the price of never mixing them up.
+            # No cookie jar either: this one client serves every tenant, so a
+            # receiver's ``Set-Cookie`` would be kept for good (memory it
+            # controls) and sent back to whichever receiver shares the pinned IP.
             self._client = httpx.AsyncClient(
                 timeout=self._config.timeout_seconds,
                 follow_redirects=False,
+                # The bare jar: httpx copies a ``Cookies`` into a default one.
+                cookies=CookieJar(policy=_NoCookies()),
                 limits=httpx.Limits(
                     max_connections=self._config.max_connections,
                     max_keepalive_connections=0,
@@ -158,8 +187,12 @@ class WebhookDispatcher:
         last_error: str | None = None
         for attempt in range(1, self._config.max_attempts + 1):
             delivery.attempts = attempt
-            try:
-                status_code = await self._post(endpoint, body, pinned_url, pin_host)
+            status_code, failure = await self._attempt(
+                endpoint, body, pinned_url, pin_host, attempt
+            )
+            if status_code is None:
+                last_error = failure
+            else:
                 delivery.last_status_code = status_code
                 if 200 <= status_code < 300:
                     delivery.status = DeliveryStatus.SUCCESS
@@ -172,13 +205,52 @@ class WebhookDispatcher:
                 # never accept the delivery. Only 408/429 are transient 4xx.
                 if 400 <= status_code < 500 and status_code not in (408, 429):
                     break
-            except httpx.HTTPError as e:
-                last_error = f"{type(e).__name__}: {e}"
 
             if attempt < self._config.max_attempts:
                 await asyncio.sleep(self._backoff(attempt))
 
         return await self._finalize_failure(delivery, error=last_error or "unknown")
+
+    async def _attempt(
+        self,
+        endpoint: WebhookEndpoint,
+        body: bytes,
+        pinned_url: str,
+        pin_host: str,
+        attempt: int,
+    ) -> tuple[int | None, str | None]:
+        """One POST: ``(status, None)``, or ``(None, error code)`` when it failed.
+
+        Only the network call is inside the ``try``: a ``TimeoutError`` raised
+        by the store while recording a delivery is the store's, not the
+        endpoint's, and must not turn a delivered event into a retry.
+        """
+        try:
+            return await self._post(endpoint, body, pinned_url, pin_host), None
+        except TimeoutError:
+            logger.info(
+                "webhook_delivery_attempt_timed_out",
+                extra={
+                    "endpoint_id": endpoint.id,
+                    "tenant_id": endpoint.tenant_id,
+                    "attempt": attempt,
+                },
+            )
+            return None, ERROR_TIMEOUT
+        except httpx.HTTPError as e:
+            # The record keeps the class; the message names the address that
+            # was tried and why it failed, which is for the operator log.
+            logger.info(
+                "webhook_delivery_attempt_failed",
+                extra={
+                    "endpoint_id": endpoint.id,
+                    "tenant_id": endpoint.tenant_id,
+                    "attempt": attempt,
+                    "error": type(e).__name__,
+                    "reason": sanitize_log_value(str(e)),
+                },
+            )
+            return None, type(e).__name__
 
     @staticmethod
     def _static_headers(endpoint: WebhookEndpoint) -> dict[str, str]:
@@ -198,6 +270,10 @@ class WebhookDispatcher:
     ) -> int:
         """Send one signed POST to the pinned IP and return the HTTP status.
 
+        Raises:
+            TimeoutError: The attempt ran past ``timeout_seconds`` in total.
+            httpx.HTTPError: The transport failed.
+
         The request targets ``pinned_url`` (host replaced by the validated IP)
         while ``Host`` and the TLS SNI are set to the original hostname, so the
         connection lands on the exact address vetted by the SSRF guard.
@@ -214,13 +290,20 @@ class WebhookDispatcher:
             ),
             "Host": pin_host,
         }
-        resp = await self._get_client().post(
-            pinned_url,
-            content=body,
-            headers=headers,
-            extensions={"sni_hostname": pin_host},
-        )
-        status_code: int = resp.status_code
+        # The status line is all a delivery needs, so the body is never read:
+        # leaving the ``stream`` block closes the connection with whatever the
+        # endpoint was still sending. ``post`` would buffer it all, and httpx's
+        # timeouts are per read, so an endpoint dripping bytes would also pin
+        # the relay. One deadline covers connect, TLS, request and headers.
+        async with asyncio.timeout(self._config.timeout_seconds):
+            async with self._get_client().stream(
+                "POST",
+                pinned_url,
+                content=body,
+                headers=headers,
+                extensions={"sni_hostname": pin_host},
+            ) as resp:
+                status_code: int = resp.status_code
         return status_code
 
     def _backoff(self, attempt: int) -> float:

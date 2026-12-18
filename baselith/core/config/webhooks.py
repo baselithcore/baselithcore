@@ -32,7 +32,8 @@ class WebhookConfig(AliasedSettings):
         default="memory", alias="WEBHOOK_STORE"
     )
 
-    # Per-delivery HTTP timeout (seconds).
+    # Deadline of one delivery attempt (seconds): connect, TLS, request and the
+    # response headers, all together. The response body is never read.
     timeout_seconds: float = Field(default=10.0, alias="WEBHOOK_TIMEOUT_SECONDS", gt=0)
     # Upper bound on concurrent outbound sockets across all deliveries, so a
     # burst of events to many endpoints cannot open an unbounded number of
