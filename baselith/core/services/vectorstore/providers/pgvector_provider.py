@@ -23,7 +23,6 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-import orjson
 from psycopg.rows import dict_row
 
 from baselith.core.config.vectorstore import get_vectorstore_config
@@ -43,6 +42,7 @@ from baselith.core.services.vectorstore.providers._pgvector_search import (
     bind_vector_once,
     fetch_in_transaction,
 )
+from baselith.core.utils import jsoncodec
 
 logger = get_logger(__name__)
 
@@ -93,7 +93,7 @@ class PgVectorPoint:
 def _row_payload(row: dict[str, Any]) -> dict[str, Any]:
     payload = row.get("payload") or {}
     if isinstance(payload, str):
-        payload = orjson.loads(payload)
+        payload = jsoncodec.loads(payload)
     return payload
 
 
@@ -133,13 +133,13 @@ def _filter_where(
     where: list[str] = []
     if tenant_id:
         where.append("payload @> %s::jsonb")
-        params.append(orjson.dumps({"tenant_id": tenant_id}).decode())
+        params.append(jsoncodec.dumps({"tenant_id": tenant_id}).decode())
     if filter_obj is None:
         return where
     if isinstance(filter_obj, dict):
         if filter_obj:
             where.append("payload @> %s::jsonb")
-            params.append(orjson.dumps(filter_obj).decode())
+            params.append(jsoncodec.dumps(filter_obj).decode())
         return where
     must = getattr(filter_obj, "must", None)
     must_not = getattr(filter_obj, "must_not", None)
@@ -315,7 +315,7 @@ class PgVectorProvider:
             (
                 str(point["id"]),
                 _encode_vector(point["vector"]),
-                orjson.dumps(point.get("payload", {})).decode(),
+                jsoncodec.dumps(point.get("payload", {})).decode(),
             )
             for point in points
         ]

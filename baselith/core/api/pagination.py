@@ -33,7 +33,6 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Annotated, Any
 
-import orjson
 from fastapi import HTTPException, Query
 from pydantic import BaseModel, Field
 
@@ -50,17 +49,23 @@ class PaginationError(ValueError):
 
 def encode_cursor(payload: dict[str, Any]) -> str:
     """Encode a cursor payload into an opaque base64url token."""
-    raw = orjson.dumps(payload)
+    # Imported here, not at module scope: ``api`` is a stable package and the
+    # codec lives in a beta one, an edge the stability baseline records as lazy.
+    from baselith.core.utils import jsoncodec
+
+    raw = jsoncodec.dumps(payload)
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
 
 def decode_cursor(cursor: str) -> dict[str, Any]:
     """Decode an opaque cursor token. Raises :class:`PaginationError` if malformed."""
+    from baselith.core.utils import jsoncodec  # lazy: see ``encode_cursor``
+
     try:
         padded = cursor + "=" * (-len(cursor) % 4)
         raw = base64.urlsafe_b64decode(padded.encode("ascii"))
-        data = orjson.loads(raw)
-    except (binascii.Error, ValueError, orjson.JSONDecodeError) as e:
+        data = jsoncodec.loads(raw)
+    except (binascii.Error, ValueError, jsoncodec.JSONDecodeError) as e:
         raise PaginationError("Invalid pagination cursor") from e
     if not isinstance(data, dict):
         raise PaginationError("Invalid pagination cursor")

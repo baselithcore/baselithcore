@@ -42,7 +42,6 @@ import time
 import uuid
 from typing import Any, AsyncIterator
 
-import orjson
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 
@@ -55,6 +54,7 @@ from baselith.core.models.chat import ChatRequest, ChatResponse
 from baselith.core.observability.logging import get_logger
 from baselith.core.observability.setup import request_id_ctx
 from baselith.core.transparency import TransparencyService, get_transparency_service
+from baselith.core.utils import jsoncodec
 from baselith.plugins.api_routers.routes._sse import (
     DEFAULT_HEARTBEAT_SECONDS,
     HEARTBEAT,
@@ -111,7 +111,7 @@ def last_event_id(request: Request) -> int:
 def sse_error_payload(request_id: str | None = None) -> str:
     """The JSON ``data:`` of the in-band ``event: error`` frame."""
     rid = request_id if request_id is not None else request_id_ctx.get(None)
-    return orjson.dumps(
+    return jsoncodec.dumps(
         {"code": SSE_ERROR_CODE, "detail": SSE_ERROR_DETAIL, "request_id": rid}
     ).decode()
 

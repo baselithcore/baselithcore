@@ -7,7 +7,7 @@ that walk must not break: **the result is indistinguishable from a plain
 ``copy.deepcopy``**, both in value and in type, and the store never shares a
 mutable object with its callers.
 
-The types below are exactly the ones a naive ``orjson`` round-trip would
+The types below are exactly the ones a naive JSON round-trip would
 silently rewrite (tuple to list, ``datetime``/``UUID`` to string, NaN to
 ``None``, int dict keys to strings) — which is why the fast path falls back to
 ``deepcopy`` for them instead.
@@ -115,9 +115,9 @@ class TestCopyState:
         assert copied["big_int"] == 2**70
 
     def test_silently_lossy_types_are_not_coerced(self) -> None:
-        """The dangerous half: values ``orjson`` *encodes* rather than rejects.
+        """The dangerous half: values a JSON encoder writes rather than rejects.
 
-        Nothing here raises on ``orjson.dumps``, so a round-trip guarded only
+        Nothing here raises on a JSON ``dumps``, so a round-trip guarded only
         by ``try/except TypeError`` would sail through and quietly hand back
         lists, strings and ``None`` in place of the original state.
         """

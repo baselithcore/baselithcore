@@ -16,7 +16,7 @@ set and the "served by a fallback" log inline, and a rule added to one of them
 from __future__ import annotations
 
 import threading
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from baselith.core.models.fallback import FallbackOutcome, ProviderAttempt
 from baselith.core.observability.logging import get_logger
@@ -24,6 +24,7 @@ from baselith.core.resilience.circuit_breaker import CircuitState, get_circuit_b
 from baselith.core.services.llm.policy import SUPPORTED_PROVIDERS
 
 if TYPE_CHECKING:
+    from baselith.core.config.services import LLMConfig
     from baselith.core.services.llm.service import LLMService
 
 logger = get_logger(__name__)
@@ -34,8 +35,11 @@ logger = get_logger(__name__)
 _SUPPORTED_PROVIDERS = SUPPORTED_PROVIDERS
 
 # Fallback-stage service clones, shared process-wide and keyed by
-# (provider, model) — mirrors the policy-clone cache in ``runtime``.
-_fallback_services: dict[tuple[str, str], LLMService] = {}
+# (provider, model, endpoints) — mirrors the policy-clone cache in ``runtime``. The endpoints
+# a stage dials belong to the key: two bases can resolve the same ``provider:model`` to
+# different servers (a gateway of the deployment's own, the vendor's host), and a clone built
+# for one must never be served to the other.
+_fallback_services: dict[tuple[str, str, tuple[str, ...]], LLMService] = {}
 _lock = threading.Lock()
 
 
@@ -63,9 +67,74 @@ def _breaker_open(provider: str) -> bool:
     return get_circuit_breaker(f"{provider}_provider").state == CircuitState.OPEN
 
 
+def _credential_source(base: LLMService, provider: str) -> LLMConfig:
+    """The config a fallback stage on *provider* takes its key and endpoint from.
+
+    Normally the base service's own config. But a base built for a per-plugin
+    pin is a clone whose primary ``api_key`` was replaced with the pinned
+    provider's key, and on a deployment whose default provider reads its key
+    from that primary field (``LLM_OPENAI_API_KEY`` is an alias of
+    ``LLM_API_KEY``) the default provider's credential is gone from the clone.
+    The chain itself is the deployment's (``LLM_FALLBACK_CHAIN``), so a stage
+    on the deployment's default provider then failed with "API key is
+    required" while the key sat in the environment, and an outage of the
+    pinned provider became a total one. Such a stage reads the central config
+    — only when the base inherited the deployment's chain unchanged, so a
+    service built from a config of its own never borrows the central key.
+    """
+    from baselith.core.config import get_llm_config
+    from baselith.core.services.llm.runtime import api_key_from_config
+
+    own = base.config
+    if own.provider == provider or api_key_from_config(own, provider) is not None:
+        return own
+    central = get_llm_config()
+    if (
+        central.provider == provider
+        and own.fallback_chain == central.fallback_chain
+        and api_key_from_config(central, provider) is not None
+    ):
+        return central
+    return own
+
+
+def _stage_overrides(source: LLMConfig, provider: str) -> dict[str, Any]:
+    """What a fallback stage on *provider* changes in its base's config, endpoint included.
+
+    The one definition of a stage's endpoint: the clone is built from it and a check of
+    where a call can go (:mod:`baselith.core.compliance.egress`) reads it, so the two cannot
+    disagree.
+    """
+    from baselith.core.services.llm.runtime import api_base_for
+
+    return {
+        "provider": provider,
+        # Endpoints are per-provider. Carrying the primary's URL into a fallback stage aims
+        # it at the wrong server — the classic shape being a hosted default with
+        # ``ollama:…`` behind it, where the local stage would dial the hosted gateway and
+        # stall until the read timeout.
+        "api_base": api_base_for(source, provider),
+        # A clone must never recurse into its own fallback chain.
+        "fallback_chain": "",
+    }
+
+
+def stage_endpoints(config: Any, provider: str) -> tuple[str, ...]:
+    """Every endpoint a call on a stage's *config* dials for *provider* (none: SDK default)."""
+    from baselith.core.services.llm.runtime import api_base_for
+    from baselith.core.services.llm.vllm_endpoints import vllm_endpoints
+
+    if provider == "vllm":
+        return tuple(vllm_endpoints(config))
+    endpoint = api_base_for(config, provider)
+    return (endpoint,) if endpoint else ()
+
+
 def _clone_service(base: LLMService, provider: str, model: str) -> LLMService:
     """A cached LLMService clone for a fallback stage (built on first use)."""
-    key = (provider, model)
+    source = _credential_source(base, provider)
+    stage = base.config.model_copy(update=_stage_overrides(source, provider))
+    key = (provider, model, stage_endpoints(stage, provider))
     service = _fallback_services.get(key)
     if service is not None:
         return service
@@ -73,23 +142,11 @@ def _clone_service(base: LLMService, provider: str, model: str) -> LLMService:
         service = _fallback_services.get(key)
         if service is not None:
             return service
-        from baselith.core.services.llm.runtime import api_base_for, api_key_for
+        from baselith.core.services.llm.runtime import api_key_for
         from baselith.core.services.llm.service import LLMService
 
-        config = base.config.model_copy(
-            update={
-                "provider": provider,
-                "model": model,
-                "api_key": api_key_for(base.config, provider),
-                # Endpoints are per-provider. Carrying the primary's URL into a
-                # fallback stage aims it at the wrong server — the classic
-                # shape being a hosted default with ``ollama:…`` behind it,
-                # where the local stage would dial the hosted gateway and
-                # stall until the read timeout.
-                "api_base": api_base_for(base.config, provider),
-                # A clone must never recurse into its own fallback chain.
-                "fallback_chain": "",
-            }
+        config = stage.model_copy(
+            update={"model": model, "api_key": api_key_for(source, provider)}
         )
         service = LLMService(config=config, enable_cache=False)
         _fallback_services[key] = service

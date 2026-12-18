@@ -33,7 +33,7 @@ python benchmarks/run.py --only workflow
 | Cursor paginate | Every list endpoint page |
 | Per-tenant key derive (HKDF) | Per-tenant field encryption setup |
 | Field encrypt+decrypt (AES-GCM) | Encryption-at-rest read/write |
-| `orjson` vs stdlib `json` | Response serialization |
+| JSON codec vs stdlib `json` | Response serialization |
 | Event stream append+read+ack (in-memory) | The durable event log's consumer-group contract, on a full 10,000-record log |
 | Webhook outbox enqueue+claim+complete (in-memory) | The webhook relay's queue |
 | Workflow step, no-op node (durable and not) | The executor's per-step overhead, with and without a checkpoint write |

@@ -14,7 +14,6 @@ import hashlib
 from types import SimpleNamespace
 from typing import Any
 
-import orjson
 import pytest
 
 from baselith.core.middleware._idempotency_replay import (
@@ -32,6 +31,7 @@ from baselith.core.middleware.csrf import CSRFOriginMiddleware
 from baselith.core.middleware.observability import RequestIdMiddleware
 from baselith.core.middleware.plugin_activation import PluginActivationMiddleware
 from baselith.core.plugins._activation_backoff import PluginActivationBackoffError
+from baselith.core.utils import jsoncodec
 
 PROBLEM = b"application/problem+json"
 
@@ -68,7 +68,7 @@ async def _drive(
     raw = b"".join(
         m.get("body", b"") for m in sent if m["type"] == "http.response.body"
     )
-    return start, dict(start["headers"]), orjson.loads(raw)
+    return start, dict(start["headers"]), jsoncodec.loads(raw)
 
 
 def _assert_problem(

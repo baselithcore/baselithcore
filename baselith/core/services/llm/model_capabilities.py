@@ -18,7 +18,7 @@ differences are *400 errors*, not degradations:
   default has to be the value no family refuses;
 * ``output_config.effort`` gained ``xhigh``/``max`` on Opus 4.7+, Sonnet 5 and
   Fable 5.x only;
-* Fable 5.1 and Mythos 5.1 reject a forced ``tool_choice``.
+* Fable 5.1, Mythos 5.1 and Sonnet 5.5 reject a forced ``tool_choice``.
 
 Encoding that as a lookup table — pure data, no I/O, no SDK import — keeps the
 knowledge in one reviewable place instead of scattered ``if model.startswith``
@@ -203,8 +203,16 @@ _TABLE: dict[str, ModelCapabilities] = {
     "claude-opus-4-8": _MODERN,
     "claude-opus-4-7": _MODERN,
     "claude-opus-4-6": _GEN_4_6,
+    # Sonnet 5.5 rejects a forced ``tool_choice`` (Sonnet 5 does not); the longer
+    # prefix keeps it off the ``claude-sonnet-5`` row below.
+    "claude-sonnet-5-5": _MODERN_NO_FORCED_TOOLS,
     "claude-sonnet-5": _MODERN,
     "claude-sonnet-4-6": _GEN_4_6,
+    # Haiku 5.5 is a modern family (adaptive thinking, no sampling params, every
+    # effort tier up to ``max``, 128K output) and, unlike Sonnet 5.5, takes a
+    # forced ``tool_choice``. Without a row it would be guessed modern and lose
+    # the ``xhigh``/``max`` tiers.
+    "claude-haiku-5-5": _MODERN,
     "claude-haiku-4-5": _HAIKU_4_5,
     "claude-3-5-sonnet": _LEGACY_8K,
     "claude-3-5-haiku": _LEGACY_8K,

@@ -179,7 +179,7 @@ class TenantScopedRedisCache(RedisTTLCache[Any, Any]):
         return self._tenant_prefix()
 
     def _serialize_key(self, key: Any) -> str:
-        # Reuse the parent's digest (orjson + SHA-256) and only re-prefix it.
+        # Reuse the parent's digest (JSON + SHA-256) and only re-prefix it.
         # The digest is hex, so it never contains the separator.
         digest = super()._serialize_key(key).rsplit(":", 1)[-1]
         return f"{self._tenant_prefix()}:{digest}"

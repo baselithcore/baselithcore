@@ -15,8 +15,6 @@ import asyncio
 import base64
 from typing import Any
 
-import orjson
-
 from baselith.core.observability.logging import get_logger
 from baselith.core.security.bounded_body import (
     BOUNDED_ACCEPT_ENCODING,
@@ -30,6 +28,7 @@ from baselith.core.services.voice.errors import (
     VoiceUpstreamError,
 )
 from baselith.core.services.voice.models import STTRequest, TTSRequest, VoiceResponse
+from baselith.core.utils import jsoncodec
 
 logger = get_logger(__name__)
 
@@ -85,8 +84,8 @@ class HttpProviders:
             logger.warning("voice_transport_failed", error_type=type(exc).__name__)
             raise VoiceUpstreamError("the voice server could not be reached") from None
         try:
-            data = orjson.loads(body)
-        except orjson.JSONDecodeError:
+            data = jsoncodec.loads(body)
+        except jsoncodec.JSONDecodeError:
             raise VoiceUpstreamError(
                 "the voice server answered with invalid JSON"
             ) from None

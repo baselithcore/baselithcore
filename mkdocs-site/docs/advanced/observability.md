@@ -201,7 +201,12 @@ SERVICE_VERSION=                    # service.version (defaults to package versi
     instead of it. The structlog chain already stamps `trace_id`/`span_id` on
     every entry (see below); exporting the records hands the backend those
     fields structured, rather than leaving them to be re-parsed out of a
-    scraped file. Records emitted by the export path itself (the OTel SDK,
+    scraped file. Each record is shaped for the OpenTelemetry log data model:
+    the body is the event text, every bound field (`user_id`, `request_id`, …)
+    is an attribute, cut at 4096 characters, and a traceback becomes
+    `exception.type` / `exception.message` / `exception.stacktrace` — see
+    [Log export over OTLP](../core-modules/observability-module.md#log-export-over-otlp-otel_logspy).
+    Records emitted by the export path itself (the OTel SDK,
     gRPC, urllib3) are dropped from the OTLP sink only, because exporting them
     turns one failed batch into an unbounded feedback loop.
 
@@ -550,13 +555,14 @@ Logs are emitted in structured JSON format:
 {
   "timestamp": "2024-01-20T10:30:00.123456Z",
   "level": "info",
-  "message": "Processing request",
+  "event": "Processing request",
   "request_id": "abc123",
   "user_id": "user-456",
   "tenant_id": "tenant-789",
   "action": "chat_completion",
-  "service": "my-plugin",
-  "trace_id": "abc123def456"
+  "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+  "span_id": "00f067aa0ba902b7",
+  "trace_flags": "01"
 }
 ```
 
@@ -567,11 +573,22 @@ Logs are emitted in structured JSON format:
 - Filterable by specific field
 
 !!! tip "Automatic trace ↔ log correlation"
-    When telemetry is enabled, the `add_otel_context` structlog processor
-    injects the active span's `trace_id` and `span_id` (W3C hex) into **every**
-    log entry — no manual plumbing. Click straight from a log line in Loki to
-    the trace in Tempo/Jaeger. It is a no-op when no span is active or the OTel
-    SDK is absent.
+    When telemetry is enabled, every log line written inside a span carries
+    the span's `trace_id` and `span_id` (W3C hex) and `trace_flags` (`01`
+    sampled, `00` not, so a reader knows whether a waterfall exists) — no
+    manual plumbing. That includes lines the application does not write
+    itself: uvicorn's access line, `httpx` and other libraries are stamped
+    with the trace and the `request_id` where the record is created. Click
+    straight from a log line in Loki to the trace in Tempo/Jaeger. Nothing is
+    added when no span is active or the OTel SDK is absent. See
+    [Log ↔ trace correlation](../core-modules/observability-module.md#distributed-tracing-opentelemetry).
+
+!!! info "The file sink writes JSON lines"
+    `BASELITH_LOG_DIR/app.log`, the file sink `ensure_logging_configured()`
+    installs, holds one JSON object per line with the same fields and
+    redaction as the console, written off the event loop. Earlier releases
+    wrote the event dict's Python `repr` there; re-point a shipper that parsed
+    that format.
 
 ### Log Levels
 
@@ -862,7 +879,10 @@ SENTRY_PROFILES_SAMPLE_RATE=0.0   # off by default; raise per investigation
 
 ### Problem: Slow Requests
 
-1. **Open Jaeger** and search trace by request_id
+1. **Open Jaeger** and search by the tag `baselith.request_id=<id>` — the
+   `X-Request-ID` a caller quotes is an attribute of the server span. A client
+   that kept the `traceresponse` response header, or an error body's
+   `trace_id`, can open the trace by id directly
 2. **Identify the longest span** (usually LLM or DB)
 3. **Check metrics** to confirm if it's a pattern
 4. **Solution**: Cache, query optimization, or scaling

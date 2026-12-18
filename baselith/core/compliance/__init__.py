@@ -14,6 +14,9 @@ posture it claims.
 | :mod:`~baselith.core.compliance.profile` | The declared regulatory posture, checked against the configuration |
 | :mod:`~baselith.core.compliance.profile_sources` | The seam through which a plugin adds to what a posture requires |
 | :mod:`~baselith.core.compliance.evidence` | The evidence-collector seam a plugin registers against |
+| :mod:`~baselith.core.compliance.records_policy` | The seam through which an institution's records policy reaches a plugin |
+| :mod:`~baselith.core.compliance.records_intake` | The door through which a person asks, from the plugin they use, to see their records |
+| :mod:`~baselith.core.compliance.egress` | Where a call to a model can go, and whether that policy lets it |
 | :mod:`~baselith.core.compliance.persistence` | The public SQLite JSON-store base and the inventory store |
 
 Opt-in via ``COMPLIANCE_ENABLED``; domain-agnostic infrastructure, so it lives
@@ -62,6 +65,32 @@ from baselith.core.compliance.prohibited import (
     ProhibitionScreening,
     enforce_practices,
     screen_practices,
+)
+from baselith.core.compliance.records_intake import (
+    IntakeUnavailable,
+    RecordsIntake,
+    RecordsRequestReceipt,
+    records_intake_available,
+    records_requests_of,
+    register_records_intake,
+    registered_records_intakes,
+    submit_records_request,
+    unregister_records_intake,
+)
+from baselith.core.compliance.records_policy import (
+    ConsumerCheck,
+    EgressDestination,
+    PolicyConsumer,
+    PolicyResolution,
+    PolicyStatus,
+    RecordsPolicy,
+    invalidate_records_policy,
+    register_policy_consumer,
+    register_records_policy_resolver,
+    registered_policy_consumers,
+    resolve_records_policy,
+    unregister_policy_consumer,
+    unregister_records_policy_resolver,
 )
 from baselith.core.compliance.registry import (
     AiSystemNotFoundError,
@@ -190,4 +219,28 @@ __all__ = [
     "EvidenceOutcome",
     "register_evidence_collector",
     "registered_collectors",
+    # Records-request intake seam
+    "IntakeUnavailable",
+    "RecordsIntake",
+    "RecordsRequestReceipt",
+    "records_intake_available",
+    "records_requests_of",
+    "register_records_intake",
+    "registered_records_intakes",
+    "submit_records_request",
+    "unregister_records_intake",
+    # Records-policy seam
+    "ConsumerCheck",
+    "EgressDestination",
+    "PolicyConsumer",
+    "PolicyResolution",
+    "PolicyStatus",
+    "RecordsPolicy",
+    "invalidate_records_policy",
+    "register_policy_consumer",
+    "register_records_policy_resolver",
+    "registered_policy_consumers",
+    "resolve_records_policy",
+    "unregister_policy_consumer",
+    "unregister_records_policy_resolver",
 ]

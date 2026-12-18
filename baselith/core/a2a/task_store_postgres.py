@@ -23,7 +23,6 @@ from __future__ import annotations
 import time
 from typing import Any
 
-import orjson
 from psycopg.rows import dict_row
 
 from baselith.core.a2a.server import TaskStore
@@ -34,6 +33,7 @@ from baselith.core.db.batched_delete import delete_in_batches
 from baselith.core.db.connection import get_async_cursor, system_tenant_scope
 from baselith.core.db.ddl import skip_runtime_ddl
 from baselith.core.observability.logging import get_logger
+from baselith.core.utils import jsoncodec
 
 logger = get_logger(__name__)
 
@@ -135,12 +135,12 @@ class PostgresTaskStore(TaskStore):
         data = row["data"]
         # psycopg returns JSONB parsed; tolerate a raw string too.
         if isinstance(data, str):
-            data = orjson.loads(data)
+            data = jsoncodec.loads(data)
         return Task.from_dict(data)
 
     async def save(self, task: Task) -> None:
         """Upsert the task by id, scoped to the ambient tenant."""
-        payload = orjson.dumps(task.to_dict()).decode()
+        payload = jsoncodec.dumps(task.to_dict()).decode()
         async with get_async_cursor() as cur:
             await cur.execute(
                 _UPSERT,
@@ -198,14 +198,14 @@ class PostgresTaskStore(TaskStore):
         for row in rows:
             data = row["data"]
             if isinstance(data, str):
-                data = orjson.loads(data)
+                data = jsoncodec.loads(data)
             task = Task.from_dict(data)
             mark_orphaned(task, now - float(row["updated_at"]), max_age_seconds)
             task_ids.append(str(row["task_id"]))
             tenant_ids.append(str(row["tenant_id"]))
             statuses.append(str(row["status"]))
             read_at.append(float(row["updated_at"]))
-            documents.append(orjson.dumps(task.to_dict()).decode())
+            documents.append(jsoncodec.dumps(task.to_dict()).decode())
         async with get_async_cursor() as cur:
             await cur.execute(
                 _FAIL_ORPHANS,

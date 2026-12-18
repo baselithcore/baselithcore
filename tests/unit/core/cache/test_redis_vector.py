@@ -12,11 +12,11 @@ from __future__ import annotations
 from typing import Any
 
 import numpy as np
-import orjson
 import pytest
 
 from baselith.core.cache.redis_cache import RedisTTLCache
 from baselith.core.cache.redis_vector import RedisVectorCache
+from baselith.core.utils import jsoncodec
 
 pytestmark = [pytest.mark.unit]
 
@@ -107,7 +107,7 @@ def test_a_python_list_of_floats_is_stored_as_float32_too() -> None:
 
 
 def test_the_reader_still_accepts_an_entry_written_as_json() -> None:
-    legacy = orjson.dumps(_vector(8).tolist())
+    legacy = jsoncodec.dumps(_vector(8).tolist())
     back = _cache()._deserialize_value(legacy)
     assert back == pytest.approx(_vector(8).tolist())
 
@@ -122,7 +122,7 @@ def test_a_value_that_is_not_a_vector_keeps_the_generic_format() -> None:
 
 def test_a_json_document_never_begins_with_the_marker_byte() -> None:
     for value in ([1.0], {"a": 1}, "x", 3, None):
-        assert orjson.dumps(value)[:1] != b"\x00"
+        assert jsoncodec.dumps(value)[:1] != b"\x00"
 
 
 async def test_get_and_set_round_trip_through_redis() -> None:

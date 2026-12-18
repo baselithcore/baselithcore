@@ -27,6 +27,10 @@ class SubjectExport(BaseModel):
     generated_at: float = Field(default_factory=time.time)
     # provider name -> that provider's exported records for the subject.
     data: dict[str, Any] = Field(default_factory=dict)
+    # Providers left out of a tenant-limited export because they cannot limit
+    # theirs to one tenant. Listed, never silently dropped: a bundle that omits
+    # a provider without saying so reads as "nothing held there".
+    skipped: list[str] = Field(default_factory=list)
 
 
 class ErasureReport(BaseModel):
@@ -35,21 +39,32 @@ class ErasureReport(BaseModel):
     A provider that raised is listed in ``failed`` and absent from ``erased``:
     reporting it as ``0`` would read as "nothing held there" while the data is
     still stored, which is the one answer an erasure request must never give.
+
+    An erasure that a destruction hold stops reaches no provider: ``held`` names
+    the holds, ``erased`` is empty and the request stays open. ``hold_check_failed``
+    says the holds could not be read at all, which stops it the same way.
     """
 
     subject_id: str
     completed_at: float = Field(default_factory=time.time)
     erased: dict[str, int] = Field(default_factory=dict)
     failed: list[str] = Field(default_factory=list)
+    held: list[str] = Field(default_factory=list)
+    hold_check_failed: bool = False
 
     @property
     def total(self) -> int:
         return sum(self.erased.values())
 
     @property
+    def deferred(self) -> bool:
+        """True when a hold, or an unreadable hold source, stopped the erasure."""
+        return bool(self.held) or self.hold_check_failed
+
+    @property
     def complete(self) -> bool:
-        """True only when every provider answered."""
-        return not self.failed
+        """True only when no hold stopped it and every provider answered."""
+        return not self.failed and not self.deferred
 
 
 class RetentionReport(BaseModel):
@@ -87,10 +102,19 @@ class RectificationReport(BaseModel):
     # controller to communicate the rectification to each recipient, so a
     # provider that silently cannot comply must be visible, not omitted.
     unsupported: list[str] = Field(default_factory=list)
+    # A provider that raised: it is also in ``rectified`` with 0 (the shape the
+    # report always had), but 0 alone cannot tell "nothing to change" from "could
+    # not change it", and the controller owes the second one to the subject.
+    failed: list[str] = Field(default_factory=list)
 
     @property
     def total(self) -> int:
         return sum(self.rectified.values())
+
+    @property
+    def complete(self) -> bool:
+        """True when no provider failed and none was unable to rectify."""
+        return not self.failed and not self.unsupported
 
 
 class RestrictionReport(BaseModel):

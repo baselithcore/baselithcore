@@ -265,6 +265,9 @@ def create_app() -> FastAPI:
             "Idempotency-Replayed",
             "Retry-After",
             "X-Request-ID",
+            # W3C Trace Context Level 2: the trace this response belongs to,
+            # so a browser client can link a failed call to its waterfall.
+            "traceresponse",
             "Mcp-Session-Id",
             # RFC 9745 / 5829: a browser client must be able to see that the
             # unprefixed path it calls is deprecated, and where to move.

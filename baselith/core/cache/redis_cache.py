@@ -15,9 +15,8 @@ from collections.abc import Sequence
 from threading import Lock
 from typing import Any, Generic, TypeVar, cast
 
-import orjson
-
 from baselith.core.observability.logging import get_logger
+from baselith.core.utils import jsoncodec
 
 try:
     from redis.asyncio import BlockingConnectionPool, Redis
@@ -63,7 +62,7 @@ def _prune_closed_pools_locked() -> None:
 
 
 def _json_default(obj: Any) -> Any:
-    """Fallback serializer for types not natively supported by orjson.
+    """Fallback serializer for types the JSON codec does not write itself.
 
     ``tolist()`` must be tried before ``__float__``: a multi-element
     ``np.ndarray`` *has* ``__float__`` but raises ``TypeError`` when called,
@@ -139,30 +138,26 @@ class RedisTTLCache(Generic[K, V]):
         return self._ttl + random.randint(0, max(1, self._ttl // 10))  # nosec B311
 
     def _serialize_key(self, key: K) -> str:
-        # orjson is ~5-10x faster than json here and this runs on every cache
-        # operation. OPT_SORT_KEYS keeps the digest deterministic across
-        # processes; OPT_NON_STR_KEYS matches json.dumps' int/float key
-        # coercion. Note: switching serializer OR hash changes the digest, so a
-        # deploy of this change starts with a cold cache (TTL-bounded data).
-        payload = orjson.dumps(
-            key,
-            default=_json_default,
-            option=orjson.OPT_SORT_KEYS | orjson.OPT_NON_STR_KEYS,
-        )
+        # Runs on every cache operation: one call into the C encoder.
+        # ``sort_keys`` keeps the digest deterministic across processes, and a
+        # non-text key (an int, a float, a date) is written as its text, so a
+        # mapping that mixes key types still has one form. Note: switching
+        # serializer OR hash changes the digest, so a deploy of this change
+        # starts with a cold cache (TTL-bounded data).
+        payload = jsoncodec.dumps(key, default=_json_default, sort_keys=True)
         # SHA-256, not SHA-1: this is a non-cryptographic cache-key digest, but
         # SHA-1 trips security scanners (collision weakness) for no benefit here.
         digest = hashlib.sha256(payload, usedforsecurity=False).hexdigest()
         return f"{self._prefix}:{digest}"
 
     def _serialize_value(self, value: V) -> bytes:
-        # orjson returns bytes directly (~5-10x faster than json on the large
-        # payloads stored here) and redis-py accepts bytes. Unlike cache keys,
-        # values don't need digest stability, so no sort-keys option is set.
-        payload: bytes = orjson.dumps(value, default=_json_default)
+        # The codec returns bytes directly and redis-py accepts bytes. Unlike
+        # cache keys, values don't need digest stability, so keys stay unsorted.
+        payload: bytes = jsoncodec.dumps(value, default=_json_default)
         return payload
 
     def _deserialize_value(self, data: bytes) -> V:
-        return cast(V, orjson.loads(data))
+        return cast(V, jsoncodec.loads(data))
 
     def _xfetch_expired(self, pttl_ms: Any) -> bool:
         """Probabilistic early-expiry decision for a live entry.

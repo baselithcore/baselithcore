@@ -28,9 +28,9 @@ class TestCursorCodec:
     def test_non_dict_payload_rejected(self):
         import base64
 
-        import orjson
+        from baselith.core.utils import jsoncodec
 
-        bad = base64.urlsafe_b64encode(orjson.dumps([1, 2, 3])).decode().rstrip("=")
+        bad = base64.urlsafe_b64encode(jsoncodec.dumps([1, 2, 3])).decode().rstrip("=")
         with pytest.raises(PaginationError):
             decode_cursor(bad)
 

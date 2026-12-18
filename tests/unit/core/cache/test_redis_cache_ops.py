@@ -11,11 +11,11 @@ import hashlib
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
-import orjson
 import pytest
 
 from baselith.core.cache import redis_cache
 from baselith.core.cache.redis_cache import RedisTTLCache, _json_default
+from baselith.core.utils import jsoncodec
 
 PREFIX = "unit:cache"
 TTL = 100
@@ -84,7 +84,7 @@ class TestSerialization:
     def test_key_digest_is_stable_and_namespaced(self) -> None:
         cache = _cache(_client())
         expected = hashlib.sha256(
-            orjson.dumps({"a": 1, "b": 2}, option=orjson.OPT_SORT_KEYS)
+            jsoncodec.dumps({"a": 1, "b": 2}, sort_keys=True)
         ).hexdigest()
         assert cache._serialize_key({"b": 2, "a": 1}) == f"{PREFIX}:{expected}"
 
@@ -94,7 +94,7 @@ class TestGet:
         client = _client()
         cache = _cache(client)
         assert await cache.get("k") is None
-        client.get.return_value = orjson.dumps({"v": 1})
+        client.get.return_value = jsoncodec.dumps({"v": 1})
         assert await cache.get("k") == {"v": 1}
         client.pipeline.assert_not_called()
 
@@ -105,7 +105,7 @@ class TestGet:
 
     async def test_xfetch_serves_entry_far_from_expiry(self) -> None:
         client = _client()
-        client.pipeline.return_value = _pipeline([orjson.dumps([1, 2]), 90_000])
+        client.pipeline.return_value = _pipeline([jsoncodec.dumps([1, 2]), 90_000])
         assert await _cache(client, beta=1.0).get("k") == [1, 2]
 
     async def test_xfetch_early_refresh_reports_miss(
@@ -115,7 +115,7 @@ class TestGet:
         # treated as a miss so this caller recomputes before the TTL lapses.
         monkeypatch.setattr(redis_cache.random, "random", lambda: 1e-9)
         client = _client()
-        client.pipeline.return_value = _pipeline([orjson.dumps("v"), 500])
+        client.pipeline.return_value = _pipeline([jsoncodec.dumps("v"), 500])
         assert await _cache(client, beta=1.0).get("k") is None
         client.delete.assert_not_called()
 
@@ -145,7 +145,7 @@ class TestWrites:
         key, ttl, payload = client.setex.await_args.args
         assert key == cache._serialize_key("k")
         assert TTL <= ttl <= TTL + TTL // 10
-        assert orjson.loads(payload) == {"x": 1}
+        assert jsoncodec.loads(payload) == {"x": 1}
 
     async def test_delete_targets_serialized_key(self) -> None:
         client = _client()
@@ -167,7 +167,7 @@ class TestWrites:
         client.pipeline.assert_called_once_with(transaction=False)
         keys = [c.args[0] for c in pipe.setex.call_args_list]
         assert keys == [cache._serialize_key("a"), cache._serialize_key("b")]
-        assert [orjson.loads(c.args[2]) for c in pipe.setex.call_args_list] == [1, 2]
+        assert [jsoncodec.loads(c.args[2]) for c in pipe.setex.call_args_list] == [1, 2]
         pipe.execute.assert_awaited_once()
 
 
@@ -186,7 +186,12 @@ class TestGetMany:
         self,
     ) -> None:
         client = _client()
-        client.mget.return_value = [orjson.dumps(1), None, b"\xff", orjson.dumps(4)]
+        client.mget.return_value = [
+            jsoncodec.dumps(1),
+            None,
+            b"\xff",
+            jsoncodec.dumps(4),
+        ]
         client.delete.side_effect = ConnectionError("delete failed")
         cache = _cache(client)
         result = await cache.get_many(["a", "b", "c", "d"])

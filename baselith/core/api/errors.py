@@ -26,6 +26,7 @@ Document shape (``Content-Type: application/problem+json``)::
       "instance": "/v1/items/42",               # the request path
       "code": "not_found",                       # extension: stable code (back-compat)
       "request_id": "…",                         # extension: correlation id
+      "trace_id": "…",                           # extension: W3C trace id (when traced)
       "errors": [ … ]                            # extension: validation only
     }
 """
@@ -54,7 +55,7 @@ from baselith.core.exceptions import (
     PluginIntegrityError,
 )
 from baselith.core.middleware.cost_control import BudgetExceededError
-from baselith.core.observability.logging import get_logger
+from baselith.core.observability.logging import current_trace_context, get_logger
 from baselith.core.observability.setup import request_id_ctx
 from baselith.core.quotas.manager import QuotaExceededError
 
@@ -153,6 +154,11 @@ def problem_response(
         "code": code,
         "request_id": request_id if request_id is not None else _current_request_id(),
     }
+    # The trace the failure happened in: with it, whoever receives the error
+    # goes straight to the waterfall and the log lines of that one request.
+    trace_ctx = current_trace_context()  # never raises; None when untraced
+    if trace_ctx is not None:
+        body["trace_id"] = trace_ctx[0]
     if instance:
         body["instance"] = instance
     if error_type:

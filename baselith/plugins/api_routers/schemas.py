@@ -235,13 +235,20 @@ class ErasureResult(BaseModel):
     """``POST /privacy/erase`` — per-provider erased counts.
 
     A provider that failed is listed in ``failed`` and absent from ``erased``.
+    An erasure stopped by a destruction hold reached no provider: ``deferred`` is
+    true, ``held`` names the holds, and ``hold_check_failed`` says the holds could
+    not be read at all. The response is then ``202``, never a ``200`` that read as
+    "nothing was held".
     """
 
     subject_id: str
     completed_at: Number
     erased: dict[str, int]
     failed: list[str]
+    held: list[str] = []
+    hold_check_failed: bool = False
     total: int
+    deferred: bool = False
 
 
 class RetentionResult(BaseModel):
