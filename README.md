@@ -8,7 +8,16 @@
 
 # BaselithCore
 
-> **Agents that survive production.** Durable execution, enforced budgets and compliance evidence — self-hosted, with no companion SaaS.
+**BaselithCore helps teams ship multi-agent applications to production without building the orchestration, memory and safety controls from scratch.**
+
+Getting an agent to work in a demo is the easy part. Surviving a crash, staying inside a budget, treating tool output as untrusted and leaving evidence of what happened is what every team ends up writing again. BaselithCore is a self-hosted Python framework with those properties built into the runtime, and no companion SaaS.
+
+- **Orchestration.** Typed agents and crews (sequential, parallel or manager-led), routing, planning and verifier-owned loops.
+- **Memory and retrieval.** Short-, mid- and long-term memory, hybrid search and a full RAG pipeline on Qdrant or pgvector.
+- **Durable execution.** Runs are checkpointed, so a process killed mid-run resumes without repeating a side effect.
+- **Safety controls.** Per-request budgets for iterations, tool calls, tokens and USD, human approvals, prompt-injection guardrails and sandboxed code, fail-closed by default. Opt-in EU AI Act, GDPR, NIS2 and DORA primitives write their evidence while the system runs.
+- **Observability and evaluation.** OpenTelemetry and Prometheus with the real cost attached, plus trajectory evals, LLM-as-judge and red-teaming in CI.
+- **Plugins and interoperability.** Everything domain-specific is a plugin, under any licence. MCP and A2A are built in.
 
 [![CI](https://github.com/baselithcore/baselithcore/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/baselithcore/baselithcore/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/baselith-core.svg?style=flat-square&logo=pypi&logoColor=white)](https://pypi.org/p/baselith-core/)
@@ -29,17 +38,6 @@
   <a href="https://docs.baselithcore.xyz/getting-started/overview-video/">Watch the 49-second overview</a> (no audio):
   durable execution, budgets and approvals, guardrails, observability, interoperability and compliance evidence.
 </p>
-
-BaselithCore is a Python orchestration engine for agentic AI that has to keep
-working outside a demo. It builds the properties a production agent needs into
-the runtime (surviving a crash, staying inside a budget, treating tool output as
-untrusted, and leaving evidence of what it did) instead of leaving every team to
-write them again.
-
-- **Durable.** Execution is checkpointed as a run proceeds, so an interrupted process resumes from its last completed step instead of replaying side effects. Checkpoint/resume, replayable tool steps, state history and fork/rewind; a `SIGKILL` mid-run recovers without repeating a side effect.
-- **Controlled.** Every request carries a budget for iterations, tool calls, tokens and USD. Autonomy gating, durable human approvals, prompt-injection guardrails and sandboxed code execution are fail-closed by default.
-- **Observable.** Every step emits OpenTelemetry spans and Prometheus metrics with the real cost attached, so a slow or expensive run is one query away.
-- **Complete and self-hosted.** Evaluation, LLM-as-judge, red-teaming, Helm and Terraform are built in. Opt-in EU AI Act, GDPR, NIS2 and DORA primitives write their evidence while the system runs.
 
 > **Stable since 1.0.** The public `baselith` API follows Semantic Versioning:
 > a breaking change waits for a major release and a deprecation cycle. Coming

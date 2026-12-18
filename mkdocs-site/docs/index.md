@@ -1,6 +1,6 @@
 ---
 title: Home
-description: Technical documentation for BaselithCore
+description: BaselithCore helps teams ship multi-agent applications to production without building the orchestration, memory and safety controls from scratch.
 hide:
   - navigation
   - toc
@@ -12,15 +12,15 @@ hide:
 
 <div class="hero-content" markdown>
 
-<span class="hero-label">Open Source · Production Ready</span>
+<span class="hero-label">Open source · Self-hosted · Python</span>
 
 # <span class="brand-name">BaselithCore<span class="brand-dot">.</span></span>
 
-**Build Autonomous AI Agent Systems at Scale.** BaselithCore is a **white-label framework** for building, orchestrating, and scaling multi-agent systems. Enterprise-grade resilience, full observability, and plugin-first architecture — all out of the box.
+**BaselithCore helps teams ship multi-agent applications to production without building the orchestration, memory and safety controls from scratch.** It is a self-hosted Python framework: durable execution, enforced budgets, observability and compliance evidence are built into the runtime, and everything domain-specific is a plugin.
 
 <div class="hero-highlights" markdown>
-<span class="highlight-item">:octicons-check-circle-fill-16: 20+ Agentic Patterns</span>
-<span class="highlight-item">:octicons-check-circle-fill-16: Multi-Tier Memory</span>
+<span class="highlight-item">:octicons-check-circle-fill-16: Durable execution</span>
+<span class="highlight-item">:octicons-check-circle-fill-16: Budgets and approvals</span>
 <span class="highlight-item">:octicons-check-circle-fill-16: Plugin Architecture</span>
 </div>
 
@@ -71,57 +71,57 @@ asyncio.run(main())
 
 ---
 
-## Overview
+## What you get
 
-**BaselithCore** is a modular infrastructure for building, orchestrating, and scaling AI agent-based systems. Designed with a **plugin-first architecture**, it provides clean separation between core infrastructure and domain-specific logic.
+Getting an agent to work in a demo is the easy part. Surviving a crash, staying inside a budget, treating tool output as untrusted and leaving evidence of what happened is what every team ends up writing again. BaselithCore builds those properties into the runtime:
 
 <div class="feature-grid" markdown>
 
 <div class="feature-card" markdown>
 
-### :material-puzzle: Plugin Architecture
+### :material-sitemap: Orchestration
 
-Extend the system without modifying the core. Every domain-specific feature is an isolated plugin with its own lifecycle management.
-
-</div>
-
-<div class="feature-card" markdown>
-
-### :material-brain: 20+ Agentic Patterns
-
-Complete implementation of agentic design patterns: Reflection, Reasoning (ToT), Swarm Intelligence, A2A Protocol, and more.
+Typed agents and crews (sequential, parallel or manager-led), routing, planning and verifier-owned loops. See [Orchestration](core-modules/orchestration.md) and [Loops](core-modules/loops.md).
 
 </div>
 
 <div class="feature-card" markdown>
 
-### :material-memory: Multi-Tier Memory
+### :material-memory: Memory and retrieval
 
-Three-tier memory hierarchy — STM (short-term working memory), MTM (mid-term, topic-segmented summaries) and LTM (long-term, compressed and provider-backed) — with automatic consolidation between tiers.
-
-</div>
-
-<div class="feature-card" markdown>
-
-### :material-shield-check: Resilience by Design
-
-Built-in circuit breakers, rate limiting, bulkhead isolation, and retry policies integrated into the core framework.
+Short-, mid- and long-term memory with automatic consolidation, hybrid search and a full RAG pipeline on Qdrant or pgvector. See [Memory](core-modules/memory.md).
 
 </div>
 
 <div class="feature-card" markdown>
 
-### :material-eye: Observability
+### :material-restore: Durable execution
 
-Complete observability stack: OpenTelemetry, Prometheus, Jaeger, structured logging ready for ELK/Splunk integration.
+Runs are checkpointed, so a process killed mid-run resumes without repeating a side effect. Replay, fork and rewind a run from its state history. See [Orchestration](core-modules/orchestration.md).
 
 </div>
 
 <div class="feature-card" markdown>
 
-### :material-account-multiple: Multi-Tenancy
+### :material-shield-check: Safety controls
 
-Native tenant data isolation with automatic context propagation across all system layers.
+Per-request budgets for iterations, tool calls, tokens and USD, human approvals, prompt-injection guardrails and sandboxed code, fail-closed by default. Opt-in compliance primitives write their evidence while the system runs. See [Guardrails](core-modules/guardrails.md) and [Security](advanced/security.md).
+
+</div>
+
+<div class="feature-card" markdown>
+
+### :material-eye: Observability and evaluation
+
+OpenTelemetry and Prometheus with the real cost attached, plus trajectory evals, LLM-as-judge and red-teaming in CI. See [Observability](core-modules/observability-module.md) and [Evaluation](core-modules/evaluation.md).
+
+</div>
+
+<div class="feature-card" markdown>
+
+### :material-puzzle: Plugins and interoperability
+
+Everything domain-specific is a plugin, so the core stays domain-agnostic. MCP and A2A are built in. See [Plugins](core-modules/plugins.md) and [MCP](core-modules/mcp.md).
 
 </div>
 
@@ -589,7 +589,7 @@ BaselithCore is designed for:
 
 - **Enterprise Development Teams** building production-grade AI agent systems
 - **AI Engineers** requiring advanced agentic patterns (reasoning, reflection, swarm intelligence)
-- **Platform Architects** needing white-label solutions for multi-tenant environments
+- **Platform Architects** building multi-tenant agent platforms
 - **Researchers** exploring agent coordination and orchestration patterns
 
 ### Key Use Cases

@@ -5,7 +5,7 @@
 [project]
 site_name        = "BaselithCore"
 site_url         = "https://docs.baselithcore.xyz"
-site_description = "Technical documentation for developers of the BaselithCore Multi-Agent, Plugin-First Framework"
+site_description = "BaselithCore helps teams ship multi-agent applications to production without building the orchestration, memory and safety controls from scratch."
 site_author      = "Baselith Team"
 copyright        = "&copy; 2026 The BaselithCore Authors"
 docs_dir         = "docs"

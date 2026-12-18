@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "baselith-core"
 dynamic = ["version"]
-description = "A Modular Framework for Baselith-Core Orchestration featuring World Models (MCTS), Swarm, and Native MCP."
+description = "Self-hosted Python framework for shipping multi-agent applications to production: orchestration, memory, durable execution, budgets, guardrails and observability built in."
 readme = "README.md"
 requires-python = ">=3.12"
 authors = [
@@ -35,7 +35,7 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
     "Typing :: Typed",
 ]
-keywords = ["ai", "agents", "framework"]
+keywords = ["ai", "agents", "multi-agent", "agentic-ai", "orchestration", "llm", "rag", "mcp", "framework"]
 
 dependencies = [
   # The libraries a third-party plugin used to get for free — defusedxml,
