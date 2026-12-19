@@ -597,6 +597,16 @@ reported as such. The exit code is the number of plugins that failed, so a
 deploy job stops instead of starting an application against a half-built
 schema.
 
+The command ends once its report is printed. Plugins open database pools
+while they build their schema (a plugin's own database included), and a pool
+that cannot reach its host keeps retrying: the command closes every pool still
+open (each within 5 s), gives the executor's threads 10 s instead of the five
+minutes `asyncio.run` would wait, and if a non-daemon thread is still alive
+after that it ends the process with the run's own exit code, naming the
+threads on stderr. The schema work is already committed by then. This is what
+lets `docker compose run --rm ... baselith plugin schema-init` return instead
+of hanging after its JSON.
+
 Verified plugin updates in `$BASELITH_PLUGIN_OVERLAY_DIR` are registered
 before discovery, so the schema that runs is the overlay release's, not the
 bundled copy's. A failure to read the overlay is reported as a warning and the

@@ -16,12 +16,13 @@ holding nothing but DML.
     baselith plugin schema-init --plugin auth  # just one
 
 The exit code is the number of plugins that failed, so a deploy Job stops on it
-rather than starting an application against a half-built schema.
+rather than starting an application against a half-built schema. The command
+ends once its report is printed: the pools the plugins opened are closed and a
+stray thread cannot hold the process (:mod:`._schema_teardown`).
 """
 
 from __future__ import annotations
 
-import asyncio
 import json
 from pathlib import Path
 from typing import Any
@@ -45,7 +46,11 @@ def schema_init(
     Returns:
         The number of plugins whose schema step raised.
     """
-    return asyncio.run(_run(plugin_name, json_output=json_output))
+    from ._schema_teardown import exit_if_stuck, run_bounded
+
+    code = run_bounded(_run(plugin_name, json_output=json_output))
+    exit_if_stuck(code)
+    return code
 
 
 async def _run(plugin_name: str | None, *, json_output: bool) -> int:
