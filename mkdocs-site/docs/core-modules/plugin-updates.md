@@ -839,7 +839,7 @@ no overlay is involved, so `overlay_unconfigured`, `signature_failed` and
 | Blocker | Meaning | What to do |
 | --- | --- | --- |
 | `core_disabled` | `UPDATE_APPLY_CORE_ENABLED` is off (the default) | Set it, with the other core settings, for the API and the updater |
-| `core_install_unsupported` | A host install that is not a git checkout (`pip`, or `custom`) | Upgrade by hand: the core host driver only checks out commits |
+| `core_install_unsupported` | A host install that is not a git checkout (`pip`, or `custom`), or, with the compose driver, an install method other than `docker` or `custom` | Upgrade by hand, or use the [compose driver](#core-updates-on-a-docker-compose-stack) on a Docker Compose stack |
 | `backup_unconfigured` | No `UPDATE_APPLY_BACKUP_COMMAND` | Configure a backup command; a core install never runs without one |
 | `updater_restart_unconfigured` | No `UPDATE_APPLY_UPDATER_RESTART_COMMAND` | Configure the updater's own non-blocking restart; a core run ends with it |
 | `tree_dirty` | Tracked files of the checkout are modified outside `UPDATE_APPLY_IGNORED_PATHS`, or the checkout's state cannot be read | Commit, stash or discard the changes, or list a generated path as ignored |
@@ -848,11 +848,15 @@ no overlay is involved, so `overlay_unconfigured`, `signature_failed` and
 | `breaking_migration` | The signed manifest says `migrations: breaking` | Upgrade by hand following the release notes: a rollback never reverts the schema |
 | `major_jump` | The release crosses a major version | Follow the upgrade instructions |
 | `core_too_old` | The installed public core is older than the release's signed `min_core_version` (or either does not parse) | Install an intermediate release first |
+| `compose_unconfigured` | `UPDATE_APPLY_CORE_DRIVER=compose` but a compose setting is missing (project, directory, files, override, image) | Complete `UPDATE_APPLY_COMPOSE_*` for the API and the updater ([compose stacks](#core-updates-on-a-docker-compose-stack)) |
+| `digest_unavailable` | Compose driver only: the signed manifest names no `image_digest` | Re-sign the release with `--image-digest-from-release` |
 
 `apply_disabled`, `not_host_install`, `updater_offline`, `updater_mismatch`
 (which for the core also compares the distribution version the updater
 imported, `framework_version` in its heartbeat) and `run_active` mean what they
-mean for a plugin.
+mean for a plugin. With the compose driver `tree_dirty` and
+`needs_environment_update` never apply (the image carries its dependencies)
+and `not_host_install` means Kubernetes only.
 
 ### What happens during a run
 
@@ -1031,6 +1035,129 @@ still blocks. The trust store must hold a key that covers the distribution (an
 unscoped key, or one whose `plugins` scope lists `distribution:<name>`, for
 example `"plugins": ["distribution:baselithcore"]`).
 
+#### Core updates on a Docker Compose stack
+
+A deployment run by Docker Compose (install method `docker`, not Kubernetes)
+installs a core release with the **compose driver** instead
+(`UPDATE_APPLY_CORE_DRIVER=compose`). There is no checkout: the services are
+switched to the image digest the release signs (`image_digest` in
+`distribution-release.json`, written by `--image-digest-from-release`), so
+`uv.lock` and the tree are not guarded, and a release signed without a digest
+is refused (`digest_unavailable`). Nothing is built on the host.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `UPDATE_APPLY_CORE_DRIVER` | `host` | `host` (a git checkout) or `compose` (a Docker Compose stack) |
+| `UPDATE_APPLY_COMPOSE_PROJECT` | unset | The compose project name (`docker compose -p`) |
+| `UPDATE_APPLY_COMPOSE_PROJECT_DIR` | unset | Absolute project directory; the updater must see it at the same path as the host |
+| `UPDATE_APPLY_COMPOSE_FILES` | `[]` | Compose files of the stack, in order (JSON list or comma-separated); a relative path is under the project directory |
+| `UPDATE_APPLY_COMPOSE_OVERRIDE` | unset | Absolute path of the override file the updater owns; it pins `image:` per service, resets `build:` and sets `pull_policy: never` |
+| `UPDATE_APPLY_COMPOSE_IMAGE` | unset | The release image repository (`ghcr.io/acme/app`), without tag or digest |
+| `UPDATE_APPLY_COMPOSE_SERVICES` | `api,worker` | Services that run the release image and are recreated by an install |
+| `UPDATE_APPLY_COMPOSE_UPDATER_SERVICE` | unset | The updater's own service: pinned in the override, recreated by `UPDATE_APPLY_UPDATER_RESTART_COMMAND` |
+| `UPDATE_APPLY_COMPOSE_MIGRATE_SERVICE` | `api` | Service whose one-off container runs the migrations; must be one of `UPDATE_APPLY_COMPOSE_SERVICES` (only those are switched to the release image) |
+| `UPDATE_APPLY_COMPOSE_PULL_TIMEOUT_SECONDS` | `1800` | Timeout of the image pull (60–7200) |
+| `UPDATE_APPLY_COMPOSE_UP_TIMEOUT_SECONDS` | `600` | Timeout of `docker compose up` (30–3600) |
+
+Until the project, directory, files, override and image are all set (and the
+migrate service is one of the services) the console shows `compose_unconfigured` and the updater registers no core driver
+(a run fails `core_driver_unavailable` untouched). `UPDATE_APPLY_RESTART_COMMAND`
+is not used: compose recreates the services itself. The backup command, the
+updater restart command and the schema owner's credentials are required as
+for a checkout.
+
+A run, after the backup:
+
+1. pulls `<image>@<digest>` (`pull_failed`: nothing changed);
+2. tags the image each service runs now as
+   `baselith-rollback/<project>/<service>:<run id>`, the run's **rollback
+   anchor** (`compose_state_unknown` when a service has no container, or its
+   replicas run different images);
+3. writes the override for the release to `<override>.next` and runs
+   `baselith db migrate` and `baselith plugin schema-init` in one-off
+   containers of the release image
+   (`docker compose run --rm --no-deps --name <project>-update-...-<run id>
+   <migrate service>`), the schema owner's credentials passed by name only (a
+   `DOCKER_*`, `PATH` or other client variable in that file is ignored); on
+   `migration_failed` the staged file is dropped and the services were never
+   touched, and a container the CLI lost on a timeout is removed;
+4. makes the staged override live (one rename), runs
+   `docker compose up -d --no-deps --force-recreate <services>` (always a
+   restart, so a resumed run is judged on workers that really booted) and judges the API as for a
+   checkout; a failure writes the anchor's tags into the override, recreates
+   again and ends `rolled_back` (the schema stays where the migrations left
+   it);
+5. untags anchors older than the newest `UPDATE_APPLY_KEEP_VERSIONS` runs
+   (never the one **Roll back** offers; an image a container still uses is
+   never removed), then ends `finalizing` and the updater recreates itself.
+
+**Roll back** returns the services to the anchor of the newest successful
+update (`rollback_unavailable` once its tags are gone); it pulls nothing and
+migrates nothing. It is no longer offered once the live override pins that
+anchor (`installed_core_pin`, the compose counterpart of the checkout's HEAD).
+The auto-apply policy installs a compose patch release when its manifest signs
+an image digest (instead of an unchanged `uv.lock`).
+
+Every docker command runs with only `PATH`, `HOME`, the locale, `TMPDIR`,
+`XDG_RUNTIME_DIR` and the `DOCKER_*` client variables of the updater's
+environment: compose interpolates the stack's files from the environment
+before the project `.env`, so nothing else the updater holds can leak into
+the recreated services. Use Compose v2.24.4 or later (the override uses
+`!reset`).
+
+The updater runs as a service of the same stack, from the same image, with the
+Docker socket, the host's Docker CLI and compose plugin, and the project
+directory at the same absolute path. In the stack's `.env` (read by the API
+too) and an extra compose file, `/opt/baselith/compose.updater.yaml`, which must be listed in
+`UPDATE_APPLY_COMPOSE_FILES` and in the self-restart command (compose reads
+the `updater` service from it):
+
+```bash
+SYSTEM_INSTALL_METHOD=docker
+UPDATE_APPLY_ENABLED=true
+UPDATE_APPLY_CORE_ENABLED=true
+UPDATE_APPLY_CORE_DRIVER=compose
+UPDATE_APPLY_STATE_DIR=/app/data/plugin_updates/apply     # a volume the API and the updater share
+UPDATE_APPLY_HEALTH_URL=http://api:8000/health/ready
+UPDATE_APPLY_COMPOSE_PROJECT=baselith
+UPDATE_APPLY_COMPOSE_PROJECT_DIR=/opt/baselith
+UPDATE_APPLY_COMPOSE_FILES=/opt/baselith/compose.yaml,/opt/baselith/compose.updater.yaml
+UPDATE_APPLY_COMPOSE_OVERRIDE=/opt/baselith/compose.update.yaml
+UPDATE_APPLY_COMPOSE_IMAGE=ghcr.io/acme/baselith
+UPDATE_APPLY_COMPOSE_UPDATER_SERVICE=updater
+UPDATE_APPLY_BACKUP_COMMAND=["/opt/baselith/scripts/backup.sh"]
+UPDATE_APPLY_SCHEMA_ENV_FILE=/run/secrets/schema-owner.env
+UPDATE_APPLY_UPDATER_RESTART_COMMAND=["docker","run","-d","--rm","-v","/var/run/docker.sock:/var/run/docker.sock","-v","/opt/baselith:/opt/baselith:ro","docker:cli","docker","compose","-p","baselith","--project-directory","/opt/baselith","-f","/opt/baselith/compose.yaml","-f","/opt/baselith/compose.updater.yaml","-f","/opt/baselith/compose.update.yaml","up","-d","--no-deps","updater"]
+```
+
+```yaml
+# /opt/baselith/compose.updater.yaml
+services:
+  updater:
+    image: ghcr.io/acme/baselith:1.15.0
+    command: ["baselith", "plugin-updater", "serve"]
+    env_file: .env
+    restart: unless-stopped
+    volumes:
+      - app-data:/app/data                       # the same volume as the API's
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /usr/bin/docker:/usr/bin/docker:ro
+      - /usr/libexec/docker/cli-plugins:/usr/libexec/docker/cli-plugins:ro
+      - /opt/baselith:/opt/baselith               # same path as on the host
+```
+
+The updater's heartbeat says it can restart the API through compose
+(`compose_ready`), so `UPDATE_APPLY_RESTART_COMMAND` stays unset; without it
+plugin installs are not offered on the stack, only the core.
+The self-restart runs a short-lived helper container because the updater
+cannot recreate its own container from inside it: `docker compose up` would
+stop the container its own process runs in. Create the override once before
+the first install (`printf 'services: {}\n' > /opt/baselith/compose.update.yaml`)
+and name it last in **every** manual `docker compose` command of the stack,
+or a manual `up` puts the services back on the image the compose files name.
+The Docker socket gives the updater root on the host: run it only where that
+is acceptable, as for any container that drives Docker.
+
 ### Settings
 
 All are read by both the API and the updater; the updater reads them at
@@ -1110,6 +1237,11 @@ and disappear on the next reschedule, and restarting a Deployment is the
 rollout controller's job, audited in the cluster. Plugins there reach a new
 version with a new image, through Helm or your image pipeline, and the console
 keeps showing the instructions.
+
+The one exception is the core on a single-host Docker Compose stack with the
+[compose driver](#core-updates-on-a-docker-compose-stack): it swaps whole
+images by signed digest, so nothing diverges, and Docker Compose, not a
+rollout controller, owns the restart. It never applies on Kubernetes.
 
 ## One-click update: settings and run store
 
@@ -1840,6 +1972,39 @@ The core host driver reaches the host through three seams under
   the active set is a decision for a person), none of them unhealthy, and
   `UPDATE_APPLY_HEALTH_URL` answers 200 for `UPDATE_APPLY_STABLE_SECONDS`. The
   polling loop is the plugin health check's (`health.wait_until_healthy`).
+
+### The core compose driver
+
+`baselith.core.plugin_updates.apply.drivers.CoreComposeDriver` (registry name
+`core-compose`) is the core driver when `UPDATE_APPLY_CORE_DRIVER=compose`;
+`_core_wiring.register_core_driver` registers exactly one of the two, and
+`DriverRouter(core_driver=...)` hands every core run to it. It follows the
+host driver's states and messages, with the steps described in
+[Core updates on a Docker Compose stack](#core-updates-on-a-docker-compose-stack).
+An update pins the release's commit as the host driver does; its `target` is
+`<image>@<digest>` and its `previous_target` is **its own run id**, the name
+of the anchor tags. A rollback run pins that run id and returns to its tags
+(`rollback_unavailable` when they are gone). Its seams, in `drivers._compose`:
+
+- `subprocess_docker(argv, *, env, timeout)` runs `docker ...` without a shell
+  and returns `DockerResult(returncode, stdout)` (stdout capped at 1 MiB, `-1`
+  beyond it or when it could not run); the pull, the migrations and `up` go
+  through the plain `CommandRunner`. `docker_env(extra)` is the only
+  environment any docker command receives.
+- `ComposeStack.from_config(config)` (None while a setting is missing) builds
+  every `docker compose -p <project> --project-directory <dir> -f ... -f
+  <override>` command line; `override_text` refuses an image reference outside
+  `repo@sha256:<hex>` / `repo:tag`, so the override can never carry another
+  key.
+
+Reconciliation: `undo_swap` drops the staged override of a run that died
+while `migrating` (the live override and the services were never changed),
+`resume_activation` writes the run's target into the live override,
+recreates and judges, and `redo_rollback` writes the anchor back and
+recreates; `up` always passes `--force-recreate`, so an override the crash
+left already in place still restarts the services. A timed-out `up` stops
+only the CLI: the rollback's `up` that follows may meet a recreate the daemon
+is still finishing, which is why its verdict, not the exit code, decides. Override writes hold the core's run lock.
 
 ### The updater service
 

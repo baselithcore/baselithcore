@@ -8,9 +8,10 @@ serve`` (to execute). Environment prefix ``UPDATE_APPLY_``.
 from __future__ import annotations
 
 import os
+import re
 from functools import lru_cache
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
 from pydantic import Field, ValidationInfo, field_validator, model_validator
@@ -18,6 +19,15 @@ from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from baselith.core.config._collections import csv_list
 from baselith.core.config.overrides import overridable
+
+#: A compose project name as ``docker compose -p`` accepts it.
+_PROJECT = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
+#: A compose service name usable as an image repository component.
+_SERVICE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,62}$")
+#: An image repository (optional registry host and port), no tag, no digest.
+_REPOSITORY = re.compile(
+    r"^[a-z0-9]+(?:[.-][a-z0-9]+)*(?::[0-9]{1,5})?(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)+$"
+)
 
 
 class UpdateApplyConfig(BaseSettings):
@@ -135,6 +145,62 @@ class UpdateApplyConfig(BaseSettings):
         description="Free disk space (MB) below which the pre-flight warns "
         "(disk_low); 0 turns the warning off",
     )
+    core_driver: Literal["host", "compose"] = Field(
+        default="host",
+        description="How a core install is applied: host (a git checkout under "
+        "systemd) or compose (a Docker Compose stack, switched to the release's "
+        "signed image digest)",
+    )
+    compose_project: str = Field(
+        default="", description="Docker Compose project name (docker compose -p)"
+    )
+    compose_project_dir: Path | None = Field(
+        default=None,
+        description="Absolute project directory; the updater must see it at the "
+        "same path as the host does",
+    )
+    compose_files: Annotated[list[str], NoDecode] = Field(
+        default_factory=list,
+        description="Compose files of the stack, in order (JSON list or "
+        "comma-separated; a relative path is under UPDATE_APPLY_COMPOSE_PROJECT_DIR); "
+        "the override file is added after them",
+    )
+    compose_override: Path | None = Field(
+        default=None,
+        description="Absolute path of the override file the updater writes "
+        "(the image of each service); include it in every manual docker compose "
+        "command of the stack",
+    )
+    compose_image: str = Field(
+        default="",
+        description="Image repository of the release (e.g. ghcr.io/acme/app), "
+        "without tag or digest; the signed manifest supplies the digest",
+    )
+    compose_services: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["api", "worker"],
+        description="Services that run the release image and are recreated by "
+        "a core install",
+    )
+    compose_updater_service: str = Field(
+        default="",
+        description="The updater's own service: it gets the release image in "
+        "the override and is recreated by UPDATE_APPLY_UPDATER_RESTART_COMMAND",
+    )
+    compose_migrate_service: str = Field(
+        default="api",
+        description="Service whose one-off container runs the migrations on the "
+        "release image; must be one of UPDATE_APPLY_COMPOSE_SERVICES (only those "
+        "are switched to it)",
+    )
+    compose_pull_timeout_seconds: int = Field(
+        default=1800, ge=60, le=7200, description="Timeout of the image pull"
+    )
+    compose_up_timeout_seconds: int = Field(
+        default=600,
+        ge=30,
+        le=3600,
+        description="Timeout of docker compose up when the services are recreated",
+    )
 
     @model_validator(mode="after")
     def _absolute_state_dir(self) -> UpdateApplyConfig:
@@ -155,6 +221,8 @@ class UpdateApplyConfig(BaseSettings):
         "backup_command",
         "updater_restart_command",
         "ignored_paths",
+        "compose_files",
+        "compose_services",
         mode="before",
     )
     @classmethod
@@ -198,10 +266,71 @@ class UpdateApplyConfig(BaseSettings):
             raise ValueError("health_url must be an http(s) URL with a host")
         return value
 
+    @field_validator("compose_project")
+    @classmethod
+    def _project(cls, value: str) -> str:
+        if value and not _PROJECT.fullmatch(value):
+            raise ValueError("compose_project must be a lowercase compose project name")
+        return value
+
+    @field_validator(
+        "compose_services", "compose_updater_service", "compose_migrate_service"
+    )
+    @classmethod
+    def _services(cls, value: Any, info: ValidationInfo) -> Any:
+        names = value if isinstance(value, list) else [value] if value else []
+        if any(not _SERVICE.fullmatch(n) for n in names):
+            raise ValueError(
+                f"{info.field_name} must be lowercase compose service names"
+            )
+        return value
+
+    @field_validator("compose_files")
+    @classmethod
+    def _files(cls, value: list[str]) -> list[str]:
+        if any(not item or "\x00" in item for item in value):
+            raise ValueError("compose_files must be file paths")
+        return value
+
+    @field_validator("compose_project_dir", "compose_override")
+    @classmethod
+    def _absolute(cls, value: Path | None, info: ValidationInfo) -> Path | None:
+        if value is not None and not value.is_absolute():
+            raise ValueError(f"{info.field_name} must be an absolute path")
+        return value
+
+    @field_validator("compose_image")
+    @classmethod
+    def _repository(cls, value: str) -> str:
+        if value and not _REPOSITORY.fullmatch(value):
+            raise ValueError(
+                "compose_image must be an image repository without tag or digest"
+            )
+        return value
+
     @property
     def restart_configured(self) -> bool:
         """True when a restart command is set."""
         return bool(self.restart_command)
+
+    @property
+    def compose_configured(self) -> bool:
+        """The compose core driver is selected and has everything it needs."""
+        return (
+            self.core_driver == "compose"
+            and bool(self.compose_project)
+            and self.compose_project_dir is not None
+            and bool(self.compose_files)
+            and self.compose_override is not None
+            and bool(self.compose_image)
+            and bool(self.compose_services)
+            and self.compose_migrate_service in self.compose_services
+        )
+
+    @property
+    def can_restart_api(self) -> bool:
+        """The updater can restart the API: a restart command, or compose itself."""
+        return self.restart_configured or self.compose_configured
 
     @property
     def backup_configured(self) -> bool:

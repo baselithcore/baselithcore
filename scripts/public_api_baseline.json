@@ -1114,8 +1114,10 @@
     ],
     "baselith.core.plugin_updates.apply.drivers": [
       "ApplyDriver",
+      "CORE_COMPOSE_DRIVER",
       "CORE_DRIVER_UNAVAILABLE",
       "CORE_HOST_DRIVER",
+      "CoreComposeDriver",
       "CoreHostDriver",
       "DriverRegistry",
       "DriverRouter",

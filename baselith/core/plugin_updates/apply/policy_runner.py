@@ -50,6 +50,7 @@ from ..window import in_window, remaining
 from ._bump import bump_kind
 from ._events import POLICY_APPLIED_EVENT, POLICY_DEFERRED_EVENT
 from ._store_io import _PLUGIN
+from .drivers._core_guards import CoreRelease
 from .models import (
     CORE_CLAIM,
     CORE_SUBJECT,
@@ -185,6 +186,14 @@ class PolicyRunner:
             return pick
         return None
 
+    def _installs_unattended(
+        self, installed_lock: str | None, release: CoreRelease
+    ) -> bool:
+        """Nothing a person must do: an unchanged ``uv.lock``, or a signed image digest."""
+        if self._config.core_driver == "compose":
+            return release.image_digest is not None
+        return installed_lock is not None and installed_lock == release.lock_sha256
+
     def _tried(self, claim: str, version: str) -> bool:
         return any(
             r.kind is RunKind.UPDATE
@@ -246,8 +255,7 @@ class PolicyRunner:
             release is None
             or release.version != target
             or release.migrations != "none"
-            or state.installed_lock_sha256 is None
-            or state.installed_lock_sha256 != release.lock_sha256
+            or not self._installs_unattended(state.installed_lock_sha256, release)
         ):
             return None
         return _Pick(

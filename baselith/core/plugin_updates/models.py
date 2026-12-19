@@ -111,6 +111,12 @@ class ApplyBlocker(StrEnum):
     #: Core only: the installed public core is older than the release's signed
     #: ``min_core_version`` (upgrade through an intermediate release first).
     CORE_TOO_OLD = "core_too_old"
+    #: Core only, compose driver: a ``UPDATE_APPLY_COMPOSE_*`` setting it needs
+    #: is missing (project, directory, files, override, image or services).
+    COMPOSE_UNCONFIGURED = "compose_unconfigured"
+    #: Core only, compose driver: the signed manifest names no image digest, so
+    #: there is no verified image to switch the stack to.
+    DIGEST_UNAVAILABLE = "digest_unavailable"
     RUN_ACTIVE = "run_active"
 
 

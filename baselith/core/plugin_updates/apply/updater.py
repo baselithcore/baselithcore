@@ -25,29 +25,24 @@ import logging
 import os
 import sys
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 from baselith.core.config.plugin_update_apply import UpdateApplyConfig
 
+from ._core_wiring import core_driver_name, register_core_driver
 from ._events import announce_rollback_failed
 from ._io import CommandRunner, subprocess_runner
 from ._policy_gate import admit_policy_run
-from .drivers import (
-    CORE_HOST_DRIVER,
-    PLUGIN_OVERLAY_DRIVER,
-    DriverRegistry,
-    DriverRouter,
-)
+from .drivers import PLUGIN_OVERLAY_DRIVER, DriverRegistry, DriverRouter
 from .executor import Executor
 from .models import RELEASING_STATES, ApplyRun, RunState, UpdaterHeartbeat
 from .reconcile import RecoveringExecutor, reconcile, settle_finalizing
 from .store import RunStore
 
 if TYPE_CHECKING:
-    from ..sources import GitHubReleaseSource
     from .policy_runner import PolicyRunner
 
 logger = logging.getLogger(__name__)
@@ -121,6 +116,7 @@ async def _heartbeat(
                 overlay_writable=writable,
                 restart_configured=config.restart_configured,
                 framework_version=_framework_version(),
+                compose_ready=config.compose_configured,
             )
             await asyncio.to_thread(store.write_heartbeat, beat)
         except Exception as exc:  # keep beating; the console flags a stale one
@@ -319,58 +315,13 @@ async def serve(
         os.close(fd)
 
 
-def _register_core_driver(
-    registry: DriverRegistry,
-    config: UpdateApplyConfig,
-    store: RunStore,
-    source: GitHubReleaseSource,
-    probe: Callable[[], Awaitable[int]],
-) -> None:
-    """Register ``core-host`` (built on first use) for this host's checkout."""
-    from baselith.core import _version
-    from baselith.core._core_version import CORE_VERSION
-    from baselith.core.config.plugin_updates import get_plugin_update_config
-
-    from .._core_state import distribution_keys
-    from ..distribution import distribution_name
-    from ..distribution_manifest import PUBLIC_CORE_NAME
-    from ..upgrade import detect_install_method
-    from .drivers import CoreHostDriver
-    from .drivers._fetch import GitHubDistributionFetcher
-    from .drivers._git import checkout_root, subprocess_git
-
-    update_cfg = get_plugin_update_config()
-    name = distribution_name()
-    slug = (
-        update_cfg.distribution_update_repo if name else update_cfg.core_update_repo
-    ).strip()
-    method, _ = detect_install_method(update_cfg)
-
-    def build() -> CoreHostDriver:
-        return CoreHostDriver(
-            store=store,
-            config=config,
-            git=subprocess_git,
-            runner=subprocess_runner,
-            fetcher=GitHubDistributionFetcher(source, slug),
-            probe=probe,
-            trusted_keys=distribution_keys,
-            distribution_name=name or PUBLIC_CORE_NAME,
-            repo_root=checkout_root(),
-            core_version=CORE_VERSION,
-            framework_version=str(_version.__version__),
-            install_method=method,
-        )
-
-    registry.register(CORE_HOST_DRIVER, build)
-
-
 def build_executor(config: UpdateApplyConfig) -> tuple[RunExecutor, Path | None]:
     """The production executor and the overlay root it installs into.
 
     The plugin overlay :class:`Executor` is registered as the
     ``plugin-overlay`` driver and, when ``UPDATE_APPLY_CORE_ENABLED`` is on,
-    :class:`~.drivers.CoreHostDriver` as ``core-host``; the result is a
+    the core driver ``UPDATE_APPLY_CORE_DRIVER`` selects
+    (:mod:`._core_wiring`: ``core-host`` or ``core-compose``); the result is a
     :class:`~.drivers.DriverRouter`, which hands each run to the driver its
     subject and driver name select. Trusted keys are re-read for every run;
     the release sources file is read once (restart the updater after changing
@@ -409,9 +360,10 @@ def build_executor(config: UpdateApplyConfig) -> tuple[RunExecutor, Path | None]
     store = RunStore(config.state_dir)
     registry = DriverRegistry()  # exactly the drivers built here, nothing stale
     if config.core_enabled:
-        _register_core_driver(registry, config, store, source, probe)
+        register_core_driver(registry, config, store, source, probe)
+    core = core_driver_name(config)
     if root is None:
-        return DriverRouter(store, resolve=registry.get), None
+        return DriverRouter(store, resolve=registry.get, core_driver=core), None
     sources_file = update_cfg.sources_file
     sources = (
         load_sources(sources_file)
@@ -436,7 +388,7 @@ def build_executor(config: UpdateApplyConfig) -> tuple[RunExecutor, Path | None]
         max_unpacked_bytes=max_bytes * UNPACKED_SIZE_FACTOR,
     )
     registry.register(PLUGIN_OVERLAY_DRIVER, lambda: executor)
-    return DriverRouter(store, resolve=registry.get), root
+    return DriverRouter(store, resolve=registry.get, core_driver=core), root
 
 
 __all__ = [

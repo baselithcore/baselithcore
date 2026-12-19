@@ -21,7 +21,13 @@ from ._core_preflight import CoreState
 from .apply.drivers._core_guards import CoreRelease
 from .apply.drivers._core_steps import StepFailure, host_state, verified_manifest
 from .apply.drivers._fetch import DistributionFetcher, GitHubDistributionFetcher
-from .apply.drivers._git import GitRunner, checkout_root, subprocess_git
+from .apply.drivers._git import (
+    GitError,
+    GitRunner,
+    checkout_root,
+    head_sha,
+    subprocess_git,
+)
 from .distribution import distribution_name
 from .distribution_manifest import PUBLIC_CORE_NAME, distribution_trust_scope
 from .sources import GitHubReleaseSource
@@ -68,7 +74,15 @@ def local_core_state(
     git: GitRunner = subprocess_git,
     root: Path | None = None,
 ) -> CoreState:
-    """The checkout's state; the release is left unchecked (no network)."""
+    """The checkout's state; the release is left unchecked (no network).
+
+    The compose driver installs an image, not a checkout: nothing is read
+    (its guards ignore the lock hash and the tree state).
+    """
+    if config.core_driver == "compose":
+        return CoreState(
+            installed_version=str(_version.__version__), release_checked=False
+        )
     lock, dirty = host_state(git, root or checkout_root(), config.ignored_paths)
     return CoreState(
         installed_version=str(_version.__version__),
@@ -76,6 +90,29 @@ def local_core_state(
         tree_dirty=dirty,
         release_checked=False,
     )
+
+
+def installed_core_pin(
+    config: UpdateApplyConfig,
+    *,
+    git: GitRunner = subprocess_git,
+    root: Path | None = None,
+) -> str | None:
+    """What a core roll back pins, as installed now; None when it cannot be read.
+
+    A checkout's HEAD commit; on a compose stack, the run whose rollback
+    anchor the live override pins (None while it runs a release image). A
+    roll back whose pin equals it has nothing to do.
+    """
+    if config.core_driver == "compose":
+        from .apply.drivers._compose import ComposeStack, live_anchor
+
+        stack = ComposeStack.from_config(config)
+        return live_anchor(stack) if stack is not None else None
+    try:
+        return head_sha(git, root or checkout_root())
+    except GitError:
+        return None
 
 
 async def verified_core_release(
@@ -118,6 +155,7 @@ async def verified_core_state(
 __all__ = [
     "default_fetcher",
     "distribution_keys",
+    "installed_core_pin",
     "local_core_state",
     "release_name",
     "release_repo",

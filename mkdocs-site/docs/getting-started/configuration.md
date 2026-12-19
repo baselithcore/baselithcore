@@ -585,6 +585,17 @@ Declared in `baselith.core.config.plugin_update_apply`.
 | `UPDATE_APPLY_APPROVAL_TTL_SECONDS` | `int` | `24 * 3600` | Expiry of approval requests created without their own window |
 | `UPDATE_APPLY_BACKUP_COMMAND` | `Annotated[list[str], NoDecode]` | *computed* | argv (JSON list or comma-separated) run before a core install; no shell; a core install is refused without it |
 | `UPDATE_APPLY_BACKUP_TIMEOUT_SECONDS` | `int` | `1800` | Timeout of the backup command |
+| `UPDATE_APPLY_COMPOSE_FILES` | `Annotated[list[str], NoDecode]` | *computed* | Compose files of the stack, in order (JSON list or comma-separated; a relative path is under UPDATE_APPLY_COMPOSE_PROJECT_DIR); the override file is added after them |
+| `UPDATE_APPLY_COMPOSE_IMAGE` | `str` | *empty* | Image repository of the release (e.g. ghcr.io/acme/app), without tag or digest; the signed manifest supplies the digest |
+| `UPDATE_APPLY_COMPOSE_MIGRATE_SERVICE` | `str` | `api` | Service whose one-off container runs the migrations on the release image; must be one of UPDATE_APPLY_COMPOSE_SERVICES (only those are switched to it) |
+| `UPDATE_APPLY_COMPOSE_OVERRIDE` | `Path \| None` | *empty* | Absolute path of the override file the updater writes (the image of each service); include it in every manual docker compose command of the stack |
+| `UPDATE_APPLY_COMPOSE_PROJECT` | `str` | *empty* | Docker Compose project name (docker compose -p) |
+| `UPDATE_APPLY_COMPOSE_PROJECT_DIR` | `Path \| None` | *empty* | Absolute project directory; the updater must see it at the same path as the host does |
+| `UPDATE_APPLY_COMPOSE_PULL_TIMEOUT_SECONDS` | `int` | `1800` | Timeout of the image pull |
+| `UPDATE_APPLY_COMPOSE_SERVICES` | `Annotated[list[str], NoDecode]` | *computed* | Services that run the release image and are recreated by a core install |
+| `UPDATE_APPLY_COMPOSE_UPDATER_SERVICE` | `str` | *empty* | The updater's own service: it gets the release image in the override and is recreated by UPDATE_APPLY_UPDATER_RESTART_COMMAND |
+| `UPDATE_APPLY_COMPOSE_UP_TIMEOUT_SECONDS` | `int` | `600` | Timeout of docker compose up when the services are recreated |
+| `UPDATE_APPLY_CORE_DRIVER` | `Literal['host', 'compose']` | `host` | How a core install is applied: host (a git checkout under systemd) or compose (a Docker Compose stack, switched to the release's signed image digest) |
 | `UPDATE_APPLY_CORE_ENABLED` | `bool` | `False` | One-click core (distribution) installs on this host; needs UPDATE_APPLY_ENABLED too |
 | `UPDATE_APPLY_ENABLED` | `bool` | `False` | Kill switch: one-click plugin updates on this host |
 | `UPDATE_APPLY_FINALIZE_TIMEOUT_SECONDS` | `int` | `900` | How long a core run may stay finalizing (the updater restarting onto the new version) before it is closed: succeeded when the API serves the target, else failed with finalize_timeout |
@@ -1177,4 +1188,4 @@ baselith config env        # unknown or misspelled variables in the environment
 baselith doctor            # connectivity and configuration diagnostics
 ```
 
-775 settings documented.
+786 settings documented.

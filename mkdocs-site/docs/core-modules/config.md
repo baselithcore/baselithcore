@@ -1695,7 +1695,16 @@ refused), `UPDATE_APPLY_UPDATER_RESTART_COMMAND` (the argv that restarts the
 updater itself after a core install, required for one; make it non-blocking,
 `systemctl --no-block restart`) and `UPDATE_APPLY_FINALIZE_TIMEOUT_SECONDS`
 (default `900`, 60–86400: how long a core run may stay `finalizing` before it
-is closed by what the API serves). The list settings take a JSON array or a
+is closed by what the API serves). On a Docker Compose stack
+`UPDATE_APPLY_CORE_DRIVER=compose` selects the compose driver, configured by
+`UPDATE_APPLY_COMPOSE_PROJECT`, `UPDATE_APPLY_COMPOSE_PROJECT_DIR`,
+`UPDATE_APPLY_COMPOSE_FILES` (relative to the project directory, or
+absolute) and `UPDATE_APPLY_COMPOSE_OVERRIDE` (absolute paths), `UPDATE_APPLY_COMPOSE_IMAGE` (a repository without tag or digest),
+`UPDATE_APPLY_COMPOSE_SERVICES` (default `api,worker`),
+`UPDATE_APPLY_COMPOSE_UPDATER_SERVICE`, `UPDATE_APPLY_COMPOSE_MIGRATE_SERVICE`
+(default `api`) and the pull and `up` timeouts; see
+[Plugin updates › Core updates on a Docker Compose stack](plugin-updates.md#core-updates-on-a-docker-compose-stack).
+The list settings take a JSON array or a
 comma-separated list, like `UPDATE_APPLY_RESTART_COMMAND`.
 Settings that fail to load leave the update checker running with one-click
 updates off. See

@@ -115,22 +115,32 @@ def schema_env(config: UpdateApplyConfig) -> dict[str, str]:
         for k, v in os.environ.items()
         if k not in _WITHHELD_FROM_SCHEMA_INIT and not k.startswith(_WITHHELD_PREFIXES)
     }
-    if config.schema_env_file is not None:
-        try:
-            if _shared_mode(config.schema_env_file):
-                raise SchemaEnvError(
-                    "the schema owner env file (UPDATE_APPLY_SCHEMA_ENV_FILE) is "
-                    "group- or world-writable; it must be 0600"
-                )
-            text = config.schema_env_file.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
-            raise SchemaEnvError(
-                "the schema owner env file (UPDATE_APPLY_SCHEMA_ENV_FILE) "
-                f"cannot be read: {type(exc).__name__}"
-            ) from None
-        values = dotenv_values(stream=io.StringIO(text))
-        env.update({k: v for k, v in values.items() if v is not None})
+    env.update(schema_owner_values(config))
     return env
+
+
+def schema_owner_values(config: UpdateApplyConfig) -> dict[str, str]:
+    """Only the values of the schema owner file (empty when none is configured).
+
+    Raises:
+        SchemaEnvError: As :func:`schema_env`.
+    """
+    if config.schema_env_file is None:
+        return {}
+    try:
+        if _shared_mode(config.schema_env_file):
+            raise SchemaEnvError(
+                "the schema owner env file (UPDATE_APPLY_SCHEMA_ENV_FILE) is "
+                "group- or world-writable; it must be 0600"
+            )
+        text = config.schema_env_file.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise SchemaEnvError(
+            "the schema owner env file (UPDATE_APPLY_SCHEMA_ENV_FILE) "
+            f"cannot be read: {type(exc).__name__}"
+        ) from None
+    values = dotenv_values(stream=io.StringIO(text))
+    return {k: v for k, v in values.items() if v is not None}
 
 
 async def download_text_asset(source: GitHubReleaseSource, url: str) -> bytes:
@@ -216,5 +226,6 @@ __all__ = [
     "SchemaEnvError",
     "http_probe",
     "schema_env",
+    "schema_owner_values",
     "subprocess_runner",
 ]

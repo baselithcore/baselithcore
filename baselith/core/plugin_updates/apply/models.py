@@ -145,6 +145,10 @@ class UpdaterHeartbeat(BaseModel):
     #: install compares it with the API's. ``None`` in heartbeats written
     #: before it existed.
     framework_version: str | None = None
+    #: The updater runs the core compose driver with a complete configuration
+    #: (it recreates the API through compose, without a restart command).
+    #: ``False`` in heartbeats written before it existed.
+    compose_ready: bool = False
 
 
 class Expectation(BaseModel):
