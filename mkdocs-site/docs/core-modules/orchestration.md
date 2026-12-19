@@ -1442,8 +1442,7 @@ run spends 10 ms copying instead of 38 ms), and `_copy_state` catches
 `RecursionError` to fall back on a whole-payload `deepcopy` for
 self-referential state.
 
-A JSON round-trip (`orjson.loads(orjson.dumps(state))`) would be faster still
-and is deliberately **not** used: it *silently* rewrites `tuple` to `list`,
+A JSON round-trip (`loads(dumps(state))`) is deliberately **not** used: it *silently* rewrites `tuple` to `list`,
 `datetime`/`UUID` to `str`, `NaN`/`Infinity` to `null` and `str`/`int` `Enum`
 members to plain scalars, raising only on `set`, `bytes` and non-`str` keys —
 so even a `try`/`except TypeError` would corrupt the first group without

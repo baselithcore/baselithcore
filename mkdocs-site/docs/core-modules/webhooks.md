@@ -243,6 +243,14 @@ override it per call, or `0` to disable the freshness check.
 - Each delivery is attempted up to `WEBHOOK_MAX_ATTEMPTS` times with exponential
   backoff + jitter. Non-2xx responses and network errors are retried. The jitter is drawn
   from `random.SystemRandom`, so no scanner exemption is needed.
+- One attempt has one deadline, `WEBHOOK_TIMEOUT_SECONDS`, that covers connect,
+  TLS, the request and the response headers together; an endpoint that holds the
+  connection open or drips bytes is cut when it runs out and the attempt is
+  recorded as `timeout`. Only the status line is used: the response body is
+  never read, so an endpoint cannot make the relay buffer what it sends, and
+  leaving the request closes the connection. The relay's HTTP client keeps no
+  cookies either: one client serves every tenant, so a receiver's `Set-Cookie`
+  would be stored for good and sent to the next receiver at the same address.
 - A delivery that exhausts its attempts is stored in the `FAILED` state — the
   dead-letter equivalent — and can be replayed via the API or
   `service.replay_delivery(delivery_id)`.
@@ -308,8 +316,10 @@ operator. Without this, `GET /webhooks/deliveries` would answer the question
 to register a public hostname and repoint its CNAME. Records written by an
 older build still hold the full sentence after `ssrf_blocked:`; every response
 that shows a delivery (`GET /webhooks/deliveries` and the replay route) cuts it
-back to the code. The other `last_error` values are `http_<status>` and, for a
-transport failure, the exception class and a bounded message.
+back to the code. The other `last_error` values are `http_<status>`, `timeout`
+and, for a transport failure, the exception class alone (`ConnectError`): the
+message names the address that was tried and why it failed, so it is logged
+(`webhook_delivery_attempt_failed`) and not stored.
 
 ## Credential headers over plain http {#credential-headers-over-plain-http}
 
@@ -365,7 +375,7 @@ of never mixing them up.
 | ------------------------------------- | ------- | ---------------------------------------------- |
 | `WEBHOOKS_ENABLED`                    | `false` | Master switch for the subsystem                |
 | `WEBHOOK_STORE`                       | `memory` | `memory` (process-local) or `postgres` (needs migration 011) |
-| `WEBHOOK_TIMEOUT_SECONDS`             | `10`    | Per-delivery HTTP timeout                      |
+| `WEBHOOK_TIMEOUT_SECONDS`             | `10`    | Deadline of one delivery attempt (in total)    |
 | `WEBHOOK_MAX_CONNECTIONS`             | `20`    | Cap on concurrent outbound delivery sockets    |
 | `WEBHOOK_MAX_ATTEMPTS`                | `4`     | Delivery attempts before dead-lettering        |
 | `WEBHOOK_RETRY_BACKOFF_SECONDS`       | `1`     | Base backoff (exponential + jitter)            |

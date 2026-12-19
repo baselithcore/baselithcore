@@ -25,7 +25,6 @@ import asyncio
 import time
 from typing import Any
 
-import orjson
 from psycopg.rows import dict_row
 
 from baselith.core.db.connection import get_async_cursor, system_tenant_scope
@@ -61,6 +60,7 @@ from baselith.core.orchestration.checkpoint_postgres_sql import (
     _resumable_query,
     _run_list_query,
 )
+from baselith.core.utils import jsoncodec
 
 logger = get_logger(__name__)
 
@@ -116,7 +116,7 @@ def _row_to_checkpoint(row: dict[str, Any]) -> Checkpoint:
     data = row["data"]
     # psycopg returns JSONB as a parsed object; tolerate a raw string too.
     if isinstance(data, str):
-        data = orjson.loads(data)
+        data = jsoncodec.loads(data)
     for column in ("version", "owner", "lease_expires_at"):
         if column in row:
             data[column] = row[column]
@@ -212,14 +212,14 @@ class PostgresCheckpointStore(CheckpointBulkOps):
         expected = checkpoint.version
         checkpoint.updated_at = time.time()
         checkpoint.version = expected + 1
-        # orjson, strict mode (no ``default``): a non-JSON-serializable step
-        # result fails loudly here exactly as stdlib json did. The previous
+        # Strict mode (no ``default``): a step result the codec cannot write
+        # fails loudly here rather than being stringified. The previous
         # payload size decides whether this dump runs inline or in a thread —
         # checkpoints only grow within a run, so it is an accurate predictor.
         if self._last_payload_bytes > _OFFLOAD_THRESHOLD_BYTES:
-            raw = await asyncio.to_thread(orjson.dumps, checkpoint.to_dict())
+            raw = await asyncio.to_thread(jsoncodec.dumps, checkpoint.to_dict())
         else:
-            raw = orjson.dumps(checkpoint.to_dict())
+            raw = jsoncodec.dumps(checkpoint.to_dict())
         self._last_payload_bytes = len(raw)
         payload = raw.decode()
         async with get_async_cursor() as cur, atomic(cur, self._history_enabled):
@@ -279,10 +279,10 @@ class PostgresCheckpointStore(CheckpointBulkOps):
         head["version"] = new_version
         head["updated_at"] = new_updated_at
         params = (
-            orjson.dumps(head).decode(),
+            jsoncodec.dumps(head).decode(),
             key,
-            orjson.dumps(entry).decode(),
-            orjson.dumps([trajectory_entry]).decode(),
+            jsoncodec.dumps(entry).decode(),
+            jsoncodec.dumps([trajectory_entry]).decode(),
             checkpoint.status,
             new_version,
             checkpoint.owner,
@@ -447,7 +447,7 @@ class PostgresCheckpointStore(CheckpointBulkOps):
                 continue
             data = row["data"]
             if isinstance(data, str):
-                data = orjson.loads(data)
+                data = jsoncodec.loads(data)
             summary = summarize_run(data)
             # The trajectory itself was stripped server-side; its length wasn't.
             summary["trajectory_length"] = int(row.get("trajectory_length") or 0)

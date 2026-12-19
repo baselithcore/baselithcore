@@ -19,7 +19,6 @@ import gzip
 from typing import Any
 from unittest.mock import patch
 
-import orjson
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
@@ -27,6 +26,7 @@ from starlette.middleware.gzip import GZipMiddleware
 
 from baselith.core.middleware._idempotency_store import keep_lock_alive
 from baselith.core.middleware.idempotency import IdempotencyMiddleware
+from baselith.core.utils import jsoncodec
 
 pytestmark = pytest.mark.usefixtures("idem_verified_credentials")
 
@@ -155,7 +155,7 @@ def test_same_key_different_body_is_422() -> None:
     assert r3.headers.get("idempotency-replayed") == "true"
     assert r3.json() == r1.json()
     assert state["count"] == 1
-    entry = orjson.loads(next(iter(_stored(fake).values())))
+    entry = jsoncodec.loads(next(iter(_stored(fake).values())))
     assert len(entry["body_sha256"]) == 64
 
 
@@ -248,13 +248,13 @@ async def test_gzip_entry_is_decompressed_for_a_retry_without_gzip() -> None:
 
     again = await _raw_post(mw, "/big", {**base, "Accept-Encoding": "gzip"})
     assert dict(again[0]["headers"])[b"content-encoding"] == b"gzip"
-    assert orjson.loads(gzip.decompress(again[1]["body"])) == payload
+    assert jsoncodec.loads(gzip.decompress(again[1]["body"])) == payload
 
     plain = await _raw_post(mw, "/big", {**base, "Accept-Encoding": "identity"})
     plain_headers = dict(plain[0]["headers"])
     assert plain_headers[b"idempotency-replayed"] == b"true"
     assert b"content-encoding" not in plain_headers
-    assert orjson.loads(plain[1]["body"]) == payload
+    assert jsoncodec.loads(plain[1]["body"]) == payload
     assert int(plain_headers[b"content-length"]) == len(plain[1]["body"])
 
 

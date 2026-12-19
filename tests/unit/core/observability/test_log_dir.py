@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 import pytest
 
+from baselith.core.observability import logging as pipeline
 from baselith.core.observability.setup import ensure_logging_configured
 
 pytestmark = [pytest.mark.unit]
@@ -30,7 +31,22 @@ def isolated_root(monkeypatch, tmp_path):
     root.handlers = [
         h for h in saved_handlers if not isinstance(h, logging.FileHandler)
     ]
+    # The file sink lives behind the process-wide listener too, and any test
+    # that built the app (``create_app`` runs the real logging setup) left one
+    # there: ``ensure_logging_configured`` then sees "a file sink exists" and
+    # writes nothing under this test's directory.
+    listener = pipeline._log_listener
+    saved_sinks = tuple(listener.handlers) if listener is not None else ()
+    if listener is not None:
+        listener.handlers = tuple(
+            h for h in saved_sinks if not isinstance(h, logging.FileHandler)
+        )
     yield tmp_path
+    if listener is not None:
+        for sink in listener.handlers:
+            if sink not in saved_sinks:
+                sink.close()
+        listener.handlers = saved_sinks
     for handler in root.handlers:
         if handler not in saved_handlers:
             handler.close()

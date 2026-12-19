@@ -11,9 +11,8 @@ import asyncio
 import base64
 from typing import Any
 
-import orjson
-
 from baselith.core.observability.logging import get_logger
+from baselith.core.utils import jsoncodec
 
 logger = get_logger(__name__)
 
@@ -109,7 +108,7 @@ def jwt_exp(token: str) -> float | None:
         return None
     try:
         payload = parts[1] + "=" * (-len(parts[1]) % 4)
-        claims = orjson.loads(base64.urlsafe_b64decode(payload))
+        claims = jsoncodec.loads(base64.urlsafe_b64decode(payload))
         exp = claims.get("exp") if isinstance(claims, dict) else None
         return float(exp) if isinstance(exp, (int, float)) else None
     # The marker must sit on the ``except`` line itself — the hygiene gate reads

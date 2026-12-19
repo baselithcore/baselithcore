@@ -7,6 +7,8 @@ The `baselith/core/observability/` module provides structured logging, OpenTelem
 ```txt
 baselith/core/observability/
 ├── logging/      # Structured logging (structlog / stdlib fallback) + trace↔log correlation
+│                 #   _processors.py: structlog processors + trace/request context stamped on every record
+│                 #   _sinks.py: add_log_sink — extra JSON sinks behind the listener (loaded on first use)
 │                 #   _url_filter.py: masks the URLs httpx / httpcore log
 ├── url_masking.py # mask_url, mask_urls_in_text: URLs made safe for a log line or an identity
 ├── tracing.py    # Tracer API (homegrown spans bridged into the OTel SDK)
@@ -16,6 +18,7 @@ baselith/core/observability/
 ├── otel.py       # OpenTelemetry backbone — providers, sampling, OTLP, shutdown
 ├── otel_exporters.py        # OTLP protocol selection (gRPC / HTTP) + endpoint shaping
 ├── otel_logs.py             # LoggerProvider — log records exported over OTLP
+├── otel_log_records.py      # structlog record → OTel log data model (loaded when log export starts)
 ├── otel_swap.py             # Swappable span pipeline: re-setup after shutdown
 ├── otel_instrumentation.py  # what gets instrumented, and the propagators
 ├── openinference.py  # Opt-in OpenInference attributes on LLM spans (Phoenix/Arize)
@@ -90,6 +93,17 @@ with bind_context(request_id="req-456"):
 - **Uvicorn Hijacking**: During startup, Uvicorn loggers are reconfigured to propagate to the root logger, clearing their default handlers to prevent duplicated or mismatched logs.
 - **Rich Integration**: In development mode, `rich` is used for high-fidelity tracebacks and colorized output.
 - **Non-blocking hand-off (`QueueHandler` + `QueueListener`)**: The root logger's handler is a `QueueHandler`; the blocking write — structlog rendering, JSON serialization, and stream I/O — runs on a dedicated `QueueListener` thread, not on the caller. This keeps every `logger.info()` off the event loop's critical path (the render+write would otherwise run synchronously inside the request, most costly under `LOG_JSON=true`). `configure_logging()` stops any prior listener before re-mounting (no thread leak on re-init) and registers an `atexit` flush so buffered records are written on shutdown. The handler is a small `QueueHandler` subclass that passes a structlog record across the queue **unformatted**: the stock `prepare()` stringified the event dict on the caller and the formatter parsed it back with `ast.literal_eval`, which cost a second pass per entry and dropped any line carrying a value whose `repr` is not a Python literal — a `UUID`, a `Path`, an exception — with a `--- Logging error ---` on stderr instead.
+- **Extra sinks (`add_log_sink`)**: `add_log_sink(handler)` puts a handler of your own behind the same listener, with a JSON `ProcessorFormatter` that runs the same pre-chain as the console: one JSON object per line, redacted and correlated, written off the event loop. The handler's own level still applies. It returns `True` when the handler joined the pipeline; when there is no pipeline yet (structlog absent, or `configure_logging()` not run) the handler is attached to the root logger as it is and it returns `False`. The file sink `ensure_logging_configured()` installs (`BASELITH_LOG_DIR/app.log`) goes through it, so that file holds JSON lines — before, a plain `%(message)s` formatter wrote the event dict's Python `repr` (single quotes, `UUID(...)`) that no log shipper parses, with a blocking `write()` on the caller.
+
+```python
+import logging
+
+from baselith.core.observability.logging import add_log_sink
+
+handler = logging.FileHandler("/var/log/baselith/warnings.jsonl")
+handler.setLevel(logging.WARNING)
+add_log_sink(handler)
+```
 
 ---
 
@@ -226,6 +240,21 @@ The correlation data was already being produced: the `add_otel_context`
 processor stamps `trace_id`/`span_id` on every entry. What changes is that the
 backend receives those as structured fields it already understands, instead of
 having to re-parse them out of a scraped file through a second storage path.
+
+The exporter's handler maps a structlog record onto the OpenTelemetry log data
+model (`otel_log_records.py`) rather than shipping the event dict as one body:
+
+| Data model field | Filled from |
+| --- | --- |
+| Body | The event text (`log.info("…")`'s first argument) |
+| Severity, timestamp, scope, trace context | The record itself — `level`, `timestamp`, `logger`, `trace_id`, `span_id` and `trace_flags` are not repeated as attributes |
+| Attributes | One per bound field (`user_id`, `request_id`, …). Values are coerced to an OTLP scalar or a list of scalars, anything else to its string, and cut at **4096** characters (`MAX_ATTRIBUTE_CHARS`) so a bound prompt or SQL text cannot turn one line into a megabyte of export. A field named like a stdlib `LogRecord` attribute (`name`, `msg`, …) is namespaced `baselith.<key>` |
+| `exception.type`, `exception.message`, `exception.stacktrace` | The rendered traceback, when the line carries one |
+
+structlog's plumbing (`_logger`, `_name`) and the correlation stamps described
+under *Log ↔ trace correlation* below are dropped, and so is
+the `request_id` filler `-` of a record logged outside any request. The shaping
+works on a copy: the console and file sinks render the original record.
 
 Two loops the bridge is careful about:
 
@@ -440,16 +469,71 @@ marks the span failed on the way past.
 should read, so setting it here means a reader does not have to infer ownership
 from a route prefix.
 
-### Trace ↔ log correlation
+### Log ↔ trace correlation
 
-The `add_otel_context` structlog processor injects the active span's
-`trace_id`/`span_id` (W3C hex) into **every log entry**, so logs in
-Loki/Elastic link straight to the trace in Tempo/Jaeger. It is a no-op when no
-span is active or the SDK is absent.
+Every log line written inside a span carries the span's ids, under the field
+names the OpenTelemetry convention gives trace context in non-OTLP log formats,
+and the request id when the request context is bound:
+
+| Field | Value |
+| --- | --- |
+| `trace_id` | 32 lowercase hex digits, as on the W3C `traceparent` wire |
+| `span_id` | 16 lowercase hex digits |
+| `trace_flags` | `01` when the trace was sampled, `00` when it was not |
+| `request_id` | The request's `X-Request-ID` |
+
+`trace_flags` tells a reader whether there is a waterfall to open: a line from
+an unsampled request still groups by its `trace_id`, but no backend kept the
+trace. No span, or no OpenTelemetry SDK, means no trace fields.
 
 ```json
-{"event": "retrieving documents", "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736", "span_id": "00f067aa0ba902b7", "level": "info"}
+{"event": "retrieving documents", "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736", "span_id": "00f067aa0ba902b7", "trace_flags": "01", "request_id": "c0ffee42", "level": "info"}
 ```
+
+Two paths fill these fields, because the two kinds of record are rendered in
+different places:
+
+- **structlog events.** `merge_contextvars` and the `add_otel_context`
+  processor run on the calling thread, inside the request.
+- **Foreign records** — uvicorn's access line, `httpx`, any third-party
+  library — reach structlog only in the formatter's pre-chain, which runs on
+  the `QueueListener` thread, where there is no current span and no request
+  context. `configure_logging()` therefore installs a `LogRecord` factory
+  (`install_correlation_record_factory`) that stamps every record where it is
+  created with the active trace context, under the attribute names of the
+  OpenTelemetry logging instrumentation (`otelTraceID`, `otelSpanID`,
+  `otelTraceSampled`), and with a snapshot of the structlog context variables.
+  The `add_record_correlation` pre-chain processor copies them into the line;
+  a value already in the event dict wins. Before, those lines had no
+  `trace_id`, `span_id` or `request_id`, so the access line of a slow request
+  could not be joined to it.
+
+A handler of your own reads both kinds of record with `record_correlation`,
+whatever thread it runs on. `current_trace_context()` returns
+`(trace_id, span_id, sampled)` for the active span, or `None`. Both are
+exported from `baselith.core.observability.logging`.
+
+```python
+import logging
+
+from baselith.core.observability.logging import record_correlation
+
+
+class RecentLines(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__()
+        self.lines: list[dict[str, object]] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        # Whichever of trace_id / span_id / trace_flags / request_id it carries.
+        self.lines.append({"logger": record.name, **record_correlation(record)})
+```
+
+The join also works from the request side: `RequestIdMiddleware` records the
+request id as the `baselith.request_id` attribute of the server span and
+answers a traced request with a `traceresponse` header, and an error document
+carries a `trace_id` member — see
+[RequestIdMiddleware](middleware.md#requestidmiddleware).
 
 ### SpanStatus
 
@@ -744,7 +828,8 @@ LOG_JSON=true                   # Emit JSON (production) or human-readable (dev)
 LOG_MASKING_ENABLED=true        # Redact PII/credentials from log messages
 BASELITH_LOG_DIR=logs           # File-sink directory (plain env var); pin an
                                 # absolute path so the sink does not depend on
-                                # the working directory
+                                # the working directory. app.log there holds
+                                # one JSON object per line
 
 # OpenTelemetry
 TELEMETRY_ENABLED=false         # Master switch for OTel traces/metrics/logs
@@ -854,7 +939,11 @@ cost seconds per log entry. `tests/unit/core/observability/test_redaction_vocabu
 pins the linearity.
 
 The stdlib `SensitiveDataFilter` (`baselith.core.observability.setup`) applies the same
-masking to the handlers it guards. `redact_url_credentials(url)` drops the
+masking to the handlers it guards. It leaves a structlog record alone: that
+record's message is the event dict, already redacted by `redact_sensitive`.
+Stringifying it made the formatter fail on every structlog line on the
+`ensure_logging_configured()` path (the MCP server's), which printed
+`--- Logging error ---` and lost the line. `redact_url_credentials(url)` drops the
 userinfo from a connection string, including a username-only token
 (`https://<token>@host`). When the URL cannot be parsed it still strips
 everything up to the authority's last `@`, for scheme-relative URLs

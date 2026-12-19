@@ -177,8 +177,13 @@ class TestAnthropicNative:
             "x", "m", response_format=ResponseFormat(schema=schema)
         )
         kwargs = client.messages.create.call_args.kwargs
+        # Closed on the way out: the API refuses an object schema that does
+        # not set ``additionalProperties: false`` (an HTTP 400).
         assert kwargs["output_config"] == {
-            "format": {"type": "json_schema", "schema": schema}
+            "format": {
+                "type": "json_schema",
+                "schema": {**schema, "additionalProperties": False},
+            }
         }
 
     async def test_strict_tool_adds_flag(self):

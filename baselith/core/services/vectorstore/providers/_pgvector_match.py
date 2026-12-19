@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-import orjson
+from baselith.core.utils import jsoncodec
 
 #: Payload keys the service always writes as JSON strings. Only these may use
 #: containment: ``payload @> '{"k": "v"}'`` matches a *string* ``v``, while the
@@ -34,7 +34,8 @@ def match_fragment(key: str, values: Any, params: list[Any], *, negate: bool) ->
     many = isinstance(values, (list, tuple, set, frozenset))
     if key in _STRING_KEYS and not negate:
         docs = [
-            orjson.dumps({key: str(v)}).decode() for v in (values if many else [values])
+            jsoncodec.dumps({key: str(v)}).decode()
+            for v in (values if many else [values])
         ]
         if many:
             params.append(docs)

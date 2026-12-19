@@ -31,16 +31,31 @@ import os
 from typing import TYPE_CHECKING, Any
 
 from baselith.core.observability.logging import get_logger
+from baselith.core.utils import jsoncodec
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from fastapi import Request
 
 try:
     from fastapi import HTTPException
-    from fastapi.responses import ORJSONResponse
+    from fastapi.responses import JSONResponse
+
+    class CodecResponse(JSONResponse):
+        """A JSON response rendered by the shared codec.
+
+        Starlette's ``JSONResponse`` would reject the ``datetime`` and ``UUID``
+        values an agent result carries; the codec writes both natively and turns
+        a non-finite float into ``null`` instead of an invalid document. It also
+        stands in for ``ORJSONResponse``, which asserts at request time when the
+        optional ``orjson`` package is not installed.
+        """
+
+        def render(self, content: Any) -> bytes:
+            return jsoncodec.dumps(content)
+
 except ImportError:  # pragma: no cover - FastAPI is optional for baselith.core.a2a
     HTTPException = None  # type: ignore[assignment, misc]
-    ORJSONResponse = None  # type: ignore[assignment, misc]
+    CodecResponse = None  # type: ignore[assignment, misc]
 
 logger = get_logger(__name__)
 
@@ -102,7 +117,7 @@ def jsonrpc_error_response(
     headers: dict[str, str] | None = None,
 ) -> Any:
     """Build a JSON-RPC 2.0 error response with an HTTP status code."""
-    return ORJSONResponse(
+    return CodecResponse(
         status_code=status_code,
         content={
             "jsonrpc": "2.0",

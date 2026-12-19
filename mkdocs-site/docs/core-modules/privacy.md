@@ -22,6 +22,9 @@ assumption about a single global identity scheme.
   `purge_expired(older_than_seconds) -> count`.
 - **`RectificationProvider`** — optional; `rectify(subject_id, corrections)`
   applies Art. 16 corrections and returns how many records changed.
+- **`ScopedRectificationProvider`** — optional; `rectify_scoped(subject_id,
+  corrections, *, tenant_id)` applies one provider-specific change in one tenant
+  (see [Tenant-limited rectification](#tenant-limited-rectification)).
 - **`RestrictionProvider`** — optional; `restrict(subject_id, restricted)`
   flags Art. 18 restriction. Restriction is *not* erasure: the data stays, but
   providers honouring the flag must stop processing beyond storage.
@@ -290,6 +293,98 @@ grounds on the record. Art. 21(2)/(3) admits no such override for **direct
 marketing**: `direct_marketing=True` is always upheld, any grounds passed are
 discarded, and the attempt is logged.
 
+## Destruction holds
+
+A regime can oblige an institution to keep what it holds while a request about
+that data is open. Erasure and retention destroy data, so both ask the same
+question first: *is anything held?* Core keeps no hold and does not know why one
+exists; whatever tracks the requests registers a **source** and the privacy
+subsystem consults it.
+
+```python
+from baselith.core.privacy import (
+    DestructionHold, HoldQuery, register_hold_source, unregister_hold_source,
+)
+
+async def my_holds(query: HoldQuery) -> list[DestructionHold]:
+    return [DestructionHold("h-1", "tenant-a", "subject-123", "records.inspection")]
+
+register_hold_source("my-plugin", my_holds)      # at initialize
+unregister_hold_source("my-plugin")              # at shutdown
+```
+
+`active_holds(tenant_id=..., subject_id=...)` asks every source and answers with
+one of three statuses, and the difference between them is the point:
+
+| Status | Meaning | What the caller does |
+| ------ | ------- | -------------------- |
+| `NONE` | no source is registered | proceeds exactly as it did before this seam existed |
+| `OK` | every source answered | honours `report.holds` |
+| `UNAVAILABLE` | a source is registered and raised or timed out | treats **everything** as held |
+
+- **`erase_subject` stops before any provider is reached** when the subject is
+  held or the holds cannot be read. The `ErasureReport` has `held` (the hold
+  references), `hold_check_failed` and `deferred`, `erased` is empty and
+  `complete` is false. The deferral is audited as `erase_deferred`, unsuccessful.
+  Callers that serialise the report must carry these fields: a deferred erasure
+  that reads `erased: {}, failed: []` looks like "nothing was held".
+- **A retention sweep is not keyed by subject**, so core cannot filter it: a
+  `RetentionProvider` that deletes rows about people asks `active_holds` itself,
+  per tenant, and skips what is held. A provider that cannot read the holds
+  should raise, which the sweep reports in `failed`.
+- A source is given at most `SOURCE_TIMEOUT_SECONDS` (10) to answer.
+
+## Tenant-limited export
+
+`DataProvider.export` answers for a subject everywhere the provider holds them,
+which for a deployment with several institutions is every institution. A request
+an institution answers for its own records must not carry another's.
+
+A provider that can limit itself implements `ScopedExportProvider`:
+
+```python
+async def export_scoped(self, subject_id, *, tenant_id, categories=None): ...
+```
+
+`DataSubjectService.export_subject_scoped(subject_id, tenant_id=..., categories=...)`
+asks only those providers, passing the tenant explicitly (never the ambient
+request tenant: the caller may be a platform operator acting for an institution).
+A provider that cannot limit its export is **not asked** and is listed in
+`SubjectExport.skipped`, so the gap is visible instead of reading as "nothing
+held". The audit record is `export_scoped`, with the tenant.
+
+## Tenant-limited rectification
+
+`RectificationProvider.rectify` applies one flat `corrections` map to every
+record a provider holds for the subject, in every tenant. A correction an
+institution *decides* for its own records is narrower: it names one record and a
+change that only one provider understands.
+
+A provider that can apply such a change implements
+`ScopedRectificationProvider`:
+
+```python
+async def rectify_scoped(self, subject_id, corrections, *, tenant_id) -> int: ...
+```
+
+`DataSubjectService.rectify_subject_scoped(subject_id, {provider: change}, tenant_id=...)`
+addresses providers **by name** with their own change; the providers not named
+are not part of the decision and are left alone. The tenant is passed
+explicitly, never read from the request. In the returned `RectificationReport`:
+
+- `rectified[name]` is how many records the provider changed;
+- `unsupported` lists a named provider that is not registered or cannot limit
+  itself to a tenant: the change was **not** made;
+- `failed` lists one that raised. It is never reported as `0`, because "nothing
+  needed changing" and "could not change it" are different answers.
+
+`complete` is true only when neither list has an entry. The audit record is
+`rectify_scoped`, with the tenant and the **field names** of each change, never
+their values (a corrected value is the personal data itself).
+
+`rectify_subject` (the flat Art. 16 path) now also fills `failed`: a provider that
+raised keeps its `0` in `rectified`, as before, and is named in `failed`.
+
 ## Consent (Art. 7)
 
 Where consent is the lawful basis, Art. 7(1) puts the burden of proof on the
@@ -475,7 +570,7 @@ at `/privacy`, gated by the `privacy:manage`
 | `POST /privacy/export`        | Export all data for a subject        |
 | `POST /privacy/erase`         | Erase all data for a subject         |
 | `POST /privacy/retention/sweep` | Purge records older than N days (N ≥ 1). Deployment-wide, so limited to platform-level credentials (the tenant named by `PLATFORM_TENANT_ID`, `default` unless set): a credential bound to another tenant gets `403` whatever its scopes. Runs as the `system` tenant, so it reaches every tenant's rows under RLS. `202` when every provider answered; `500` (`code: retention_sweep_failed`, naming the providers) when one could not purge |
-| `POST /privacy/rectify`       | Correct a subject's data (Art. 16); providers that cannot rectify are listed in `unsupported` |
+| `POST /privacy/rectify`       | Correct a subject's data (Art. 16); providers that cannot rectify are listed in `unsupported`, one that raised in `failed` |
 | `POST /privacy/restrict`      | Restrict or release processing (Art. 18) |
 | `POST /privacy/object`        | Record an objection (Art. 21); a direct-marketing objection is always upheld |
 | `GET /privacy/consent/{subject_id}` | Active purposes and the consent proof chain (Art. 7(1)) |

@@ -5,7 +5,7 @@
     "measured_at": "2026-12-09",
     "python": "3.12",
     "harness": "python -m benchmarks.http_bench --counts; python -m benchmarks.startup; python -m benchmarks.imports",
-    "raised_by_hand": "2026-12-09: five module counts raised by 6-12 after the performance work. 16 first-party modules were added (file-size-cap splits and new features: auth._bearer, auth._verify_cache, a2a._nonce_ledger, cache.redis_vector, config.audit_sink, config.db_pool, db._pool_check, db.batched_delete, guardrails._prefilter, guardrails._verdict_cache, middleware._sliding_window, observability._audit_event_type, observability._multiproc, observability.audit_chain_retention, observability.audit_writer, api._probe_group) and 4 packaging modules left the import path."
+    "raised_by_hand": "2026-12-09: five module counts raised by 6-12 after the performance work. 16 first-party modules were added (file-size-cap splits and new features: auth._bearer, auth._verify_cache, a2a._nonce_ledger, cache.redis_vector, config.audit_sink, config.db_pool, db._pool_check, db.batched_delete, guardrails._prefilter, guardrails._verdict_cache, middleware._sliding_window, observability._audit_event_type, observability._multiproc, observability.audit_chain_retention, observability.audit_writer, api._probe_group) and 4 packaging modules left the import path. 2026-12-14: the same five counts raised by 1 for baselith.core.utils.jsoncodec, the first-party JSON codec that replaces orjson (four memory-safety advisories, no fixed release). It sits on the startup path because redis_cache, idempotency, webhooks and the other encoders import it at module scope, as they imported orjson. The baseline was measured where fastapi loads orjson anyway (a dev-only package that is not in uv.lock requires it), so the removed dependency saved nothing here; a deployment built from the lock no longer loads orjson and orjson.orjson, so there it is two modules fewer, not one more. 2026-12-18: startup.modules_at_ready raised by 3 for three first-party modules the privacy work added: baselith.core.privacy.holds (the destruction-hold seam), baselith.core.compliance.records_intake and baselith.core.compliance.records_policy. Their packages import every submodule at module scope, as every sibling module does, and the ready app builds the privacy and compliance services, so the three load with them; no other count moved (checked by diffing sys.modules at ready between 662ddb27 and the merge: exactly these three)."
   },
   "metrics": {
     "http.authed.audit_events": 0,
@@ -78,14 +78,14 @@
     "imports.config.heavy": "",
     "imports.config.modules": 274,
     "imports.factory.heavy": "numpy",
-    "imports.factory.modules": 1410,
+    "imports.factory.modules": 1411,
     "imports.worker.heavy": "",
-    "imports.worker.modules": 920,
+    "imports.worker.modules": 921,
     "startup.heavy_after_factory": "numpy",
     "startup.heavy_loaded": "numpy,opentelemetry",
-    "startup.modules_after_create_app": 1503,
-    "startup.modules_after_factory": 1488,
-    "startup.modules_at_ready": 1762,
+    "startup.modules_after_create_app": 1504,
+    "startup.modules_after_factory": 1489,
+    "startup.modules_at_ready": 1766,
     "startup.threads_at_ready": 3
   }
 }

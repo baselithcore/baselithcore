@@ -12,12 +12,12 @@ from __future__ import annotations
 import time
 from typing import Any
 
-import orjson
 from psycopg.rows import dict_row
 
 from baselith.core.context import get_tenant_or_default
 from baselith.core.db.connection import get_async_cursor
 from baselith.core.mcp.task_persistence import TaskRow
+from baselith.core.utils import jsoncodec
 
 __all__ = ["PostgresTaskBackend"]
 
@@ -68,7 +68,7 @@ def _tenant() -> str:
 def _row(record: dict[str, Any]) -> TaskRow:
     data = record["data"]
     if isinstance(data, str):  # tolerate a driver returning raw JSON text
-        data = orjson.loads(data)
+        data = jsoncodec.loads(data)
     lease = record.get("lease_expires_at")
     return TaskRow(
         task_id=str(record["task_id"]),
@@ -93,7 +93,7 @@ class PostgresTaskBackend:
                     row.task_id,
                     _tenant(),
                     row.status,
-                    orjson.dumps(row.data).decode(),
+                    jsoncodec.dumps(row.data).decode(),
                     row.owner,
                     row.lease_expires_at,
                     row.expires_at,
@@ -119,7 +119,7 @@ class PostgresTaskBackend:
                 _FAIL_ORPHAN,
                 (
                     failed.status,
-                    orjson.dumps(failed.data).decode(),
+                    jsoncodec.dumps(failed.data).decode(),
                     failed.updated_at,
                     row.task_id,
                     _tenant(),

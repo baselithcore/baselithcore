@@ -121,6 +121,8 @@ Frozen dataclass. Rates are USD per 1M tokens:
 | `cache_read_usd_per_million` | `None` → `0.1 ×` input | Tokens served from a prompt-cache hit |
 | `cache_write_usd_per_million` | `None` → `1.25 ×` input | Tokens newly written into the prompt cache |
 | `batch_multiplier` | `0.5` | Applied to the **whole** estimate (input, output and both cache tiers) when a call is priced via the Message Batches API |
+| `long_prompt_threshold_tokens` | `None` | A prompt longer than this (fresh input plus cache reads plus cache writes) is priced with `long_prompt_price` |
+| `long_prompt_price` | `None` | The second rate card for a prompt over the threshold; the fields above stay the up-to-threshold card |
 
 The two derived defaults are exposed as `effective_cache_read_usd_per_million` /
 `effective_cache_write_usd_per_million`, so a model that does not publish its own
@@ -137,7 +139,23 @@ the number the tenant budget gate aborts against.
 A model missing from the table is priced at `UNKNOWN_PRICE`, deliberately
 high, so a tenant budget gate aborts an agent loop on it rather than under-charging.
 `gpt-6-luna` ($0.10 input / $0.50 output / $0.01 cached input) was added for
-that reason.
+that reason, and so was `claude-sonnet-5-5` (2 USD input and 10 USD output per
+million tokens, cache reads at 0.10 USD). Unlisted, the cache write of about
+40k tokens in the first model call of an assistant turn was billed at roughly
+5 USD and aborted every turn against the 0.50 USD per-run budget. Before you
+point a deployment at a newer model id, check that `is_priced(model_id)` is
+true. The capability table in `services/llm/model_capabilities.py` needs the
+same row: a longer id such as `claude-sonnet-5-5` otherwise inherits the
+settings of its shorter `claude-sonnet-5` prefix, including a forced
+`tool_choice` that the newer model rejects.
+
+A row can carry a second rate card chosen by prompt length. `claude-haiku-5-5`
+bills 0.10 USD input and 0.50 USD output per million tokens for a prompt of up
+to 100,000 tokens, and 0.50 USD and 2.50 USD for the whole request when the
+prompt is longer. The prompt length counts cache reads and cache writes too, so
+a mostly cached prompt is still a long one, and a prompt of exactly 100,000
+tokens still bills the cheap card. A reader that shows one flat rate, such as a
+price list, shows the cheap card; `estimate` and `estimate_cost` apply the tier.
 
 `claude-mythos-5-1` deliberately keeps the derived rate: its cache-read price
 was left open at launch and is not published. Over-charging closes a budget

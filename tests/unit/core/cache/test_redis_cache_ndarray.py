@@ -1,7 +1,7 @@
 """Embedding payloads (numpy arrays) must survive the Redis cache serializer.
 
 `CachedEmbedder._store_embeddings` hands raw `np.ndarray` values to
-`RedisTTLCache.set/set_many`. The orjson fallback used to call `float(obj)`
+`RedisTTLCache.set/set_many`. The serializer fallback used to call `float(obj)`
 on anything with `__float__` — which a multi-element ndarray has, but raises
 `TypeError` for — so with `CACHE_BACKEND=redis` every cache write blew up and
 the embedding cache never got a single hit.

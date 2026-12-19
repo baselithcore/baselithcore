@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response, status
 from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, Field
 
@@ -131,12 +131,20 @@ async def export_subject(request: Request, payload: SubjectRequest) -> dict[str,
     response_model=ErasureResult,
     responses=problem_responses(401, 403, 422),
 )
-async def erase_subject(request: Request, payload: SubjectRequest) -> dict[str, Any]:
-    """Erase all data held for a subject (right to erasure)."""
+async def erase_subject(
+    request: Request, response: Response, payload: SubjectRequest
+) -> dict[str, Any]:
+    """Erase all data held for a subject (right to erasure).
+
+    ``202`` when a destruction hold stopped the erasure: nothing was erased and
+    the request stays open until the hold is released.
+    """
     _enforce(request)
     service = get_data_subject_service()
     report = await service.erase_subject(payload.subject_id)
-    return {**report.model_dump(), "total": report.total}
+    if report.deferred:
+        response.status_code = status.HTTP_202_ACCEPTED
+    return {**report.model_dump(), "total": report.total, "deferred": report.deferred}
 
 
 @router.post(
@@ -210,6 +218,7 @@ async def rectify_subject(request: Request, payload: RectifyRequest) -> dict[str
         "subject_id": report.subject_id,
         "rectified": report.rectified,
         "unsupported": report.unsupported,
+        "failed": report.failed,
         "total": report.total,
     }
 

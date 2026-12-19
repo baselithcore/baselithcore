@@ -128,7 +128,9 @@ def setup_log_export(
         SimpleLogRecordProcessor,
     )
 
-    LoggingHandler = _resolve_logging_handler()
+    from baselith.core.observability.otel_log_records import structured_handler_class
+
+    LoggingHandler = structured_handler_class(_resolve_logging_handler())
 
     with _lock:
         if _logger_provider is not None:

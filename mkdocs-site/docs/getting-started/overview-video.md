@@ -1,0 +1,111 @@
+---
+title: Overview Video
+description: A 49-second video overview of BaselithCore, with a text version of every scene and a link to the page that documents it.
+---
+
+A 49-second tour of what BaselithCore adds to an agent that has to run in production: durable execution, budgets and approvals, guardrails, observability, interoperability and compliance evidence.
+
+<!-- The generator rewrites src and href as paths relative to this source file,
+     but leaves poster untouched, so poster is written relative to the built page. -->
+<video class="doc-video" controls preload="metadata" playsinline poster="../../public/video/baselithcore-overview-poster.jpg">
+  <source src="../public/video/baselithcore-overview.mp4" type="video/mp4">
+  Your browser cannot play this video. <a href="../public/video/baselithcore-overview.mp4">Download it as MP4</a>.
+</video>
+
+1080p, H.264, 49 seconds, no audio. [Download the MP4](../public/video/baselithcore-overview.mp4) (14.5 MB).
+
+The video has no audio: everything it says is on screen. The sections below give the same content as text, with the time each scene starts and the page that documents it. The runs, costs and rates shown in the example panels are illustrative, not measurements.
+
+## 0:00 — The problem
+
+> Agents work in <del>the demo</del>. They break in production.
+
+Then the name, **BaselithCore**, and the line the project is built around: *Agents that survive production.*
+
+Read more: [Framework Principles](framework-principles.md).
+
+## 0:06 — Durable execution
+
+> Crash mid-run. Resume, don't replay.
+
+A trip-planning run calls `plan_trip`, `search_flights`, `charge_card`, `book_hotel` and `send_itinerary`. A `SIGKILL` interrupts it while `charge_card`, a tool with a side effect, is running. The run resumes from checkpoint 2 in 0.3 seconds, finishes the remaining steps, and the panel ends on a counter: side effects repeated, 0.
+
+- Postgres, SQLite or in-memory checkpoints.
+- Replay, fork and rewind any run.
+- Async runs with webhooks.
+
+Read more: [Orchestration](../core-modules/orchestration.md).
+
+## 0:11 — Governance
+
+> Hard budgets. Humans in the loop.
+
+Every request carries a budget for iterations, tool calls, tokens and USD. When the spend limit is reached, the run stops safely with a `BudgetExceeded` error. A risky call, here a `refund_payment`, waits for a person to approve or reject it before it runs.
+
+- Fail-closed when a limit is hit.
+- Autonomy levels per agent and tool.
+- Every decision lands in the audit log.
+
+Read more: [Orchestration](../core-modules/orchestration.md) and [Security](../advanced/security.md).
+
+## 0:18 — Guardrails
+
+> Untrusted input stays untrusted.
+
+A document returned by a tool carries a hidden instruction to send the contents of a `.env` file to an outside address. The prompt-injection guardrail flags it, strips it and raises an alert before the model reads it.
+
+- Injection and PII screening.
+- Sandboxed code execution.
+- Red-team suites in CI.
+
+Read more: [Guardrails](../core-modules/guardrails.md) and [Evaluation](../core-modules/evaluation.md).
+
+## 0:23 — Observability
+
+> See every step. Know what it cost.
+
+A trace of one crew run shows each agent, model call and tool call with the cost attached, next to a cost metric over time. Each step emits OpenTelemetry spans and Prometheus metrics with the real dollar cost attached, so a slow or expensive run is one query away.
+
+- OpenTelemetry traces, Grafana-ready.
+- Per-request USD and token cost.
+- Trajectory evals and LLM-as-judge.
+
+Read more: [Observability](../core-modules/observability-module.md) and [Observability in production](../advanced/observability.md).
+
+## 0:28 — Ecosystem
+
+> Plugs into your stack.
+
+Any major model provider, MCP and A2A interoperability, the stores you already run, and Helm or Terraform to ship it. The diagram groups them as models (Anthropic, OpenAI, Gemini, Ollama, Hugging Face), interop (MCP, A2A, AP2), ops (OpenTelemetry, Prometheus, Helm, Terraform) and data (PostgreSQL, Qdrant, pgvector, Redis, FalkorDB). Everything domain-specific is a signed plugin.
+
+- Plugin CLI and marketplace.
+- Your plugins, any licence.
+- Self-hosted, no companion SaaS.
+
+Read more: [MCP](../core-modules/mcp.md), [Plugin Development](../plugins/index.md) and [Deployment](../advanced/deployment.md).
+
+## 0:32 — Compliance
+
+> Evidence that writes itself.
+
+Opt-in EU AI Act, GDPR, NIS2 and DORA primitives record their evidence while the system runs, in a hash-chained audit log. The example shows four linked records: an AI system registered and risk-classified, a data-subject request fulfilled, a 24-hour incident clock started and an ICT incident classified, followed by a check that the chain verifies and that an actor is attached to each record.
+
+- AI-system register and risk screening.
+- Incident clocks and consent records.
+- Tamper-evident audit chain.
+
+Read more: [Regulatory Compliance](../advanced/regulatory-compliance.md).
+
+## 0:37 — A production crew in a dozen lines
+
+The same two-agent crew as the [Quick Start](quickstart.md), installed with `uv pip install baselith-core`: a researcher and a writer, two tasks, one `crew.run(...)` call. The terminal shows each step saving a checkpoint.
+
+## 0:43 — The figures
+
+19,000+ tests, an 85% branch-coverage floor, a stable API under Semantic Versioning since 1.0, and no companion SaaS required.
+
+Read more: [API Stability Tiers](../advanced/api-stability.md) and [Quality Gates](../advanced/quality-gates.md).
+
+## 0:45 — Closing
+
+The install command, `uv pip install baselith-core`, with the links to [github.com/baselithcore/baselithcore](https://github.com/baselithcore/baselithcore) and this documentation.

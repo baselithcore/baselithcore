@@ -33,7 +33,7 @@ class TestCacheJson:
 
         assert _loads(legacy) == {"vector": [0.1, 0.2], "k": 1}
 
-    def test_what_orjson_refuses_falls_back_to_the_stdlib(self) -> None:
+    def test_non_text_keys_and_wide_integers_round_trip(self) -> None:
         assert _loads(_dumps({1: "int key"})) == {"1": "int key"}
         assert _loads(_dumps(2**70)) == 2**70
 

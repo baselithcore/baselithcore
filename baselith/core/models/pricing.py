@@ -20,6 +20,10 @@ discount:
   Defaults to 1.25x the input rate when not given explicitly.
 - **batch** — the Message Batches API discount, applied uniformly to the
   whole estimate (input, output and cache tiers alike) when ``batch=True``.
+- **long prompt** — a few models publish a second rate card for requests whose
+  prompt is longer than a threshold (Claude Haiku 5.5: over 100,000 tokens).
+  The prompt length counts every input token — fresh, cache read and cache
+  write — and the whole request, output included, moves to the dearer card.
 
 Treat this table as a default. There is no configuration hook yet: the
 framework's own call sites (tenant cost enforcement, the per-request budget,
@@ -55,6 +59,14 @@ class ModelPrice:
         batch_multiplier: Multiplier applied to the whole estimate when a
             call is priced via ``estimate(..., batch=True)``. Defaults to
             0.5 (the Anthropic Message Batches API discount).
+        long_prompt_threshold_tokens: A prompt longer than this many tokens
+            (fresh input plus cache reads plus cache writes) is priced with
+            :attr:`long_prompt_price`. ``None`` (the default) means a single
+            rate card.
+        long_prompt_price: The rate card for a prompt over the threshold. It
+            carries its own cache rates and batch multiplier and is itself
+            flat. The fields above are always the *up-to-threshold* card, so
+            a reader that shows one flat rate shows the cheap one.
     """
 
     input_usd_per_million: float
@@ -62,6 +74,8 @@ class ModelPrice:
     cache_read_usd_per_million: float | None = None
     cache_write_usd_per_million: float | None = None
     batch_multiplier: float = 0.5
+    long_prompt_threshold_tokens: int | None = None
+    long_prompt_price: ModelPrice | None = None
 
     @property
     def effective_cache_read_usd_per_million(self) -> float:
@@ -106,6 +120,19 @@ class ModelPrice:
         ):
             if tokens < 0:
                 raise ValueError("token counts must be non-negative")
+        if (
+            self.long_prompt_price is not None
+            and self.long_prompt_threshold_tokens is not None
+            and prompt_tokens + cache_read_tokens + cache_write_tokens
+            > self.long_prompt_threshold_tokens
+        ):
+            return self.long_prompt_price.estimate(
+                prompt_tokens,
+                completion_tokens,
+                cache_read_tokens=cache_read_tokens,
+                cache_write_tokens=cache_write_tokens,
+                batch=batch,
+            )
         total = (
             prompt_tokens * self.input_usd_per_million
             + completion_tokens * self.output_usd_per_million
@@ -193,8 +220,24 @@ DEFAULT_PRICING: Final[Mapping[str, ModelPrice]] = {
     "claude-opus-4-8": ModelPrice(5.0, 25.0),
     "claude-opus-4-7": ModelPrice(5.0, 25.0),
     "claude-opus-4-6": ModelPrice(5.0, 25.0),
+    # Sonnet 5.5 keeps Sonnet 5's $2 / $10 but publishes $0.10 for a cache read
+    # (0.05x, half the derived 0.1x). Without this row the id is billed at
+    # UNKNOWN_PRICE (100 $/M) and the first call of a Lith turn alone (a ~40k
+    # token cache write, 4.95 $) exceeds the 0.50 $ per-run budget.
+    "claude-sonnet-5-5": ModelPrice(2.0, 10.0, cache_read_usd_per_million=0.10),
     "claude-sonnet-5": ModelPrice(2.0, 10.0),
     "claude-sonnet-4-6": ModelPrice(3.0, 15.0),
+    # Haiku 5.5 has two rate cards chosen by prompt length: 0.10 / 0.50 up to
+    # 100,000 tokens, 0.50 / 2.50 over it (the whole request, output included).
+    # Both cards keep the derived cache rates (0.1x read, 1.25x write), which is
+    # what the vendor publishes for each. Pricing it flat would under-charge a
+    # long prompt (the silent direction) or over-charge a short one five times.
+    "claude-haiku-5-5": ModelPrice(
+        0.10,
+        0.50,
+        long_prompt_threshold_tokens=100_000,
+        long_prompt_price=ModelPrice(0.50, 2.50),
+    ),
     "claude-haiku-4-5": ModelPrice(1.0, 5.0),
     # OpenAI
     "gpt-5": ModelPrice(10.0, 30.0),

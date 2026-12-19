@@ -165,6 +165,14 @@ for call in result.tool_calls:
 print(result.text)                     # any assistant text
 ```
 
+A forced choice (`ANY` or `forced(...)`) is relaxed to `auto`, with an
+`anthropic_forced_tool_choice_downgraded` warning, on the Anthropic models that
+reject it with a 400: Fable 5.1, Mythos 5.1 and Sonnet 5.5 (Haiku 5.5 accepts
+it). The list lives in
+`model_capabilities.py`, and a newer model id needs its own row there (and in
+`models/pricing.py`), because the longest-prefix match would otherwise give it
+the settings of the shorter family id.
+
 Structured JSON output uses `response_format=ResponseFormat(schema={...})`. Tool
 specs are provider-agnostic; an MCP tool converts directly via
 `tool_spec_from_mcp(mcp_tool)` (the MCP `input_schema` maps to `parameters`).
@@ -211,6 +219,29 @@ now always emits a value, so the default is simply never exercised. A field
 typed `X | None` keeps its `null` branch, which is the provider's own
 recommended way to express "optional". The adaptation is skipped for
 `ResponseFormat(strict=False)`, where the caller's schema is the contract.
+
+**Anthropic's dialect.** `output_config.format` compiles the schema into a
+grammar and refuses a different set of keywords: every object must set
+`additionalProperties: false`, and numeric, string and most array constraints
+(`minimum`, `maxLength`, `maxItems`, `minItems` above 1, …) are rejected
+outright. A plain Pydantic model with a nested object or a `Field(max_length=…)`
+was therefore a 400 before generation:
+
+```text
+output_config.format.schema: For 'object' type, 'additionalProperties' must be
+explicitly set to false
+```
+
+`baselith/core/services/llm/providers/_anthropic_schema.py::to_anthropic_schema`
+adapts every Anthropic request on both paths (`generate_structured` and the
+message API) the way Anthropic's own SDK helpers do. It closes every object. It
+moves each refused constraint out of the schema and into the field's
+description (`{maxLength: 200}`), so the model still reads it. It also turns
+`oneOf` into `anyOf` and reduces a `$ref` to stand alone. The caller still
+validates the answer against the original model, so a constraint taken out of
+the schema is still enforced, on the client side. Unlike the OpenAI dialect,
+optional properties stay optional: Anthropic accepts them, and each one counts
+against the request's limit of 24 optional parameters.
 
 **Images (`generate_image`).** Illustration is an ordinary model call, so it
 sits next to the text seams rather than in each caller:
@@ -309,7 +340,10 @@ provider fails or its circuit breaker is open — e.g.
 fallback, the default). Each stage is a cached `LLMService` clone with the
 provider's dedicated credentials (`baselith.core.services.llm.fallback_runtime`, whose
 shared machinery lives in `_fallback_support`); a clone never recurses into its
-own chain. The span records `gen_ai.baselith.serving_provider` and
+own chain. The cache is keyed by `(provider, model, endpoints)`: two bases that
+resolve the same `provider:model` to different servers (a gateway of the
+deployment's own, the vendor's host) each get a stage that dials theirs, so
+where a call goes never depends on which base asked first. The span records `gen_ai.baselith.serving_provider` and
 `gen_ai.response.model`, and GenAI metrics are attributed to the provider that
 actually served the call.
 
@@ -790,7 +824,8 @@ LLM_VLLM_NATIVE_TOOLS=true                # false without --enable-auto-tool-cho
   per server; plugins holding their own SDK receive, through
   `resolve_governed_client_config`, the `/v1` root of the server that serves
   their pinned model (per scope). A server that does not answer is skipped
-  (its last good catalog keeps routing), a model on two servers goes to the
+  (its last good catalog keeps routing for five minutes, then the server is
+  treated as unreachable until it answers again), a model on two servers goes to the
   first listed, and a model no reachable server serves fails with the list of
   what is served. `LLM_VLLM_API_BASE` is the one-server form and joins the
   list; with a single server nothing is probed on the request path. URL
@@ -1859,9 +1894,10 @@ Embeddings are produced through an `EmbedderProtocol` implementation passed to
 embeddings transparently via its model-scoped `embedding_cache`. There is no
 `EmbeddingService` export in `baselith.core.services.vectorstore`.
 
-That cache (`RedisCache`) serialises with orjson, falling back to the stdlib
-encoder for what orjson refuses; the stored text is plain JSON either way, so
-existing entries stay readable. `PgVectorProvider` encodes a vector for the
+That cache (`RedisCache`) serialises with the JSON codec
+(`baselith.core.utils.jsoncodec`); the stored text is plain JSON, and it is
+read back with the stdlib parser, so entries any earlier encoder wrote stay
+readable. `PgVectorProvider` encodes a vector for the
 `vector` type the same way — a JSON array of floats is the pgvector literal.
 Both used to format every float in Python on the event loop, ~0.2 ms per
 1024-dimension vector.

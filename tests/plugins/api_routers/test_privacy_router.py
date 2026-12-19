@@ -88,6 +88,34 @@ def test_erase(service):
     assert r2.json()["total"] == 0
 
 
+def test_erase_stopped_by_a_hold_is_accepted_not_done(service):
+    """A hold stops the erasure before any provider: 202, nothing erased, hold named."""
+    from baselith.core.privacy import (
+        DestructionHold,
+        register_hold_source,
+        unregister_hold_source,
+    )
+
+    async def source(query):
+        return [DestructionHold("h-1", "uni-a", "s1", "ferpa.inspection")]
+
+    register_hold_source("test", source)
+    try:
+        r = _client(SCOPED, service).post("/privacy/erase", json={"subject_id": "s1"})
+    finally:
+        unregister_hold_source("test")
+    assert r.status_code == 202
+    body = r.json()
+    assert body["deferred"] is True
+    assert body["held"] == ["h-1"]
+    assert body["total"] == 0
+    # The record is still there: a later erase, with the hold gone, removes it.
+    r2 = _client(SCOPED, service).post("/privacy/erase", json={"subject_id": "s1"})
+    assert r2.status_code == 200
+    assert r2.json()["total"] == 1
+    assert r2.json()["deferred"] is False
+
+
 def test_retention_sweep(service):
     r = _client(ADMIN, service).post(
         "/privacy/retention/sweep", json={"older_than_days": 1}
@@ -162,6 +190,25 @@ def test_rectify_reports_per_provider(service):
     assert body["subject_id"] == "s1"
     assert body["rectified"]["feedback"] == 1
     assert body["total"] == 1
+    assert body["failed"] == []
+
+
+def test_rectify_names_a_provider_that_failed(service):
+    class _Boom(DictDataProvider):
+        async def rectify(self, subject_id, corrections):
+            raise RuntimeError("down")
+
+    service._registry.register(_Boom("broken"))
+    body = (
+        _client(SCOPED, service)
+        .post(
+            "/privacy/rectify",
+            json={"subject_id": "s1", "corrections": {"q": "fixed"}},
+        )
+        .json()
+    )
+    assert body["failed"] == ["broken"]
+    assert body["rectified"]["broken"] == 0
 
 
 def test_rectify_needs_corrections(service):

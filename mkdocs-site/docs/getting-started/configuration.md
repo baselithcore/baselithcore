@@ -1117,7 +1117,7 @@ Declared in `baselith.core.config.webhooks`.
 | `WEBHOOK_RETRY_BACKOFF_SECONDS` | `float` | `1.0` | Base backoff (seconds); exponential with jitter between attempts. |
 | `WEBHOOK_SIGNATURE_TOLERANCE_SECONDS` | `int` | `300` | Signature freshness window enforced by verify_signature (seconds). |
 | `WEBHOOK_STORE` | `Literal['memory', 'postgres']` | `memory` | Where endpoints and delivery records live. "memory" is process-local: lost on restart and invisible to other replicas and to the RQ worker. "postgres" needs migration 011 applied. |
-| `WEBHOOK_TIMEOUT_SECONDS` | `float` | `10.0` | Per-delivery HTTP timeout (seconds). |
+| `WEBHOOK_TIMEOUT_SECONDS` | `float` | `10.0` | Deadline of one delivery attempt (seconds): connect, TLS, request and the response headers, all together. The response body is never read. |
 
 ## Workflow catalog and runtime configuration
 

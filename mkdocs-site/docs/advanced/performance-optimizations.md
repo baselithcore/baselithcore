@@ -308,12 +308,12 @@ connections, keep-alive) shared by the Anthropic/Google/Ollama providers.
 Each `analyze()` no longer pays TLS handshake + connection setup
 (50–200 ms per image call). Call `await service.close()` on shutdown.
 
-### Cache-Key Hashing with orjson
+### Cache-Key Hashing
 
-`RedisTTLCache` serializes keys with `orjson` (`OPT_SORT_KEYS` keeps digests
-deterministic across processes). ~5–10× faster than `json.dumps(sort_keys=True)`
-on every cache operation. Note: the digest changes once at deploy time, so the
-first rollout starts with a cold (TTL-bounded) cache.
+`RedisTTLCache` serializes keys with the framework's JSON codec
+(`baselith.core.utils.jsoncodec`, `sort_keys=True` keeps digests deterministic
+across processes and writes a non-text key as its text). Note: the digest changes
+once at deploy time, so the first rollout starts with a cold (TTL-bounded) cache.
 
 ### Semantic-Cache Embedding Memo
 
@@ -494,10 +494,10 @@ pools accept `max_connections` (default 50) and `health_check_interval` (default
 30 s), so a connection leak applies backpressure instead of exhausting Redis
 `maxclients` / file descriptors.
 
-### orjson Cache Values
+### Cache Values as Bytes
 
-`RedisTTLCache` serializes cache *values* with `orjson` as well as keys — 5–10×
-faster than stdlib `json` on the (larger) payload of every `get` / `set`.
+`RedisTTLCache` serializes cache *values* with the same codec as keys. It returns
+`bytes` directly, which redis-py accepts without a re-encode on every `get` / `set`.
 
 ### Fewer Redis Round-Trips
 
@@ -520,7 +520,7 @@ aggregation can no longer grow into an unbounded full-table scan.
 - Learning loop: a running score-sum instead of summing the buffer per sample, an
   id→experience index for O(1) feedback lookup, `heapq.nlargest` for top-k
   actions, and a bounded `deque` for the episode history.
-- A2A responses use `ORJSONResponse`; MCP tool-result frames drop pretty-print
+- A2A responses are rendered by the shared JSON codec; MCP tool-result frames drop pretty-print
   indentation and compile each tool's JSON-schema validator once at registration.
 - Marketplace registry indexes plugins by id (O(1) `get_plugin`).
 - Background evaluation fan-out is bounded by a semaphore
@@ -530,7 +530,7 @@ aggregation can no longer grow into an unbounded full-table scan.
 
 ### Working Redis Embedding Cache
 
-The orjson fallback serializer called `float()` on anything exposing
+The cache serializer's fallback called `float()` on anything exposing
 `__float__` — which a multi-element `np.ndarray` has but raises for, so with
 `CACHE_BACKEND=redis` **every** embedding cache write failed and callers
 silently re-encoded on each request. `ndarray` values now serialize via
@@ -603,8 +603,8 @@ non-`str` dict keys, dict/list subclasses, custom objects — is handed to
 Self-referential state falls back to `deepcopy` wholesale via a `RecursionError`
 guard.
 
-A plain JSON round-trip (`orjson.loads(orjson.dumps(state))`) would be faster
-still and was deliberately rejected: orjson silently rewrites tuples to lists,
+A plain JSON round-trip (`loads(dumps(state))`) was deliberately rejected: JSON
+silently rewrites tuples to lists,
 `datetime`/`UUID` to strings and NaN/Infinity to `null`, which corrupts run
 state instead of failing loudly. The Postgres backend accepts that coercion
 because JSONB persistence forces it; the in-memory store, which is the default

@@ -15,6 +15,94 @@ v0.4.0 module moves, see the [Migration Guide](migration-guide.md).
 
 ---
 
+## `orjson` is gone: JSON runs on the standard library, four memory-safety advisories closed
+
+**What changes.** `baselith-core` no longer depends on `orjson`. Every JSON encode and decode
+in the framework goes through `baselith.core.utils.jsoncodec` (`dumps`, `loads`,
+`JSONDecodeError`), which sits on the stdlib C encoder and scanner.
+
+**Why.** `orjson` 3.13.0, the newest release, carries four advisories with no fixed version
+anywhere in its history: a heap overflow in `dumps` (a list of strings followed by numbers), an
+out-of-bounds write in `dumps` when nested arrays close, a use-after-free in `loads` on a released
+`memoryview`, and a key cache in `loads` that lets a colliding key overwrite another field. A
+dependency audit failed on them, and no version could be pinned to avoid them.
+
+1. **A dependency you can drop.** `orjson` leaves `pyproject.toml`, `requirements.txt` and
+   `uv.lock`. Code of your own that imports `orjson` is not affected, but must now depend on it
+   itself.
+2. **Output is the same JSON, with one visible difference.** `dumps` still returns compact UTF-8
+   `bytes`, writes `datetime`/`date`/`time` as RFC 3339, `UUID` as text, `Enum` as its value and a
+   dataclass as an object, and a non-finite float as `null`. A float with a small or large
+   exponent is spelled the stdlib way (`1e-07`, not `1e-7`). Every entry already stored (Redis
+   cache values, idempotency replays, checkpoints, pgvector payloads) still parses.
+3. **Two keys change once.** The `RedisTTLCache` key digest and the Backstage exporter's `ETag`
+   are computed over the encoded bytes, so they change at the first request after the upgrade:
+   the cache starts cold for one TTL, and pollers re-sync once.
+4. **`loads` refuses what `orjson` refused.** `NaN`/`Infinity`, invalid UTF-8 and a document
+   nested past the recursion limit raise `JSONDecodeError` (a `ValueError`), as does an integer
+   past the interpreter's digit limit. A `memoryview` or `bytearray` is copied before it is read.
+5. **It is slower, by microseconds.** A typical response payload encodes in about 2.5 µs (it was
+   0.4 µs); a 1024-float embedding vector in about 160 µs (it was 8.5 µs) and decodes in about
+   100 µs (it was 13 µs). The vector paths (pgvector upserts, the Redis embedding cache) are
+   where it shows; the checkpoint store still moves a dump over 256 KB off the event loop.
+
+---
+
+## Webhook delivery: one deadline per attempt, the response body is not read, transport errors store their class
+
+**What changes.** See [Webhooks › Delivery, retries & dead-lettering](../core-modules/webhooks.md#delivery-retries-dead-lettering).
+
+1. **`WEBHOOK_TIMEOUT_SECONDS` is the whole attempt.** It used to be handed to the
+   HTTP client as a per-read timeout, so an endpoint that answered one byte at a
+   time never ran out. It now bounds connect, TLS, the request and the response
+   headers together (default 10 s), and an attempt that runs past it is recorded
+   with `last_error = "timeout"`. A receiver that legitimately needs longer than
+   that to send its status line must be given a larger value.
+2. **The response body is never read, and no cookie is kept.** Only the status line
+   is used; the connection is closed with whatever the receiver was still sending,
+   so a receiver can no longer make the relay buffer a large or endless body. The
+   relay's client used to store every `Set-Cookie` and send it to the next receiver
+   at the same address; it now keeps none.
+3. **`last_error` of a transport failure is the exception class** (`ConnectError`,
+   `ReadError`), no longer `ConnectError: <message>`. The message named the
+   address that was tried and why it failed; it is in the operator log
+   (`webhook_delivery_attempt_failed`). A consumer that matched on the text after
+   the colon must match the class, or read the log.
+
+**Restore the old behaviour.** For 1, raise `WEBHOOK_TIMEOUT_SECONDS` (it is also the
+bound that sizes `WEBHOOK_OUTBOX_LEASE_SECONDS`). Items 2 and 3 have no switch: reading
+a receiver's body was never used, a cookie between tenants was never intended, and
+the message is a leak of the network layout.
+
+---
+
+## Logs and traces: every line correlated, the file sink writes JSON, responses name their trace
+
+**What changes.** Log lines, error bodies and responses now carry the ids that join
+them to a trace. See
+[Observability › Log ↔ trace correlation](../core-modules/observability-module.md).
+
+1. **Library lines carry the trace and the request id.** uvicorn's access line,
+   `httpx` and any third-party logger used to be written with no `trace_id`,
+   `span_id` or `request_id`, because the console pipeline rendered them on the
+   listener thread. They now carry the context they were logged in. Every line made
+   inside a span also gains `trace_flags` (`01` sampled, `00` not).
+2. **`app.log` is JSON lines.** The file sink `ensure_logging_configured()` installs
+   under `BASELITH_LOG_DIR` writes one JSON object per line (it wrote the event dict's
+   Python `repr`), and no longer writes on the event loop. A shipper that parsed the
+   old format needs a JSON parser instead. On that path every structlog line used to
+   be lost with `--- Logging error ---`; it is written now.
+3. **OTLP log records have a body and attributes.** With `TELEMETRY_LOGS_ENABLED=true`
+   the body is the event text and each bound field is its own attribute (cut at 4096
+   characters), instead of one body holding the whole event dict. A collector query
+   that matched inside the body string must match the attribute.
+4. **Responses and errors name their trace.** A traced request is answered with a
+   `traceresponse` header (`00-<trace-id>-<span-id>-<flags>`, exposed to CORS
+   clients), its server span carries the `baselith.request_id` attribute, and an
+   RFC 9457 error body gains a `trace_id` member. Untraced requests are unchanged.
+
+---
+
 ## Storage and data access: migrations that do not lock, bounded deletes, opt-in retention, grouped audit commits
 
 **What changes.** Operator-visible changes of the data layer's performance pass.

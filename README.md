@@ -8,7 +8,16 @@
 
 # BaselithCore
 
-> **Agents that survive production.** Durable execution, enforced budgets and compliance evidence — self-hosted, with no companion SaaS.
+**BaselithCore helps teams ship multi-agent applications to production without building the orchestration, memory and safety controls from scratch.**
+
+Getting an agent to work in a demo is the easy part. Surviving a crash, staying inside a budget, treating tool output as untrusted and leaving evidence of what happened is what every team ends up writing again. BaselithCore is a self-hosted Python framework with those properties built into the runtime, and no companion SaaS.
+
+- **Orchestration.** Typed agents and crews (sequential, parallel or manager-led), routing, planning and verifier-owned loops.
+- **Memory and retrieval.** Short-, mid- and long-term memory, hybrid search and a full RAG pipeline on Qdrant or pgvector.
+- **Durable execution.** Runs are checkpointed, so a process killed mid-run resumes without repeating a side effect.
+- **Safety controls.** Per-request budgets for iterations, tool calls, tokens and USD, human approvals, prompt-injection guardrails and sandboxed code, fail-closed by default. Opt-in EU AI Act, GDPR, NIS2 and DORA primitives write their evidence while the system runs.
+- **Observability and evaluation.** OpenTelemetry and Prometheus with the real cost attached, plus trajectory evals, LLM-as-judge and red-teaming in CI.
+- **Plugins and interoperability.** Everything domain-specific is a plugin, under any licence. MCP and A2A are built in.
 
 [![CI](https://github.com/baselithcore/baselithcore/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/baselithcore/baselithcore/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/baselith-core.svg?style=flat-square&logo=pypi&logoColor=white)](https://pypi.org/p/baselith-core/)
@@ -19,15 +28,16 @@
 
 [Quick start](#quick-start) · [Plugins](#plugins) · [Operating it](#operating-it) · [Architecture](#architecture) · [Docs](https://docs.baselithcore.xyz) · [Marketplace](https://marketplace.baselithcore.xyz) · [Changelog](https://github.com/baselithcore/baselithcore/blob/main/CHANGELOG.md)
 
-BaselithCore is a Python orchestration engine for agentic AI. Execution is
-checkpointed as a run proceeds, so an interrupted process resumes from its last
-completed step instead of replaying side effects. Every request carries a budget
-for iterations, tool calls, tokens and USD, and every step emits OpenTelemetry
-spans and Prometheus metrics with real cost attached.
-
-- **Durable.** Checkpoint/resume, replayable tool steps, state history and fork/rewind. A `SIGKILL` mid-run recovers without repeating a side effect.
-- **Controlled.** Autonomy gating, durable human approvals, per-request budgets, prompt-injection guardrails and sandboxed code execution, fail-closed by default.
-- **Complete and self-hosted.** Evaluation, LLM-as-judge, red-teaming, tracing, metrics, Helm and Terraform are built in. Opt-in EU AI Act, GDPR, NIS2 and DORA primitives write their evidence while the system runs.
+<p align="center">
+  <a href="https://docs.baselithcore.xyz/getting-started/overview-video/">
+    <img src="https://raw.githubusercontent.com/baselithcore/baselithcore/main/media/baselithcore-overview-poster.jpg"
+         alt="Play the BaselithCore overview video. Title card: Agents work in the demo. They break in production."
+         width="860">
+  </a>
+  <br>
+  <a href="https://docs.baselithcore.xyz/getting-started/overview-video/">Watch the 49-second overview</a> (no audio):
+  durable execution, budgets and approvals, guardrails, observability, interoperability and compliance evidence.
+</p>
 
 > **Stable since 1.0.** The public `baselith` API follows Semantic Versioning:
 > a breaking change waits for a major release and a deprecation cycle. Coming
@@ -76,11 +86,8 @@ docker compose --env-file configs/.env.docker.core -f docker-compose.core.yml up
 baselith doctor && curl --fail http://localhost:8000/health
 ```
 
-<p align="center">
-  <img src="https://raw.githubusercontent.com/baselithcore/baselithcore/main/media/demo-runtime.gif"
-       alt="The Compose stack coming up: each container reaching Healthy, then /health answering ok"
-       width="720">
-</p>
+`--wait` returns once every container reports healthy, and the final
+`curl --fail` prints `{"status":"ok"}` from the liveness probe.
 
 In a project created by `baselith init`, `baselith up` does the same in one
 command. Optional capabilities (RAG, browser automation, OCR, extra providers
