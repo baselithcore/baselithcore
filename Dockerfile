@@ -45,7 +45,7 @@
 # so it must run on the *target* architecture — a builder pinned to the build
 # host would ship amd64 .so files inside the arm64 image of a multi-arch push.
 # The release workflow builds each platform on a runner of that architecture.
-FROM python:3.12-slim@sha256:78387bc3881b8273120a12ebe6c1ab22b018ccc2c9adf565ae1ac9b536e184ea AS deps
+FROM python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14 AS deps
 
 WORKDIR /app
 
@@ -451,7 +451,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 # ============================================================
 # Stage 3: runtime (default target)
 # ============================================================
-FROM python:3.12-slim@sha256:78387bc3881b8273120a12ebe6c1ab22b018ccc2c9adf565ae1ac9b536e184ea AS runtime
+FROM python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14 AS runtime
 
 WORKDIR /app
 
