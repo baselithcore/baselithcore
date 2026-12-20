@@ -1104,7 +1104,11 @@ and quietly ran Tree-of-Thoughts.
   A tool the resolver cannot find is listed under
   `context["resume_unresolved_tools"]`, and the reasoning handler answers
   `resume_tools_unresolved` instead of running a different engine.
-  `tool_calls` (plain dataclasses) round-trip.
+  `tool_calls` (plain dataclasses) round-trip. The tools the reasoning handler
+  takes from the [mounted MCP servers](mcp.md#declarative-external-server-registry-mcp_servers)
+  when a ReAct request names none are not the caller's input and are not
+  persisted: a resume looks them up in the pool again, and a run that did name
+  tools is never given them.
 
 #### Composite runners: child scopes and what each one records
 

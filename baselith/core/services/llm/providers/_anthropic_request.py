@@ -41,6 +41,7 @@ __all__ = [
     "resolve_max_tokens",
     "resolve_tool_choice",
     "sampling_kwargs",
+    "unthink_forced_tool_choice",
 ]
 
 #: Sampling parameters the newest families reject outright.
@@ -207,6 +208,33 @@ def merge_output_config(
 def forwardable_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
     """Caller kwargs safe to pass straight through to the SDK."""
     return {k: v for k, v in kwargs.items() if k not in RESERVED_KWARGS}
+
+
+def unthink_forced_tool_choice(create_kwargs: dict[str, Any]) -> None:
+    """Drop ``thinking`` from a request that forces a tool call, in place.
+
+    The API refuses a ``tool_choice`` of ``any`` or ``tool`` while thinking is
+    on (forcing a call is incompatible with reasoning first), so a caller that
+    asks for both gets the forced call — the contract a structured-output or
+    routing caller relies on — and loses only the reasoning tier. The
+    ``output_config.effort`` tier is left alone: it is not what the API
+    refuses. A no-op unless the request carries both.
+
+    Args:
+        create_kwargs: The assembled ``messages.create`` kwargs, after
+            ``tool_choice`` was set.
+    """
+    choice = create_kwargs.get("tool_choice")
+    if (
+        "thinking" in create_kwargs
+        and isinstance(choice, dict)
+        and choice.get("type") in ("any", "tool")
+    ):
+        create_kwargs.pop("thinking")
+        logger.debug(
+            "anthropic_thinking_dropped_for_forced_tool_choice",
+            extra={"model": create_kwargs.get("model"), "mode": choice["type"]},
+        )
 
 
 def resolve_tool_choice(model: str, tool_choice: ToolChoice | None) -> ToolChoice:

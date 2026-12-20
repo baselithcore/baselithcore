@@ -24,6 +24,7 @@ from baselith.core.services.llm.providers._anthropic_mapping import (
 from baselith.core.services.llm.providers._anthropic_request import (
     build_request_kwargs,
     resolve_tool_choice,
+    unthink_forced_tool_choice,
 )
 from baselith.core.services.llm.providers._anthropic_schema import (
     json_schema_format,
@@ -92,6 +93,7 @@ async def generate_structured(
             create_kwargs["tool_choice"] = _to_anthropic_tool_choice(
                 resolve_tool_choice(model, tool_choice)
             )
+            unthink_forced_tool_choice(create_kwargs)
         if response_format is not None:
             # Modern structured-outputs surface (output_config.format), not the
             # deprecated top-level output_format. Merged rather than assigned:

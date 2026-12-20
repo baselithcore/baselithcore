@@ -63,6 +63,7 @@ from baselith.core.services.llm.messages import (
 from baselith.core.services.llm.model_capabilities import configured_max_tokens
 from baselith.core.services.llm.rate_limit import acquire_llm_call_slot
 from baselith.core.services.llm.stop_reasons import STOP_REFUSAL, apply_stop_reason
+from baselith.core.services.llm.thinking import resolve_effort
 from baselith.core.services.llm.tool_calling import (
     LLMResult,
     LLMToolSpec,
@@ -190,6 +191,7 @@ async def _degrade_to_prompt(
     temperature: float | None,
     max_tokens: int | None,
     allow_refusal: bool,
+    effort: str | None = None,
 ) -> LLMResult:
     """Send the conversation as a transcript through the structured path.
 
@@ -221,6 +223,7 @@ async def _degrade_to_prompt(
         temperature=temperature,
         max_tokens=max_tokens,
         allow_refusal=allow_refusal,
+        effort=effort,
     )
 
 
@@ -238,6 +241,7 @@ async def generate_messages(
     task_category: str | None = None,
     allow_refusal: bool = False,
     on_text: Callable[[str], None] | None = None,
+    effort: str | None = None,
 ) -> LLMResult:
     """Generate one turn from a neutral conversation history.
 
@@ -262,6 +266,12 @@ async def generate_messages(
             ``supports_streaming_tools`` (and ``LLM_STREAM_AGENT_TEXT`` on);
             every other path ignores it and returns the whole turn at once, so
             a caller must still handle a turn that never called it.
+        effort: Optional extended-thinking tier (off/low/medium/high/xhigh/
+            max). Resolved exactly like ``generate_response``: explicit wins,
+            else derived from ``task_category`` when ``thinking_enabled`` is
+            set. Sent to the provider as an ``effort`` kwarg — also on the
+            degraded transcript path and to every fallback-chain stage;
+            providers without a thinking API ignore it.
 
     Returns:
         LLMResult: text and/or structured tool calls with usage, and
@@ -281,6 +291,7 @@ async def generate_messages(
 
     resolved_model = service._resolve_model(model, task_category)
     max_tokens = configured_max_tokens(max_tokens, service.config)
+    effort = resolve_effort(service.config, effort, task_category)
     if not supports_message_api(service, tool_use=_involves_tools(messages, tools)):
         return await _degrade_to_prompt(
             service,
@@ -293,6 +304,7 @@ async def generate_messages(
             temperature=temperature,
             max_tokens=max_tokens,
             allow_refusal=allow_refusal,
+            effort=effort,
         )
 
     tracer = get_tracer("llm-service")
@@ -306,6 +318,8 @@ async def generate_messages(
         "gen_ai.baselith.turns": len(messages),
         "gen_ai.baselith.structured": response_format is not None,
     }
+    if effort is not None:
+        span_attributes["gen_ai.baselith.thinking_effort"] = effort
 
     with tracer.start_span(
         f"chat {resolved_model}", attributes=span_attributes
@@ -337,6 +351,8 @@ async def generate_messages(
             extra["temperature"] = temperature
         if max_tokens is not None:
             extra["max_tokens"] = max_tokens
+        if effort is not None:
+            extra["effort"] = effort
         if allow_refusal:
             extra["allow_refusal"] = True
         # What the caller has been shown so far: the basis of the estimate
@@ -356,7 +372,7 @@ async def generate_messages(
         started = time.perf_counter()
         # Overwritten below by whichever stage answers; pre-seeded so the
         # refusal handler can attribute the turn without a NameError.
-        serving_provider = service.config.provider
+        serving_provider: str = service.config.provider
         serving_model = resolved_model
         try:
             # Through the fallback chain, never straight at the provider: with

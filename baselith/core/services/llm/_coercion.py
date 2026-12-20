@@ -283,12 +283,14 @@ async def generate_fallback(
     max_tokens: int | None,
     allow_refusal: bool = False,
     usage_sink: list[Usage] | None = None,
+    effort: str | None = None,
 ) -> tuple[LLMResult, str, str]:
     """Prompt-coercion path for providers without native tool calling.
 
     ``allow_refusal`` is forwarded as a provider kwarg rather than applied
     here: this path returns through the legacy text API, where the provider
-    itself decides whether a refusal raises.
+    itself decides whether a refusal raises. ``effort`` (already resolved by
+    the caller) travels the same way, as the text path's ``effort`` kwarg.
 
     Returns:
         tuple: ``(LLMResult, serving_provider, serving_model)`` — whichever
@@ -308,6 +310,8 @@ async def generate_fallback(
         extra["max_tokens"] = max_tokens
     if allow_refusal:
         extra["allow_refusal"] = True
+    if effort is not None:
+        extra["effort"] = effort
 
     # Owned by the caller when it passed one: a refusal raises out of this
     # function, and the turn still has to be accounted for.

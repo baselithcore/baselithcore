@@ -517,6 +517,8 @@ LLM_ANTHROPIC_BACKEND=api
 LLM_ANTHROPIC_AWS_REGION=            # Bedrock region (unset = SDK's AWS_REGION)
 LLM_ANTHROPIC_VERTEX_PROJECT=        # Vertex project (unset = GOOGLE_CLOUD_PROJECT)
 LLM_ANTHROPIC_VERTEX_REGION=         # Vertex region (unset = CLOUD_ML_REGION)
+LLM_ANTHROPIC_BETAS=                 # Beta flags on every Anthropic request, comma-separated or JSON array (empty = stable endpoint)
+LLM_ANTHROPIC_EXTRA_HEADERS=         # JSON object of extra Anthropic request headers (SecretStr; empty = none)
 
 VECTORSTORE_COLLECTION_NAME=documents
 VECTORSTORE_HOST=localhost           # Alias: VECTORSTORE_QDRANT_HOST
@@ -579,6 +581,9 @@ CHAT_HISTORY_TRIM_STEP=1             # Turns dropped at once when CHAT_MEMORY_MA
     through the cloud's own credential chain and **require no Anthropic API
     key**; each region/project field defers to the SDK's own env resolution
     (`AWS_REGION` / `GOOGLE_CLOUD_PROJECT` / `CLOUD_ML_REGION`) when unset.
+    `anthropic_betas` (`LLM_ANTHROPIC_BETAS`) and `anthropic_extra_headers`
+    (`LLM_ANTHROPIC_EXTRA_HEADERS`, a `SecretStr`) add beta flags and gateway
+    headers to every Anthropic request; both default to empty.
     See [Services › Anthropic serving backends](services.md#anthropic-serving-backends-llm_anthropic_backend).
 
 !!! note "Remote Qdrant: auth, TLS, deadline"

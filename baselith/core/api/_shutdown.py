@@ -155,6 +155,15 @@ async def _cancel_background_tasks(tasks: set[asyncio.Task[Any]]) -> None:
         tasks.clear()
 
 
+async def _stop_mcp_servers(app: Any) -> None:
+    # Only imports the helper when startup mounted something (MCP_SERVERS).
+    if getattr(app.state, "mcp_pool", None) is None:
+        return
+    from baselith.core.api._mcp_startup import stop_mcp_servers
+
+    await stop_mcp_servers(app)
+
+
 async def _shutdown_plugins(app: Any) -> None:
     registry = getattr(app.state, "plugin_registry", None)
     if registry is None:
@@ -253,6 +262,7 @@ def build_shutdown_steps(
         ShutdownStep(
             "background_tasks", lambda: _cancel_background_tasks(background_tasks)
         ),
+        ShutdownStep("mcp_servers", lambda: _stop_mcp_servers(app)),
         ShutdownStep(
             "retention_scheduler",
             lambda: startup_checks.stop_retention_scheduler(app),

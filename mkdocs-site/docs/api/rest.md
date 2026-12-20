@@ -581,6 +581,32 @@ detail, prompt fragments or credentials, and it is already in the server log
 under `chat_stream_failed`, keyed by that `request_id`. Servers before this
 change sent the bare text `stream failed`; both SDKs accept either form.
 
+**Citations (opt-in).** `POST /chat` returns `sources`; the stream can carry the
+same list. Send `X-Baselith-Stream-Events: sources` (a comma-separated list of
+the optional events the client understands) and, when the answer cited
+documents, one `event: sources` frame arrives after the last text chunk and
+before `event: done`:
+
+```text
+id: 3
+event: sources
+data: {"sources":[{"source":"manual.pdf","document_id":"d1","score":0.91,"page":3}]}
+
+id: 4
+event: done
+data: [DONE]
+
+```
+
+The entries are the ones `ChatResponse.sources` documents (`source`,
+`document_id`, `score`, plus `title`, `chunk_index`, `page` when known). Nothing
+is sent when no document was cited, when the stream ended early (client gone,
+`CHAT_STREAM_TIMEOUT_SECONDS`, an `event: error`), or for a replayed run (the
+recorded answer holds no citations). The event is opt-in because the SDKs and
+the bundled web UI treat every frame other than `done` and `error` as answer
+text: they send no such header, so their streams are unchanged. A cross-origin
+browser client must also list the header in the server's CORS allow-list.
+
 ---
 
 ### WebSocket Chat (`WS /v1/chat/ws`)

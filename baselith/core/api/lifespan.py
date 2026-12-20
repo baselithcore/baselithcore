@@ -22,7 +22,7 @@ from baselith.core.api.startup_checks import (
     warm_auth_singletons,
     warm_memory_embedder,
 )
-from baselith.core.config import get_app_config, get_storage_config
+from baselith.core.config import get_app_config, get_mcp_config, get_storage_config
 from baselith.core.observability.logging import get_logger
 from baselith.core.plugins import PluginLoader, PluginRegistry
 from baselith.core.plugins.config_file import read_plugin_configs
@@ -426,6 +426,17 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     from baselith.core.api._runtime_services import start_runtime_services
 
     await start_runtime_services(app)
+
+    # External MCP servers named in MCP_SERVERS: mounted into a pool on
+    # app.state (the ReAct strategy falls back to their tools). Inert, and the
+    # helper is not even imported, while the setting is empty.
+    try:
+        if get_mcp_config().mcp_servers:
+            from baselith.core.api._mcp_startup import start_mcp_servers
+
+            await start_mcp_servers(app)
+    except Exception as exc:
+        logger.warning("mcp_servers_start_failed: %s", exc)
 
     # Take the startup heap off the collector's books. Everything built above
     # — the app and its routers, the plugin registries, the config

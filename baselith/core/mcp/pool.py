@@ -164,10 +164,21 @@ class MCPConnectionPool:
         return result
 
     async def close_all(self) -> None:
-        """Close all connections."""
-        for client in self._clients.values():
-            await client.disconnect()
+        """Close all connections.
+
+        One server that fails to disconnect is logged and does not stop the
+        others from closing (each owns a subprocess or a session), and every
+        client is dropped from the pool either way.
+        """
+        clients = list(self._clients.items())
         self._clients.clear()
+        for name, client in clients:
+            try:
+                await client.disconnect()
+            except Exception as exc:
+                logger.warning(
+                    "mcp_disconnect_failed", server_name=name, error=str(exc)
+                )
 
     async def __aenter__(self) -> MCPConnectionPool:
         """Async context manager entry."""

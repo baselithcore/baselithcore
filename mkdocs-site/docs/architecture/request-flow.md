@@ -585,6 +585,7 @@ replays it or resumes the run. See
 | --- | --- | --- |
 | `data: <line>` | once per model chunk | A chunk containing newlines becomes one `data:` line per line — exactly how a compliant client reassembles it. |
 | `event: error` | the source raised mid-stream | `data: {"code":"stream_failed","detail":"stream failed","request_id":"…"}` — deliberately fixed apart from the request id; the exception can carry provider detail, prompt fragments or credentials, and it is already in the log under that id. |
+| `event: sources` | opt-in (`X-Baselith-Stream-Events: sources`), the run cited documents and the stream ended on its own; after the last chunk, before `done` | `data: {"sources":[…]}` — the citations `POST /chat` returns. Withheld from clients that did not ask: the SDKs and the bundled UI read every other frame as answer text. |
 | `event: done` | **always**, last | `data: [DONE]`, matching the convention every OpenAI-compatible SSE client already implements. |
 | `: keepalive` | every `SSE_HEARTBEAT_SECONDS` (default 15) of silence | An SSE comment: no event, ignored by every client, but traffic that keeps proxy idle timeouts from dropping a stream waiting on a slow model. |
 

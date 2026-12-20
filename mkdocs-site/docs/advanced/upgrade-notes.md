@@ -15,6 +15,63 @@ v0.4.0 module moves, see the [Migration Guide](migration-guide.md).
 
 ---
 
+## Declared MCP servers are mounted at startup; a stream can carry its sources; effort reaches every LLM path
+
+1. **`MCP_SERVERS` now does something.** The variable was bound and documented,
+   but nothing mounted it. When it is non-empty the lifespan now connects every
+   declared server (stdio commands still pass the `MCP_ALLOWED_COMMANDS`
+   allowlist) and keeps the pool on the app. A deployment that already had it
+   set will start spawning those processes and connections at boot. The mount
+   waits up to ten seconds so quick servers are ready for the first request; a
+   slower one finishes in the background, and a server that is refused or fails
+   to connect is logged and skipped. Empty (the default) changes nothing. A
+   `strategy="react"` request that supplies no `react_tools` now falls back to
+   the mounted servers' tools, named `<server>__<tool>` on the wire, under the
+   autonomy category each server declares (an undeclared server's tools are
+   `destructive`, so they wait for human approval). Remote servers that need an
+   OAuth token cannot be mounted this way. See
+   [MCP Integration](../core-modules/mcp.md).
+2. **`/chat/stream` can send its sources.** A client that sends
+   `X-Baselith-Stream-Events: sources` receives one `event: sources` frame
+   (`{"sources": [...]}`) after the last chunk and before `event: done`, when
+   documents were cited. Without the header the stream is byte-for-byte what it
+   was, because the shipped clients read any frame they do not know as answer
+   text. Browsers need the header in `Access-Control-Allow-Headers`, which the
+   default CORS configuration now lists. See [Chat](../core-modules/chat.md).
+3. **`effort` reaches the structured, message, stream and typed paths.** Only
+   `generate_response` took it. Every `LLMService` text method now accepts
+   `effort=` and passes it to a provider that supports it; the others ignore it
+   as before. With `LLM_THINKING_ENABLED=true`, calls that carry a
+   `task_category` now derive their effort on those paths too, not only on
+   `generate_response`. A forced `tool_choice` (`any`/`tool`) drops `thinking`
+   from the request, because the newest model families reject the combination.
+4. **Anthropic beta flags and extra headers are settings.**
+   `LLM_ANTHROPIC_BETAS` (comma-separated or a JSON array) and
+   `LLM_ANTHROPIC_EXTRA_HEADERS` (a JSON object, held as a secret) default to
+   empty, which keeps the stable endpoint and sends neither. Setting betas
+   routes requests through the SDK's beta endpoint. See
+   [Services](../core-modules/services.md).
+5. **Evolution lessons follow the user.** A lesson recorded while a user or
+   conversation is bound is now stored under that owner, so one user's lessons
+   (including the first 200 characters of a graded answer) no longer reach the
+   next user of the same tenant. With no owner bound the behaviour is as before.
+   The online-evaluation worker binds only the tenant, so lessons from that
+   path are still shared across the tenant.
+6. **Pool, breaker and bridge gauges.** A scrape now reports
+   `baselith_db_pool_{size,in_use,waiting,max_size}`,
+   `baselith_circuit_breaker_state` (0 closed, 1 half-open, 2 open) and
+   `baselith_event_bridge_{queued,oldest_queued_age_seconds,healthy}`, computed
+   at scrape time from what the process already holds. They are not served when
+   `PROMETHEUS_MULTIPROC_DIR` is set. See
+   [Observability › Prometheus Metrics](../core-modules/observability-module.md#prometheus-metrics).
+7. **Smaller changes.** `Bulkhead(max_concurrent=0)` (or less) raises
+   `ValueError`; it used to build a semaphore nothing could acquire and hang
+   every call. `VisionService` holds its API keys as `SecretStr` and accepts a
+   plain string or a `SecretStr`. `MCPConnectionPool.close_all` keeps closing
+   the remaining servers when one disconnect fails.
+
+---
+
 ## The LLM alerts can fire; fourteen never-emitted metrics are deprecated; boolean flags read one way
 
 1. **`BaselithcoreLlmErrorRatio` and `BaselithcoreLlmServedByFallback` now
@@ -263,9 +320,9 @@ them to a trace. See
    `CHAT_INITIAL_SEARCH_K` chunks (20 by default), about four times the context of the
    reranked path. The handler now asks the store for `CHAT_FINAL_TOP_K` (5) and cuts to
    that count, so an unreranked deployment sends a quarter of the retrieved text and
-   its answers may cite fewer sources. `CHAT_INITIAL_SEARCH_K` still sizes the
-   candidate pool when reranking is on. To keep the old context, raise
-   `CHAT_FINAL_TOP_K`.
+   its answers may cite fewer sources. With reranking on, the vector store widens its
+   own candidate pool (`max(k * 3, 20)`); `CHAT_INITIAL_SEARCH_K` sizes nothing and is
+   deprecated (no effect). To keep the old context, raise `CHAT_FINAL_TOP_K`.
 2. **`http_requests_in_progress` loses its `pid` label under several workers.**
    In multiprocess mode the gauge is now a live sum (`livesum`), so a scrape reports
    one series per `method` for the whole pod and the files of workers that exited are

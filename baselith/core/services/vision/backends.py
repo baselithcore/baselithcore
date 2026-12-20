@@ -19,6 +19,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, ClassVar
 
+from pydantic import SecretStr
+
 from baselith.core.config import get_vision_config
 from baselith.core.observability.logging import get_logger
 from baselith.core.services.llm.errors import LLMRefusalError
@@ -33,6 +35,7 @@ from baselith.core.services.llm.stop_reasons import (
     TRUNCATION_STOP_REASONS,
     raise_for_refusal,
 )
+from baselith.core.services.vision._keys import reveal_key
 from baselith.core.services.vision.models import (
     VisionProvider,
     VisionRequest,
@@ -185,14 +188,18 @@ def gemini_answer(data: dict[str, Any], *, model: str) -> str:
     return text
 
 
-def gemini_headers(api_key: str) -> dict[str, str]:
+def gemini_headers(api_key: str | SecretStr) -> dict[str, str]:
     """Request headers for the Gemini REST API.
 
     The key goes in ``x-goog-api-key`` rather than a ``?key=`` query
     parameter, where URL-logging instrumentation (access logs, tracing spans,
-    httpx debug logs) would record it.
+    httpx debug logs) would record it. A wrapped key is unwrapped here, at the
+    request.
     """
-    return {"Content-Type": "application/json", "x-goog-api-key": api_key}
+    return {
+        "Content-Type": "application/json",
+        "x-goog-api-key": reveal_key(api_key),
+    }
 
 
 async def analyze_openai(
@@ -258,7 +265,7 @@ async def analyze_anthropic(
     response = await client.post(
         "https://api.anthropic.com/v1/messages",
         headers={
-            "x-api-key": service._anthropic_key,
+            "x-api-key": reveal_key(service._anthropic_key),
             "anthropic-version": "2023-06-01",
             "content-type": "application/json",
         },

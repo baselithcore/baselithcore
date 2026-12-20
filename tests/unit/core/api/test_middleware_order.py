@@ -48,7 +48,8 @@ async def _preflight():
                 # one missing from allow_headers turns the preflight into 400.
                 "Access-Control-Request-Headers": (
                     "Content-Type, X-API-Key, Mcp-Session-Id, "
-                    "Mcp-Protocol-Version, Mcp-Method, Mcp-Name, Last-Event-ID"
+                    "Mcp-Protocol-Version, Mcp-Method, Mcp-Name, Last-Event-ID, "
+                    "X-Baselith-Stream-Events"
                 ),
             },
         )

@@ -7,7 +7,11 @@ All metrics use the 'mas_' prefix (Baselith-Core).
 
 from __future__ import annotations
 
-from prometheus_client import Counter, Gauge, Histogram
+from collections.abc import Iterable
+
+from prometheus_client import REGISTRY, Counter, Gauge, Histogram
+from prometheus_client.metrics_core import Metric
+from prometheus_client.registry import Collector
 
 from baselith.core.observability._multiproc import ensure_multiprocess_dir
 from baselith.core.observability.metric_context import (
@@ -302,6 +306,34 @@ UPDATE_ROLLBACK_FAILED = Gauge(
     ["subject"],
     multiprocess_mode="mostrecent",
 )
+
+
+# === Live runtime state, read at scrape time ===
+# Database pool, circuit-breaker and routed-event-bridge numbers that those
+# subsystems already keep. Computed when Prometheus scrapes and not before: no
+# timer, no value stored between scrapes. The series, their labels and why they
+# vanish under PROMETHEUS_MULTIPROC_DIR are in
+# baselith.core.observability._runtime_stats, which is imported on the first
+# scrape only, so registering the collector adds nothing to the startup path.
+class _RuntimeStatsCollector(Collector):
+    """Custom collector that defers every read to the first scrape."""
+
+    def describe(self) -> list[Metric]:
+        """Declare no fixed names, so registering never calls :meth:`collect`.
+
+        Without ``describe`` the registry would call ``collect`` to learn the
+        names, importing the stats module and reading every source at startup.
+        """
+        return []
+
+    def collect(self) -> Iterable[Metric]:
+        """Read the live sources; see ``_runtime_stats.collect_runtime_stats``."""
+        from baselith.core.observability._runtime_stats import collect_runtime_stats
+
+        return collect_runtime_stats()
+
+
+REGISTRY.register(_RuntimeStatsCollector())
 
 
 __all__ = [

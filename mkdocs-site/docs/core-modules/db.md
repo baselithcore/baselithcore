@@ -87,6 +87,23 @@ a health endpoint can't trigger a connection. Keys are the pool roles:
 telemetry: a pool whose counters cannot be read is skipped and logged at
 `debug` as `pool_stats_unavailable` with its role, never raised.
 
+The same numbers are exported to Prometheus, read **when `/metrics` is
+scraped** and not before — no timer, nothing kept between scrapes, and a scrape
+never imports the database layer or opens a pool. Each series carries one label,
+`pool` (the role above), and only pools that were built appear:
+
+| Series | Meaning |
+| --- | --- |
+| `baselith_db_pool_size{pool}` | Connections the pool holds, idle or lent out |
+| `baselith_db_pool_in_use{pool}` | Connections not idle: lent out, or being opened |
+| `baselith_db_pool_waiting{pool}` | Requests queued for a connection right now |
+| `baselith_db_pool_max_size{pool}` | The ceiling (`DB_POOL_MAX_SIZE`) |
+
+`in_use / max_size` close to 1 with `waiting` above 0 is saturation; the queue
+ends in `TooManyRequests` at `DB_POOL_MAX_WAITING` (next section). Under
+`PROMETHEUS_MULTIPROC_DIR` (several workers) these series are not served — see
+[Observability](observability-module.md#runtime-state-gauges).
+
 ### Saturation and the liveness probe
 
 `DB_POOL_MAX_WAITING` bounds the queue of requests waiting for a pooled

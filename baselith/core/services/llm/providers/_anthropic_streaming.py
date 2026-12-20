@@ -35,6 +35,7 @@ from baselith.core.services.llm.providers._anthropic_request import (
     build_request_kwargs,
     forwardable_kwargs,
     resolve_tool_choice,
+    unthink_forced_tool_choice,
 )
 from baselith.core.services.llm.stop_reasons import stop_details_from
 from baselith.core.services.llm.tool_calling import (
@@ -137,6 +138,7 @@ async def stream_structured(
         create_kwargs["tool_choice"] = _to_anthropic_tool_choice(
             resolve_tool_choice(model, tool_choice)
         )
+        unthink_forced_tool_choice(create_kwargs)
 
     try:
         async with api.stream(**create_kwargs, **extra) as stream:

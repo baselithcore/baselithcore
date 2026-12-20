@@ -28,6 +28,7 @@ baselith/core/observability/
 ├── metrics.py    # Prometheus metrics definitions
 ├── _deprecated_metrics.py  # never-emitted metrics, registered on first (warned) access
 ├── _llm_error_metric.py    # mas_llm_errors_total, counted when an exception leaves an LLM span
+├── _runtime_stats.py       # scrape-time gauges: DB pool, circuit breakers, routed event bridges (loaded on first scrape)
 ├── audit.py      # AuditLogger — typed audit events to pluggable sinks
 ├── self_modify.py  # audit_self_modification — one record shape for self-modifications
 ├── cache.py      # Observability cache helpers
@@ -645,7 +646,8 @@ previous run's files (main process only, never the caller's own),
 `reap_dead_worker_gauges()` drops the `live*` gauge files of workers that no
 longer run (called by the lifespan of each starting worker), and counters and
 histograms of dead workers are deliberately kept. `http_requests_in_progress`
-uses `multiprocess_mode="livesum"`. Operator-facing detail:
+uses `multiprocess_mode="livesum"`. The [runtime state gauges](#runtime-state-gauges)
+are not part of this mode. Operator-facing detail:
 [Observability › Metrics](../advanced/observability.md).
 
 ### Guardrail metrics
@@ -696,6 +698,49 @@ A sustained non-zero `rate(mas_eval_online_failures_total{stage="fleet"}[10m])`
 means the fleet monitor cannot reach Redis and is announcing nothing. A sustained non-zero `rate(mas_eval_online_dropped_total[5m])` means
 `EVAL_ONLINE_QUEUE_SIZE`/`EVAL_ONLINE_WORKERS` are too small for the sample
 rate (or the judge is slow).
+
+### Runtime state gauges
+
+State that other subsystems already keep, exported by one custom collector that
+reads it **when Prometheus scrapes**: no timer, no background task, no value
+kept between scrapes, nothing running when nobody asks. The collector
+(`_RuntimeStatsCollector` in `metrics.py`) is registered at import and declares
+no fixed names, so registering it reads nothing; the code it calls
+(`_runtime_stats.py`) is imported on the first scrape and is not on the startup
+path.
+
+A scrape is passive. Each source is looked up in the modules the process has
+already imported and skipped when absent, so a scrape never imports psycopg,
+opens a pool or touches the network; a source that fails costs its own series
+for that scrape and nothing else. Every label is a fixed or operator-chosen
+name, never a tenant, user or run id.
+
+| Series | Labels | Meaning |
+| ------ | ------ | ------- |
+| `baselith_db_pool_size` | `pool` | Connections the database pool holds, idle or lent out |
+| `baselith_db_pool_in_use` | `pool` | Connections not idle: lent out, or being opened |
+| `baselith_db_pool_waiting` | `pool` | Requests queued for a connection right now |
+| `baselith_db_pool_max_size` | `pool` | Configured ceiling (`DB_POOL_MAX_SIZE`) |
+| `baselith_circuit_breaker_state` | `breaker` | `0` closed, `1` half-open, `2` open |
+| `baselith_event_bridge_queued` | `bridge` | Events in a routed bridge's outbound queue, not yet appended |
+| `baselith_event_bridge_oldest_queued_age_seconds` | `bridge` | Seconds the head of that queue has waited; `0` when empty |
+| `baselith_event_bridge_healthy` | `bridge` | `1` while the bridge runs without append or consume failures |
+
+`pool` is `primary`, `primary_async`, `replica` or `replica_async` and only
+pools that were built appear; `breaker` is a `get_circuit_breaker` name;
+`bridge` is the name a routed bridge was registered under. A process with no
+pool, breaker or bridge exports no series for it. Detail per subsystem:
+[Database](db.md#pool-observability),
+[Resilience](resilience.md#metrics-and-monitoring),
+[Events](events.md).
+
+!!! warning "Not served under `PROMETHEUS_MULTIPROC_DIR`"
+    With several workers `/metrics` serves a registry rebuilt from the workers'
+    files, which has no place for a collector that reads live in-process state
+    (the `process_*` series are absent there for the same reason). A scrape
+    that landed on one worker would report that worker's pool alone, and the
+    value would change with whichever worker answered, so the series are left
+    out rather than served misleadingly.
 
 ### Update-notice metric
 

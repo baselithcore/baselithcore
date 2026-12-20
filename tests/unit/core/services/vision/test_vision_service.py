@@ -72,8 +72,9 @@ async def test_models_resolved_from_config():
 @pytest.mark.asyncio
 async def test_init(vision_service):
     assert vision_service.default_provider == VisionProvider.OPENAI
-    assert vision_service._openai_key == "fake-key"
-    assert vision_service._anthropic_key == "fake-key"
+    # Held wrapped: see test_vision_secret_keys.py.
+    assert vision_service._openai_key.get_secret_value() == "fake-key"
+    assert vision_service._anthropic_key.get_secret_value() == "fake-key"
 
 
 @pytest.mark.asyncio

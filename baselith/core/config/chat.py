@@ -42,9 +42,11 @@ class ChatConfig(AliasedSettings):
         default=True, description="Enable streaming responses"
     )
 
-    # Number of documents to pull in the first broad sweep from vector search.
+    # Kept so a deployment that still sets CHAT_INITIAL_SEARCH_K keeps loading;
+    # the default retrieval handler asks the store for ``final_top_k`` chunks.
     initial_search_k: int = Field(
-        default=20, description="Initial number of documents to retrieve"
+        default=20,
+        description="Deprecated, no effect: nothing reads it; the default retrieval handler asks the store for CHAT_FINAL_TOP_K chunks and the vector store widens its own candidate pool when re-ranking",
     )
 
     # Final number of best-match documents to feed into the LLM context.

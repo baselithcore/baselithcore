@@ -23,9 +23,12 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
+from pydantic import SecretStr
+
 from baselith.core.config import get_vision_config
 from baselith.core.observability.logging import get_logger
 from baselith.core.services.vision import backends
+from baselith.core.services.vision._keys import as_secret, reveal_key
 from baselith.core.services.vision.media_service import MediaAnalysisMixin
 from baselith.core.services.vision.models import (
     ImageContent,
@@ -118,9 +121,9 @@ class VisionService(MediaAnalysisMixin):
     def __init__(
         self,
         default_provider: VisionProvider | None = None,
-        openai_api_key: str | None = None,
-        anthropic_api_key: str | None = None,
-        google_api_key: str | None = None,
+        openai_api_key: str | SecretStr | None = None,
+        anthropic_api_key: str | SecretStr | None = None,
+        google_api_key: str | SecretStr | None = None,
     ) -> None:
         """
         Initialize vision service.
@@ -131,6 +134,9 @@ class VisionService(MediaAnalysisMixin):
             openai_api_key: OpenAI API key (or from env OPENAI_API_KEY)
             anthropic_api_key: Anthropic API key (or from env ANTHROPIC_API_KEY)
             google_api_key: Google API key (or from env GOOGLE_API_KEY)
+
+        Each key may be a ``str`` or a ``SecretStr``; it is held as a
+        ``SecretStr`` and unwrapped only when a request is built.
         """
         _vision_cfg = get_vision_config()
         if default_provider is None:
@@ -152,32 +158,19 @@ class VisionService(MediaAnalysisMixin):
         self.openai_audio_model: str = (
             _vision_cfg.openai_audio_model or self.DEFAULT_OPENAI_AUDIO_MODEL
         )
-        self._openai_key = (
-            openai_api_key
-            or _resolve_key("openai")
-            or (
-                _vision_cfg.openai_api_key.get_secret_value()
-                if _vision_cfg.openai_api_key
-                else None
-            )
+        # Held wrapped: a plain ``str`` here leaks through repr(vars(service)),
+        # debugger frames and Sentry locals. Precedence is unchanged: explicit
+        # argument, then a registered resolver, then the config.
+        self._openai_key: SecretStr | None = as_secret(
+            openai_api_key or _resolve_key("openai") or _vision_cfg.openai_api_key
         )
-        self._anthropic_key = (
+        self._anthropic_key: SecretStr | None = as_secret(
             anthropic_api_key
             or _resolve_key("anthropic")
-            or (
-                _vision_cfg.anthropic_api_key.get_secret_value()
-                if _vision_cfg.anthropic_api_key
-                else None
-            )
+            or _vision_cfg.anthropic_api_key
         )
-        self._google_key = (
-            google_api_key
-            or _resolve_key("google")
-            or (
-                _vision_cfg.google_api_key.get_secret_value()
-                if _vision_cfg.google_api_key
-                else None
-            )
+        self._google_key: SecretStr | None = as_secret(
+            google_api_key or _resolve_key("google") or _vision_cfg.google_api_key
         )
 
         # Shared HTTP client (lazy). Reused across analyze() calls so each
@@ -225,7 +218,7 @@ class VisionService(MediaAnalysisMixin):
                     "openai package required: pip install openai"
                 ) from None
             self._openai_client = AsyncOpenAI(
-                api_key=self._openai_key,
+                api_key=reveal_key(self._openai_key),
                 timeout=60.0,
                 max_retries=2,
             )

@@ -2,7 +2,7 @@
 Anthropic Claude provider implementation.
 """
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from typing import Any
 
 from pydantic import SecretStr
@@ -77,7 +77,7 @@ class AnthropicProvider:
         vertex_project: str | None = None,
         vertex_region: str | None = None,
         betas: list[str] | None = None,
-        extra_headers: dict[str, str] | None = None,
+        extra_headers: Mapping[str, str | SecretStr] | None = None,
         extra_body: dict[str, Any] | None = None,
     ):
         """
@@ -99,7 +99,9 @@ class AnthropicProvider:
                 route through ``client.beta.messages`` and carry ``betas``.
                 Per-call ``betas=`` are merged on top.
             extra_headers: Headers added to every request (gateway routing,
-                cost attribution, org-specific tags).
+                cost attribution, org-specific tags). Values may be plain or
+                ``SecretStr``; they are held wrapped (a gateway header can be a
+                credential) and unwrapped only when a request is built.
             extra_body: Extra top-level request fields, for API surface this
                 provider does not model yet — the escape hatch that keeps a new
                 API feature from requiring a provider release.
@@ -131,7 +133,10 @@ class AnthropicProvider:
         self._vertex_project = vertex_project
         self._vertex_region = vertex_region
         self._betas: list[str] = list(betas or [])
-        self._extra_headers: dict[str, str] = dict(extra_headers or {})
+        self._extra_headers: dict[str, SecretStr] = {
+            name: value if isinstance(value, SecretStr) else SecretStr(value)
+            for name, value in (extra_headers or {}).items()
+        }
         self._extra_body: dict[str, Any] = dict(extra_body or {})
         self.client: anthropic.AsyncAnthropic | None = None
 
@@ -190,7 +195,10 @@ class AnthropicProvider:
         """
         client = self._ensure_client()
         extra: dict[str, Any] = {}
-        headers = {**self._extra_headers, **(kwargs.get("extra_headers") or {})}
+        headers = {
+            **{name: v.get_secret_value() for name, v in self._extra_headers.items()},
+            **(kwargs.get("extra_headers") or {}),
+        }
         if headers:
             extra["extra_headers"] = headers
         body = {**self._extra_body, **(kwargs.get("extra_body") or {})}

@@ -202,6 +202,8 @@
           "core_disabled",
           "core_install_unsupported",
           "core_too_old",
+          "compose_unconfigured",
+          "digest_unavailable",
           "run_active"
         ],
         "title": "ApplyBlocker",
@@ -6685,7 +6687,7 @@
     "/chat/stream": {
       "post": {
         "deprecated": true,
-        "description": "Stream the agent response as Server-Sent Events.\n\nEmits one ``data:`` frame per model chunk and a final ``event: done``.\nThe response is cut short \u2014 cleanly \u2014 when the client disconnects or when\n``CHAT_STREAM_TIMEOUT_SECONDS`` elapses.\n\nAn authenticated caller's ``Idempotency-Key`` names the run: a retry\nreplays a completed answer (honouring ``Last-Event-ID``) or resumes an\ninterrupted run, and answers **409** while the first attempt still\nstreams elsewhere (see the module docstring).",
+        "description": "Stream the agent response as Server-Sent Events.\n\nEmits one ``data:`` frame per model chunk and a final ``event: done``.\nThe response is cut short \u2014 cleanly \u2014 when the client disconnects or when\n``CHAT_STREAM_TIMEOUT_SECONDS`` elapses.\n\n``X-Baselith-Stream-Events: sources`` adds an ``event: sources`` frame\n(``{\"sources\": [...]}``) before ``event: done`` when documents were cited.\n\nAn authenticated caller's ``Idempotency-Key`` names the run: a retry\nreplays a completed answer (honouring ``Last-Event-ID``) or resumes an\ninterrupted run, and answers **409** while the first attempt still\nstreams elsewhere (see the module docstring).",
         "operationId": "chat_stream_chat_stream_post",
         "requestBody": {
           "content": {
@@ -11509,7 +11511,7 @@
     },
     "/v1/chat/stream": {
       "post": {
-        "description": "Stream the agent response as Server-Sent Events.\n\nEmits one ``data:`` frame per model chunk and a final ``event: done``.\nThe response is cut short \u2014 cleanly \u2014 when the client disconnects or when\n``CHAT_STREAM_TIMEOUT_SECONDS`` elapses.\n\nAn authenticated caller's ``Idempotency-Key`` names the run: a retry\nreplays a completed answer (honouring ``Last-Event-ID``) or resumes an\ninterrupted run, and answers **409** while the first attempt still\nstreams elsewhere (see the module docstring).",
+        "description": "Stream the agent response as Server-Sent Events.\n\nEmits one ``data:`` frame per model chunk and a final ``event: done``.\nThe response is cut short \u2014 cleanly \u2014 when the client disconnects or when\n``CHAT_STREAM_TIMEOUT_SECONDS`` elapses.\n\n``X-Baselith-Stream-Events: sources`` adds an ``event: sources`` frame\n(``{\"sources\": [...]}``) before ``event: done`` when documents were cited.\n\nAn authenticated caller's ``Idempotency-Key`` names the run: a retry\nreplays a completed answer (honouring ``Last-Event-ID``) or resumes an\ninterrupted run, and answers **409** while the first attempt still\nstreams elsewhere (see the module docstring).",
         "operationId": "chat_stream_v1_chat_stream_post",
         "requestBody": {
           "content": {

@@ -42,33 +42,13 @@ from baselith.core.services.llm.exceptions import BudgetExceededError, LLMProvid
 from baselith.core.services.llm.fallback_runtime import maybe_run_with_fallback
 from baselith.core.services.llm.model_capabilities import configured_max_tokens
 from baselith.core.services.llm.rate_limit import acquire_llm_call_slot
+from baselith.core.services.llm.thinking import resolve_effort
 from baselith.core.services.llm.usage import Usage, billed_usage
 
 if TYPE_CHECKING:
     from baselith.core.services.llm.service import LLMService
 
 logger = get_logger(__name__)
-
-
-def _resolve_effort(
-    service: LLMService, effort: str | None, task_category: str | None
-) -> str | None:
-    """Explicit effort wins; otherwise derive it from the task category.
-
-    Returns None when extended thinking is disabled or the category is unknown:
-    no ``effort`` kwarg reaches the provider, so its default applies (on the
-    5.x Claude families that default is adaptive thinking). A category that
-    maps to OFF returns ``"off"``, never None — the provider renders an
-    explicit off as the minimal thinking its family allows, where dropping
-    the kwarg would think at the family's default effort.
-    """
-    if effort is not None or not getattr(service.config, "thinking_enabled", False):
-        return effort
-
-    from baselith.core.services.llm.thinking import effort_for_category
-
-    derived = effort_for_category(task_category)
-    return str(derived.value) if derived is not None else None
 
 
 def _current_plugin() -> str | None:
@@ -226,7 +206,7 @@ async def generate_response(
     # closure reads it, and mypy does not carry assignment narrowing into a
     # nested function — it would still see the parameter's `str | None`.
     resolved_model: str = service._resolve_model(model, task_category)
-    effort = _resolve_effort(service, effort, task_category)
+    effort = resolve_effort(service.config, effort, task_category)
     # Before the cache key: a capped answer must not be served to an uncapped
     # caller, nor the reverse.
     max_tokens = configured_max_tokens(max_tokens, service.config)

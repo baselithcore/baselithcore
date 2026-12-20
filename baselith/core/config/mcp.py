@@ -347,7 +347,10 @@ class MCPConfig(AliasedSettings):
         default=300.0, alias="MCP_POOL_IDLE_SECONDS", gt=0
     )
     # OAuth client (baselith.core.mcp.oauth_client): per-call deadline and response cap
-    # for discovery, registration and token requests.
+    # for discovery, registration and token requests. A library for callers that
+    # run the interactive authorization flow and hand the token to
+    # MCPClient(auth=...); no startup path calls it (MCP_SERVERS entries connect
+    # without credentials).
     mcp_oauth_timeout_seconds: float = Field(
         default=15.0, alias="MCP_OAUTH_TIMEOUT_SECONDS", gt=0
     )
@@ -356,9 +359,12 @@ class MCPConfig(AliasedSettings):
     )
 
     # === Declarative external server registry ===
-    # Named external MCP servers, mountable by calling
-    # baselith.core.mcp.declarative.mount_configured_servers (a library entry point —
-    # no automatic startup wiring invokes it). Env-configurable via the
+    # Named external MCP servers. When this is non-empty the app's lifespan
+    # mounts them at startup (baselith.core.api._mcp_startup, via
+    # baselith.core.mcp.declarative.mount_configured_servers) into a pool kept
+    # on app.state, and the reasoning handler's ReAct strategy falls back to
+    # their tools when a request names none; empty (the default) loads and
+    # starts nothing. Env-configurable via the
     # MCP_SERVERS variable holding a JSON object, e.g.
     #   MCP_SERVERS='{"weather": {"command": "python",
     #                 "args": ["weather_server.py"],

@@ -204,6 +204,39 @@ def effort_for_category(task_category: str | None) -> EffortLevel | None:
     return DEFAULT_EFFORT_BY_TASK_CATEGORY.get(task_category.strip().lower())
 
 
+def resolve_effort(
+    config: object, effort: str | None, task_category: str | None
+) -> str | None:
+    """The effort tier a call should carry to its provider: one rule, every path.
+
+    An explicit *effort* always wins. Otherwise, when
+    ``LLMConfig.thinking_enabled`` is set, the tier is derived from
+    *task_category*. The text, structured, message and streaming paths of
+    :class:`~baselith.core.services.llm.service.LLMService` all resolve through
+    here, so the same call cannot think harder on one path than on another.
+
+    Only a real ``True`` enables the derivation: a test double whose every
+    attribute answers truthily must not switch a feature on.
+
+    Args:
+        config: The service's ``LLMConfig`` (read for ``thinking_enabled``).
+        effort: The caller's tier, if any (``off``/``low``/.../``max``).
+        task_category: The caller's task category hint, if any.
+
+    Returns:
+        The tier to send, or ``None`` when the call carries no request for one
+        (no ``effort`` kwarg reaches the provider, so its default applies — on
+        the 5.x Claude families that default is adaptive thinking). A category
+        that maps to OFF returns ``"off"``, never ``None``: the provider
+        renders an explicit off as the minimal thinking its family allows,
+        where dropping the kwarg would think at the family's default effort.
+    """
+    if effort is not None or getattr(config, "thinking_enabled", False) is not True:
+        return effort
+    derived = effort_for_category(task_category)
+    return str(derived.value) if derived is not None else None
+
+
 def budget_for_effort(level: EffortLevel) -> int:
     """Return the thinking token budget for a tier (0 when off)."""
     return _EFFORT_BUDGETS[level]

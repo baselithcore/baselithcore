@@ -326,6 +326,14 @@ One-click update runs add `baselith_update_run_total{subject,outcome}`,
 the API workers (the updater is not scraped). See
 [Plugin Updates › Metric and alerts](../core-modules/plugin-updates.md#metric-and-alerts).
 
+Saturation and dependency health are exported as gauges read at scrape time:
+`baselith_db_pool_{size,in_use,waiting,max_size}{pool}` for the database pool,
+`baselith_circuit_breaker_state{breaker}` (`0` closed, `1` half-open, `2` open)
+for the registered circuit breakers, and
+`baselith_event_bridge_{queued,oldest_queued_age_seconds,healthy}{bridge}` for
+routed event bridges. They are not served under `PROMETHEUS_MULTIPROC_DIR`; see
+[Observability › Runtime state gauges](../core-modules/observability-module.md#runtime-state-gauges).
+
 ### HTTP RED metrics (automatic)
 
 Every HTTP request is instrumented automatically by

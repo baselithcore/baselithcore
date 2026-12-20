@@ -96,6 +96,7 @@ async def generate_stream_events(
     temperature: float | None = None,
     max_tokens: int | None = None,
     allow_refusal: bool = False,
+    effort: str | None = None,
 ) -> AsyncIterator[StreamEvent]:
     """Stream a structured generation as neutral events (see module doc).
 
@@ -103,6 +104,10 @@ async def generate_stream_events(
     False (the default) a refusal raises
     :class:`~baselith.core.services.llm.errors.LLMRefusalError` once the turn is
     accounted for, rather than reaching the consumer as an empty answer.
+
+    ``effort`` is the caller's extended-thinking tier; it reaches the provider
+    on both branches (the buffered one through ``service.generate``). Providers
+    without a thinking API ignore it.
     """
     import time
 
@@ -131,6 +136,7 @@ async def generate_stream_events(
             temperature=temperature,
             max_tokens=max_tokens,
             allow_refusal=allow_refusal,
+            effort=effort,
         )
         if result.text:
             yield TextDelta(result.text)
@@ -164,6 +170,8 @@ async def generate_stream_events(
         extra["max_tokens"] = max_tokens
     if allow_refusal:
         extra["allow_refusal"] = True
+    if effort is not None:
+        extra["effort"] = effort
     # CORE_DETERMINISTIC_MODE pins sampling on the event stream too.
     extra.update(get_llm_override_kwargs(service.config.provider))
 

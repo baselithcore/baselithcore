@@ -57,8 +57,11 @@ class ReasoningHandler(BaseFlowHandler):
         ``context["strategy"]`` picks the engine:
 
         * ``"react"`` — explicit Thought/Action/Observation loop
-          (:class:`~baselith.core.reasoning.react.ReActAgent`), when tools are supplied
-          in ``context["react_tools"]``.
+          (:class:`~baselith.core.reasoning.react.ReActAgent`), over the tools
+          in ``context["react_tools"]``. When the caller supplies none (the key
+          is absent or ``None``) and ``MCP_SERVERS`` mounted external servers
+          at startup, their tools are used instead — each under its server's
+          autonomy category, through the same gates as any other tool.
         * ``"parallel_tools"`` — concurrent execution of independent tool calls
           (:class:`~baselith.core.orchestration.parallel.ParallelToolExecutor`), from
           ``context["tool_calls"]`` + ``context["tool_registry"]``.
@@ -101,8 +104,14 @@ class ReasoningHandler(BaseFlowHandler):
                         "supported_strategies": sorted(SUPPORTED_STRATEGIES),
                     },
                 }
-            if requested == "react" and context.get("react_tools"):
-                return await self._run_react(query, context)
+            if requested == "react":
+                react_tools = context.get("react_tools")
+                if react_tools is None and not context.get(UNRESOLVED_TOOLS_KEY):
+                    # A resumed run whose own tools could not be rebuilt must not
+                    # quietly swap in different ones: only a run that named none.
+                    react_tools = await self._mounted_mcp_tools()
+                if react_tools:
+                    return await self._run_react(query, context, react_tools)
             if requested == "parallel_tools" and context.get("tool_calls"):
                 return await self._run_parallel_tools(query, context)
             unresolved = context.get(UNRESOLVED_TOOLS_KEY)
@@ -196,18 +205,45 @@ class ReasoningHandler(BaseFlowHandler):
             "metadata": metadata,
         }
 
-    async def _run_react(self, query: str, context: dict[str, Any]) -> dict[str, Any]:
+    async def _mounted_mcp_tools(self) -> list[Any]:
+        """The tools of the MCP servers the application mounted at startup.
+
+        Empty when no server is mounted (``MCP_SERVERS`` unset), which is the
+        default. The MCP package is imported here, on the one request shape
+        that needs it, never at startup. A failure to list the tools is logged
+        and reads as "none", so the request falls back to Tree of Thoughts as
+        before.
+        """
+        try:
+            from baselith.core.mcp.declarative import mounted_tool_fns
+
+            tools: list[Any] = await mounted_tool_fns()
+        except Exception as exc:
+            logger.warning("react_mounted_mcp_tools_failed error=%s", exc)
+            return []
+        if tools:
+            logger.info("react_tools_from_mcp_servers count=%d", len(tools))
+        return tools
+
+    async def _run_react(
+        self,
+        query: str,
+        context: dict[str, Any],
+        react_tools: list[Any] | None = None,
+    ) -> dict[str, Any]:
         """Run the ReAct loop over the tools provided on the context.
 
         ``context["react_tools"]`` is a list of
-        :class:`~baselith.core.reasoning.react.ToolDefinition`. When the orchestrator
+        :class:`~baselith.core.reasoning.react.ToolDefinition` (or, when the
+        caller named none, the mounted MCP servers' tools, passed as
+        ``react_tools``). When the orchestrator
         exposes a skill service, the agent additionally gets the
         ``activate_skill`` tool plus the skill catalog in its system prompt
         (progressive disclosure: bodies load only on activation).
         """
         from baselith.core.reasoning.react import ReActAgent
 
-        tools = list(context["react_tools"])
+        tools = list(context["react_tools"] if react_tools is None else react_tools)
         prompt_extra = context.get("system_prompt_extra", "")
         skill_service = context.get("skill_service")
         if skill_service is not None:

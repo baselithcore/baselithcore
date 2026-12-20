@@ -27,6 +27,7 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 from baselith.core.observability.logging import get_logger
+from baselith.core.services.vision._keys import reveal_key
 from baselith.core.services.vision.backends import (
     GEMINI_URL,
     anthropic_answer,
@@ -66,7 +67,7 @@ async def analyze_document_anthropic(
     response = await client.post(
         "https://api.anthropic.com/v1/messages",
         headers={
-            "x-api-key": service._anthropic_key,
+            "x-api-key": reveal_key(service._anthropic_key),
             "anthropic-version": "2023-06-01",
             "content-type": "application/json",
         },

@@ -789,7 +789,7 @@ baselith/core/mcp/
 ├── client_errors.py            # MCPToolError
 ├── cache.py                    # client-side ttlMs / cacheScope cache
 ├── pool.py                     # MCPConnectionPool (many servers at once)
-├── declarative.py              # MCP_SERVERS registry: mount_configured_servers, make_mcp_tool_fns
+├── declarative.py              # MCP_SERVERS registry: mount_configured_servers, make_mcp_tool_fns, mounted_tool_fns, set_mounted_pool
 ├── stdio_client_transport.py   # stdio framing, id demux, plan_launch gate, spawn
 ├── stdio_binaries.py           # trusted-dir resolution, shell/wrapper deny-list
 ├── stdio_args.py               # per-family argument policy, script-location checks
@@ -1085,6 +1085,54 @@ async with MCPConnectionPool() as pool:
         tool_defs = make_mcp_tool_fns(pool, server_name, tool_names)
         # register tool_defs in your tool registry
 ```
+
+**The application does this for you at startup.** When `MCP_SERVERS` is
+non-empty, the lifespan builds one `MCPConnectionPool`, keeps it on
+`app.state.mcp_pool`, and mounts the configured servers into it
+(`baselith/core/api/_mcp_startup.py`); shutdown cancels a mount still running
+and closes every connection. With the default empty mapping nothing is imported,
+started or connected. Startup waits up to ten seconds for the mount, so quick
+servers are ready before the first request, and lets a slower one finish in the
+background instead of holding the boot (readiness never waits on a third party);
+`app.state.mcp_mounted` holds `{server_name: [tool names]}` once the mount ends,
+and a server that was refused or failed is logged and absent from it. A `url`
+entry connects **without credentials** (the registry builds
+`MCPClient(url=...)` with no `auth=`), so a remote server that demands a token
+is not mounted this way: build its client in code with
+[`auth=` / `on_unauthorized=`](#authentication) and
+`pool.add_client`.
+
+**ReAct fallback.** A request that asks for `strategy="react"` and supplies no
+`react_tools` (the key absent or `None`) is served over the mounted servers' tools
+instead of falling back to Tree of Thoughts: `mounted_tool_fns()` lists every
+mounted server anew on that request (so a tool a server changed or withdrew since
+it was approved is judged again by the tool pins and reviewers) and builds one
+`ToolDefinition` per tool. Each carries its server's declared
+`autonomy_category`, so the loop's approval gate, budget, contract and tool-hook
+checks treat it like any hand-built tool, and a stdio command the allowlist
+refused was never mounted at all. The names are the
+[wire form](#wire-names) `<server>__<tool>`, not the dotted `<server>.<tool>`.
+Tools the caller supplied always win, an explicit empty `react_tools=[]` is not a
+request for the mounted tools, and a resumed run whose own persisted tools could
+not be rebuilt is not handed different ones (it still answers
+`resume_tools_unresolved`). The fallback tools are not written into the run's
+checkpoint (they are not the caller's input); a resume looks them up again from
+the pool. Use the native tool-calling loop for tools that take parameters (the
+default whenever the provider supports it): the text-parsing loop passes
+positional arguments, which an MCP tool, called by keyword, cannot take.
+
+#### Wire names
+
+`make_mcp_tool_fns` names a definition `<server>.<tool>`, which is what a person
+reads, but the ReAct loop cannot carry a dot: its text-mode action grammar reads
+a name as `\w+`, and the native tool APIs of the main providers accept only
+`A-Z a-z 0-9 _ -` up to 64 characters. `make_mcp_tool_fns(..., wire_names=True)`
+(what `mounted_tool_fns` uses) names each definition `wire_tool_name(server, tool)`
+instead: `<server>__<tool>` with every other character replaced by `_`, and a name
+over 64 characters cut and ended by a digest of the server/tool pair, so it stays
+unique and identical across restarts. A name that collides with an earlier one
+after the mapping is skipped. The call itself still goes to the server under the
+tool's own name.
 
 Safety posture, in order:
 
@@ -1415,6 +1463,14 @@ parameter on the authorization, code and refresh requests, PKCE S256 and token
 revocation (RFC 7009: `revoke_token` returns `False` when the server offers no
 revocation endpoint or refuses, and never follows a redirect). Tokens, client
 credentials and the verifier are `SecretStr`.
+
+`OAuthClient` is a library: nothing in the application calls it, and no
+`MCPClient` obtains a token on its own. The authorization-code flow needs a
+browser redirect and storage for the refresh token, which only the caller has,
+so the caller runs the flow and hands the token to `MCPClient(auth=...)`. The
+[`MCP_SERVERS` registry](#declarative-external-server-registry-mcp_servers)
+builds its clients without `auth=`; `MCP_OAUTH_TIMEOUT_SECONDS` and
+`MCP_OAUTH_MAX_RESPONSE_BYTES` bound `OAuthClient`'s own calls.
 
 #### Server-initiated requests: default deny
 

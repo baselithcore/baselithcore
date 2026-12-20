@@ -16,10 +16,17 @@ Safety posture:
 - Every tool exposed via :func:`make_mcp_tool_fns` carries the server's
   configured ``autonomy_category``, so the approval gate treats external
   tools with the caution the operator declared.
+
+The application mounts the configured servers itself at startup
+(:mod:`baselith.core.api._mcp_startup`) and publishes the pool through
+:func:`set_mounted_pool`; :func:`mounted_tool_fns` turns what is mounted into
+ReAct tools, which is what the reasoning handler falls back to when a request
+asks for ``strategy="react"`` and supplies no tools.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import unicodedata
@@ -39,6 +46,25 @@ if TYPE_CHECKING:
     from baselith.core.reasoning.react_types import ToolDefinition
 
 logger = get_logger(__name__)
+
+#: The pool the application mounted ``MCP_SERVERS`` into (``None``: nothing is).
+_mounted_pool: MCPConnectionPool | None = None
+
+
+def set_mounted_pool(pool: MCPConnectionPool | None) -> None:
+    """Publish (or, with ``None``, withdraw) the pool holding the mounted servers.
+
+    The application's startup calls this once ``MCP_SERVERS`` is non-empty and
+    its shutdown withdraws it; library users that build their own pool never
+    need it.
+    """
+    global _mounted_pool
+    _mounted_pool = pool
+
+
+def get_mounted_pool() -> MCPConnectionPool | None:
+    """The pool :func:`set_mounted_pool` published, or ``None`` when none is."""
+    return _mounted_pool
 
 
 def _build_client(spec: MCPServerSpec, config: MCPConfig) -> MCPClient:
@@ -123,6 +149,29 @@ def _valid_name(pattern: re.Pattern[str], name: object) -> bool:
     )
 
 
+#: Longest tool name the model providers accept (Anthropic and OpenAI: 64).
+_WIRE_NAME_MAX = 64
+_WIRE_UNSAFE = re.compile(r"[^A-Za-z0-9_]")
+
+
+def wire_tool_name(server_name: str, tool_name: str) -> str:
+    """``<server>__<tool>`` as a name the ReAct loop and every provider can carry.
+
+    The ``<server>.<tool>`` form of :func:`make_mcp_tool_fns` is what a person
+    reads, but the ReAct loop cannot use it: the text-mode action grammar reads
+    a name as ``\\w+`` and the native tool APIs of the main providers accept
+    only ``[A-Za-z0-9_-]`` up to 64 characters. Every other character becomes
+    ``_``, and a name over 64 characters is cut and ends in a digest of the
+    server/tool pair, so it stays unique and identical across restarts (a
+    resumed run finds the same name).
+    """
+    name = _WIRE_UNSAFE.sub("_", f"{server_name}__{tool_name}")
+    if len(name) <= _WIRE_NAME_MAX:
+        return name
+    digest = hashlib.sha256(f"{server_name}\0{tool_name}".encode()).hexdigest()[:8]
+    return f"{name[: _WIRE_NAME_MAX - len(digest) - 1]}_{digest}"
+
+
 MAX_DESCRIPTION_CHARS = 2000
 
 
@@ -185,6 +234,7 @@ def make_mcp_tool_fns(
     tools: Iterable[MCPToolInfo | str],
     *,
     autonomy_category: str | None = None,
+    wire_names: bool = False,
 ) -> list[ToolDefinition]:
     """Build per-tool ToolDefinitions proxying to a mounted MCP server.
 
@@ -205,6 +255,11 @@ def make_mcp_tool_fns(
             in the config defaults to the most restrictive category
             (``destructive``) with a deprecation warning - it used to be
             ``read_only``.
+        wire_names: Name each definition with :func:`wire_tool_name`
+            (``<server>__<tool>``) instead of ``<server>.<tool>``: the form the
+            ReAct loop and the model providers can carry. A name that collides
+            with an earlier one after that mapping is skipped. The call still
+            goes to the server under the tool's own name.
 
     Tool descriptions are server-written and therefore untrusted: they are
     stripped of control/bidi characters, scanned and sanitised, and capped.
@@ -240,23 +295,31 @@ def make_mcp_tool_fns(
 
     definitions: list[ToolDefinition] = []
     seen: set[str] = set()
+    taken: set[str] = set()
     for tool in tools:
         info = _as_tool_info(tool)
+        full_name = (
+            wire_tool_name(server_name, info.name)
+            if wire_names and _valid_name(_TOOL_NAME, info.name)
+            else f"{server_name}.{info.name}"
+        )
         # Duplicates are judged case-insensitively too: ``Tool`` and ``tool`` are one tool.
-        if not _valid_name(_TOOL_NAME, info.name) or info.name.lower() in seen:
+        duplicate = info.name.lower() in seen or full_name in taken
+        if not _valid_name(_TOOL_NAME, info.name) or duplicate:
             logger.warning(
                 "mcp_declarative_tool_skipped",
                 server_name=server_name,
-                reason="duplicate" if info.name.lower() in seen else "invalid_name",
+                reason="duplicate" if duplicate else "invalid_name",
             )
             continue
         seen.add(info.name.lower())
+        taken.add(full_name)
         description = _clean_description(
             info.description, f"mcp_tool_description:{server_name}.{info.name}"
         )
         definitions.append(
             ToolDefinition(
-                name=f"{server_name}.{info.name}",
+                name=full_name,
                 fn=_make_fn(info.name),
                 description=description
                 or f"Tool '{info.name}' on external MCP server '{server_name}'.",
@@ -271,7 +334,59 @@ def make_mcp_tool_fns(
     return definitions
 
 
+async def mounted_tool_fns(
+    pool: MCPConnectionPool | None = None,
+) -> list[ToolDefinition]:
+    """ReAct tools for everything the mounted servers offer right now.
+
+    The listing is fetched anew on every call, so a tool a server withdrew or
+    changed since it was approved (the tool pins, the registered reviewers)
+    is judged again before a model sees it; a server that does not answer
+    contributes nothing, and one whose name cannot be used (see
+    :func:`make_mcp_tool_fns`) is skipped with a log. Each definition carries
+    its server's declared ``autonomy_category`` and a
+    :func:`wire_tool_name` name, so the approval gate and the ReAct loop treat
+    it like any hand-built tool.
+
+    Args:
+        pool: The pool to read; the one :func:`set_mounted_pool` published
+            when omitted.
+
+    Returns:
+        The definitions, or an empty list when no pool is mounted.
+    """
+    target = pool if pool is not None else _mounted_pool
+    if target is None:
+        return []
+    listing = await target.list_all_tools()
+    definitions: list[ToolDefinition] = []
+    taken: set[str] = set()
+    for server_name, infos in listing.items():
+        try:
+            built = make_mcp_tool_fns(target, server_name, infos, wire_names=True)
+        except ValueError as exc:
+            logger.warning(
+                "mcp_mounted_server_skipped", server_name=server_name, error=str(exc)
+            )
+            continue
+        for definition in built:
+            if definition.name in taken:
+                logger.warning(
+                    "mcp_declarative_tool_skipped",
+                    server_name=server_name,
+                    reason="duplicate",
+                )
+                continue
+            taken.add(definition.name)
+            definitions.append(definition)
+    return definitions
+
+
 __all__ = [
+    "get_mounted_pool",
     "make_mcp_tool_fns",
     "mount_configured_servers",
+    "mounted_tool_fns",
+    "set_mounted_pool",
+    "wire_tool_name",
 ]

@@ -111,7 +111,11 @@ The `ReActAgent` implements the **Thought/Action/Observation** loop. It allows t
 !!! info "Live via the reasoning handler"
     `ReasoningHandler` (intent `complex_reasoning`) dispatches on
     `context["strategy"]`: `"react"` runs `ReActAgent` over
-    `context["react_tools"]`, `"parallel_tools"` runs
+    `context["react_tools"]` (when the caller names none and `MCP_SERVERS`
+    mounted external servers at startup, over those servers' tools instead,
+    each under its server's autonomy category and through the same gates; see
+    [the ReAct fallback](mcp.md#declarative-external-server-registry-mcp_servers)),
+    `"parallel_tools"` runs
     [`ParallelToolExecutor`](orchestration.md) over `context["tool_calls"]` +
     `context["tool_registry"]` (wired with the request's autonomy policy and
     `LoopBudget`; per-tool autonomy categories come from

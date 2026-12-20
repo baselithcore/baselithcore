@@ -10,9 +10,10 @@ token streaming end-to-end.
 Streaming trade-off: the chunk protocol carries text only, so the citation
 descriptors (same dicts as the non-streaming ``sources``) are exposed on the
 mutable orchestration context (``context["sources"]``) rather than in the
-return value. Nothing on the ``/chat/stream`` route forwards them to the
-client yet, and the groundedness rail does not run on streamed answers, so no
-grounding context is handed over here.
+return value. The ``/chat/stream`` route forwards them as one ``sources``
+frame, only to a client that sends ``X-Baselith-Stream-Events: sources``
+(:mod:`baselith.core.chat.stream_sources`). The groundedness rail does not run
+on streamed answers, so no grounding context is handed over here.
 """
 
 from __future__ import annotations

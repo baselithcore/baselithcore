@@ -49,6 +49,7 @@ async def generate_typed(
     task_category: str | None = None,
     retries: int = 1,
     allow_refusal: bool = False,
+    effort: str | None = None,
 ) -> Any:
     """Generate a validated instance of a Pydantic model (typed output).
 
@@ -63,8 +64,8 @@ async def generate_typed(
         prompt: User turn.
         response_model: A ``pydantic.BaseModel`` subclass describing the
             expected response shape.
-        model / system_prompt / temperature / max_tokens / task_category:
-            Same semantics as :func:`generate_structured`.
+        model / system_prompt / temperature / max_tokens / task_category /
+        effort: Same semantics as :func:`generate_structured`.
         retries: Extra attempts on JSON/validation failure (the error text is
             appended to the retry prompt so the model can repair its output).
 
@@ -103,6 +104,7 @@ async def generate_typed(
             max_tokens=max_tokens,
             task_category=task_category,
             allow_refusal=allow_refusal,
+            effort=effort,
         )
         payload = _extract_json_payload(result.text or "")
         try:

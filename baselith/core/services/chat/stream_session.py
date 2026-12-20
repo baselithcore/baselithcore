@@ -30,6 +30,11 @@ logger = get_logger(__name__)
 
 __all__ = ["ChatStream", "open_chat_stream"]
 
+#: ``ChatStream.mode`` of a stream that is a first attempt (see
+#: :data:`baselith.core.orchestration.stream_runs.MODE_FRESH`; not imported so
+#: the unnamed path stays free of the stream-run machinery).
+_FRESH = "fresh"
+
 
 class ChatStream:
     """A chat chunk stream that also names the run it belongs to.
@@ -42,14 +47,36 @@ class ChatStream:
         mode: ``fresh``, ``resumed``, ``replayed`` or ``paused`` (see
             :mod:`baselith.core.orchestration.stream_runs`). Only a
             ``replayed`` stream re-emits events a client may already hold.
+        sources: The documents the answer cited, once the stream has been
+            drained (see the property).
     """
 
     def __init__(
-        self, source: AsyncIterator[str], *, run_id: str | None, mode: str
+        self,
+        source: AsyncIterator[str],
+        *,
+        run_id: str | None,
+        mode: str,
+        context: dict[str, Any] | None = None,
     ) -> None:
         self._source = source
+        self._context = context
         self.run_id = run_id
         self.mode = mode
+
+    @property
+    def sources(self) -> list[dict[str, Any]] | None:
+        """The citations the run left on its context, ``None`` when it left none.
+
+        The chunk protocol carries text only, so a streaming handler records
+        what it cited on the (mutable) orchestration context. That happens
+        while the stream runs: read this after the last chunk. A replayed or
+        paused run executes nothing and has none.
+        """
+        from baselith.core.services.chat.service import response_sources
+
+        raw = self._context.get("sources") if self._context else None
+        return response_sources(raw) or None
 
     def __aiter__(self) -> ChatStream:
         return self
@@ -83,7 +110,12 @@ async def open_chat_stream(
             async def _single_response() -> AsyncIterator[str]:
                 yield response.answer
 
-            return _single_response()
+            return ChatStream(
+                _single_response(),
+                run_id=run_id,
+                mode=_FRESH,
+                context={"sources": response.sources},
+            )
 
         history_key = service._history_key(req)
         turns, history_text = await load_history(service.history_manager, history_key)
@@ -104,15 +136,20 @@ async def open_chat_stream(
             )
 
         if run_id is None:
-            return on_stream_end(
-                recording_stream(
-                    service.agent.process_stream(req.query, context),
-                    service.history_manager,
-                    history_key,
-                    turns,
-                    req.query,
+            return ChatStream(
+                on_stream_end(
+                    recording_stream(
+                        service.agent.process_stream(req.query, context),
+                        service.history_manager,
+                        history_key,
+                        turns,
+                        req.query,
+                    ),
+                    _latency,
                 ),
-                _latency,
+                run_id=None,
+                mode=_FRESH,
+                context=context,
             )
 
         from baselith.core.orchestration.stream_runs import (
@@ -128,7 +165,10 @@ async def open_chat_stream(
                 source, service.history_manager, history_key, turns, req.query
             )
         return ChatStream(
-            on_stream_end(source, _latency), run_id=opened.run_id, mode=opened.mode
+            on_stream_end(source, _latency),
+            run_id=opened.run_id,
+            mode=opened.mode,
+            context=context,
         )
 
     except CheckpointLeaseHeldError:

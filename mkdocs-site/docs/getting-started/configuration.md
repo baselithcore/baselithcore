@@ -59,12 +59,14 @@ are masked in logs, tracebacks and error reporting.
 A variable that resembles a setting without matching one binds nothing and is
 silently ignored; `baselith config env` reports those.
 
-## Thinking-mode settings for models served by vLLM
+## Backend-specific request settings split out of `services.py`
 
-Declared in `baselith.core.config._llm_vllm`.
+Declared in `baselith.core.config._llm_ext`.
 
 | Variable | Type | Default | Description |
 | --- | --- | --- | --- |
+| `LLM_ANTHROPIC_BETAS` | `Annotated[list[str], NoDecode]` | `[]` | Anthropic beta feature flags sent on every request (comma-separated or a JSON array, e.g. 'files-api-2025-04-14,context-1m-2025-08-07'). When set, requests go through the SDK's beta Messages endpoint with these flags in the anthropic-beta header; empty (the default) keeps the stable endpoint and sends no beta header. Per-call betas are merged on top. Anthropic provider only. |
+| `LLM_ANTHROPIC_EXTRA_HEADERS` :material-key: | `SecretStr \| None` | *empty* | Extra HTTP headers added to every Anthropic request, as a JSON object of string values (e.g. '{"X-Gateway-Route": "team-a"}'): gateway routing, cost attribution. Held as a secret because values may be gateway credentials; never logged. Empty (the default) adds none. Anthropic provider only. |
 | `LLM_VLLM_ENABLE_THINKING` | `bool \| None` | *empty* | Whether a thinking model served by vLLM (Qwen3) reasons before it answers, sent as chat_template_kwargs.enable_thinking on every request. false is faster and cheaper; true forces it on. Unset leaves the server's own default. A call that sets enable_thinking itself keeps its choice. |
 
 ## General Application Configuration
@@ -216,7 +218,7 @@ Declared in `baselith.core.config.chat`.
 | `CHAT_ENABLE_RESPONSE_CACHE` | `bool` | `True` | Deprecated, no effect: nothing reads it; the chat answer cache is CHAT_RESPONSE_CACHE_ENABLED |
 | `CHAT_FINAL_TOP_K` | `int` | `5` | Final number of documents after reranking |
 | `CHAT_HISTORY_TRIM_STEP` | `int` | `1` | Turns of conversation history dropped at once when the window (CHAT_MEMORY_MAX_TURNS) overflows. 1 slides it one turn per request; a larger value keeps the start of the history fixed between drops so a provider's prompt cache can read it back. |
-| `CHAT_INITIAL_SEARCH_K` | `int` | `20` | Initial number of documents to retrieve |
+| `CHAT_INITIAL_SEARCH_K` | `int` | `20` | Deprecated, no effect: nothing reads it; the default retrieval handler asks the store for CHAT_FINAL_TOP_K chunks and the vector store widens its own candidate pool when re-ranking |
 | `CHAT_LONG_TERM_MEMORY_ENABLED` | `bool` | `False` | Give the chat Orchestrator an AgentMemory so runs recall past interactions and write new ones back. Off by default: it adds an embedding + store round-trip per request. Distinct from CHAT_MEMORY_ENABLED, which governs per-conversation history. |
 | `CHAT_MAX_HISTORY_LENGTH` | `int` | `10` | Deprecated, no effect: nothing reads it; conversation history is sized by CHAT_MEMORY_MAX_TURNS |
 | `CHAT_RERANKER_MODEL` | `str` | `cross-encoder/ms-marco-MiniLM-L-6-v2` | Reranker model name. Left unset while a rerank server is configured (BASELITH_RERANK_URL, remote backend), it resolves to the served model (BASELITH_RERANK_MODEL) |
@@ -430,7 +432,7 @@ Declared in `baselith.core.config.mcp`.
 | `MCP_LIST_PAGE_SIZE` | `int` | `100` | Maximum entries returned by one tools/list, resources/list or resources/templates/list page; the client pages on with `nextCursor`. |
 | `MCP_MAX_TOOL_RESULT_BYTES` | `int` | `1048576` | Upper bound on the serialized size of one `tools/call` result. A larger result is truncated with an explicit notice rather than refused: the call succeeded, and the model is told what it is missing. 0 disables the cap; any other value must clear MIN_TOOL_RESULT_BYTES, the cost of the truncation envelope itself. |
 | `MCP_OAUTH_MAX_RESPONSE_BYTES` | `int` | `262144` |  |
-| `MCP_OAUTH_TIMEOUT_SECONDS` | `float` | `15.0` | OAuth client (baselith.core.mcp.oauth_client): per-call deadline and response cap for discovery, registration and token requests. |
+| `MCP_OAUTH_TIMEOUT_SECONDS` | `float` | `15.0` | OAuth client (baselith.core.mcp.oauth_client): per-call deadline and response cap for discovery, registration and token requests. A library for callers that run the interactive authorization flow and hand the token to MCPClient(auth=...); no startup path calls it (MCP_SERVERS entries connect without credentials). |
 | `MCP_POOL_IDLE_SECONDS` | `float` | `300.0` |  |
 | `MCP_POOL_MAX_CLIENTS` | `int` | `64` | Per-key client pool (baselith.core.mcp.keyed_pool): live clients kept at once, and how long an unused one survives before it is closed. |
 | `MCP_RAG_DEFAULT_TOP_K` | `int` | `5` |  |
@@ -763,7 +765,7 @@ Declared in `baselith.core.config.resilience`.
 | --- | --- | --- | --- |
 | `RESILIENCE_API_RATE_LIMIT` | `int` | `100` | Deprecated, no effect: only the default of get_api_limiter(), which nothing in the framework calls; HTTP request limits are RATE_LIMIT_USER_PER_MINUTE and RATE_LIMIT_ADMIN_PER_MINUTE |
 | `RESILIENCE_API_RATE_WINDOW` | `int` | `60` | Deprecated, no effect: pairs with RESILIENCE_API_RATE_LIMIT; the HTTP rate-limit window is RATE_LIMIT_WINDOW_SECONDS |
-| `RESILIENCE_BULKHEAD_MAX_CONCURRENT` | `int` | `10` | Default max concurrent operations |
+| `RESILIENCE_BULKHEAD_MAX_CONCURRENT` | `int` | `10` | Concurrency limit used by baselith.core.resilience.Bulkhead() when it is built without max_concurrent. Read only there: the framework wraps no call in a Bulkhead, so no request path is limited by it and changing it affects only code that builds one (a value below 1 is refused) |
 | `RESILIENCE_CB_FAIL_MAX` | `int` | `5` | Number of failures before opening circuit |
 | `RESILIENCE_CB_HALF_OPEN_MAX` | `int` | `1` | Max requests in half-open state |
 | `RESILIENCE_CB_RESET_TIMEOUT` | `int` | `60` | Seconds before trying half-open state |
@@ -1188,4 +1190,4 @@ baselith config env        # unknown or misspelled variables in the environment
 baselith doctor            # connectivity and configuration diagnostics
 ```
 
-786 settings documented.
+788 settings documented.

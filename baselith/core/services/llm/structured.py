@@ -57,6 +57,7 @@ from baselith.core.services.llm.exceptions import LLMProviderError, RateLimitErr
 from baselith.core.services.llm.model_capabilities import configured_max_tokens
 from baselith.core.services.llm.rate_limit import acquire_llm_call_slot
 from baselith.core.services.llm.stop_reasons import STOP_REFUSAL, apply_stop_reason
+from baselith.core.services.llm.thinking import resolve_effort
 from baselith.core.services.llm.tool_calling import (
     LLMResult,
     LLMToolSpec,
@@ -148,6 +149,7 @@ async def generate_structured(
     max_tokens: int | None = None,
     task_category: str | None = None,
     allow_refusal: bool = False,
+    effort: str | None = None,
 ) -> LLMResult:
     """Generate a structured response (tool calls and/or text).
 
@@ -171,6 +173,11 @@ async def generate_structured(
             (ignored unless routing is enabled).
         allow_refusal: When True a model refusal is returned on the result
             instead of raising ``LLMRefusalError``.
+        effort: Optional extended-thinking tier (off/low/medium/high/xhigh/
+            max). Resolved exactly like ``generate_response``: explicit wins,
+            else derived from ``task_category`` when ``thinking_enabled`` is
+            set. Handed to the provider as an ``effort`` kwarg; providers
+            without a thinking API ignore it.
 
     Returns:
         LLMResult: text and/or structured tool calls with usage.
@@ -188,6 +195,7 @@ async def generate_structured(
 
     model = service._resolve_model(model, task_category)
     max_tokens = configured_max_tokens(max_tokens, service.config)
+    effort = resolve_effort(service.config, effort, task_category)
     native_enabled = bool(getattr(service.config, "enable_native_tools", False))
     use_native = native_enabled and bool(
         getattr(service.provider, "supports_native_tools", False)
@@ -202,6 +210,8 @@ async def generate_structured(
         "gen_ai.baselith.tool_count": len(tools) if tools else 0,
         "gen_ai.baselith.structured": response_format is not None,
     }
+    if effort is not None:
+        span_attributes["gen_ai.baselith.thinking_effort"] = effort
 
     with tracer.start_span(f"chat {model}", attributes=span_attributes) as span:
         # Gate on the ambient tenant's cumulative USD budget BEFORE any
@@ -232,7 +242,7 @@ async def generate_structured(
         # Who ends up answering. Overwritten by whichever path runs: both the
         # native call and the coercion fallback go through LLM_FALLBACK_CHAIN,
         # so a fallback stage may serve either.
-        serving_provider = service.config.provider
+        serving_provider: str = service.config.provider
         serving_model = model
         try:
             if use_native:
@@ -243,6 +253,8 @@ async def generate_structured(
                     extra["temperature"] = temperature
                 if max_tokens is not None:
                     extra["max_tokens"] = max_tokens
+                if effort is not None:
+                    extra["effort"] = effort
                 # CORE_DETERMINISTIC_MODE pins sampling here as well (the
                 # coercion branch gets it from _generate_with_retry).
                 extra.update(get_llm_override_kwargs(service.config.provider))
@@ -287,6 +299,7 @@ async def generate_structured(
                     max_tokens=max_tokens,
                     allow_refusal=allow_refusal,
                     usage_sink=fallback_usage,
+                    effort=effort,
                 )
                 span.set_attribute("gen_ai.baselith.serving_provider", serving_provider)
                 span.set_attribute("gen_ai.response.model", serving_model)

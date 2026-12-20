@@ -40,6 +40,7 @@ from baselith.core.services.llm.providers._anthropic_mapping import (
 from baselith.core.services.llm.providers._anthropic_request import (
     build_request_kwargs,
     resolve_tool_choice,
+    unthink_forced_tool_choice,
 )
 from baselith.core.services.llm.providers._anthropic_schema import (
     json_schema_format,
@@ -143,6 +144,7 @@ def _build_create_kwargs(
         create_kwargs["tool_choice"] = _to_anthropic_tool_choice(
             resolve_tool_choice(model, tool_choice)
         )
+        unthink_forced_tool_choice(create_kwargs)
     if response_format is not None:
         # Merged, not assigned: adaptive thinking may already have put an
         # effort tier in output_config, and a caller may have added keys.

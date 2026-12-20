@@ -155,7 +155,8 @@ replay, the answer is regenerated), a run still streaming elsewhere raises
 honour `Last-Event-ID` (see
 [durable streams](orchestration.md#durable-streams-process_stream-with-a-run-id)).
 Without one the stream is still a checkpointed run when a store is configured,
-under a generated id nobody can resume by request.
+under a generated id nobody can resume by request; it is a `ChatStream` too
+(`run_id=None`, `mode="fresh"`), so `sources` is available either way.
 
 `handle_chat_stream` delegates to `handle_chat_stream_async` and drains it
 through `baselith.core.utils.concurrency.drain_async_iterator`, so the guardrails, the
@@ -578,6 +579,31 @@ The `chat_request_latency{route="stream"}` histogram is observed when the
 stream finishes (drained, failed or closed by the consumer), so it measures the
 whole generation; a pipeline that fails before streaming records it at once.
 
+### Citations on a stream
+
+The chunk protocol carries text only, so the streaming RAG handler records the
+cited documents on the orchestration context and `ChatStream.sources` exposes
+them: after the last chunk, the same one-dict-per-document list
+`ChatResponse.sources` carries (`None` when nothing was cited, and for a
+replayed or paused run, which executes nothing).
+
+```python
+stream = await chat.handle_chat_stream_async(req)
+async for chunk in stream:
+    print(chunk, end="")
+print(stream.sources)  # [{"source": "manual.pdf", "document_id": "d1", "score": 0.91}]
+```
+
+`POST /chat/stream` forwards them as one extra SSE event, `event: sources`,
+sent after the last text chunk and before `event: done`
+(`baselith/core/chat/stream_sources.py`). It is **opt-in per request**: send
+`X-Baselith-Stream-Events: sources`. The SDKs and the bundled web UI read every
+frame that is not `done` or `error` as answer text, so an unannounced event would
+land inside the answer of every client already deployed; a request without the
+header gets the stream it always got. The event is also withheld when nothing was
+cited and when the stream did not end on its own (client gone, timeout, failure).
+See [REST › chat streaming](../api/rest.md#post-chatstream-sse-streaming).
+
 ---
 
 ## Structured Prompt Architecture
@@ -715,7 +741,10 @@ its device (8 off CUDA, 32 on CUDA) — see
     them: four times the retrieved context for the same answer, about 4,000 more
     input tokens per turn. With re-ranking on, the vector store still widens its
     own candidate pool (`max(k * 3, 20)`) before narrowing back to `k`;
-    `CHAT_INITIAL_SEARCH_K` is therefore not read by this handler.
+    `CHAT_INITIAL_SEARCH_K` is therefore not read by this handler — nor by anything
+    else in the runtime: the setting is deprecated and has no effect (the opt-in
+    `RagWorkflowHandler` pipeline sizes its sweep with the `ChatService.INITIAL_SEARCH_K`
+    class constant).
 
 !!! tip "Plugin Extension"
     Register custom `FlowHandler`s in your plugin to intercept or augment the RAG pipeline at specific graph nodes without modifying core code.

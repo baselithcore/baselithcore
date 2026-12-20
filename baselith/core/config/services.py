@@ -15,7 +15,7 @@ from typing import Any, Literal
 from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import SettingsConfigDict
 
-from baselith.core.config._llm_vllm import VLLMThinkingSettings
+from baselith.core.config._llm_ext import AnthropicRequestSettings, VLLMThinkingSettings
 
 # Re-exported for backwards compatibility: the multimodal schemas used to live
 # here, and `baselith.core.config` still resolves them through this module.
@@ -35,7 +35,7 @@ from baselith.core.config.overrides import overridable
 logger = logging.getLogger(__name__)
 
 
-class LLMConfig(VLLMThinkingSettings):
+class LLMConfig(VLLMThinkingSettings, AnthropicRequestSettings):
     """
     Configuration for Large Language Model providers.
 
@@ -168,11 +168,10 @@ class LLMConfig(VLLMThinkingSettings):
         ),
     )
 
-    # == Anthropic serving backend ==
-    # 'api' (default) talks to api.anthropic.com with the key above.
-    # 'bedrock'/'vertex' use the Anthropic SDK's native cloud clients, which
-    # authenticate through the cloud's own credential chain (AWS SigV4 /
-    # Google ADC) — no Anthropic API key required.
+    # == Anthropic serving backend ('api' | 'bedrock' | 'vertex') ==
+    # 'api' (default): api.anthropic.com with the key above. bedrock/vertex use
+    # the SDK's cloud clients and the cloud's own credential chain (AWS SigV4 /
+    # Google ADC), no Anthropic key. Beta flags / extra headers: _llm_ext.
     anthropic_backend: Literal["api", "bedrock", "vertex"] = Field(
         default="api",
         validation_alias=AliasChoices("LLM_ANTHROPIC_BACKEND"),

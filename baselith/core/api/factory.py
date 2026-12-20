@@ -240,7 +240,8 @@ def create_app() -> FastAPI:
         # Every request header a first-party browser client sends: X-API-Key
         # (the TypeScript SDK's API-key auth), the MCP Streamable HTTP session,
         # protocol-version and routing headers, and Last-Event-ID (SSE
-        # resumption).
+        # resumption), and X-Baselith-Stream-Events (the opt-in to the
+        # ``sources`` frame of ``/chat/stream``).
         # A header missing here fails the preflight before auth ever runs.
         "allow_headers": [
             "Content-Type",
@@ -256,6 +257,7 @@ def create_app() -> FastAPI:
             "Mcp-Method",
             "Mcp-Name",
             "Last-Event-ID",
+            "X-Baselith-Stream-Events",
         ],
         # X-Request-ID is the correlation id an operator asks a reporter for;
         # a browser client cannot read it off the response unless it is exposed.

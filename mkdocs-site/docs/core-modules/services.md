@@ -932,6 +932,30 @@ The configured `LLM_MODEL` string is passed to the selected backend as-is, so
 it must use that backend's model naming (Bedrock model IDs / Vertex model
 names for the cloud backends).
 
+#### Beta features and gateway headers
+
+Two optional settings reach every Anthropic request. Both default to empty,
+which keeps today's behaviour exactly: the stable Messages endpoint, no beta
+header, no extra header.
+
+| Env | Value | Effect |
+| --- | ----- | ------ |
+| `LLM_ANTHROPIC_BETAS` | comma-separated list or JSON array of beta flags | Requests go through the SDK's beta Messages endpoint and carry the flags in the `anthropic-beta` header. A per-call `betas=` is merged on top. |
+| `LLM_ANTHROPIC_EXTRA_HEADERS` | JSON object of string header values | Added to every request (gateway routing, cost attribution). A per-call `extra_headers=` wins on a name clash. |
+
+```env
+LLM_ANTHROPIC_BETAS=files-api-2025-04-14,context-1m-2025-08-07
+LLM_ANTHROPIC_EXTRA_HEADERS={"X-Gateway-Route": "team-a"}
+```
+
+Header values may be gateway credentials, so the setting is a `SecretStr` and
+the provider keeps each value wrapped, unwrapping it only when the request is
+built; nothing logs them. A value that is not a JSON object of strings fails
+provider construction with an error that never quotes it. The settings apply to
+the Anthropic provider only (a fallback stage on another provider never sees
+them). On the `bedrock` and `vertex` backends the flags travel the same way, and
+the cloud decides whether it accepts them.
+
 !!! note "Cloud-auth dependencies"
     The Anthropic SDK resolves cloud credentials lazily at request time via
     `boto3`/`botocore` (Bedrock) or `google-auth` (Vertex). Install the
@@ -1549,10 +1573,9 @@ When enabled on a family that takes the legacy budget form, the provider sets `t
 
 #### Effort by task category
 
-With `LLM_THINKING_ENABLED=true`, `generate_response()` calls that carry a
-`task_category` (and no explicit `effort`/`thinking_budget`) automatically get
-the default tier for that category
-(`baselith.core.services.llm.thinking.DEFAULT_EFFORT_BY_TASK_CATEGORY`):
+With `LLM_THINKING_ENABLED=true`, calls that carry a `task_category` (and no
+explicit `effort`/`thinking_budget`) automatically get the default tier for that
+category (`baselith.core.services.llm.thinking.DEFAULT_EFFORT_BY_TASK_CATEGORY`):
 
 | Task category | Default effort |
 | ------------- | -------------- |
@@ -1564,14 +1587,35 @@ the default tier for that category
 An explicit `effort=` argument always wins. A category whose default is `off`
 reaches the provider as `effort="off"` (rendered as described above), not as a
 missing argument; a category not in the table sends no `effort`, so the
-provider default applies. The derivation runs on `generate_response()` only:
-`generate()`, `generate_messages()` and the streaming paths take no `effort`
-argument and always use the provider default. Only providers with a thinking
-API honour the hint (currently Anthropic); the OpenAI provider strips it, and
-the selective-kwargs providers (Ollama, HuggingFace, Gemini) ignore it. The
-applied tier is recorded on the LLM span as
-`gen_ai.baselith.thinking_effort`, and the response cache key includes the
-effort so tiers never share cached answers.
+provider default applies. Only a real `LLM_THINKING_ENABLED=true` turns the
+derivation on.
+
+Every generation method of `LLMService` takes `effort=` and resolves it the same
+way (`baselith.core.services.llm.thinking.resolve_effort`), then hands the tier to
+the provider as an `effort` kwarg:
+
+| Method | `effort=` | Derived from `task_category` |
+| ------ | --------- | ---------------------------- |
+| `generate_response()` | yes | yes |
+| `generate()` (tools / structured output) and `generate_typed()` | yes | yes |
+| `generate_messages()` (agent turns) | yes | yes |
+| `generate_response_stream()` and `generate_stream_events()` | yes | no — a stream carries no category |
+
+On `generate_messages()` the tier also survives the degraded transcript path
+(a provider without the message API) and reaches every fallback-chain stage. The
+Anthropic provider renders it on all four of its request builders (buffered text,
+structured, message turns, streams). Only providers with a thinking API honour
+the hint (currently Anthropic); the OpenAI and vLLM providers strip it, and the
+selective-kwargs providers (Ollama, HuggingFace, Gemini) ignore it, so passing
+`effort=` is safe whichever provider is configured. The applied tier is recorded
+on the LLM span as `gen_ai.baselith.thinking_effort`, and the text path's
+response cache key includes the effort so tiers never share cached answers.
+
+!!! note "Thinking and a forced tool choice"
+    The Messages API refuses a `tool_choice` of `any` or `tool` while thinking is
+    on. When a request asks for both, the Anthropic provider keeps the forced
+    tool call (the contract a structured-output caller relies on) and drops
+    only the `thinking` block; `output_config.effort` is untouched.
 
 #### vLLM: thinking on or off for the deployment
 
@@ -2259,6 +2303,32 @@ built once with an explicit `timeout=60.0` and `max_retries=2`. Previously the
 OpenAI backend constructed a fresh client per call, which leaked its httpx pool
 and inherited the SDK's 600 s default timeout. `await service.close()` closes
 both (a no-op if never used).
+
+### Credentials
+
+The three provider keys (`VISION_OPENAI_API_KEY` / `OPENAI_API_KEY`,
+`VISION_ANTHROPIC_API_KEY` / `ANTHROPIC_API_KEY`, `VISION_GOOGLE_API_KEY` /
+`GOOGLE_API_KEY`) are held on the service as `SecretStr`. The constructor
+accepts a `str` or a `SecretStr` for each, and the same goes for a key returned
+by a resolver registered with `register_api_key_resolver()`; precedence is
+unchanged (explicit argument, then resolver, then configuration). A blank key
+counts as no key. A service captured in a traceback, a debugger frame or a Sentry
+local therefore shows `SecretStr('**********')`, never the key. The plaintext
+is produced only where a request is built: the `x-api-key` header of the
+Anthropic calls, the `x-goog-api-key` header of the Gemini calls (the key never
+travels in the URL), and the `AsyncOpenAI(api_key=...)` constructor.
+
+### Relation to the LLM service
+
+Vision calls do **not** go through `LLMService`: they use their own provider
+selection (`VISION_PROVIDER`), models and keys, so they get neither the shared
+retry layer, the circuit breakers, the fallback chain nor the per-request and
+tenant cost accounting that text, structured and message calls share. The
+message API can carry an image (`ImageBlock`), but only on the Anthropic and
+OpenAI providers, and only on their native message path; a degraded turn
+renders the image as a text placeholder. Documents and audio have no neutral
+content block at all. Until that gap closes, a deployment that must meter
+vision spend does so from the `tokens_used` of each `VisionResponse`.
 
 ### OpenAI request shape
 

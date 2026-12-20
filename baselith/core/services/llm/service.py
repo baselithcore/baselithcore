@@ -4,18 +4,14 @@ Main LLM service implementation.
 Provides a unified interface for LLM operations with caching and cost tracking.
 """
 
-import asyncio
-import contextlib
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 from baselith.core.cache import SemanticLLMCache, TTLCache
 from baselith.core.config import get_llm_config
-from baselith.core.lifecycle.deterministic import get_llm_override_kwargs
 from baselith.core.observability.logging import get_logger
-from baselith.core.resilience import retry
-from baselith.core.services.llm._deadline import await_within_deadline
 from baselith.core.services.llm._late_binding import follows_policy
+from baselith.core.services.llm._provider_call import ProviderCallMixin
 from baselith.core.services.llm._telemetry import (
     gen_ai_system,
     report_tokens_to_middleware,
@@ -23,10 +19,8 @@ from baselith.core.services.llm._telemetry import (
 from baselith.core.services.llm.cost_control import CostTracker
 from baselith.core.services.llm.errors import (
     RETRYABLE_ERRORS,
-    is_retryable,
     retry_after_from_exception,
 )
-from baselith.core.services.llm.exceptions import RateLimitError
 from baselith.core.services.llm.interfaces import LLMProviderProtocol
 from baselith.core.services.llm.model_routing import routed_model
 from baselith.core.services.llm.provider_factory import create_provider
@@ -43,15 +37,12 @@ logger = get_logger(__name__)
 # the provider mapping); re-exported under the historical private name.
 _parse_retry_after = retry_after_from_exception
 
-#: Failures the text path retries (defined once in ``errors``): transient by
-#: nature, so the condition may not hold a moment later. Client errors (bad
-#: key, unknown model, malformed request) and refusals are absent on purpose —
-#: resending them buys nothing but another failed attempt and another mark
-#: against the circuit breaker.
+#: Failures the text path retries (defined once in ``errors``; the retry layer
+#: itself lives in ``_provider_call``).
 _RETRYABLE = RETRYABLE_ERRORS
 
 
-class LLMService:
+class LLMService(ProviderCallMixin):
     """
     Main LLM service with provider abstraction, caching, and cost tracking.
 
@@ -130,7 +121,7 @@ class LLMService:
         # Optional per-process cap on concurrent provider calls
         # (LLM_MAX_CONCURRENT_REQUESTS; 0 = unlimited). Lazy: the semaphore is
         # created on first use so it binds to the running loop.
-        self._concurrency_semaphore: asyncio.Semaphore | None = None
+        self._concurrency_semaphore = None
 
         logger.info(
             f"Initialized LLMService with provider={self.config.provider}, "
@@ -158,98 +149,6 @@ class LLMService:
         """
         return create_provider(self.config)
 
-    def _concurrency_guard(self) -> contextlib.AbstractAsyncContextManager[Any]:
-        """Per-process cap on in-flight provider calls (0 = unlimited).
-
-        A slot is held only for the provider round-trip, so retries between
-        attempts do not pin a slot while backing off.
-        """
-        # int() coercion keeps legacy test doubles (Mock configs) harmless:
-        # anything non-numeric reads as "unlimited".
-        try:
-            limit = int(getattr(self.config, "max_concurrent_requests", 0) or 0)
-        except (TypeError, ValueError):
-            limit = 0
-        if limit <= 0:
-            return contextlib.nullcontext()
-        if self._concurrency_semaphore is None:
-            self._concurrency_semaphore = asyncio.Semaphore(limit)
-        return self._concurrency_semaphore
-
-    @retry(
-        max_attempts=3,
-        base_delay=1.0,
-        max_delay=30.0,
-        retryable_exceptions=_RETRYABLE,
-    )
-    async def _generate_with_retry(
-        self, prompt: str, model: str, json_mode: bool, **kwargs: Any
-    ) -> tuple[str, int]:
-        """
-        Generate response with automatic retry on transient provider failures.
-
-        This is the SINGLE retry layer of the LLM stack: providers do not
-        retry on their own (a stacked provider-level retry multiplied
-        attempts up to 3x3 per request and re-tried non-transient failures).
-        Rate limits, 5xx, connection errors and timeouts are retried;
-        everything else fails fast and feeds the provider's circuit breaker.
-
-        Args:
-            prompt: Input prompt
-            model: Model to use
-            json_mode: Whether to request JSON output
-
-        Returns:
-            Tuple of (content, tokens_used)
-
-        Raises:
-            RateLimitError: If rate limit exceeded (will be retried)
-            LLMProviderError: For other provider errors
-        """
-        try:
-            # Apply deterministic overrides (temperature=0 etc)
-            overrides = get_llm_override_kwargs(self.config.provider)
-            merged = {**kwargs, **overrides}
-
-            # Bounded by the ambient LoopBudget's remaining wall-clock time
-            # (plain await outside an orchestrated request), so one slow
-            # provider call can't outlive the request deadline. The
-            # concurrency guard additionally caps in-flight provider calls
-            # per process when LLM_MAX_CONCURRENT_REQUESTS is set.
-            async with self._concurrency_guard():
-                return await await_within_deadline(
-                    self.provider.generate(
-                        prompt=prompt, model=model, json_mode=json_mode, **merged
-                    )
-                )
-        except _RETRYABLE as e:
-            # Already typed by the provider's error mapping: the retry
-            # decorator sees the class and decides. Only the log line is owed.
-            logger.warning(
-                "Transient provider failure (%s), will retry: %s",
-                type(e).__name__,
-                e,
-            )
-            raise
-        except Exception as e:
-            # Unmapped exception type (a provider without the neutral
-            # taxonomy, or a library raising its own class): fall back to the
-            # legacy substring heuristic so nothing that used to retry stops.
-            if not is_retryable(e):
-                raise
-            # Carry the provider's own Retry-After through to the retry
-            # layer: backing off for less than the window it asked for
-            # re-sends into a closed door and deepens the throttle.
-            retry_after = retry_after_from_exception(e)
-            logger.warning(
-                "Rate limit hit, will retry%s: %s",
-                f" after {retry_after:.1f}s (server-requested)"
-                if retry_after is not None
-                else "",
-                e,
-            )
-            raise RateLimitError(str(e), retry_after=retry_after) from e
-
     @follows_policy
     async def generate_response(
         self,
@@ -276,10 +175,12 @@ class LLMService:
             max_tokens: Optional output token cap (provider default if None)
             task_category: Optional cost-aware routing hint (TaskCategory
                 value); ignored unless routing is enabled
-            effort: Optional extended-thinking tier (off/low/medium/high).
-                When None and ``thinking_enabled`` is set, derived from
-                ``task_category``. Only providers with a thinking API honour
-                it (currently Anthropic); others ignore the hint.
+            effort: Optional extended-thinking tier (off/low/medium/high/xhigh/
+                max; clamped to what the model accepts). When None and
+                ``thinking_enabled`` is set, derived from ``task_category``.
+                Only providers with a thinking API honour it (currently
+                Anthropic); others ignore the hint. Every generation method
+                of this service resolves and forwards it the same way.
             allow_refusal: When True a model refusal is returned as text
                 instead of raising ``LLMRefusalError`` — for callers that want
                 to inspect or report the refusal.
@@ -325,6 +226,7 @@ class LLMService:
         max_tokens: int | None = None,
         task_category: str | None = None,
         allow_refusal: bool = False,
+        effort: str | None = None,
     ) -> "Any":
         """
         Generate a structured response with native tool-calling support.
@@ -349,6 +251,8 @@ class LLMService:
                 value); ignored unless routing is enabled.
             allow_refusal: When True a model refusal is returned on the result
                 instead of raising ``LLMRefusalError``.
+            effort: Optional extended-thinking tier; same resolution and
+                semantics as on :meth:`generate_response`.
 
         Returns:
             LLMResult: text and/or structured tool calls with usage.
@@ -369,6 +273,7 @@ class LLMService:
             max_tokens=max_tokens,
             task_category=task_category,
             allow_refusal=allow_refusal,
+            effort=effort,
         )
 
     @follows_policy
@@ -386,6 +291,7 @@ class LLMService:
         task_category: str | None = None,
         allow_refusal: bool = False,
         on_text: "Callable[[str], None] | None" = None,
+        effort: str | None = None,
     ) -> "Any":
         """
         Generate one turn from a neutral conversation history.
@@ -418,6 +324,9 @@ class LLMService:
                 (plain-text turns on a provider with
                 ``supports_streaming_tools``); the result is still the whole
                 consolidated turn. Ignored on every other path.
+            effort: Optional extended-thinking tier; same resolution and
+                semantics as on :meth:`generate_response`, and carried through
+                the degraded transcript path and fallback-chain stages too.
 
         Returns:
             LLMResult: text and/or structured tool calls with usage.
@@ -437,6 +346,7 @@ class LLMService:
             task_category=task_category,
             allow_refusal=allow_refusal,
             on_text=on_text,
+            effort=effort,
         )
 
     @follows_policy
@@ -447,6 +357,7 @@ class LLMService:
         system_prompt: str | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        effort: str | None = None,
     ) -> AsyncIterator[str]:
         """
         Generate a streaming response from the LLM.
@@ -461,6 +372,9 @@ class LLMService:
             system_prompt: Optional system prompt
             temperature: Optional sampling temperature (provider default if None)
             max_tokens: Optional output token cap (provider default if None)
+            effort: Optional extended-thinking tier, forwarded to the
+                provider as on :meth:`generate_response` (explicit only: a
+                stream carries no task category to derive one from)
 
         Yields:
             Response chunks as they are generated
@@ -478,6 +392,7 @@ class LLMService:
             system_prompt=system_prompt,
             temperature=temperature,
             max_tokens=max_tokens,
+            effort=effort,
         ):
             yield chunk
 
