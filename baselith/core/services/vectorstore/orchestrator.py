@@ -10,6 +10,7 @@ import asyncio
 import hashlib
 import json
 import struct
+import uuid
 from collections.abc import Sequence
 from typing import Any
 
@@ -57,6 +58,7 @@ def _search_cache_key(
     rerank: bool,
     query_text: str | None,
     provider_kwargs: dict[str, Any],
+    generation: str = "",
 ) -> str | None:
     """Key the search cache on every input that can change the result rows.
 
@@ -77,6 +79,9 @@ def _search_cache_key(
         query_text: Question driving that re-ranking stage, if any.
         provider_kwargs: Everything else forwarded to the provider, filters
             included.
+        generation: The (tenant, collection) write generation (see
+            :meth:`SearchOrchestrator.invalidate`). An index or delete moves
+            it, so every entry cached before the write stops matching.
 
     Returns:
         A stable cache key, or ``None`` when an argument has no faithful
@@ -98,7 +103,22 @@ def _search_cache_key(
         logger.debug(f"Search cache disabled for this call — unkeyable input: {exc}")
         return None
     fingerprint = digest.hexdigest()[:32]
-    return f"{collection_name}:{tenant_id}:{retrieval_limit}:{fingerprint}:rr={rerank}"
+    return (
+        f"{collection_name}:{tenant_id}:{retrieval_limit}:{fingerprint}"
+        f":rr={rerank}:g={generation}"
+    )
+
+
+def _generation_cache_key(collection_name: str, tenant_id: str | None) -> str:
+    """Search-cache key of one (tenant, collection)'s shared write generation."""
+    return f"gen:{collection_name}:{tenant_id}"
+
+
+#: Shortest lifetime of a shared generation token. It must outlive every
+#: entry cached under the generation it replaced (``search_cache_ttl``, 300 s
+#: by default): when the token expires the generation reads as "none" again,
+#: which is only safe once nothing cached under "none" can still be alive.
+_GENERATION_TTL_FLOOR = 24 * 3600
 
 
 #: Cache writes allowed in flight at once per orchestrator; beyond it a search
@@ -127,6 +147,66 @@ class SearchOrchestrator:
         # own writes).
         self._pending_entries: dict[str, list[dict[str, Any]]] = {}
         self._max_pending_cache_writes = _MAX_PENDING_CACHE_WRITES
+        # Writes this process made, per (tenant, collection): part of every
+        # search-cache key, so an index or delete here invalidates even when
+        # the shared cache is unreachable (the read-your-writes rows above
+        # live in this process too).
+        self._local_generations: dict[tuple[str | None, str], int] = {}
+
+    async def _generation(self, collection_name: str, tenant_id: str | None) -> str:
+        """The current write generation of (tenant, collection), for the key.
+
+        Combines this process's counter with the token shared through the
+        search cache, so a write on any worker invalidates every worker's
+        entries. A cache that cannot be read counts as "no shared token".
+        """
+        local = self._local_generations.get((tenant_id, collection_name), 0)
+        shared: Any = None
+        if self.search_cache is not None:
+            try:
+                shared = await self.search_cache.get(
+                    _generation_cache_key(collection_name, tenant_id)
+                )
+            except Exception as exc:
+                logger.debug(f"Search cache generation unreadable: {exc}")
+        token = shared if isinstance(shared, str) else ""
+        return f"{local}.{token}"
+
+    async def invalidate(self, collection_name: str | None = None) -> None:
+        """Make every cached search of (current tenant, collection) stale.
+
+        Called after an index or a delete. Moves the generation folded into
+        the search-cache key: this process's counter at once, and a fresh
+        random token in the search cache for the other workers (a token, not
+        an increment, so two concurrent writes cannot land on the same
+        value). Old entries are never served again and expire on their TTL.
+        A failed shared write only logs: the cache is best-effort, and this
+        worker's own counter has moved regardless.
+
+        Args:
+            collection_name: The collection written to (configured default
+                when ``None``).
+        """
+        collection_name = collection_name or self.config.collection_name
+        tenant_id = get_current_tenant_id()
+        slot = (tenant_id, collection_name)
+        self._local_generations[slot] = self._local_generations.get(slot, 0) + 1
+        if self.search_cache is None or not self._search_cache_enabled:
+            return
+        try:
+            ttl = max(_GENERATION_TTL_FLOOR, 2 * int(self._search_cache_ttl))
+        except (TypeError, ValueError):
+            ttl = _GENERATION_TTL_FLOOR
+        try:
+            # The "g-" prefix keeps the token a string through the cache's
+            # JSON round trip (an all-digit hex token would come back an int).
+            await self.search_cache.set(
+                _generation_cache_key(collection_name, tenant_id),
+                f"g-{uuid.uuid4().hex}",
+                ttl=ttl,
+            )
+        except Exception as exc:
+            logger.warning(f"Search cache invalidation not shared: {exc}")
 
     async def search(
         self,
@@ -163,6 +243,7 @@ class SearchOrchestrator:
                 rerank=rerank,
                 query_text=query_text,
                 provider_kwargs=kwargs,
+                generation=await self._generation(collection_name, tenant_id),
             )
 
         if cache_key is not None and self.search_cache is not None:

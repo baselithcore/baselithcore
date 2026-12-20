@@ -104,8 +104,10 @@ handshake has no response a client reliably reads `Deprecation`/`Link`
 headers from, so the deprecation is announced here only. Move WebSocket
 clients to `/v1/chat/ws`.
 
-Set `API_V1_ENABLED=false` to disable the `/v1` copies; the unprefixed paths
-are then the only ones and are not marked deprecated.
+Set `API_V1_ENABLED=false` (or `0`/`no`/`off`) to disable the `/v1` copies;
+the unprefixed paths are then the only ones and are not marked deprecated.
+Any other value keeps `/v1` mounted: `on` and `1`/`true`/`yes` mean enabled,
+and an unrecognised value keeps the default and logs a warning.
 
 ---
 
@@ -480,9 +482,18 @@ curl -X POST http://localhost:8000/chat \
   "answer": "The capital of France is Paris.",
   "conversation_id": "user123-session",
   "metadata": {},
-  "sources": []
+  "sources": [],
+  "awaiting_approval": false,
+  "run_id": null,
+  "pending_approval": null
 }
 ```
+
+A run that paused for human approval answers `200` with
+`"awaiting_approval": true`, the `run_id` to decide and resume
+(`POST /approvals/{run_id}/decision`, then `POST /approvals/{run_id}/resume`)
+and `pending_approval` (`tool_name`, `category`); `answer` then holds only the
+pause notice, and it is not recorded in the conversation history.
 
 ---
 

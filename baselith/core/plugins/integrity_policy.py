@@ -20,7 +20,6 @@ make the cycle impossible rather than merely unlikely.
 from __future__ import annotations
 
 import logging
-import os
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -72,8 +71,9 @@ def surface_gap(surface: int) -> str:
 
 def is_strict_mode_enabled() -> bool:
     """Return True when ``BASELITH_REQUIRE_SIGNED_PLUGINS`` is set to a truthy value."""
-    raw = os.environ.get("BASELITH_REQUIRE_SIGNED_PLUGINS", "").strip().lower()
-    return raw in ("1", "true", "yes", "on")
+    from baselith.core.utils.env_flags import env_bool
+
+    return env_bool("BASELITH_REQUIRE_SIGNED_PLUGINS", False)
 
 
 def _is_production() -> bool:
@@ -98,8 +98,9 @@ def _allow_unsigned_in_prod() -> bool:
     set ``BASELITH_ALLOW_UNSIGNED_IN_PROD=true`` — a deliberate, auditable
     downgrade rather than a silent one.
     """
-    raw = os.environ.get("BASELITH_ALLOW_UNSIGNED_IN_PROD", "").strip().lower()
-    return raw in ("1", "true", "yes", "on")
+    from baselith.core.utils.env_flags import env_bool
+
+    return env_bool("BASELITH_ALLOW_UNSIGNED_IN_PROD", False)
 
 
 def enforce_signing_policy() -> None:
@@ -134,8 +135,9 @@ def is_skip_check_enabled() -> bool:
     """
     if _is_production():
         return False
-    raw = os.environ.get("BASELITH_SKIP_INTEGRITY_CHECK", "").strip().lower()
-    return raw in ("1", "true", "yes", "on")
+    from baselith.core.utils.env_flags import env_bool
+
+    return env_bool("BASELITH_SKIP_INTEGRITY_CHECK", False)
 
 
 def _match_legacy_surface(plugin_dir: Path, expected_hash: str) -> int | None:

@@ -25,6 +25,12 @@ from baselith.core.services.llm._accounting import (
     record_usage_cost,
     set_usage_span_attributes,
 )
+from baselith.core.services.llm._semantic_scope import (
+    carries_external_content,
+)
+from baselith.core.services.llm._semantic_scope import (
+    semantic_namespace as _semantic_namespace,
+)
 from baselith.core.services.llm._telemetry import (
     gen_ai_provider_for,
     record_genai_metrics,
@@ -49,18 +55,20 @@ def _resolve_effort(
 ) -> str | None:
     """Explicit effort wins; otherwise derive it from the task category.
 
-    Returns None when extended thinking is disabled or maps to OFF, in which
-    case no ``effort`` kwarg reaches the provider and behaviour is unchanged.
+    Returns None when extended thinking is disabled or the category is unknown:
+    no ``effort`` kwarg reaches the provider, so its default applies (on the
+    5.x Claude families that default is adaptive thinking). A category that
+    maps to OFF returns ``"off"``, never None — the provider renders an
+    explicit off as the minimal thinking its family allows, where dropping
+    the kwarg would think at the family's default effort.
     """
     if effort is not None or not getattr(service.config, "thinking_enabled", False):
         return effort
 
-    from baselith.core.services.llm.thinking import EffortLevel, effort_for_category
+    from baselith.core.services.llm.thinking import effort_for_category
 
     derived = effort_for_category(task_category)
-    if derived is not None and derived is not EffortLevel.OFF:
-        return str(derived.value)
-    return None
+    return str(derived.value) if derived is not None else None
 
 
 def _current_plugin() -> str | None:
@@ -188,35 +196,6 @@ def _build_cache_key(
     return f"{tenant_id}:{model}:{json_mode}:{prompt_hash}", prompt_hash
 
 
-def _semantic_namespace(
-    *,
-    model: str,
-    json_mode: bool,
-    system_prompt: str | None,
-    temperature: float | None,
-    max_tokens: int | None,
-    effort: str | None,
-) -> str:
-    """Hash of every non-prompt input that changes the completion.
-
-    The semantic cache matches on prompt similarity alone, so without this
-    namespace two callers with the same prompt but a different system prompt,
-    model or sampling config were served each other's answers. Mirrors the
-    inputs of :func:`_build_cache_key`, minus the prompt itself.
-    """
-    material = "\x1f".join(
-        (
-            model,
-            repr(json_mode),
-            system_prompt or "",
-            repr(temperature),
-            repr(max_tokens),
-            effort or "",
-        )
-    )
-    return hashlib.sha256(material.encode()).hexdigest()[:16]
-
-
 async def generate_response(
     service: LLMService,
     prompt: str,
@@ -293,9 +272,16 @@ async def generate_response(
                 span.set_attribute("gen_ai.baselith.cache_hit", True)
                 return cached
 
-        # Semantic cache (approximate match) only on exact miss.
-        if service.semantic_cache is not None:
-            semantic_cached = await service.semantic_cache.get_similar(
+        # Semantic cache (approximate match) only on exact miss — and never for
+        # a prompt that embeds retrieved or external content: its similarity
+        # is the shared context's, not the question's, so two questions over
+        # the same chunks would share an answer. The exact cache above keys
+        # the whole prompt and still serves a verbatim repeat.
+        semantic_cache = (
+            None if carries_external_content(prompt) else service.semantic_cache
+        )
+        if semantic_cache is not None:
+            semantic_cached = await semantic_cache.get_similar(
                 prompt, namespace=semantic_ns
             )
             if semantic_cached:
@@ -325,7 +311,7 @@ async def generate_response(
             await acquire_llm_call_slot(service.config.provider)
 
             # Track input tokens (large prompts encode off the event loop)
-            input_tokens = await estimate_tokens_async(prompt)
+            input_tokens = await estimate_tokens_async(prompt, resolved_model)
             report_tokens_to_middleware(input_tokens, model="input")
             if service.cost_tracker:
                 service.cost_tracker.track_tokens(input_tokens, model="input")
@@ -455,9 +441,9 @@ async def generate_response(
             if service.cache is not None:
                 await service.cache.set(cache_key, content)
 
-            # Cache response (semantic)
-            if service.semantic_cache is not None:
-                await service.semantic_cache.set(prompt, content, namespace=semantic_ns)
+            # Cache response (semantic; same eligibility as the lookup)
+            if semantic_cache is not None:
+                await semantic_cache.set(prompt, content, namespace=semantic_ns)
 
             return content
 

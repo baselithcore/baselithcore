@@ -477,22 +477,23 @@ class MyHandler:
 After the handler returns, the interaction is persisted **off the request
 path**: `_schedule_memory_write` (`baselith/core/orchestration/mixins/_memory_write.py`)
 spawns a background task, bounded by a semaphore of 32 concurrent writes, that
-stores the query and the response as two independent `remember()` calls:
+stores the exchange as one `EPISODIC` item owned by the caller:
 
 ```python
 memory_manager.remember(
-    f"User Query: {query}",
-    metadata={"type": "query", "intent": intent},
-)
-memory_manager.remember(
-    f"Agent Response: {response_text}",
-    metadata={"type": "response", "intent": intent},
+    f"User Query: {query}\nAgent Response: {response_text}",
+    memory_type=MemoryType.EPISODIC,
+    metadata={"kind": "exchange", "intent": intent,
+              "memory_scope": scope.key},  # + conversation_id when known
 )
 ```
 
-Each write is an embedding plus a vector upsert, so awaiting them inline would
-add two round trips after the answer is already computed. Failures are logged
-as warnings. The step is skipped when the orchestrator has no
+With a persistent provider the write is an embedding plus a vector upsert;
+without one it is an append to the in-process working buffer. The scope is
+`user:<id>` for an authenticated caller and `conversation:<id>` otherwise; a
+request with neither is not written. Recall at the start of the next request
+is filtered by the same scope. Failures are logged as warnings. The step is
+skipped when the orchestrator has no
 `memory_manager`. Promotion between tiers (STM → MTM → LTM) is handled by the
 memory hierarchy itself — see
 [Hierarchical Memory](../core-modules/hierarchical-memory.md).

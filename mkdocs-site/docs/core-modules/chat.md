@@ -87,6 +87,22 @@ print(response.answer)
 print(response.sources)  # Optional[list[dict]] of source documents
 ```
 
+`response.sources` holds one dict per cited document — `source`,
+`document_id`, `score`, and `title` / `chunk_index` / `page` when known (see
+[Orchestration › Streaming pipeline](orchestration.md#streaming-pipeline)). A
+plugin handler that still returns plain strings has each wrapped as
+`{"source": s}` by the service.
+
+A run that paused for human approval is not an answer: `response.awaiting_approval`
+is `True`, `response.run_id` names the run to decide and resume, and
+`response.pending_approval` carries the gated `tool_name` and `category`
+(`baselith/core/services/chat/utils/pause.py`); `response.answer` is only the
+pause notice. For an answer `awaiting_approval` is `False` and
+`pending_approval` `None`; `run_id` is set only when the orchestrator result
+names its run (a pause, or the replay of a completed stable run). See
+[Orchestration › Durable approvals](orchestration.md#durable-human-in-the-loop-approvals-pause-decide-resume)
+for deciding and resuming.
+
 ### Entry points
 
 `ChatService` (in `baselith/core/services/chat/service.py`, subclassed by
@@ -161,9 +177,55 @@ The `Orchestrator` that `ChatService` builds takes an optional
 `memory_manager`. It is `None` unless `CHAT_LONG_TERM_MEMORY_ENABLED=true`, in
 which case the service constructs an `AgentMemory` (`baselith/core/memory/manager.py`)
 with the persistent provider and the LLM summarizer the lazy `memory` resource
-uses, and the loop recalls past interactions before answering and writes the
-exchange back afterwards. That costs an embedding and a store round-trip per
-request, which is why it is opt-in. Conversation history (the last turns
+uses, plus the default embedder wrapped in a `LazyEmbedder` (nothing loads
+until the first recall). The provider is given the same embedder instance when
+it has none, so a recall encodes its query once for both tiers.
+
+What the loop does with it:
+
+- **Before answering** it recalls up to 5 memories relevant to the query and
+  renders the working buffer as `recent_history`, both **scoped to the
+  caller** (see below). Recalled memories are scanned for indirect prompt
+  injection and sealed in the untrusted envelope before they reach the prompt.
+- **After answering** it writes the exchange in the background as **one**
+  `EPISODIC` item, `User Query: …` followed by `Agent Response: …` (the
+  output-guarded answer). With a persistent provider (`MEMORY_PERSISTENCE_ENABLED`,
+  the default) that is one embedding and one vector upsert into the
+  `agent_memory` collection, so it outlives the process; without one it lands
+  in the in-process working buffer (10 items per tenant). The item carries
+  `memory_scope`, `intent` and, when the orchestration context has one,
+  `conversation_id`.
+
+**Scope.** The collection and the buffer are shared by every user of a tenant
+(tenant isolation is enforced underneath and is unchanged), so each item is
+owned:
+
+| Caller | Scope key | Reads |
+|---|---|---|
+| Authenticated user (bound user, else the bound principal's user) | `user:<id>` | that user's items, across conversations, plus shared ones |
+| No known user, request has a `conversation_id` | `conversation:<id>` | that conversation's items plus shared ones |
+| Neither | none | shared items only; **nothing is written** |
+
+"Shared" means an item with no `memory_scope`, i.e. one some other writer
+stored for the whole tenant. Like the conversation history, a conversation
+scope trusts the client-chosen id: two anonymous clients sending the same id
+share it. The provider has no metadata filter yet, so a scoped recall asks it
+for `4 × limit` candidates and drops the ones the scope does not admit; a user
+whose items are all ranked below other owners' can still miss recall.
+
+!!! note "Conversation id on the write path"
+    The scope for an anonymous caller and the `conversation_id` stamped on an
+    item both come from the orchestration context, which the write is handed
+    as `schedule_memory_write(..., context=...)`. Where the call site passes no
+    context, an authenticated caller's exchange is still written under its
+    user scope (without `conversation_id`) and an anonymous caller's is not
+    written.
+
+Without an embedder, working-buffer recall is a whole-query substring match;
+the chat memory always has one, but if the model cannot load (no `[rag]` extra
+and no remote embedder) each encode fails with a warning and recall degrades
+to that match. The write and the recall each cost an embedding and a store
+round-trip per request, which is why the feature is opt-in. Conversation history (the last turns
 replayed into the prompt) is a separate mechanism, governed by
 `CHAT_MEMORY_ENABLED` and described under
 [Conversation History](#conversation-history). If `AgentMemory` cannot be
@@ -405,7 +467,8 @@ scan them for indirect prompt injection and seal each in an untrusted envelope
 itself off as the user's request.
 
 The turn is recorded **after** the answer, and only a real answer: a result
-carrying `error`, or an empty `response`, is not stored. On the streaming route
+carrying `error`, a run paused for approval (`awaiting_approval`, whose
+`response` is the pause notice), or an empty `response`, is not stored. On the streaming route
 the turn is recorded once the stream completes; a stream that raises or that the
 client abandons is not recorded, so a partial answer is never replayed to the
 model as something it said. A failure to load or store history is logged and the
@@ -618,7 +681,7 @@ Key `ChatDependencyConfig` fields (`baselith/core/chat/dependencies.py`):
 | Field                    | Description                                   |
 | ------------------------ | --------------------------------------------- |
 | `embedder_model`         | Embedding model for similarity search         |
-| `reranker_model`         | Cross-encoder for reranking (runs on the dedicated inference pool — see [NLP › Where inference runs](nlp.md#where-inference-runs)) |
+| `reranker_model`         | Cross-encoder for reranking (runs on the dedicated inference pool — see [NLP › Where inference runs](nlp.md#where-inference-runs)). Left unset with a rerank server configured, it resolves to the served model — see [Inference services](../advanced/inference-services.md) |
 | `history_enabled`        | Toggle conversation history                   |
 | `history_max_turns`      | Conversation turns kept in context            |
 | `response_cache_enabled` | Toggle exact-match response caching           |

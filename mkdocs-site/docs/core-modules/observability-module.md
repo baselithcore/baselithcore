@@ -26,6 +26,8 @@ baselith/core/observability/
 ├── genai_semconv.py  # OTel GenAI attribute names, one place (+ deprecation aliases)
 ├── telemetry.py  # Thread-safe event counters + Prometheus export
 ├── metrics.py    # Prometheus metrics definitions
+├── _deprecated_metrics.py  # never-emitted metrics, registered on first (warned) access
+├── _llm_error_metric.py    # mas_llm_errors_total, counted when an exception leaves an LLM span
 ├── audit.py      # AuditLogger — typed audit events to pluggable sinks
 ├── self_modify.py  # audit_self_modification — one record shape for self-modifications
 ├── cache.py      # Observability cache helpers
@@ -581,29 +583,57 @@ When `prometheus-client` is installed, all counters are automatically exported t
 
 ## Prometheus Metrics
 
-Pre-defined metrics exposed at `/metrics` (Prometheus scrape endpoint). All
-metrics use the `mas_` prefix (defined in `baselith/core/observability/metrics.py`):
+Pre-defined metrics exposed at `/metrics` (Prometheus scrape endpoint). The
+framework's own metrics use the `mas_` prefix; the LLM call metrics follow the
+OTel Gen AI semantic conventions (`gen_ai_client_*`). All are defined in
+`baselith/core/observability/metrics.py`:
 
 | Metric                            | Type      | Description                       |
 | --------------------------------- | --------- | -------------------------------- |
 | `mas_chat_requests_total`         | Counter   | Chat requests received           |
 | `mas_chat_request_latency_seconds`| Histogram | Chat request latency             |
-| `mas_llm_requests_total`          | Counter   | LLM calls issued                 |
-| `mas_llm_tokens_total`            | Counter   | LLM tokens consumed              |
-| `mas_llm_latency_seconds`         | Histogram | LLM call latency                 |
+| `gen_ai_client_operation_duration_seconds` | Histogram | Duration of an LLM (or embedding) call that returned, by `gen_ai_provider_name`, `gen_ai_request_model`, `gen_ai_operation_name`; its `_count` is the number of successful calls (a cache hit records nothing) |
+| `gen_ai_client_token_usage`       | Histogram | Tokens per call, by `gen_ai_token_type` (`input`, `output`, `cache_read`, `cache_write`) |
+| `gen_ai_client_cost_usd_total`    | Counter   | Estimated USD cost per provider, model and tenant |
+| `mas_llm_errors_total`            | Counter   | LLM calls that ended in an exception after any fallback chain, by `model` and `error_type` (the exception class; budget and quota refusals appear under their own names) |
 | `mas_llm_fallback_served_total`   | Counter   | Calls answered by a fallback stage |
-| `mas_retrieval_latency_seconds`   | Histogram | Vector retrieval latency         |
-| `mas_rerank_latency_seconds`      | Histogram | Reranker latency                 |
 | `mas_indexed_documents_current`   | Gauge     | Documents currently indexed      |
-| `mas_agent_steps_total`           | Counter   | Agent loop steps                 |
 | `mas_memory_writes_dropped_total` | Counter   | Post-response memory writes dropped because the background backlog (1024) was full |
-| `mas_auth_requests_total`         | Counter   | Auth requests                    |
 | `mas_usage_sink_failures_total`   | Counter   | Billed-turn reports a registered usage sink failed to accept, labelled `sink` (a lost ledger write) |
 | `mas_privacy_retention_sweeps_total` | Counter | Retention sweeps by `outcome`: `ok`, `failed` (a provider raised, expired data may remain) or `error` (the sweep itself raised); alert on anything but `ok` |
 
 This is a representative subset — see `metrics.py` for the full set
-(rerank cache hits/misses, indexing runs, plugin load/call, agent tool
-calls, feedback, etc.).
+(indexing runs, feedback, guardrails, online evaluation, HTTP RED, etc.).
+
+`mas_llm_errors_total` is counted by the tracer, not by the call paths: every
+LLM call runs inside a `chat <model>` span carrying `gen_ai.operation.name`,
+and when an exception leaves such a span `_llm_error_metric.py` increments the
+counter once (a nested LLM span leaves it to the outer one, and an embedding
+or tool span is not an LLM call). The LLM error ratio is therefore
+`mas_llm_errors_total / (mas_llm_errors_total + gen_ai_client_operation_duration_seconds_count{gen_ai_operation_name!="embeddings"})`,
+which is what the Helm chart's `BaselithcoreLlmErrorRatio` alert evaluates.
+`BaselithcoreLlmServedByFallback` divides `mas_llm_fallback_served_total` by
+the same `_count`.
+
+### Deprecated metrics (registered, never emitted)
+
+Fourteen metrics were registered for several releases without any code
+incrementing them: `mas_rerank_requests_total`, `mas_rerank_latency_seconds`,
+`mas_rerank_cache_hit_total`, `mas_rerank_cache_miss_total`,
+`mas_retrieval_latency_seconds`, `mas_llm_requests_total`,
+`mas_llm_tokens_total`, `mas_llm_latency_seconds`, `mas_plugin_load_total`,
+`mas_plugin_call_latency_seconds`, `mas_agent_steps_total`,
+`mas_agent_tool_calls_total`, `mas_auth_requests_total` and
+`mas_auth_token_validation_seconds`. The label-less ones showed up on every
+scrape as a permanent `0`. Since 1.10 they are no longer registered at import
+and are deprecated for removal in 2.0: reading the constant
+(`metrics.LLM_REQUESTS_TOTAL`, …) still works, warns with a
+`DeprecationWarning` and registers the collector on first access. Use
+`GEN_AI_OPERATION_DURATION` (its `_count`) instead of `LLM_REQUESTS_TOTAL` and
+`LLM_LATENCY_SECONDS`, and `GEN_AI_TOKEN_USAGE` instead of `LLM_TOKENS_TOTAL`.
+The others have no replacement metric; rerank and retrieval volume is counted
+by `baselith_events_total{name="rerank.requests"}` and
+`{name="retrieval.requests"}`.
 
 ### Multiprocess mode
 

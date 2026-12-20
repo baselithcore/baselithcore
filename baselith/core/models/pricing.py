@@ -30,10 +30,18 @@ framework's own call sites (tenant cost enforcement, the per-request budget,
 routing) all read :data:`DEFAULT_PRICING`. To price with negotiated rates in
 your own code, pass ``table=`` to :func:`estimate_cost` or :func:`get_price`.
 A hosted model with no row is billed at :data:`UNKNOWN_PRICE` on purpose.
+
+Rows are keyed by the bare first-party id. A decorated spelling of the same
+model — Bedrock's ``us.anthropic.claude-opus-5-v1:0``, Vertex's
+``claude-opus-5@20260101``, a dated snapshot ``claude-haiku-4-5-20251001`` —
+resolves to that row (see :func:`get_price`). The rows are first-party list
+prices: a partner platform (Bedrock, Vertex) can bill differently, so a
+deployment served there should pass a ``table=`` carrying its real rates.
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Final
@@ -190,32 +198,36 @@ def qualified_model_id(provider: str | None, model: str) -> str:
     return model if model.startswith(prefix) else f"{prefix}{model}"
 
 
-# Snapshot date of DEFAULT_PRICING. Refresh quarterly, updating both together —
-# consumers (e.g. dashboards) display this instead of hand-syncing a copy.
-# Anthropic rows verified against the official model catalog on this date;
-# other vendors carried over from the 2026-05-16 snapshot.
-PRICING_AS_OF: Final[str] = "2026-09-13"
+# Date of the most recent vendor price table DEFAULT_PRICING was checked
+# against. Consumers (e.g. dashboards) display this instead of hand-syncing a
+# copy. It is NOT a full re-verification of every row: the 2026-11-03 pass
+# covered only claude-opus-5-5, claude-fable-5-2, claude-mythos-5-2, the
+# claude-mythos-5-1 cache-read rate, claude-sonnet-5-5 and claude-haiku-5-5
+# (plus the 1.25x cache-write / 0.5x batch multipliers). The other Anthropic
+# rows were last verified on 2026-09-13; other vendors carry over from the
+# 2026-05-16 snapshot unless their row says otherwise.
+PRICING_AS_OF: Final[str] = "2026-11-03"
 
 DEFAULT_PRICING: Final[Mapping[str, ModelPrice]] = {
-    # Anthropic ($/1M tokens, input/output) — verified against the official
-    # model catalog on PRICING_AS_OF. Cache read/write use the derived
-    # defaults (0.1x / 1.25x input) unless the row names its own rate; batch
-    # uses the derived default (0.5x).
+    # Anthropic ($/1M tokens, input/output), first-party list prices. Cache
+    # read/write use the derived defaults (0.1x / 1.25x input) unless the row
+    # names its own rate; batch uses the derived default (0.5x).
     #
-    # Claude Fable 5.1 is the row that breaks the 0.1x cache-read derivation:
-    # it publishes $0.25/MTok against a $10 input rate (0.025x), so deriving
-    # the rate billed 4x — on the term that dominates an agent loop, whose
-    # prefix is cached by design, and on the number the tenant budget gate
-    # aborts against (rate verified 2026-09-22).
+    # Fable 5.1 broke the 0.1x cache-read derivation first: it publishes
+    # $0.25/MTok against a $10 input rate (0.025x), so deriving the rate
+    # billed 4x — on the term that dominates an agent loop, whose prefix is
+    # cached by design, and on the number the tenant budget gate aborts
+    # against (rate verified 2026-09-22). Fable 5.2 and Mythos 5.2 do the same
+    # at $0.20 against $8 (0.025x), Opus 5.5 at $0.20 against $4 (0.05x).
+    "claude-fable-5-2": ModelPrice(8.0, 40.0, cache_read_usd_per_million=0.20),
     "claude-fable-5-1": ModelPrice(10.0, 50.0, cache_read_usd_per_million=0.25),
     "claude-fable-5": ModelPrice(10.0, 50.0),
-    # Mythos 5.1 prices input and output exactly as Fable 5.1 does, but its
-    # cache-read rate was left open at launch and is not published, so the
-    # derived 0.1x stands rather than an assumed 0.25. Over-charging closes a
-    # budget early, which the operator sees and can raise; under-charging lets
-    # a run overspend a cap silently.
-    "claude-mythos-5-1": ModelPrice(10.0, 50.0),
+    "claude-mythos-5-2": ModelPrice(8.0, 40.0, cache_read_usd_per_million=0.20),
+    # Mythos 5.1 publishes the same cache-read multiple as Fable 5.1 ($0.25,
+    # 0.025x; verified 2026-11-03). The row used the derived 0.1x until then.
+    "claude-mythos-5-1": ModelPrice(10.0, 50.0, cache_read_usd_per_million=0.25),
     "claude-mythos-5": ModelPrice(10.0, 50.0),
+    "claude-opus-5-5": ModelPrice(4.0, 20.0, cache_read_usd_per_million=0.20),
     "claude-opus-5": ModelPrice(5.0, 25.0),
     "claude-opus-4-8": ModelPrice(5.0, 25.0),
     "claude-opus-4-7": ModelPrice(5.0, 25.0),
@@ -257,15 +269,68 @@ DEFAULT_PRICING: Final[Mapping[str, ModelPrice]] = {
 }
 
 
+def normalise_model_id(model: str) -> str:
+    """Lowercase *model* and strip any vendor prefix before ``claude-``.
+
+    Bedrock and Vertex expose the same models under decorated ids
+    (``us.anthropic.claude-opus-5-v1:0``); matching on the bare family name
+    keeps one table valid for every serving backend. Shared by the pricing
+    table and the model-capability table
+    (:mod:`baselith.core.services.llm.model_capabilities`) so the two can never
+    disagree about which model an id names.
+
+    Args:
+        model: A model id in any serving backend's spelling.
+
+    Returns:
+        str: The lowercased id, starting at ``claude-`` when it contains one.
+    """
+    text = (model or "").strip().lower()
+    index = text.find("claude-")
+    return text[index:] if index > 0 else text
+
+
+#: What may follow a row's id and still name the same model: a release date
+#: (``-20251001``, or Vertex's ``@20251001``) and a Bedrock version (``-v1:0``).
+#: Nothing else — in particular not ``-5``: ``claude-sonnet-5-7`` is a new
+#: model, and pricing it from the ``claude-sonnet-5`` row would hide the
+#: missing row the unknown-model policy exists to expose.
+_ID_DECORATION_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:[-@]\d{8})?(?:-v\d+(?::\d+)?)?"
+)
+
+
+def _table_row(model_id: str, table: Mapping[str, ModelPrice]) -> ModelPrice | None:
+    """The row pricing *model_id*: exact key first, then its decorated forms."""
+    price = table.get(model_id)
+    if price is not None:
+        return price
+    normalised = normalise_model_id(model_id)
+    best: str | None = None
+    for key in table:
+        if (
+            normalised.startswith(key)
+            and _ID_DECORATION_RE.fullmatch(normalised[len(key) :])
+            and (best is None or len(key) > len(best))
+        ):
+            best = key
+    return table[best] if best is not None else None
+
+
 def get_price(
     model_id: str, *, table: Mapping[str, ModelPrice] = DEFAULT_PRICING
 ) -> ModelPrice:
     """Return the ``ModelPrice`` for ``model_id``.
 
-    Resolution order: an explicit table row, then :data:`LOCAL_PRICE` for a
-    locally-served model, then :data:`UNKNOWN_PRICE`.
+    Resolution order: an exact table row; then the row of the bare id that a
+    decorated one names (vendor prefix stripped as in
+    :func:`normalise_model_id`, then a date or Bedrock version suffix allowed
+    after the row id); then :data:`LOCAL_PRICE` for a locally-served model;
+    then :data:`UNKNOWN_PRICE`. A partner platform's own rate can differ from
+    the first-party row: give its decorated id an explicit row in ``table`` —
+    an exact key always wins.
     """
-    price = table.get(model_id)
+    price = _table_row(model_id, table)
     if price is not None:
         return price
     if is_local_model_id(model_id):
@@ -278,11 +343,12 @@ def is_priced(
 ) -> bool:
     """Whether a cost lookup for *model_id* is backed by a real rate.
 
-    True for a table row and for any locally-served model (whose rate is a
-    known zero). The unknown-model policy therefore applies only to what is
-    left: a hosted model with no row, which is the case worth warning about.
+    True for a table row (resolved as in :func:`get_price`, decorated ids
+    included) and for any locally-served model (whose rate is a known zero).
+    The unknown-model policy therefore applies only to what is left: a hosted
+    model with no row, which is the case worth warning about.
     """
-    return model_id in table or is_local_model_id(model_id)
+    return _table_row(model_id, table) is not None or is_local_model_id(model_id)
 
 
 def estimate_cost(

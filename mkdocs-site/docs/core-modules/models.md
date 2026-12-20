@@ -131,10 +131,20 @@ cache rates still prices correctly.
 A row may also **override** a derivation by naming the rate, and one in
 `DEFAULT_PRICING` does: `claude-fable-5-1` carries
 `cache_read_usd_per_million=0.25` against a `$10` input rate — `0.025 ×`, not
-the derived `0.1 ×`. The derivation is right for the Opus, Sonnet and Haiku
-families and wrong here, and it billed **four times** the published rate, on
-the term that dominates an agent loop (whose prefix is cached by design) and on
-the number the tenant budget gate aborts against.
+the derived `0.1 ×`. The derivation is wrong there, and it billed **four
+times** the published rate, on the term that dominates an agent loop (whose
+prefix is cached by design) and on the number the tenant budget gate aborts
+against. Several rows now name their own cache-read rate:
+
+| Row | Input / output (USD per 1M) | Cache read |
+|---|---|---|
+| `claude-opus-5-5` | 4 / 20 | 0.20 (`0.05 ×`) |
+| `claude-fable-5-2`, `claude-mythos-5-2` | 8 / 40 | 0.20 (`0.025 ×`) |
+| `claude-fable-5-1`, `claude-mythos-5-1` | 10 / 50 | 0.25 (`0.025 ×`) |
+| `claude-sonnet-5-5` | 2 / 10 | 0.10 (`0.05 ×`) |
+
+Cache writes keep the derived `1.25 ×` input (5-minute cache) and batch the
+`0.5 ×` multiplier on every row.
 
 A model missing from the table is priced at `UNKNOWN_PRICE`, deliberately
 high, so a tenant budget gate aborts an agent loop on it rather than under-charging.
@@ -149,6 +159,18 @@ same row: a longer id such as `claude-sonnet-5-5` otherwise inherits the
 settings of its shorter `claude-sonnet-5` prefix, including a forced
 `tool_choice` that the newer model rejects.
 
+Rows are keyed by the bare first-party id, and a decorated spelling of the
+same model prices as that row. `get_price` strips a vendor prefix the same way
+the capability table does (the two share `normalise_model_id`), so Bedrock's
+`us.anthropic.claude-opus-5-v1:0` and `anthropic.claude-sonnet-5-5-v1:0`
+resolve to their rows instead of `UNKNOWN_PRICE`. After the row id it accepts
+only a release date (`-20251001`, or Vertex's `@20251001`) and a Bedrock
+version (`-v1:0`). A further version segment is a different model:
+`claude-sonnet-5-7` does not price as `claude-sonnet-5` and stays unpriced
+until it has a row. The rows are first-party list prices, and a partner
+platform (Bedrock, Vertex) can bill differently. To use its rates, pass a
+`table=` with a row for the decorated id; an exact key always wins.
+
 A row can carry a second rate card chosen by prompt length. `claude-haiku-5-5`
 bills 0.10 USD input and 0.50 USD output per million tokens for a prompt of up
 to 100,000 tokens, and 0.50 USD and 2.50 USD for the whole request when the
@@ -157,11 +179,11 @@ a mostly cached prompt is still a long one, and a prompt of exactly 100,000
 tokens still bills the cheap card. A reader that shows one flat rate, such as a
 price list, shows the cheap card; `estimate` and `estimate_cost` apply the tier.
 
-`claude-mythos-5-1` deliberately keeps the derived rate: its cache-read price
-was left open at launch and is not published. Over-charging closes a budget
-early, which an operator sees and can raise; under-charging overspends a cap
-silently. When a rate is unknown, the derivation is the safe direction to be
-wrong in.
+`claude-mythos-5-1` used the derived `0.1 ×` rate until its cache-read price
+was published ($0.25, verified against the 2026-11-03 table). When a rate is
+unknown, the derivation is the safe direction to be wrong in: over-charging
+closes a budget early, which an operator sees and can raise, while
+under-charging overspends a cap silently.
 
 `estimate(prompt_tokens, completion_tokens, *, cache_read_tokens=0,
 cache_write_tokens=0, batch=False) -> float`. A negative token count raises
@@ -174,12 +196,16 @@ cache_write_tokens=0, batch=False) -> float`. A negative token count raises
   default. There is no configuration hook yet: the framework's own call
   sites read it, and your own code can pass `table=` to `estimate_cost` or
   `get_price` to price with negotiated rates.
-- `PRICING_AS_OF` — the snapshot date of `DEFAULT_PRICING` (ISO string).
-  Display this in dashboards/reports instead of hand-syncing a copy; refresh it
-  together with the table. It marks a **full re-verification pass**, not the
-  last edit: the Fable 5.1 cache-read correction above (that one rate
-  re-verified on 2026-09-22) intentionally left the date where it was, since
-  moving it would assert that every other vendor's row had been checked too.
+- `PRICING_AS_OF` — the date of the most recent vendor price table that
+  `DEFAULT_PRICING` was checked against (ISO string, currently `2026-11-03`).
+  Display this in dashboards/reports instead of hand-syncing a copy. It is
+  **not** a re-verification of every row. The 2026-11-03 pass covered
+  `claude-opus-5-5`, `claude-fable-5-2`, `claude-mythos-5-2`, the
+  `claude-mythos-5-1` cache-read rate, `claude-sonnet-5-5` and
+  `claude-haiku-5-5`. The other Anthropic rows were last verified on
+  2026-09-13, and other vendors carry over from the 2026-05-16 snapshot unless
+  their row says otherwise. The comment beside the constant in `pricing.py`
+  lists the coverage of each pass.
 - `UNKNOWN_PRICE` — a deliberately high fallback so missing entries are visible.
 - `LOCAL_PROVIDERS` / `LOCAL_PRICE` / `qualified_model_id(provider, model)` —
   self-hosted inference is capacity-bound, not price-bound, so any
@@ -196,8 +222,11 @@ cache_write_tokens=0, batch=False) -> float`. A negative token count raises
   by a real rate (a row, or a local model's known zero). What is left is a
   hosted model with no row, which is the case the unknown-model policy and its
   warning exist for.
-- `get_price(model_id, *, table=DEFAULT_PRICING)` — a table row, else
-  `LOCAL_PRICE` for a local id, else `UNKNOWN_PRICE`.
+- `get_price(model_id, *, table=DEFAULT_PRICING)` — an exact table row, else
+  the row a decorated id names (see above), else `LOCAL_PRICE` for a local id,
+  else `UNKNOWN_PRICE`. `is_priced` resolves the same way.
+- `normalise_model_id(model)` — lowercases an id and strips any vendor prefix
+  before `claude-`; shared with the capability table.
 - `estimate_cost(model_id, input_tokens, output_tokens, *, cache_read_tokens=0,
   cache_write_tokens=0, batch=False, table=...)` — one-call USD estimate.
 

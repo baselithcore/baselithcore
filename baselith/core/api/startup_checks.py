@@ -85,14 +85,9 @@ def _warn_missing_trusted_hosts() -> None:
     downgrades the check to an ERROR log. Outside production the check is
     silent.
     """
-    import os
+    from baselith.core.utils.env_flags import env_bool
 
-    allow_unvalidated = os.getenv("BASELITH_ALLOW_UNVALIDATED_HOST", "").lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
+    allow_unvalidated = env_bool("BASELITH_ALLOW_UNVALIDATED_HOST", False)
     try:
         from baselith.core.config import get_security_config
 
@@ -218,14 +213,9 @@ def _warn_unbound_jwt_claims() -> None:
     escape hatch instead of a silent default. Outside production, or with
     auth disabled, the check only warns.
     """
-    import os
+    from baselith.core.utils.env_flags import env_bool
 
-    allow_unbound = os.getenv("BASELITH_ALLOW_UNBOUND_JWT", "").lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
+    allow_unbound = env_bool("BASELITH_ALLOW_UNBOUND_JWT", False)
     try:
         from baselith.core.config import get_security_config
 

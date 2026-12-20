@@ -362,5 +362,11 @@ async def resume(run_id: str) -> dict[str, Any]:
     finally:
         if token is not None:
             reset_tenant_context(token)
+    # A queued run that paused is still ``awaiting_approval`` on its task and
+    # owes its originator a terminal event: report the resumed outcome the way
+    # the crash-recovery sweep does (completed, failed, or paused again).
+    from baselith.core.orchestration.run_completion import notify_resumed_completion
+
+    await notify_resumed_completion(checkpoint, result)
     # The agent loop's result is arbitrary: keep the pre-model wire encoding.
     return jsonable_encoder({"run_id": run_id, "result": result})

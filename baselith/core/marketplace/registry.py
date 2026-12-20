@@ -7,7 +7,6 @@ Standardized for Baselith Marketplace coherence.
 """
 
 import logging
-import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlparse
@@ -26,10 +25,11 @@ from baselith.core.marketplace.models import (
 # installer (fetch → pip), so an internal-resolving URL here is a
 # high-blast-radius SSRF.
 from baselith.core.security.ssrf import SsrfError, SsrfPolicy, assert_url_safe
+from baselith.core.utils.env_flags import env_bool
 
 
 def _env_true(name: str) -> bool:
-    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+    return env_bool(name, False)
 
 
 logger = logging.getLogger(__name__)

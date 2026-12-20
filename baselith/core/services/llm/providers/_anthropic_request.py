@@ -212,7 +212,8 @@ def forwardable_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
 def resolve_tool_choice(model: str, tool_choice: ToolChoice | None) -> ToolChoice:
     """The tool-choice policy to send, degraded where the family forbids it.
 
-    Fable 5.1 and Mythos 5.1 reject a *forced* choice (``any``/``tool``) with a
+    Families flagged in the capability table (Fable 5.1/5.2, Mythos 5.1/5.2,
+    Opus 5.5, Sonnet 5.5) reject a *forced* choice (``any``/``tool``) with a
     400. Failing the call would be worse than asking: the model can still pick
     the tool on its own, so the policy is relaxed to ``auto`` and the downgrade
     is logged rather than swallowed.

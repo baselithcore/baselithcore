@@ -286,17 +286,26 @@ Metrics are numerical values aggregated over time. They are ideal for monitoring
 ### Built-in metrics
 
 The framework pre-defines its Prometheus instruments in
-`baselith/core/observability/metrics.py`. **All built-in metric names use the `mas_`
-prefix** (e.g. `mas_chat_requests_total`, `mas_llm_latency_seconds`,
-`mas_plugin_call_latency_seconds`). Import and use them directly:
+`baselith/core/observability/metrics.py`. **The framework's own metric names use
+the `mas_` prefix** (e.g. `mas_chat_requests_total`, `mas_llm_errors_total`);
+LLM call latency, tokens and cost use the OTel Gen AI semantic-convention names
+(`gen_ai_client_operation_duration_seconds`, `gen_ai_client_token_usage`,
+`gen_ai_client_cost_usd_total`). Import and use them directly:
 
 ```python
 from baselith.core.observability.metrics import (
-    CHAT_REQUESTS_TOTAL,       # mas_chat_requests_total
-    LLM_LATENCY_SECONDS,       # mas_llm_latency_seconds
-    LLM_FALLBACK_SERVED_TOTAL, # mas_llm_fallback_served_total
+    CHAT_REQUESTS_TOTAL,        # mas_chat_requests_total
+    GEN_AI_OPERATION_DURATION,  # gen_ai_client_operation_duration_seconds
+    LLM_ERRORS_TOTAL,           # mas_llm_errors_total
+    LLM_FALLBACK_SERVED_TOTAL,  # mas_llm_fallback_served_total
 )
 ```
+
+`LLM_LATENCY_SECONDS`, `LLM_REQUESTS_TOTAL`, `LLM_TOKENS_TOTAL` and eleven other
+constants that nothing ever incremented are deprecated since 1.10 (removed in
+2.0): reading one warns and registers it on first access, and they no longer
+appear on a scrape otherwise. The list and the replacements are in
+[Observability › Prometheus Metrics](../core-modules/observability-module.md#prometheus-metrics).
 
 Guardrail layers are instrumented too — `mas_guardrail_blocks_total`,
 `mas_guardrail_redactions_total`, `mas_guardrail_latency_seconds` (all
@@ -687,6 +696,17 @@ rule_files:
   - 'alert-rules.yml'
   - 'slo-rules.yml'
 ```
+
+The Helm chart's `PrometheusRule` (`prometheusRule.enabled`) carries the
+deployment-level alerts. Its two LLM alerts read only series the code emits:
+`BaselithcoreLlmErrorRatio` divides `mas_llm_errors_total` (budget and quota
+refusals excluded) by those failures plus
+`gen_ai_client_operation_duration_seconds_count`, and
+`BaselithcoreLlmServedByFallback` divides `mas_llm_fallback_served_total` by
+that `_count`; embedding calls are excluded from both. A test
+(`tests/unit/test_alert_rule_metrics.py`) fails the build when any rule, in the
+chart or in `deploy/prometheus/`, names a metric the code does not register and
+emit.
 
 The Helm chart's `PrometheusRule` also ships an update-notice group built on
 `baselith_update_available`: `BaselithcoreUpdateAvailable` (info, `for: 1h`) and

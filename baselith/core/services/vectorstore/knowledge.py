@@ -244,12 +244,18 @@ async def _trim_stale_chunks(
     if previous <= keep:
         return
     tenant = get_current_tenant_id()
+    target = collection or store.config.collection_name
     await store.provider.delete(
-        collection_name=collection or store.config.collection_name,
+        collection_name=target,
         point_ids=[
             chunk_point_id(document_id, i, tenant) for i in range(keep, previous)
         ],
     )
+    # Written past the service, so the search cache must be told here: the
+    # tail could have been cached between the index and this delete.
+    invalidate = getattr(store, "invalidate_search_cache", None)
+    if invalidate is not None:
+        await invalidate(target)
 
 
 async def ingest_document(

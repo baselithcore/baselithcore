@@ -8,6 +8,16 @@ on ``google-genai``.
 Native tool-calling and structured outputs are supported: tool specs map to
 Gemini ``function_declarations`` and a ``ResponseFormat`` maps to
 ``response_mime_type="application/json"`` + ``response_schema``.
+
+The API key is held as a :class:`pydantic.SecretStr` and unwrapped only when
+the SDK client is built. SDK failures go through the neutral error taxonomy
+(:mod:`baselith.core.services.llm.errors`): a 429, a 5xx, a timeout or a dropped
+connection is retryable, and any other 4xx is a breaker-neutral
+:class:`~baselith.core.services.llm.errors.LLMClientError`. The first
+candidate's finish reason is mapped onto the neutral stop reasons:
+``MAX_TOKENS`` is a truncation, and the safety-type reasons (and a blocked
+prompt) are a refusal, handled exactly like an Anthropic ``refusal`` or an
+OpenAI refusal.
 """
 
 from __future__ import annotations
@@ -15,9 +25,26 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from typing import Any
 
+from pydantic import SecretStr
+
 from baselith.core.observability.logging import get_logger
 from baselith.core.resilience.circuit_breaker import get_circuit_breaker
+from baselith.core.services.llm.errors import (
+    LLMClientError,
+    LLMConnectionError,
+    LLMRateLimitError,
+    LLMRefusalError,
+    LLMServerError,
+    LLMTimeoutError,
+    map_provider_exception,
+    retry_after_from_exception,
+)
 from baselith.core.services.llm.exceptions import LLMProviderError, describe_exception
+from baselith.core.services.llm.stop_reasons import (
+    STOP_MAX_TOKENS,
+    STOP_REFUSAL,
+    raise_for_refusal,
+)
 from baselith.core.services.llm.tool_calling import (
     LLMResult,
     LLMToolSpec,
@@ -27,6 +54,136 @@ from baselith.core.services.llm.tool_calling import (
 )
 
 logger = get_logger(__name__)
+
+#: Gemini ``FinishReason`` names meaning the model or its safety layer declined
+#: to produce the answer (google-genai 1.x enum). Mapped to ``refusal``.
+GEMINI_REFUSAL_REASONS = frozenset(
+    {
+        "SAFETY",
+        "RECITATION",
+        "BLOCKLIST",
+        "PROHIBITED_CONTENT",
+        "SPII",
+        "IMAGE_SAFETY",
+        "IMAGE_PROHIBITED_CONTENT",
+        "IMAGE_RECITATION",
+    }
+)
+
+#: Gemini ``FinishReason`` name for an answer cut off by the output cap.
+GEMINI_TRUNCATION_REASON = "MAX_TOKENS"
+
+#: Finish reasons that mean "finished normally".
+_NORMAL_FINISH = frozenset({"STOP", "FINISH_REASON_UNSPECIFIED"})
+
+#: Exception class names (httpx, aiohttp) for a request that timed out or
+#: never reached the API. google-genai raises them unwrapped.
+_TIMEOUT_NAMES = frozenset({"TimeoutException", "ServerTimeoutError"})
+_CONNECTION_NAMES = frozenset(
+    {"ConnectError", "NetworkError", "TransportError", "ClientConnectionError"}
+)
+
+
+def _enum_name(value: Any) -> str | None:
+    """The member name of a google-genai enum, or the plain string."""
+    name = getattr(value, "name", None)
+    if isinstance(name, str):
+        return name
+    return value if isinstance(value, str) else None
+
+
+def _refusal_details(reason: str, message: str | None) -> dict[str, Any]:
+    """``stop_details`` for a refusal: the lower-cased reason, and why."""
+    details: dict[str, Any] = {"category": reason.lower()}
+    if message:
+        details["explanation"] = message
+    return details
+
+
+def gemini_stop(
+    finish_reason: str | None,
+    *,
+    block_reason: str | None = None,
+    message: str | None = None,
+) -> tuple[str, dict[str, Any] | None]:
+    """Map a Gemini finish (or prompt block) reason to a neutral stop reason.
+
+    Args:
+        finish_reason: The first candidate's ``FinishReason`` name, if any.
+        block_reason: ``prompt_feedback.block_reason`` name, when the prompt
+            itself was blocked and no candidate came back.
+        message: The provider's explanation, when it sent one.
+
+    Returns:
+        ``(stop_reason, stop_details)``: ``refusal`` with a category for a
+        safety-type reason or a blocked prompt, ``max_tokens`` for
+        ``MAX_TOKENS``, ``end_turn`` for a normal finish, otherwise the
+        lower-cased Gemini name so an unusual finish is never hidden.
+    """
+    if block_reason and block_reason != "BLOCKED_REASON_UNSPECIFIED":
+        return STOP_REFUSAL, _refusal_details(block_reason, message)
+    if finish_reason is None or finish_reason in _NORMAL_FINISH:
+        return "end_turn", None
+    if finish_reason in GEMINI_REFUSAL_REASONS:
+        return STOP_REFUSAL, _refusal_details(finish_reason, message)
+    if finish_reason == GEMINI_TRUNCATION_REASON:
+        return STOP_MAX_TOKENS, None
+    return finish_reason.lower(), None
+
+
+def _response_stop(response: Any) -> tuple[str, dict[str, Any] | None]:
+    """Neutral stop reason of an SDK ``GenerateContentResponse``."""
+    candidates = getattr(response, "candidates", None)
+    if isinstance(candidates, list) and candidates:
+        first = candidates[0]
+        message = getattr(first, "finish_message", None)
+        return gemini_stop(
+            _enum_name(getattr(first, "finish_reason", None)),
+            message=message if isinstance(message, str) else None,
+        )
+    feedback = getattr(response, "prompt_feedback", None)
+    message = getattr(feedback, "block_reason_message", None)
+    return gemini_stop(
+        None,
+        block_reason=_enum_name(getattr(feedback, "block_reason", None)),
+        message=message if isinstance(message, str) else None,
+    )
+
+
+def map_gemini_exception(exc: BaseException, *, action: str = "") -> LLMProviderError:
+    """Translate a google-genai failure into the neutral error taxonomy.
+
+    google-genai reports the HTTP status as ``APIError.code`` (not the
+    ``status_code`` the shared mapper reads) and lets httpx/aiohttp transport
+    errors through unwrapped, so both are recognised here before falling back
+    to :func:`~baselith.core.services.llm.errors.map_provider_exception`.
+
+    Args:
+        exc: The exception raised by the SDK call.
+        action: Optional qualifier for the message (``"streaming"``).
+
+    Returns:
+        The most specific neutral error; neutral errors are returned as is.
+    """
+    if isinstance(exc, LLMProviderError):
+        return exc
+    names = frozenset(cls.__name__ for cls in type(exc).__mro__)
+    message = f"{f'Gemini {action}'.strip()} error: {describe_exception(exc)}"
+    code = getattr(exc, "code", None)
+    if "APIError" in names and isinstance(code, int) and not isinstance(code, bool):
+        if code == 429:
+            return LLMRateLimitError(
+                message, retry_after=retry_after_from_exception(exc), status_code=429
+            )
+        if code >= 500:
+            return LLMServerError(message, status_code=code)
+        if code >= 400:
+            return LLMClientError(message, status_code=code)
+    if names & _TIMEOUT_NAMES:
+        return LLMTimeoutError(message)
+    if names & _CONNECTION_NAMES:
+        return LLMConnectionError(message)
+    return map_provider_exception(exc, provider="Gemini", action=action)
 
 
 def _to_function_declarations(tools: list[LLMToolSpec]) -> list[dict[str, Any]]:
@@ -48,11 +205,19 @@ class GeminiProvider:
 
     def __init__(
         self,
-        api_key: str,
+        api_key: SecretStr | str,
         request_timeout: float = 120.0,
     ):
-        """Initialize the provider (client built lazily on first call)."""
-        self._api_key = api_key
+        """Initialize the provider (client built lazily on first call).
+
+        Args:
+            api_key: Gemini API key; a plain string is wrapped in
+                :class:`~pydantic.SecretStr` so it never shows in a ``repr``.
+            request_timeout: Per-request timeout in seconds.
+        """
+        self._api_key = (
+            api_key if isinstance(api_key, SecretStr) else SecretStr(api_key)
+        )
         self._request_timeout = request_timeout
         self._client: Any | None = None
 
@@ -68,7 +233,7 @@ class GeminiProvider:
                 ) from exc
             # http_options timeout is milliseconds in google-genai.
             self._client = genai.Client(
-                api_key=self._api_key,
+                api_key=self._api_key.get_secret_value(),
                 http_options={"timeout": int(self._request_timeout * 1000)},
             )
         return self._client
@@ -143,12 +308,21 @@ class GeminiProvider:
                     max_tokens=kwargs.get("max_tokens"),
                 ),
             )
+            stop_reason, stop_details = _response_stop(response)
+            if not kwargs.get("allow_refusal", False):
+                raise_for_refusal(stop_reason, stop_details, model=model)
+            if stop_reason == STOP_MAX_TOKENS:
+                logger.warning(
+                    "llm_response_truncated",
+                    extra={"model": model, "stop_reason": stop_reason},
+                )
             return response.text or "", self._usage_tokens(response)
-        except LLMProviderError:
+        except LLMRefusalError:
+            # Billed and answered; ``raise_for_refusal`` already logged it.
             raise
         except Exception as e:
             logger.error(f"Gemini generation error: {describe_exception(e)}")
-            raise LLMProviderError(f"Gemini error: {describe_exception(e)}") from e
+            raise map_gemini_exception(e) from e
 
     @get_circuit_breaker("gemini_provider")
     async def generate_structured(
@@ -177,19 +351,23 @@ class GeminiProvider:
                 ),
             )
             tool_calls = self._extract_tool_calls(response)
+            stop_reason, stop_details = _response_stop(response)
+            # The refusal/truncation policy is applied by the caller
+            # (``apply_stop_reason``), as for every other provider.
+            if tool_calls and stop_reason == "end_turn":
+                stop_reason = "tool_use"
             return LLMResult(
                 text=getattr(response, "text", None) or None,
                 tool_calls=tool_calls,
-                stop_reason="tool_use" if tool_calls else "end_turn",
+                stop_reason=stop_reason,
+                stop_details=stop_details,
                 tokens_used=self._usage_tokens(response),
                 native=True,
                 raw=response,
             )
-        except LLMProviderError:
-            raise
         except Exception as e:
             logger.error(f"Gemini structured generation error: {describe_exception(e)}")
-            raise LLMProviderError(f"Gemini error: {describe_exception(e)}") from e
+            raise map_gemini_exception(e) from e
 
     @staticmethod
     def _extract_tool_calls(response: Any) -> list[ToolCall]:
@@ -227,8 +405,16 @@ class GeminiProvider:
                 total = self._usage_tokens(chunk) or total
                 if text:
                     yield text, total
-        except LLMProviderError:
+                stop_reason, stop_details = _response_stop(chunk)
+                if stop_reason == STOP_REFUSAL and not kwargs.get("allow_refusal"):
+                    raise_for_refusal(stop_reason, stop_details, model=model)
+                if stop_reason == STOP_MAX_TOKENS:
+                    logger.warning(
+                        "llm_response_truncated",
+                        extra={"model": model, "stop_reason": stop_reason},
+                    )
+        except LLMRefusalError:
             raise
         except Exception as e:
             logger.error(f"Gemini streaming error: {describe_exception(e)}")
-            raise LLMProviderError(f"Gemini error: {describe_exception(e)}") from e
+            raise map_gemini_exception(e, action="streaming") from e

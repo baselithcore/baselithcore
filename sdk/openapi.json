@@ -401,7 +401,7 @@
                 "type": "null"
               }
             ],
-            "description": "queued|running|retrying|completed|failed|cancelled \u2014 retrying is not terminal",
+            "description": "queued|running|retrying|awaiting_approval|completed|failed|cancelled \u2014 retrying and awaiting_approval are not terminal",
             "title": "Status"
           },
           "tenant_id": {
@@ -627,11 +627,16 @@
       },
       "ChatResponse": {
         "additionalProperties": true,
-        "description": "Agent response model.\nContains the answer, metadata, and optional sources.",
+        "description": "Agent response model.\nContains the answer, metadata, and optional sources.\n\nA run paused for human approval is an outcome of its own, not an answer:\n``awaiting_approval`` is true, ``run_id`` names the run to decide and\nresume (``/approvals/{run_id}``), ``pending_approval`` carries the gated\n``tool_name`` and ``category``, and ``answer`` is only the pause notice.",
         "properties": {
           "answer": {
             "title": "Answer",
             "type": "string"
+          },
+          "awaiting_approval": {
+            "default": false,
+            "title": "Awaiting Approval",
+            "type": "boolean"
           },
           "conversation_id": {
             "anyOf": [
@@ -655,6 +660,29 @@
               }
             ],
             "title": "Metadata"
+          },
+          "pending_approval": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pending Approval"
+          },
+          "run_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Run Id"
           },
           "sources": {
             "anyOf": [

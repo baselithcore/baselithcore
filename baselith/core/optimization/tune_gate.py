@@ -16,11 +16,11 @@ evaluator, or a below-threshold score all refuse the application.
 
 from __future__ import annotations
 
-import os
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from baselith.core.observability.logging import get_logger
+from baselith.core.utils.env_flags import env_bool
 
 logger = get_logger(__name__)
 
@@ -39,7 +39,7 @@ CANDIDATE_LABEL = "candidate"
 
 def eval_gate_enabled() -> bool:
     """Whether auto-tune applications must pass the eval gate (default off)."""
-    return os.environ.get(_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+    return env_bool(_ENV, False)
 
 
 @dataclass(frozen=True)

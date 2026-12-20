@@ -219,7 +219,7 @@ Declared in `baselith.core.config.chat`.
 | `CHAT_INITIAL_SEARCH_K` | `int` | `20` | Initial number of documents to retrieve |
 | `CHAT_LONG_TERM_MEMORY_ENABLED` | `bool` | `False` | Give the chat Orchestrator an AgentMemory so runs recall past interactions and write new ones back. Off by default: it adds an embedding + store round-trip per request. Distinct from CHAT_MEMORY_ENABLED, which governs per-conversation history. |
 | `CHAT_MAX_HISTORY_LENGTH` | `int` | `10` | Deprecated, no effect: nothing reads it; conversation history is sized by CHAT_MEMORY_MAX_TURNS |
-| `CHAT_RERANKER_MODEL` | `str` | `cross-encoder/ms-marco-MiniLM-L-6-v2` | Reranker model name |
+| `CHAT_RERANKER_MODEL` | `str` | `cross-encoder/ms-marco-MiniLM-L-6-v2` | Reranker model name. Left unset while a rerank server is configured (BASELITH_RERANK_URL, remote backend), it resolves to the served model (BASELITH_RERANK_MODEL) |
 | `CHAT_RERANK_MAX_CANDIDATES` | `int` | `50` | Maximum number of candidates to rerank |
 | `CHAT_SERVICE_CONFIG_FILE` | `str \| None` | *empty* | Path to an external YAML/JSON chat config file |
 | `CHAT_SERVICE_FACTORY` | `str \| None` | *empty* | Import path to a custom chat service factory |

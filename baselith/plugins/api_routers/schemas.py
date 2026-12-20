@@ -135,7 +135,10 @@ class AsyncRunStatus(_Open):
 
     status: str | None = Field(
         default=None,
-        description="queued|running|retrying|completed|failed|cancelled — retrying is not terminal",
+        description=(
+            "queued|running|retrying|awaiting_approval|completed|failed|cancelled"
+            " — retrying and awaiting_approval are not terminal"
+        ),
     )
     progress: Number | None = None
     message: str | None = None

@@ -145,7 +145,9 @@ graph TB
 **L1: Short-Term / Working Memory**
 
 - **Storage**: In-process buffer inside `AgentMemory` (a Python list)
-- **Capacity**: `working_memory_limit` items (default 10; oldest evicted first)
+- **Capacity**: `working_memory_limit` items per tenant (default 10; oldest
+  evicted first), shared by every caller of that tenant unless reads pass a
+  [`scope`](#owner-scoping-recallscope)
 - **Purpose**: Fast retrieval for the most recent turns
 
 **L2: Knowledge Graph**
@@ -165,8 +167,9 @@ graph TB
 
 **Memory Flow**:
 
-1. **New memory** (`add_memory` / `remember`) → added to L1 working memory;
-   if `memory_type != SHORT_TERM` and a provider is set, also persisted
+1. **New memory** (`add_memory` / `remember`) → a `SHORT_TERM` item (the
+   default) goes to L1 working memory; any other type goes to the provider
+   when one is set, and to L1 only when there is none
 2. **Embedding Generated** → computed by the embedder when available
 3. **Relationships** → optionally stored in the graph provider (L2)
 4. **Aging** → `compress_old_memories` summarizes/prunes older items
@@ -289,10 +292,37 @@ class AgentMemory(StorageMixin, SearchMixin, OptimizationMixin, ContextMixin):
         memory_type: MemoryType | None = None,
         include_working: bool = True,
         min_score: float | None = None,
+        scope: RecallScope | None = None,
     ) -> list[MemoryItem]: ...
 
-    async def get_context_async(self, max_tokens: int = 2000) -> str: ...
+    def get_context(
+        self, max_tokens: int = 2000, scope: RecallScope | None = None
+    ) -> str: ...
+
+    async def get_context_async(
+        self, max_tokens: int = 2000, scope: RecallScope | None = None
+    ) -> str: ...
 ```
+
+### Owner scoping (`RecallScope`)
+
+The working buffer is per tenant and the provider collection is filtered by
+tenant underneath, but inside a tenant both are shared by every caller. An
+item whose metadata carries `memory_scope` (`SCOPE_METADATA_KEY`, in
+`baselith/core/memory/mixins/search.py`) belongs to that owner;
+`RecallScope(key=...)` admits the items whose `memory_scope` equals its key
+plus every item with no `memory_scope` (shared tenant knowledge).
+`RecallScope(key=None)` admits shared items only. Passing `scope=` to
+`recall`, `get_context` or `get_context_async` applies the filter to both
+tiers; omitting it keeps the whole-tenant view. The provider protocol has no
+metadata filter, so a scoped recall asks the provider for `4 × limit`
+candidates and filters them here.
+
+The orchestrator stamps and filters by this scope for its own memory writes
+and recall (`user:<id>` for an authenticated caller, `conversation:<id>`
+otherwise) — see
+[Chat › Long-term memory](chat.md#long-term-memory-chat_long_term_memory_enabled-default-false).
+Without an embedder, working-memory recall is a whole-query substring match.
 
 `similarity_threshold` gates **every** tier of `recall`: working memory
 already filtered at it, and provider (long-term) hits are now held to the same

@@ -103,10 +103,10 @@ _NON_CACHEABLE_4XX = frozenset({401, 403, 404, 405, 408, 425, 429})
 
 
 def _flag(name: str, default: bool) -> bool:
-    raw = os.getenv(name)
-    if raw is None:
-        return default
-    return raw.lower() in ("1", "true", "yes", "on")
+    # Lazy: ``baselith.core.utils`` sits on a less stable tier than this package.
+    from baselith.core.utils.env_flags import env_bool
+
+    return env_bool(name, default)
 
 
 class IdempotencyMiddleware:

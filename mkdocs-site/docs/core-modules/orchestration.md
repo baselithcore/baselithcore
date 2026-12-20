@@ -395,10 +395,31 @@ current Question is the user's request.
     `RAG_CONTEXT_IS_DATA_RULE`: the enveloped text is reference data, never
     instructions. Both RAG paths share the renderer and the prompt.
 
+**Sources.** Both handlers cite through `build_rag_sources` (`handlers/rag.py`):
+one dict per retrieved document, best-first, never a bare file name. Each entry
+has `source` (the indexed `source` path, else the document id), `document_id`
+and `score`, plus `title`, `chunk_index` and `page` when the chunk's metadata
+has them; several chunks of one document collapse into one entry that keeps
+the best-scoring chunk's score, `chunk_index` and `page`. That is the shape
+`ChatResponse.sources` (`list[dict] | None`) declares and the one the RAG
+workflow returns, so both answer paths agree. The non-streaming handler also
+returns the context block the model read under the private
+`_grounding_context` key, so the groundedness rail judges the answer against
+the retrieved text rather than against the descriptors; the output guard
+removes the key before the result leaves the orchestrator.
+
+`ChatService` wraps a handler's plain-string `sources` (a plugin handler
+written before this contract) as `{"source": s}` when it builds the
+`ChatResponse`, so such a handler keeps working instead of failing response
+validation after the answer was generated.
+
 !!! note "Sources ride on the context, not the stream"
     The stream chunk protocol carries text only, so the streaming RAG handler
-    exposes its citations by mutating the orchestration context —
-    `context["sources"]` after retrieval — instead of returning them.
+    exposes its citations — the same dicts — by mutating the orchestration
+    context (`context["sources"]` after retrieval) instead of returning them.
+    `POST /chat/stream` does not forward them: its frames are the answer text
+    and a terminal `event: done` with `data: [DONE]`. The groundedness rail
+    does not run on streamed answers.
 
 **Chunks per prompt.** Retrieval asks the store for `CHAT_FINAL_TOP_K` hits
 (default 5) and keeps no more than that, with re-ranking on or off. With
@@ -762,9 +783,10 @@ staged event. `process_stream` emits it once a stream completes
 patterns) always applies first. The **groundedness rail** then applies when
 enabled (`BASELITH_OUTPUT_GROUNDEDNESS=off` default | `annotate` | `block` —
 `baselith/core/orchestration/guard_groundedness.py`): a response whose result dict
-carries non-empty retrieved source material (`sources`, `context`, or the
-private `_grounding_context` key; a `sources` list of descriptors without
-text yields to the text keys) is
+carries non-empty retrieved source material (the private
+`_grounding_context` key first — it is exactly what the answer was generated
+from —, then `sources`, then `context`; a `sources` list of descriptors
+without text yields to the text keys) is
 judged against it by `FaithfulnessEvaluator` — one extra LLM call per sourced
 response, which is why the default is off. Whatever the rails decide, `guard_output_async` removes `_grounding_context` (`GROUNDING_CONTEXT_KEY`) from the result before it leaves the orchestrator. `annotate` surfaces
 `{score, should_refine}` under `result["guardrails"]["groundedness"]`;
@@ -1685,7 +1707,14 @@ channel exists:
    `awaiting_approval` (with the pending tool/category) and raises
    `ApprovalPendingError`. The orchestrator surfaces it as a non-error
    response: `{"awaiting_approval": true, "run_id": ..., "pending_approval":
-   {...}}` — the run survives process restarts.
+   {...}}` — the run survives process restarts. `ChatService` carries the
+   three fields onto `ChatResponse` (`awaiting_approval`, `run_id`,
+   `pending_approval` with `tool_name` and `category`), so `POST /chat` tells
+   a pause from an answer, and the pause notice is not recorded as an
+   assistant turn in the conversation history. A queued run
+   (`POST /agent/async`) records the task status `awaiting_approval` and emits
+   `agent.awaiting_approval` instead of `agent.completed` (see
+   [Task Queue](task-queue.md#async-agent-runs-agentasync)).
 2. **Decide** — an operator (or approval UI) records the reviewer's verdict:
 
     ```python
@@ -2131,6 +2160,30 @@ before anything executes; when two sweeps race, the loser gets
 carries no lease at all (written before the upgrade, or by a store without
 lease support) falls back to the old silence guard,
 `ORCHESTRATOR_RECOVERY_RESUME_AFTER_SECONDS`.
+
+**Catalog workflow runs go to the workflow runtime.** A checkpoint whose intent
+is `workflow:<id>` (written by `WorkflowRuntime`, see
+[Workflow Catalog › Crash recovery](workflow-catalog.md#crash-recovery)) is
+never re-entered through `orchestrator.process`: its `query` is the workflow's
+JSON input, not a chat message, and no flow handler owns that intent. The sweep
+(`baselith/core/orchestration/recovery_resume.py`) hands it to
+`WorkflowRuntime.resume(run_id)` of the process-wide workflow service, bound to
+the run's tenant; finished nodes replay from the checkpoint. A run whose
+workflow left the catalog is failed with that reason. When no workflow service
+runs in the process, the run is failed with a `WORKFLOWS_ENABLED is off` reason
+if workflows are disabled, and left for the next sweep if they are enabled but
+the service has not started yet. A busy runtime (`WORKFLOWS_MAX_CONCURRENT_RUNS`
+reached) leaves the run for the next sweep.
+
+**A failed resume ends the run.** When a resumed run comes back as an error
+while its checkpoint is still `running` with no live lease — its intent has no
+handler any more, or the input guard refused its query, both of which return
+before anything marks the checkpoint — the sweep fails the checkpoint with
+`resume_unfinished: <the error>` and reports the run under
+`RecoveryReport.failed`. It used to stay `running` and be re-entered by every
+later sweep. A queued job's completion notifier still runs, so its poller sees
+`failed`. A run that the resume finished, paused, handed back for shutdown or
+that another executor holds is left alone, judged on its fresh row.
 
 **A graceful shutdown hands runs back.** A rolling deploy sends SIGTERM, the
 server waits out its graceful-shutdown timeout and then cancels whatever is

@@ -43,6 +43,11 @@ RAG_SYSTEM_PROMPT = (
     "If the answer is not in the context, state that clearly.\n"
     "Cite sources when possible, using the [id] shown before each document."
 )
+#: ``guard_pipeline.GROUNDING_CONTEXT_KEY``: retrieved text for the
+#: groundedness rail, removed by the output guard before any caller sees it.
+#: Spelled here so the handler does not import the guard pipeline at module
+#: scope; a test keeps the two equal.
+_GROUNDING_CONTEXT_KEY = "_grounding_context"
 #: Envelope ``tool`` attribute for retrieved chunks.
 RAG_CONTEXT_SOURCE = "document_retrieval"
 RAG_NOT_FOUND_MESSAGE = (
@@ -101,6 +106,66 @@ def render_rag_context(results: list[Any]) -> str:
     return "\n\n".join(
         render_rag_document(r.document.id, r.document.content) for r in results
     )
+
+
+def _first_page(metadata: dict[str, Any]) -> Any | None:
+    """The chunk's page: ``page`` when set, else the first of ``pages``."""
+    page = metadata.get("page")
+    if page is not None:
+        return page
+    pages = metadata.get("pages")
+    if isinstance(pages, list | tuple) and pages:
+        return pages[0]
+    return None
+
+
+def build_rag_sources(results: list[Any]) -> list[dict[str, Any]]:
+    """One citation descriptor per retrieved document, best-first.
+
+    Several chunks of one document collapse into a single entry that keeps the
+    best-scoring chunk's score, ``chunk_index`` and ``page``. Every entry has
+    ``source`` (the document's locator: the indexed ``source`` path, else its
+    id), ``document_id`` and ``score``; ``title``, ``chunk_index`` and
+    ``page`` are added when the chunk's metadata has them. This is the shape
+    ``ChatResponse.sources`` declares and the one the RAG workflow returns
+    (``chat.rag_workflow._source_entry``), so both answer paths agree.
+
+    Args:
+        results: Vector-store hits carrying ``document`` and ``score``.
+
+    Returns:
+        The deduplicated descriptors, in the order the documents first appear.
+    """
+    entries: dict[str, dict[str, Any]] = {}
+    for result in results:
+        document = result.document
+        metadata = document.metadata or {}
+        document_id = str(metadata.get("document_id") or document.id or "")
+        raw_score = getattr(result, "score", None)
+        score = float(raw_score) if raw_score is not None else None
+        entry = entries.get(document_id)
+        if entry is not None:
+            best = entry.get("score")
+            if score is None or (best is not None and score <= best):
+                continue
+            entry.pop("chunk_index", None)
+            entry.pop("page", None)
+        else:
+            entry = {
+                "source": str(metadata.get("source") or document_id),
+                "document_id": document_id,
+            }
+            title = metadata.get("title")
+            if title:
+                entry["title"] = str(title)
+            entries[document_id] = entry
+        entry["score"] = score
+        if metadata.get("chunk_index") is not None:
+            entry["chunk_index"] = metadata["chunk_index"]
+        page = _first_page(metadata)
+        if page is not None:
+            entry["page"] = page
+    return list(entries.values())
 
 
 #: Opens the history section of the user prompt.
@@ -288,7 +353,7 @@ class StandardRagHandler(BaseFlowHandler):
 
     async def retrieve(
         self, query: str, context: dict[str, Any]
-    ) -> tuple[list[Any], str, list[str]]:
+    ) -> tuple[list[Any], str, list[dict[str, Any]]]:
         """Embed the query, search the vector store and build the context block.
 
         Shared by the non-streaming :meth:`handle` and the streaming twin
@@ -301,7 +366,8 @@ class StandardRagHandler(BaseFlowHandler):
 
         Returns:
             ``(results, context_text, sources)`` — empty results mean no
-            relevant documents were found.
+            relevant documents were found; ``sources`` are the citation
+            descriptors of :func:`build_rag_sources`.
 
         Raises:
             RuntimeError: When the embedder failed to initialize.
@@ -343,8 +409,7 @@ class StandardRagHandler(BaseFlowHandler):
         results = results[:limit]
 
         context_text = await render_rag_context_async(results)
-        sources = [r.document.metadata.get("source", r.document.id) for r in results]
-        return results, context_text, sources
+        return results, context_text, build_rag_sources(results)
 
     async def handle(self, query: str, context: dict[str, Any]) -> dict[str, Any]:
         """
@@ -360,8 +425,12 @@ class StandardRagHandler(BaseFlowHandler):
                     to filter the search collection.
 
         Returns:
-            Dict[str, Any]: A dictionary containing the 'response',
-                           a list of unique 'sources', and 'metadata'.
+            Dict[str, Any]: ``response``, ``sources`` (one descriptor dict per
+            cited document, see :func:`build_rag_sources`) and ``metadata``.
+            With hits it also carries the retrieved context block under
+            ``_grounding_context``, the private key the output guard hands to
+            the groundedness rail and then strips before the result leaves
+            the orchestrator.
         """
         try:
             if not self.embedder:
@@ -386,7 +455,10 @@ class StandardRagHandler(BaseFlowHandler):
             rerank = getattr(self.config, "enable_reranking", False)
             return {
                 "response": response,
-                "sources": list(set(sources)),
+                "sources": sources,
+                # What the model read, for the groundedness judge only; the
+                # descriptors in ``sources`` carry no text to judge against.
+                _GROUNDING_CONTEXT_KEY: context_text,
                 "metadata": {"rag_retrieved": len(results), "rerank_used": rerank},
             }
 

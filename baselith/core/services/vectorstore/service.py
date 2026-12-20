@@ -150,6 +150,7 @@ class VectorStoreService:
                     collection_name=collection_name, **kwargs
                 )
                 logger.info(f"Deleted collection '{collection_name}' via provider")
+                await self.invalidate_search_cache(collection_name)
             elif hasattr(self.provider, "client") and hasattr(
                 self.provider.client, "delete_collection"
             ):
@@ -159,6 +160,7 @@ class VectorStoreService:
                 logger.info(
                     f"Deleted collection '{collection_name}' via provider's client"
                 )
+                await self.invalidate_search_cache(collection_name)
             else:
                 logger.warning("Provider does not support deleting collections.")
         except Exception as e:
@@ -198,6 +200,17 @@ class VectorStoreService:
             embedder=embedder,
             **kwargs,
         )
+
+    async def invalidate_search_cache(self, collection_name: str | None = None) -> None:
+        """Stop serving cached searches of (current tenant, collection).
+
+        Called after every write of this service lands (index, deletes,
+        collection drop) — and by anyone writing through ``provider`` — so a
+        repeated query sees new rows at once and a deleted document's chunks
+        are not served from cache for the rest of the TTL (erasure). See
+        :meth:`SearchOrchestrator.invalidate`.
+        """
+        await self.orchestrator.invalidate(collection_name)
 
     async def search(
         self,
@@ -293,6 +306,7 @@ class VectorStoreService:
                     value=document_id,
                     **kwargs,
                 )
+                await self.invalidate_search_cache(collection_name)
                 logger.info(
                     f"Successfully deleted all chunks for document {document_id}"
                 )
@@ -333,6 +347,7 @@ class VectorStoreService:
                     value=list(document_ids),
                     **kwargs,
                 )
+                await self.invalidate_search_cache(collection_name)
             else:
                 logger.warning(
                     "Provider lacks efficient filtered deletion. "

@@ -266,6 +266,9 @@ async def index_documents(
     except Exception as e:
         logger.error(f"Failed to upsert batch of {len(points)} points: {e}")
         return 0
+    # Searches cached before this write would keep answering without the new
+    # rows (or with the replaced ones) for the cache TTL.
+    await service.invalidate_search_cache(collection_name)
 
     logger.info(
         f"Indexing complete: {indexed_count}/{len(documents)} documents processed"

@@ -304,6 +304,10 @@ package-level import keep working unchanged.
 | ----------------------------- | ------- | ---------------------------------------------------------- |
 | `BASELITH_OPTIMIZER_EVAL_GATE` | unset (off) | Gate `auto_tune` applications behind the tune evaluator |
 
+The flag is read by the shared boolean parser: `1`/`true`/`yes`/`on` turn it
+on, and an unrecognised value keeps it off with a warning
+([Configuration › Boolean environment flags](config.md#boolean-environment-flags)).
+
 The remaining knobs are constructor/method parameters, not env vars:
 `analyze_performance(threshold=0.5)`, `auto_tune(dry_run=True)`, and
 `OptimizationLoop(threshold=0.5)`.

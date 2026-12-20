@@ -997,6 +997,13 @@ counter with **no TTL** — a permanent lockout for that IP. The script also
 re-arms the window on any key it finds without a TTL, healing such
 leftovers.
 
+With `CACHE_BACKEND=redis` declared and Redis unreachable in production the
+lockout fails closed (privileged auth answers 503); `BASELITH_LOCKOUT_FAIL_OPEN`
+opts into availability instead ([Security › Hardening Environment Flags](../advanced/security.md#hardening-environment-flags)).
+It is read by the shared boolean parser, so surrounding whitespace is ignored
+and an unrecognised value keeps it off with a warning
+([Configuration › Boolean environment flags](config.md#boolean-environment-flags)).
+
 The **global ceiling** (`_admin_throttle.py`) bounds what the per-source lock
 cannot: a guesser with many addresses. Failures from every source feed one
 shared sliding window (the rate limiter's `charge`, Redis across replicas); past

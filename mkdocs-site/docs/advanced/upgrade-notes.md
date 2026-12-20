@@ -15,6 +15,90 @@ v0.4.0 module moves, see the [Migration Guide](migration-guide.md).
 
 ---
 
+## The LLM alerts can fire; fourteen never-emitted metrics are deprecated; boolean flags read one way
+
+1. **`BaselithcoreLlmErrorRatio` and `BaselithcoreLlmServedByFallback` now
+   evaluate.** Both divided by `mas_llm_requests_total`, which nothing ever
+   incremented, so neither could fire. They now read
+   `gen_ai_client_operation_duration_seconds_count` (successful LLM calls,
+   embeddings excluded) and `mas_llm_errors_total`, which the tracer now
+   increments when an exception leaves an LLM call's `chat` span. Expect these
+   alerts to start firing on deployments where the condition already held.
+   Budget and quota refusals are left out of the error ratio. See
+   [Observability › Prometheus Metrics](../core-modules/observability-module.md#prometheus-metrics).
+2. **Fourteen `mas_*` metrics are deprecated (removal in 2.0) and no longer
+   appear on a scrape**: the rerank, retrieval-latency, `mas_llm_requests`/
+   `tokens`/`latency`, plugin load/call, agent step/tool-call and auth metrics.
+   None was ever emitted; the label-less ones exported a constant `0`. Reading
+   the Python constant still works, with a `DeprecationWarning`. A dashboard
+   panel on one of them was already empty; point LLM panels at the
+   `gen_ai_client_*` metrics.
+3. **Boolean environment flags accept the same spellings everywhere.** `1`/
+   `true`/`yes`/`on` and `0`/`false`/`no`/`off`, case-insensitive and trimmed;
+   empty means the default; an unrecognised value means the default and logs a
+   warning. What changes for an existing setting:
+    - `API_V1_ENABLED=on` (and any unrecognised value, or an empty one) used to
+      unmount `/v1`; it now keeps it mounted. Only `0`/`false`/`no`/`off`
+      unmount it.
+    - `BASELITH_IDEMPOTENCY_ENABLED` set to an empty or unrecognised value used
+      to disable the idempotency middleware; it now keeps the default (on).
+    - `on` now enables `BASELITH_OTEL_ASGI_SUB_SPANS` and
+      `BASELITH_COMPLIANCE_PROFILE_STRICT`, which accepted only `1`/`true`/`yes`.
+    - Surrounding whitespace is now ignored by `BASELITH_IDEMPOTENCY_ENABLED`,
+      `BASELITH_IDEMPOTENCY_ALLOW_ANONYMOUS`, `BASELITH_LOCKOUT_FAIL_OPEN`,
+      `BASELITH_ALLOW_RLS_BYPASS`, `BASELITH_ALLOW_UNVALIDATED_HOST`,
+      `BASELITH_ALLOW_UNBOUND_JWT` and `BASELITH_COMPLIANCE_PROFILE_STRICT`.
+    - `BASELITH_MEMORY_TTL_ENFORCE` set to an empty value used to switch TTL
+      enforcement off; it now keeps the default (on). `BASELITH_MEMORY_RERANK`,
+      `BASELITH_MEMORY_DECAY_PRUNE`, `BASELITH_MEMORY_HYBRID_RECALL` and
+      `BASELITH_LLM_PROMPT_CACHE` now ignore surrounding whitespace, and an
+      unrecognised value keeps their default instead of turning them off.
+
+    See [Configuration › Boolean environment flags](../core-modules/config.md#boolean-environment-flags).
+
+---
+
+## A paused run is reported as paused; recovery ends what it cannot resume; workflow runs have a budget
+
+1. **`ChatResponse` gains three fields.** `awaiting_approval` (default `false`),
+   `run_id` and `pending_approval` (`tool_name`, `category`). A run that paused
+   for human approval still answers `POST /chat` with `200`, but a client can now
+   tell it from an answer instead of parsing the notice. The pause notice is no
+   longer recorded as an assistant turn in the conversation history.
+2. **A queued run that pauses is not `completed`.** `POST /agent/async` jobs whose
+   run stops at an approval gate record the task status `awaiting_approval`
+   (result carries `run_id` and `pending_approval`) and emit the new webhook
+   event `agent.awaiting_approval`. They used to record `completed` with the
+   notice as the answer and emit `agent.completed`. A poller that waits only for
+   `completed` / `failed` / `cancelled` must also stop on `awaiting_approval`;
+   an endpoint subscribed to `*` receives the new event.
+3. **The recovery sweep no longer re-enters a workflow run as a chat query.** A
+   checkpoint with intent `workflow:<id>` is resumed through the workflow
+   runtime, or failed with a reason when it cannot be (workflow removed from the
+   catalog, `WORKFLOWS_ENABLED` off). A resumed run that comes back as an error
+   with its checkpoint still `running` (no handler for its intent, input guard
+   refusal) is failed with `resume_unfinished: …` instead of being retried by
+   every sweep.
+4. **A streamed run that pauses is not marked failed.** `POST /chat/stream`
+   used to treat the approval pause as an error: the checkpoint went to `failed`,
+   so the run never appeared in `GET /approvals` for a reviewer to decide. The
+   stream now ends on the pause notice,
+   the checkpoint stays `awaiting_approval` with its budget counters saved, and
+   `POST /approvals/{run_id}/resume` continues it.
+5. **Resuming an approved run reports its outcome to the originator.** When a
+   queued run that paused is resumed through `POST /approvals/{run_id}/resume`,
+   the originator's completion notifier now runs, as it does after the
+   crash-recovery sweep. The task leaves `awaiting_approval` and the matching
+   `agent.completed` / `agent.failed` webhook is sent (or
+   `agent.awaiting_approval` again if the run paused once more).
+6. **Catalog workflow runs are charged against a loop budget.** Runs started
+   through the workflows API, a trigger, the scheduler or an MCP tool now enforce
+   the orchestrator's default dollar, token and wall-clock caps on their LLM
+   calls; a run over a cap fails with `Loop budget exceeded`. A run inside a chat
+   request keeps charging that request.
+
+---
+
 ## `orjson` is gone: JSON runs on the standard library, four memory-safety advisories closed
 
 **What changes.** `baselith-core` no longer depends on `orjson`. Every JSON encode and decode

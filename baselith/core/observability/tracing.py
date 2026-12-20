@@ -289,6 +289,16 @@ class Tracer:
             span.add_event("exception", {"message": str(e), "type": type(e).__name__})
             if otel_span is not None:
                 self._mark_otel_error(otel_span, e)
+            # mas_llm_errors_total: the one place every failed LLM call passes.
+            # Imported here: only a failing span pays for it, and the tracer
+            # sits on every entry point's import path.
+            from baselith.core.observability._llm_error_metric import (
+                record_llm_call_error,
+            )
+
+            record_llm_call_error(
+                span.attributes, parent.attributes if parent else None, e
+            )
             raise
         finally:
             span.end()

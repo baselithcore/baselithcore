@@ -357,7 +357,9 @@ See [Plugins › PluginLoader](plugins.md#pluginloader).
     [`baselith.core.security.ssrf`](security.md#ssrf-protection) (it used to
     go through the now-deprecated `baselith.core.webhooks.ssrf` shim; the
     behaviour is unchanged). Internal registries (on-prem/air-gapped) opt in
-    via `BASELITH_MARKETPLACE_ALLOW_INTERNAL=true`.
+    via `BASELITH_MARKETPLACE_ALLOW_INTERNAL=true`. Both opt-ins are read by
+    the shared boolean parser: an unrecognised value keeps the guard on and
+    logs a warning ([Configuration › Boolean environment flags](config.md#boolean-environment-flags)).
 
 !!! tip "Publish credentials"
     `baselith plugin marketplace publish` resolves its admin key in this

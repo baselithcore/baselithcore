@@ -54,24 +54,6 @@ CHAT_REQUEST_ERRORS_TOTAL = Counter(
     ["route", "reason"],
 )
 
-# === Rerank Metrics ===
-RERANK_REQUESTS_TOTAL = Counter(
-    "mas_rerank_requests_total",
-    "Total number of rerank requests.",
-)
-RERANK_LATENCY_SECONDS = Histogram(
-    "mas_rerank_latency_seconds",
-    "Distribution of reranker (CrossEncoder) latency.",
-)
-RERANK_CACHE_HIT_TOTAL = Counter(
-    "mas_rerank_cache_hit_total",
-    "Total rerank cache hits.",
-)
-RERANK_CACHE_MISS_TOTAL = Counter(
-    "mas_rerank_cache_miss_total",
-    "Total rerank cache misses.",
-)
-
 # === Indexing Metrics ===
 INDEXING_RUNS_TOTAL = Counter(
     "mas_indexing_runs_total",
@@ -82,10 +64,6 @@ INDEXING_DURATION_SECONDS = Histogram(
     "mas_indexing_duration_seconds",
     "Distribution of indexing duration.",
     ["mode"],
-)
-RETRIEVAL_LATENCY_SECONDS = Histogram(
-    "mas_retrieval_latency_seconds",
-    "Distribution of retrieval latency.",
 )
 INDEXED_DOCUMENTS_TOTAL = Counter(
     "mas_indexed_documents_total",
@@ -99,9 +77,10 @@ INDEXED_DOCUMENTS_GAUGE = Gauge(
 # === LLM Metrics ===
 # OTel Gen AI semantic-convention metrics (the standard names semconv-aware
 # dashboards expect). Emitted from the LLM service call sites via
-# baselith.core.services.llm._telemetry.record_genai_metrics. The legacy ``mas_llm_*``
-# family below is kept registered for scrape-config compatibility but was
-# never wired to an emit site — prefer these for new dashboards.
+# baselith.core.services.llm._telemetry.record_genai_metrics, on calls that
+# returned (a cache hit records nothing). The legacy ``mas_llm_requests``/
+# ``tokens``/``latency`` names were never emitted and are deprecated (see the
+# end of this module); ``mas_llm_errors_total`` below is the failure side.
 # Wrapped in ``ExemplarHistogram``: each observation carries the active
 # ``trace_id`` as an OpenMetrics exemplar, so a slow bucket in Grafana links
 # straight to the trace that produced it. The proxy is transparent — the
@@ -143,21 +122,12 @@ GEN_AI_COST_USD = TenantLabeledCounter(
         ["gen_ai_provider_name", "gen_ai_request_model", "tenant"],
     )
 )
-LLM_REQUESTS_TOTAL = Counter(
-    "mas_llm_requests_total",
-    "Total number of LLM requests.",
-    ["model", "operation"],
-)
-LLM_TOKENS_TOTAL = Counter(
-    "mas_llm_tokens_total",
-    "Total tokens consumed by LLM calls.",
-    ["model", "token_type"],  # token_type: input/output
-)
-LLM_LATENCY_SECONDS = Histogram(
-    "mas_llm_latency_seconds",
-    "Distribution of LLM request latency.",
-    ["model"],
-)
+# LLM calls that ended in an exception, after any fallback chain. Emitted by
+# baselith.core.observability._llm_error_metric from the tracer, when an
+# exception leaves a ``chat`` span: every LLM call path runs inside one, so this
+# sees every failure whether or not the trace is sampled. ``error_type`` is the
+# exception class name (budget/quota refusals included, under their own names).
+# Failures over failures + the duration histogram's ``_count`` is the error ratio.
 LLM_ERRORS_TOTAL = Counter(
     "mas_llm_errors_total",
     "Total number of LLM errors.",
@@ -174,29 +144,7 @@ LLM_FALLBACK_SERVED_TOTAL = Counter(
     ["primary", "served_by", "path"],  # path: text/structured/messages/stream
 )
 
-# === Plugin Metrics ===
-PLUGIN_LOAD_TOTAL = Counter(
-    "mas_plugin_load_total",
-    "Total number of plugins loaded.",
-    ["plugin_name", "status"],
-)
-PLUGIN_CALL_LATENCY_SECONDS = Histogram(
-    "mas_plugin_call_latency_seconds",
-    "Distribution of plugin call latency.",
-    ["plugin_name", "operation"],
-)
-
 # === Agent Metrics ===
-AGENT_STEPS_TOTAL = Counter(
-    "mas_agent_steps_total",
-    "Total number of agent execution steps.",
-    ["agent_type", "step_type"],
-)
-AGENT_TOOL_CALLS_TOTAL = Counter(
-    "mas_agent_tool_calls_total",
-    "Total number of tool calls by agents.",
-    ["agent_type", "tool_name"],
-)
 # Emitted from baselith.core.orchestration.mixins._memory_write when the background
 # memory-write backlog is full and a turn is not persisted.
 MEMORY_WRITES_DROPPED_TOTAL = Counter(
@@ -229,18 +177,6 @@ TOOL_RATE_LIMITED_TOTAL = Counter(
     "mas_tool_rate_limited_total",
     "Tool invocations refused by the sliding-window rate limiter.",
     ["tool_name"],
-)
-
-# === Authentication Metrics ===
-AUTH_REQUESTS_TOTAL = Counter(
-    "mas_auth_requests_total",
-    "Total number of authentication requests.",
-    ["method", "status"],
-)
-AUTH_TOKEN_VALIDATION_SECONDS = Histogram(
-    "mas_auth_token_validation_seconds",
-    "Distribution of token validation latency.",
-    ["method"],
 )
 
 # === Feedback Metrics ===
@@ -379,36 +315,19 @@ __all__ = [
     "CHAT_REQUESTS_TOTAL",
     "CHAT_REQUEST_LATENCY_SECONDS",
     "CHAT_REQUEST_ERRORS_TOTAL",
-    # Rerank
-    "RERANK_REQUESTS_TOTAL",
-    "RERANK_LATENCY_SECONDS",
-    "RERANK_CACHE_HIT_TOTAL",
-    "RERANK_CACHE_MISS_TOTAL",
     # Indexing
     "INDEXING_RUNS_TOTAL",
     "INDEXING_DURATION_SECONDS",
-    "RETRIEVAL_LATENCY_SECONDS",
     "INDEXED_DOCUMENTS_TOTAL",
     "INDEXED_DOCUMENTS_GAUGE",
     # LLM (OTel Gen AI semconv + cost extension)
     "GEN_AI_TOKEN_USAGE",
     "GEN_AI_OPERATION_DURATION",
     "GEN_AI_COST_USD",
-    "LLM_REQUESTS_TOTAL",
-    "LLM_TOKENS_TOTAL",
-    "LLM_LATENCY_SECONDS",
     "LLM_ERRORS_TOTAL",
     "LLM_FALLBACK_SERVED_TOTAL",
-    # Plugin
-    "PLUGIN_LOAD_TOTAL",
-    "PLUGIN_CALL_LATENCY_SECONDS",
     # Agent
-    "AGENT_STEPS_TOTAL",
-    "AGENT_TOOL_CALLS_TOTAL",
     "MEMORY_WRITES_DROPPED_TOTAL",
-    # Auth
-    "AUTH_REQUESTS_TOTAL",
-    "AUTH_TOKEN_VALIDATION_SECONDS",
     # Feedback
     "FEEDBACK_RECEIVED_TOTAL",
     # Online evaluation
@@ -424,3 +343,25 @@ __all__ = [
     "HTTP_REQUEST_DURATION_SECONDS",
     "HTTP_REQUESTS_IN_PROGRESS",
 ]
+
+
+def __getattr__(name: str) -> Counter | Histogram:
+    """Resolve a deprecated, never-emitted metric (warns; registers on first use).
+
+    Args:
+        name: The attribute being read.
+
+    Returns:
+        The collector, the same object on every access.
+
+    Raises:
+        AttributeError: When ``name`` is not a deprecated metric either.
+    """
+    if name.startswith("__"):
+        # ``from metrics import X`` probes ``__path__`` (and tools probe other
+        # dunders): answering those must not load the deprecated registry,
+        # which would put it on every importer's startup path.
+        raise AttributeError(name)
+    from baselith.core.observability._deprecated_metrics import resolve
+
+    return resolve(name)

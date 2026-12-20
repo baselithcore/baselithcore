@@ -220,9 +220,13 @@ class TestNotifyResumedRun:
     async def test_a_run_awaiting_approval_is_not_terminal(self, harness):
         tracker, webhooks = harness
         await job_module.notify_resumed_run(
-            {"task_id": "job-9"}, {"awaiting_approval": True}
+            {"task_id": "job-9"}, {"awaiting_approval": True, "run_id": "r-9"}
         )
-        assert tracker.calls == [] and webhooks.emitted == []
+        # Neither completed nor failed: the job records the pause.
+        assert tracker.completed == [] and tracker.failed == []
+        assert [s for _, s, _ in tracker.calls] == [TaskStatus.AWAITING_APPROVAL]
+        assert [e for e, _ in webhooks.emitted] == ["agent.awaiting_approval"]
+        assert webhooks.emitted[0][1]["run_id"] == "r-9"
 
     async def test_a_spec_without_a_task_id_is_ignored(self, harness):
         tracker, webhooks = harness

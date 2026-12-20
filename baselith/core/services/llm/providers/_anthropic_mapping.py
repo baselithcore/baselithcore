@@ -8,11 +8,11 @@ side-effect-free functions with no client dependency, so they test standalone.
 
 from __future__ import annotations
 
-import os
 from itertools import pairwise
 from typing import Any
 
 from baselith.core.services.llm.tool_calling import LLMToolSpec, ToolChoice
+from baselith.core.utils.env_flags import env_bool
 
 try:
     import anthropic
@@ -23,12 +23,7 @@ except ImportError:  # pragma: no cover - optional dependency
 # tool/RAG/memory context), re-sent on every call. Marking it with an ephemeral
 # cache breakpoint lets Anthropic reuse it (~5 min TTL) instead of re-billing it
 # in full — typically a large input-cost and latency win on long prefixes.
-_PROMPT_CACHE_ENABLED = os.getenv("BASELITH_LLM_PROMPT_CACHE", "true").lower() in (
-    "1",
-    "true",
-    "yes",
-    "on",
-)
+_PROMPT_CACHE_ENABLED = env_bool("BASELITH_LLM_PROMPT_CACHE", True)
 # Anthropic silently ignores cache_control on a prefix shorter than the model
 # minimum (~1024 tokens Sonnet / 2048 Haiku). Skip obviously-tiny prompts so we
 # don't spend a cache breakpoint on something that can never be cached

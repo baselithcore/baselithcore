@@ -44,6 +44,7 @@ from typing import Any
 
 from baselith.core.auth.principal import AgentPrincipal, bound_stream
 from baselith.core.observability.logging import get_logger
+from baselith.core.orchestration.autonomy import ApprovalPendingError
 from baselith.core.orchestration.budget_context import (
     activate_budget,
     activate_request_gate,
@@ -360,6 +361,24 @@ async def stream_with_loop_controls(
         # then let the cancellation/close proceed.
         await handle_cancellation(intent, manager, run_id)
         raise
+    except ApprovalPendingError as exc:
+        # A durable human-in-the-loop pause, not a failure: the checkpoint is
+        # already ``awaiting_approval``. Failing it here (the generic branch
+        # below) discarded the pending decision. Keep the budget for the
+        # resumed run and tell the client how to resume, as process() does.
+        logger.info(
+            "run_paused_awaiting_approval",
+            extra={"intent": intent, "run_id": exc.run_id, "tool": exc.tool_name},
+        )
+        if manager is not None:
+            try:
+                manager.update_budget(budget.snapshot())
+                await asyncio.shield(manager.store.save(manager.checkpoint))
+            except Exception as cp_err:
+                logger.warning("stream_pause_budget_not_saved error=%s", cp_err)
+        context["awaiting_approval"] = True
+        context["run_id"] = exc.run_id
+        yield str(exc)
     except Exception as exc:
         if manager is not None:
             try:
@@ -388,7 +407,7 @@ async def stream_with_loop_controls(
         return
     answer = "".join(chunks)
     if getattr(orchestrator, "memory_manager", None):
-        orchestrator._schedule_memory_write(query, answer, intent)
+        orchestrator._schedule_memory_write(query, answer, intent, context)
     # The streamed answer completes a flow like any other: without the event
     # online evaluation never saw streamed traffic. Chunks were guarded on the
     # way out, so ``answer`` is the text the user received.

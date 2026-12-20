@@ -30,6 +30,7 @@ from baselith.core.observability.metrics import (
     GUARDRAIL_LATENCY_SECONDS,
     GUARDRAIL_REDACTIONS_TOTAL,
 )
+from baselith.core.utils.env_flags import env_bool
 
 logger = get_logger(__name__)
 
@@ -47,12 +48,7 @@ _ENV = "BASELITH_ORCHESTRATOR_GUARDRAILS"
 
 def _enabled() -> bool:
     """Whether the orchestrator-level guard pipeline is active (default on)."""
-    return os.environ.get(_ENV, "true").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
-    )
+    return env_bool(_ENV, True)
 
 
 @lru_cache(maxsize=1)
@@ -176,12 +172,7 @@ _TAXONOMY_THRESHOLD_DEFAULT = 0.8
 
 def _taxonomy_enabled() -> bool:
     """Opt-in switch for the LLM input taxonomy (one LLM call per request)."""
-    return os.environ.get(_TAXONOMY_ENV, "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
+    return env_bool(_TAXONOMY_ENV, False)
 
 
 def _taxonomy_threshold() -> float:
@@ -236,12 +227,7 @@ async def _classify_input_taxonomy(query: str) -> dict[str, Any] | None:
 
 def _output_moderation_enabled() -> bool:
     """Opt-in switch for output-side moderation (one extra call per response)."""
-    return os.environ.get("BASELITH_MODERATION_OUTPUT", "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
+    return env_bool("BASELITH_MODERATION_OUTPUT", False)
 
 
 #: Result key a handler may use to hand the groundedness rail its retrieved

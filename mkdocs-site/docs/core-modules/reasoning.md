@@ -528,9 +528,19 @@ Both loop variants bound their resource use on long runs:
   `compact_message_history()` shortens the *contents* of older blocks
   (`TextBlock.text`, `ToolResultBlock.content`) rather than removing anything.
   Three things are left alone: a `ToolUseBlock` (it carries the correlation id
-  its result is paired by), any message holding a `ThinkingBlock` (editing the
-  text beside it can invalidate the signature that travels with it), and index
+  its result is paired by), any message holding a `ThinkingBlock` (so
+  compaction starts after it and the oldest thinking blocks survive), and index
   `0` — the task itself, which the model would otherwise be left guessing at.
+- **Compaction strips later thinking blocks** — a thinking block's signature
+  covers every message before it, so rewriting an older turn invalidates every
+  thinking block after it, and current models reject such a request. When a
+  pass changes any message, `compact_message_history()` drops every
+  `ThinkingBlock` (signed and redacted alike) from the first changed message
+  to the end of the history, through `strip_thinking(history, start)`. Text,
+  tool-use and tool-result blocks stay where they are, and a turn that held
+  only thinking keeps a `[thinking omitted]` text block so no message is ever
+  empty. Thinking blocks before the first change stay, as does every block
+  when a pass changes nothing.
 - **Optional LLM-summarised compaction** — with
   `ORCHESTRATOR_COMPACTION_SUMMARIZE=true` (default `false`) the native loop
   calls `compact_history_for_loop()` (`baselith/core/reasoning/history_summary.py`),
@@ -549,6 +559,10 @@ Both loop variants bound their resource use on long runs:
     - **One summary, never a stack.** A summary already at the head is folded
       into the next summary call; the deterministic pass never cuts the
       summary turn down to an excerpt.
+    - **The kept tail loses its thinking blocks.** They were signed over the
+      turns now folded into the summary, so the retained messages after the
+      summary go through `strip_thinking` like a deterministic pass that
+      changed something.
     - **Never fails the run.** A timeout
       (`ORCHESTRATOR_COMPACTION_SUMMARY_TIMEOUT_SECONDS`, default `30`), a
       provider error or an empty answer logs `history_summary_failed` /

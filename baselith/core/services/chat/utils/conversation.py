@@ -127,19 +127,36 @@ def build_chat_memory() -> Any | None:
     """Build the orchestrator's long-term memory, as the lazy registry does.
 
     Gated by ``CHAT_LONG_TERM_MEMORY_ENABLED`` (default off): the loop recalls
-    past interactions before answering and writes the exchange back after, at
-    an embedding and store round-trip per request. It gets the persistent
-    provider and the summarizer ``baselith.core.bootstrap.lazy_init.initialize_memory``
-    uses, so memories outlive the process and compaction can run. A
-    construction failure degrades to no memory rather than failing chat.
+    the caller's past exchanges before answering and writes the new one back
+    after (see :mod:`baselith.core.orchestration.mixins._memory_write`). It
+    gets the persistent provider and the summarizer
+    ``baselith.core.bootstrap.lazy_init.initialize_memory`` uses, so memories
+    outlive the process and compaction can run, plus the default embedder the
+    RAG stack uses, wrapped in a :class:`~baselith.core.nlp.lazy.LazyEmbedder`
+    so nothing loads until the first recall. The provider gets the same
+    instance when it has none, so a recall encodes its query once for both
+    tiers; without a provider the embedder ranks the in-process buffer by
+    similarity instead of whole-query substring match. A construction failure
+    degrades to no memory rather than failing chat.
     """
     try:
         from baselith.core.memory.manager import AgentMemory
         from baselith.core.memory.providers import build_memory_provider
+        from baselith.core.nlp.lazy import LazyEmbedder
+        from baselith.core.nlp.models import get_embedder
         from baselith.core.services.llm.service import get_llm_service
 
+        # Typed Any: its async ``encode`` is what the memory layer awaits, but
+        # ``EmbedderProtocol`` still describes the sync signature.
+        embedder: Any = LazyEmbedder(get_embedder, None)
+        provider = build_memory_provider("agent_memory")
+        if provider is not None and getattr(provider, "embedder", "") is None:
+            # One instance for both tiers: recall shares its query vector with
+            # the provider only when the two embedders are the same object.
+            provider.embedder = embedder  # type: ignore[attr-defined]
         return AgentMemory(
-            provider=build_memory_provider("agent_memory"),
+            provider=provider,
+            embedder=embedder,
             llm_service=get_llm_service(),
         )
     except Exception as exc:
@@ -148,8 +165,16 @@ def build_chat_memory() -> Any | None:
 
 
 def is_recordable(result: dict[str, Any]) -> bool:
-    """Whether an orchestrator result is a real answer worth remembering."""
-    return not result.get("error") and bool(result.get("response"))
+    """Whether an orchestrator result is a real answer worth remembering.
+
+    An error is not, and neither is a run paused for approval: its
+    ``response`` is the pause notice, not the assistant's turn.
+    """
+    return (
+        not result.get("error")
+        and not result.get("awaiting_approval")
+        and bool(result.get("response"))
+    )
 
 
 __all__ = [

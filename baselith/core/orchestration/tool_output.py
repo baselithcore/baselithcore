@@ -10,6 +10,8 @@ deterministic (no sampling) so replayed trajectories stay stable.
 import os
 import re
 
+from baselith.core.utils.env_flags import env_bool
+
 __all__ = [
     "DEFAULT_TOOL_OUTPUT_MAX_CHARS",
     "UNTRUSTED_OUTPUT_SYSTEM_RULE",
@@ -21,7 +23,6 @@ __all__ = [
 ]
 
 _SCAN_ENV = "BASELITH_INDIRECT_SCAN_TOOL_OUTPUT"
-_DISABLED_VALUES = frozenset({"0", "false", "no", "off"})
 
 #: Opening/closing markers of the untrusted-content envelope. The model is told
 #: (see :data:`UNTRUSTED_OUTPUT_SYSTEM_RULE`) that anything between them is data
@@ -80,10 +81,7 @@ UNTRUSTED_OUTPUT_SYSTEM_RULE = (
 
 def _scan_enabled() -> bool:
     """Whether the indirect-injection scan runs. On unless killed explicitly."""
-    raw = os.environ.get(_SCAN_ENV)
-    if raw is None:
-        return True
-    return raw.strip().lower() not in _DISABLED_VALUES
+    return env_bool(_SCAN_ENV, True)
 
 
 def sanitize_tool_output(text: str, *, source: str) -> str:

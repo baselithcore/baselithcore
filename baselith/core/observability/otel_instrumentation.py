@@ -118,11 +118,9 @@ def _fastapi_exclude_spans() -> list[str] | None:
     installed instrumentation predates ``exclude_spans``: passing an unknown
     keyword would raise and disable FastAPI tracing altogether.
     """
-    if os.getenv("BASELITH_OTEL_ASGI_SUB_SPANS", "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-    }:
+    from baselith.core.utils.env_flags import env_bool
+
+    if env_bool("BASELITH_OTEL_ASGI_SUB_SPANS", False):
         return None
     try:
         import inspect

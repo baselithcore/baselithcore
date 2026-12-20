@@ -38,6 +38,7 @@ from baselith.core.reasoning.history import (
     compact_message_history,
     history_token_budget,
     message_token_size,
+    strip_thinking,
 )
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -252,7 +253,11 @@ async def summarize_message_history(
         has_summary,
         len(history) - cut,
     )
-    return [history[0], _summary_message(summary), *history[cut:]]
+    # The kept tail's thinking blocks were signed over the turns just folded
+    # into the summary; replaying them would fail the provider's history check.
+    return strip_thinking(
+        [history[0], _summary_message(summary), *history[cut:]], start=1
+    )
 
 
 async def compact_history_for_loop(

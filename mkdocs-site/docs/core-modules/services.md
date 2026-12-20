@@ -167,8 +167,8 @@ print(result.text)                     # any assistant text
 
 A forced choice (`ANY` or `forced(...)`) is relaxed to `auto`, with an
 `anthropic_forced_tool_choice_downgraded` warning, on the Anthropic models that
-reject it with a 400: Fable 5.1, Mythos 5.1 and Sonnet 5.5 (Haiku 5.5 accepts
-it). The list lives in
+reject it with a 400: Fable 5.1 and 5.2, Mythos 5.1 and 5.2, Opus 5.5 and
+Sonnet 5.5 (Haiku 5.5 accepts it). The list lives in
 `model_capabilities.py`, and a newer model id needs its own row there (and in
 `models/pricing.py`), because the longest-prefix match would otherwise give it
 the settings of the shorter family id.
@@ -301,6 +301,21 @@ within a 1:3–3:1 ratio; earlier models only their fixed sizes).
 | vLLM (`tools` + `response_format` json_schema, guided decoding) | ✅ when the server runs `--enable-auto-tool-choice` (`LLM_VLLM_NATIVE_TOOLS`) |
 | Gemini (`function_declarations` + `response_schema`) | ✅ (optional extra `[gemini]`) |
 | HuggingFace | ❌ (fallback only) |
+
+**Gemini errors and finish reasons.** `GeminiProvider` holds its key as a
+`SecretStr` and unwraps it only to build the SDK client. SDK failures go
+through `map_gemini_exception` onto the shared error taxonomy:
+`APIError.code` 429 becomes `LLMRateLimitError`, 5xx `LLMServerError`, other
+4xx a breaker-neutral `LLMClientError`, and httpx/aiohttp timeouts and
+connection failures `LLMTimeoutError` / `LLMConnectionError`. So transient
+failures are retried and a bad request never opens the circuit breaker. The
+first candidate's finish reason is mapped by `gemini_stop`: `MAX_TOKENS` is
+`max_tokens` (logged as truncated on the text paths), the safety-type reasons
+(`SAFETY`, `RECITATION`, `BLOCKLIST`, `PROHIBITED_CONTENT`, `SPII` and the
+`IMAGE_*` variants) and a blocked prompt are `refusal`. A refusal raises
+`LLMRefusalError` unless the caller passes `allow_refusal=True`, as with
+Anthropic and OpenAI. `generate_structured` reports the mapped stop reason and
+leaves the policy to `apply_stop_reason`.
 
 When native tools are off or the provider lacks support, `generate()` falls back
 to **prompt coercion**: the tool catalog (and any response schema) is injected
@@ -1208,7 +1223,7 @@ print(tracker.get_usage())
 # {"tokens_used": 150, "max_tokens": 10000, "remaining": 9850}
 ```
 
-Token estimation uses `tiktoken` when available (exact count per model encoding), with an intelligent character-class heuristic as fallback (different ratios for English prose, code, and CJK text). The implementation is shared via `baselith.core.utils.tokens`. The tiktoken encoder is never loaded on a running event loop (its first load reads, or downloads, the BPE file): a sync `estimate_tokens` call there starts a one-shot background load and uses the heuristic until it lands, while `estimate_tokens_async` awaits the load in a worker thread and returns the exact count.
+Token estimation uses `tiktoken` when available (exact count per model encoding), with an intelligent character-class heuristic as fallback (different ratios for English prose, code, and CJK text). The implementation is shared via `baselith.core.utils.tokens`. The tiktoken encoder is never loaded on a running event loop (its first load reads, or downloads, the BPE file): a sync `estimate_tokens` call there starts a one-shot background load and uses the heuristic until it lands, while `estimate_tokens_async` awaits the load in a worker thread and returns the exact count. Every generation path (text, streaming, `generate()`, `generate_messages()` and the event stream) passes the resolved model id to `estimate_tokens_async` for its pre-call prompt estimate, so a `claude*` model gets the Claude tokenizer factor (1.2x the cl100k count) and, with `BASELITH_EXACT_TOKEN_COUNTING=true`, the exact count from the Anthropic token-counting endpoint.
 
 !!! note "Enforced per-request budget"
     Beyond token tracking, each `generate_response` call charges its **real USD
@@ -1490,11 +1505,26 @@ across workers through `RedisRateLimiter`. Off by default: when disabled the
 gate is a single cached-config read. Details and the full settings table:
 [Resilience → LLM call rate limit](resilience.md#llm-call-rate-limit).
 
+### Stop Reasons
+
+`baselith/core/services/llm/stop_reasons.py` holds one stop-reason policy for
+every generation path. A refusal raises `LLMRefusalError` unless the caller
+passes `allow_refusal=True`. A truncated answer is logged as
+`llm_response_truncated`, and on the paths that return an `LLMResult` it is
+flagged `truncated=True` rather than returned as complete. Three reasons count
+as truncation (`TRUNCATION_STOP_REASONS`): `max_tokens` (the output cap),
+OpenAI's `length` (the same condition), and `model_context_window_exceeded`.
+Claude 4.5 and later send the last one when prompt plus output filled the
+context window before the requested cap was reached. The text is still
+returned, so the caller decides whether a partial answer is usable.
+
 ### Extended Thinking / Reasoning Effort
 
 The Anthropic provider supports an optional per-call **thinking budget**. Match the budget to the cognitive load of the task — hard problems benefit from a private reasoning scratchpad, while simple, high-volume calls do not (over-provisioning thinking wastes tokens and can degrade output).
 
-It is **opt-in**: when neither `effort` nor `thinking_budget` is passed, behaviour is unchanged (no thinking block).
+It is **opt-in**: when neither `effort` nor `thinking_budget` is passed, the request carries no thinking configuration and the **provider default** applies. That default depends on the family. On the 5.x families (Opus 5 and 5.5, Sonnet 5 and 5.5, Haiku 5.5, Fable 5.x, Mythos 5.x) a request without `thinking` runs adaptive thinking at the family's default effort. On Opus 4.8 / 4.7 and older it means no thinking. The capability table records this as `ModelCapabilities.thinking_on_by_default`.
+
+An explicit `effort="off"` is not the same as passing nothing. On a family where omitting `thinking` already means no thinking, it sends nothing. On a family that thinks by default it sends the smallest legal configuration: no `thinking` key and `output_config.effort = "low"`. Those families reject `{"type": "disabled"}`, and Sonnet 5.5 accepts its `between_tools` switch only under extra constraints, so the lowest effort tier is as far down as a request can go. Without this, an "off" call on a 5.x model thought at its default effort, which is harder than a `low` call. A `thinking_budget` above zero overrides `off`.
 
 ```python
 from baselith.core.services.llm.thinking import resolve_thinking, EffortLevel
@@ -1510,12 +1540,12 @@ text, tokens = await provider.generate(prompt, model, thinking_budget=8000)
 
 | Effort | Budget (tokens) | Typical task |
 | ------ | --------------- | ------------ |
-| `off`    | 0      | Simple Q&A, classification, routing |
+| `off`    | 0 (5.x families: `output_config.effort = "low"`) | Simple Q&A, classification, routing |
 | `low`    | 3 000  | Writing, summarization |
 | `medium` | 6 000  | Code implementation, debugging |
 | `high`   | 12 000 | Security review, architecture, hard reasoning |
 
-When enabled, the provider sets `temperature=1` and grows `max_tokens` to leave room for the visible answer above the thinking budget (both required by the Messages API).
+When enabled on a family that takes the legacy budget form, the provider sets `temperature=1` and grows `max_tokens` to leave room for the visible answer above the thinking budget (both required by the Messages API). Adaptive families get `thinking: {"type": "adaptive"}` plus `output_config.effort` instead, and never a `temperature`.
 
 #### Effort by task category
 
@@ -1531,7 +1561,12 @@ the default tier for that category
 | `summarization` | `low` |
 | `classification`, `embedding` | `off` |
 
-An explicit `effort=` argument always wins. Only providers with a thinking
+An explicit `effort=` argument always wins. A category whose default is `off`
+reaches the provider as `effort="off"` (rendered as described above), not as a
+missing argument; a category not in the table sends no `effort`, so the
+provider default applies. The derivation runs on `generate_response()` only:
+`generate()`, `generate_messages()` and the streaming paths take no `effort`
+argument and always use the provider default. Only providers with a thinking
 API honour the hint (currently Anthropic); the OpenAI provider strips it, and
 the selective-kwargs providers (Ollama, HuggingFace, Gemini) ignore it. The
 applied tier is recorded on the LLM span as
@@ -1829,8 +1864,8 @@ ignores unknown keys, so setting either variable had no effect. See
 
 The key is built by `_search_cache_key()` and covers **every input that can
 change the rows**. Its shape is
-`<collection>:<tenant_id>:<retrieval_limit>:<fingerprint>:rr=<rerank>`, where
-the fingerprint is the leading 32 hex digits of a sha256 over:
+`<collection>:<tenant_id>:<retrieval_limit>:<fingerprint>:rr=<rerank>:g=<generation>`,
+where the fingerprint is the leading 32 hex digits of a sha256 over:
 
 1. the **full** query vector, packed as little-endian doubles;
 2. every provider kwarg — the injected `tenant_id`, a `query_filter`, a
@@ -1844,6 +1879,29 @@ the fingerprint is the leading 32 hex digits of a sha256 over:
 Note `retrieval_limit`, not `k`: a re-ranked search deepens retrieval to
 `max(k * 3, 20)`, and the cached rows are what the provider was actually asked
 for.
+
+**Writes invalidate.** `<generation>` is the write generation of the
+(tenant, collection) pair, and every write moves it: `index()` after its
+upsert lands, `delete_document()`, `delete_documents()`, `delete_collection()`,
+and the knowledge API's trim of an older, longer version's tail
+(`knowledge._trim_stale_chunks`, which writes past the service). A query
+repeated after an ingest therefore sees the new rows at once, and a deleted
+document's chunk text is not served from the cache for the rest of the TTL.
+Code that writes through `service.provider` directly calls
+`VectorStoreService.invalidate_search_cache(collection)` itself.
+
+The generation has two halves, `<local>.<shared>`. `<local>` is a counter in
+the `SearchOrchestrator` (this process's writes; it moves even when Redis is
+unreachable, which also covers the pending rows below). `<shared>` is a random
+token stored in the search cache itself under `gen:<collection>:<tenant_id>`,
+so a write on one worker invalidates every worker; a random token rather than
+an increment, so two concurrent writes can never land on the same value. The
+token lives `max(24 h, 2 × search_cache_ttl)`: when it expires the generation
+reads as "none" again, which is only safe once nothing cached under "none" can
+still be alive. The generation is read **before** the provider is searched, so
+a search that races a write stores its rows under the old generation, where
+nobody looks for them. Old entries are never deleted; they expire on their TTL.
+Reading the shared token costs one extra cache round trip per cached search.
 
 The re-rank step itself (`baselith/core/services/retrieval/reranker.py`) scores pairs
 through `baselith.core.nlp.rerank.score_pairs` on the bounded inference pool
@@ -2128,6 +2186,21 @@ notes = await vision.analyze_audio(
 
 Provider selection mirrors the image path exactly: explicit `provider=`
 argument, else the service default.
+
+**Reading the answer.** Image, document and audio backends read the reply by
+block type, never by position: Anthropic text blocks are selected by
+`type == "text"` and joined (a reply can open with `thinking` blocks), and
+every non-thought Gemini text part is joined. The stop reason is checked
+before the text is returned. A refusal (Anthropic `refusal`, an OpenAI
+`refusal` field or `content_filter`, a Gemini safety-type finish reason or
+blocked prompt) raises `LLMRefusalError`. An answer cut short (Anthropic
+`max_tokens` / `model_context_window_exceeded`, OpenAI `length`, Gemini
+`MAX_TOKENS`) raises `VisionTruncatedError` (in
+`baselith/core/services/vision/backends.py`), which carries `stop_reason` and
+the `partial_content`. Image requests take their cap from
+`VisionRequest.max_tokens` (default `1024`); document and audio calls use a
+fixed 1024-token cap. The Gemini key is sent in the `x-goog-api-key` header, never as a `?key=`
+query parameter, so URL logging cannot record it.
 
 **Fail-closed content models.** `DocumentContent` takes exactly one of
 `data` (raw bytes) or `uri` (publicly reachable URL); `AudioContent` is

@@ -18,7 +18,12 @@ differences are *400 errors*, not degradations:
   default has to be the value no family refuses;
 * ``output_config.effort`` gained ``xhigh``/``max`` on Opus 4.7+, Sonnet 5 and
   Fable 5.x only;
-* Fable 5.1, Mythos 5.1 and Sonnet 5.5 reject a forced ``tool_choice``.
+* Fable 5.1/5.2, Mythos 5.1/5.2, Opus 5.5 and Sonnet 5.5 reject a forced
+  ``tool_choice``;
+* on the 5.x families a request that omits ``thinking`` runs adaptive
+  thinking at the family's default effort, and several of them refuse
+  ``{"type": "disabled"}`` — on Opus 4.8/4.7 and older, omitting it means no
+  thinking (``thinking_on_by_default``).
 
 Encoding that as a lookup table — pure data, no I/O, no SDK import — keeps the
 knowledge in one reviewable place instead of scattered ``if model.startswith``
@@ -34,9 +39,10 @@ Matching is by **longest** model-id prefix after normalisation, so
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 
+from baselith.core.models.pricing import normalise_model_id
 from baselith.core.observability.logging import get_logger
 
 __all__ = [
@@ -113,12 +119,19 @@ class ModelCapabilities:
             may be sent at all (a 400 on the families that dropped them).
         supports_effort_levels: Accepted ``output_config.effort`` values.
         rejects_forced_tool_choice: True when ``tool_choice`` of ``any``/
-            ``tool`` returns 400 (Fable 5.1 / Mythos 5.1).
+            ``tool`` returns 400 (Fable 5.1/5.2, Mythos 5.1/5.2, Opus 5.5,
+            Sonnet 5.5).
         default_max_tokens: Output cap to send when the caller gave none.
         default_stream_max_tokens: Same, for a streaming request.
         max_output_tokens: The family's hard ceiling. Anything above it is
             rejected, so a request (or a thinking budget grown to fit one) is
             clamped to it rather than sent and refused.
+        thinking_on_by_default: True when a request that sends no
+            ``thinking`` param still thinks (adaptive, at the family's default
+            effort). "No thinking param" is then not "thinking off", so an
+            explicit off request is rendered as the lowest effort tier
+            instead (see :meth:`ThinkingPlan.to_kwargs
+            <baselith.core.services.llm.thinking.ThinkingPlan.to_kwargs>`).
     """
 
     thinking_mode: ThinkingMode = ThinkingMode.BUDGET
@@ -128,6 +141,7 @@ class ModelCapabilities:
     default_max_tokens: int = _DEFAULT_MAX_TOKENS
     default_stream_max_tokens: int = _DEFAULT_STREAM_MAX_TOKENS
     max_output_tokens: int = _MAX_OUTPUT_TOKENS
+    thinking_on_by_default: bool = False
 
 
 #: Families that speak adaptive thinking and refuse sampling params.
@@ -142,6 +156,11 @@ _MODERN_NO_FORCED_TOOLS = ModelCapabilities(
     supports_sampling_params=False,
     supports_effort_levels=_EXTENDED_EFFORTS,
     rejects_forced_tool_choice=True,
+)
+#: The 5.x families: omitting ``thinking`` runs adaptive thinking.
+_MODERN_5 = replace(_MODERN, thinking_on_by_default=True)
+_MODERN_5_NO_FORCED_TOOLS = replace(
+    _MODERN_NO_FORCED_TOOLS, thinking_on_by_default=True
 )
 #: The 4.6 generation: adaptive recommended, sampling still accepted, no xhigh.
 _GEN_4_6 = ModelCapabilities(
@@ -192,27 +211,39 @@ _MODERN_UNLISTED = ModelCapabilities(
     supports_sampling_params=False,
     supports_effort_levels=_BASE_EFFORTS,
 )
+#: An unlisted ``claude-*`` 5.x id: every listed 5.x family thinks when the
+#: ``thinking`` param is omitted, so a new one is assumed to as well. The
+#: assumption is cheap to be wrong about: an explicit off request becomes
+#: ``output_config.effort = "low"``, which every adaptive family accepts.
+_MODERN_UNLISTED_5 = replace(_MODERN_UNLISTED, thinking_on_by_default=True)
 
-#: Model-id prefix → capabilities. Longest matching prefix wins.
+#: Model-id prefix → capabilities. Longest matching prefix wins, so every
+#: ``-5-N`` release needs its own row or it inherits the shorter ``-5`` one.
 _TABLE: dict[str, ModelCapabilities] = {
-    "claude-fable-5-1": _MODERN_NO_FORCED_TOOLS,
-    "claude-fable-5": _MODERN,
-    "claude-mythos-5-1": _MODERN_NO_FORCED_TOOLS,
-    "claude-mythos-5": _MODERN,
-    "claude-opus-5": _MODERN,
+    # Fable 5.2 / Mythos 5.2 reject a forced ``tool_choice``, like 5.1.
+    "claude-fable-5-2": _MODERN_5_NO_FORCED_TOOLS,
+    "claude-fable-5-1": _MODERN_5_NO_FORCED_TOOLS,
+    "claude-fable-5": _MODERN_5,
+    "claude-mythos-5-2": _MODERN_5_NO_FORCED_TOOLS,
+    "claude-mythos-5-1": _MODERN_5_NO_FORCED_TOOLS,
+    "claude-mythos-5": _MODERN_5,
+    # Opus 5.5 rejects a forced ``tool_choice`` (Opus 5 does not).
+    "claude-opus-5-5": _MODERN_5_NO_FORCED_TOOLS,
+    "claude-opus-5": _MODERN_5,
+    # Opus 4.8 / 4.7: omitting ``thinking`` means no thinking.
     "claude-opus-4-8": _MODERN,
     "claude-opus-4-7": _MODERN,
     "claude-opus-4-6": _GEN_4_6,
     # Sonnet 5.5 rejects a forced ``tool_choice`` (Sonnet 5 does not); the longer
     # prefix keeps it off the ``claude-sonnet-5`` row below.
-    "claude-sonnet-5-5": _MODERN_NO_FORCED_TOOLS,
-    "claude-sonnet-5": _MODERN,
+    "claude-sonnet-5-5": _MODERN_5_NO_FORCED_TOOLS,
+    "claude-sonnet-5": _MODERN_5,
     "claude-sonnet-4-6": _GEN_4_6,
     # Haiku 5.5 is a modern family (adaptive thinking, no sampling params, every
     # effort tier up to ``max``, 128K output) and, unlike Sonnet 5.5, takes a
     # forced ``tool_choice``. Without a row it would be guessed modern and lose
     # the ``xhigh``/``max`` tiers.
-    "claude-haiku-5-5": _MODERN,
+    "claude-haiku-5-5": _MODERN_5,
     "claude-haiku-4-5": _HAIKU_4_5,
     "claude-3-5-sonnet": _LEGACY_8K,
     "claude-3-5-haiku": _LEGACY_8K,
@@ -226,16 +257,10 @@ _TABLE: dict[str, ModelCapabilities] = {
 _VERSION_RE = re.compile(r"claude-[a-z]+-(\d+)(?:-(\d+))?")
 
 
-def _normalise(model: str) -> str:
-    """Lowercase the id and strip vendor prefixes/suffixes around the family.
-
-    Bedrock and Vertex expose the same models under decorated ids
-    (``us.anthropic.claude-opus-5-v1:0``); matching the bare family name keeps
-    one table valid for all three serving backends.
-    """
-    text = (model or "").strip().lower()
-    index = text.find("claude-")
-    return text[index:] if index > 0 else text
+#: Lowercase the id and strip the vendor prefix before the family name. One
+#: normaliser, owned by the pricing table, so a decorated id names the same
+#: model to both tables.
+_normalise = normalise_model_id
 
 
 def listed_capabilities_for(model: str) -> ModelCapabilities | None:
@@ -297,7 +322,9 @@ def _infer_unlisted(normalised: str) -> ModelCapabilities:
         return _LEGACY
     major = int(match.group(1))
     minor = int(match.group(2) or 0)
-    if major >= 5 or (major == 4 and minor >= 7):
+    if major >= 5:
+        return _MODERN_UNLISTED_5
+    if major == 4 and minor >= 7:
         return _MODERN_UNLISTED
     return _LEGACY
 

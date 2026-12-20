@@ -325,7 +325,9 @@ async def generate_messages(
 
         # Estimated from the transcript: the pre-call middleware ledger only
         # needs a size, and the provider's metered split replaces it below.
-        input_tokens = await estimate_tokens_async(render_as_prompt(messages))
+        input_tokens = await estimate_tokens_async(
+            render_as_prompt(messages), resolved_model
+        )
         report_tokens_to_middleware(input_tokens, model="input")
         if service.cost_tracker:
             service.cost_tracker.track_tokens(input_tokens, model="input")
@@ -419,7 +421,8 @@ async def generate_messages(
                 result=LLMResult(
                     text=partial or None,
                     stop_reason="error",
-                    tokens_used=input_tokens + await estimate_tokens_async(partial),
+                    tokens_used=input_tokens
+                    + await estimate_tokens_async(partial, serving_model),
                 ),
                 input_tokens=input_tokens,
                 started=started,

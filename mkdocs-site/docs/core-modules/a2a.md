@@ -367,7 +367,8 @@ The nonce is bound into the MAC and is **single-use** within the skew window,
 so a captured request cannot be replayed. A nonce-less request — even with a
 valid legacy MAC — is refused unless the operator opts into the deprecated
 compatibility window with `BASELITH_A2A_ALLOW_LEGACY_NONCELESS=true` while
-older peers are upgraded. The single-use ledger is **Redis-backed** (one
+older peers are upgraded. (This flag and `BASELITH_A2A_ALLOW_UNAUTHENTICATED`
+are read by the shared boolean parser, see [Configuration › Boolean environment flags](config.md#boolean-environment-flags).) The single-use ledger is **Redis-backed** (one
 atomic `SET NX EX` per nonce, key prefix `baselith:a2a:nonce:`) when the
 deployment's cache backend is genuinely Redis (`CACHE_BACKEND=redis` with a
 `CACHE_REDIS_URL` set), which makes single-use hold **across replicas**.

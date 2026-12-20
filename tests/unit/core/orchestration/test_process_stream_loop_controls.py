@@ -92,7 +92,7 @@ async def test_completed_stream_is_written_to_memory(monkeypatch):
     monkeypatch.setattr(
         orch,
         "_schedule_memory_write",
-        lambda q, text, intent: writes.append((q, text, intent)),
+        lambda q, text, intent, context=None: writes.append((q, text, intent)),
     )
 
     async def no_recall(*_a: Any, **_k: Any) -> None:

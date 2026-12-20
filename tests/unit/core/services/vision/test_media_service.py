@@ -65,7 +65,7 @@ class TestAnthropicDocument:
         with patch("httpx.AsyncClient") as mock_client_cls:
             mock_client = _mock_httpx_response(
                 {
-                    "content": [{"text": "A summary"}],
+                    "content": [{"type": "text", "text": "A summary"}],
                     "usage": {"input_tokens": 10, "output_tokens": 5},
                 }
             )
@@ -95,7 +95,9 @@ class TestAnthropicDocument:
     @pytest.mark.asyncio
     async def test_url_document_block(self, vision_service):
         with patch("httpx.AsyncClient") as mock_client_cls:
-            mock_client = _mock_httpx_response({"content": [{"text": "ok"}]})
+            mock_client = _mock_httpx_response(
+                {"content": [{"type": "text", "text": "ok"}]}
+            )
             mock_client_cls.return_value = mock_client
 
             await vision_service.analyze_document(

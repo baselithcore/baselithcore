@@ -27,6 +27,7 @@ from typing import Any
 
 from baselith.core.compliance.profile_sources import registered_profile_sources
 from baselith.core.observability.logging import get_logger
+from baselith.core.utils.env_flags import env_bool
 
 logger = get_logger(__name__)
 
@@ -380,8 +381,6 @@ def enforce_profile(profile: ComplianceProfile | str | None = None) -> ProfileRe
     regulated deployments where starting up mis-configured is worse than not
     starting at all.
     """
-    import os
-
     report = evaluate_profile(profile)
     if report.profile is ComplianceProfile.OFF or report.satisfied:
         if report.profile is not ComplianceProfile.OFF:
@@ -406,11 +405,7 @@ def enforce_profile(profile: ComplianceProfile | str | None = None) -> ProfileRe
             gap.actual,
             gap.why,
         )
-    strict = os.getenv("BASELITH_COMPLIANCE_PROFILE_STRICT", "").lower() in (
-        "1",
-        "true",
-        "yes",
-    )
+    strict = env_bool("BASELITH_COMPLIANCE_PROFILE_STRICT", False)
     if strict:
         raise ComplianceProfileError(report)
     return report

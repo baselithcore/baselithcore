@@ -6,7 +6,7 @@ Moved out of ``baselith.core.config.services`` (module size cap), which re-expor
 
 import logging
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import SettingsConfigDict
 
 from baselith.core.config._aliased import AliasedSettings
@@ -87,7 +87,11 @@ class ChatConfig(AliasedSettings):
 
     reranker_model: str = Field(
         default="cross-encoder/ms-marco-MiniLM-L-6-v2",
-        description="Reranker model name",
+        description=(
+            "Reranker model name. Left unset while a rerank server is "
+            "configured (BASELITH_RERANK_URL, remote backend), it resolves to "
+            "the served model (BASELITH_RERANK_MODEL)"
+        ),
     )
 
     # Max documents to pass to the reranker engine.
@@ -116,6 +120,26 @@ class ChatConfig(AliasedSettings):
         alias="CHAT_SERVICE_CONFIG_FILE",
         description="Path to an external YAML/JSON chat config file",
     )
+
+    @model_validator(mode="after")
+    def _default_reranker_follows_the_server(self) -> "ChatConfig":
+        """Use the served reranker when ``CHAT_RERANKER_MODEL`` was left unset.
+
+        The reranker factories go remote only when the requested model equals
+        ``BASELITH_RERANK_MODEL``. With the field at its default
+        (``ms-marco-MiniLM``) and a server serving ``bge-reranker-v2-m3``,
+        they skipped the configured server and loaded MiniLM in-process
+        whenever sentence-transformers was installed. A value set explicitly,
+        in the environment or in code, is always kept.
+        """
+        if "reranker_model" in self.model_fields_set:
+            return self
+        from baselith.core.config.inference import get_rerank_config
+
+        rerank = get_rerank_config()
+        if rerank.backend == "remote" and rerank.url:
+            self.reranker_model = rerank.model
+        return self
 
 
 _chat_config: ChatConfig | None = None

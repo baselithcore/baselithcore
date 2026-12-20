@@ -674,6 +674,11 @@ tree hashed differently before and after compiling. Enforcement is controlled by
 | `BASELITH_SKIP_INTEGRITY_CHECK=true` | Dev escape hatch: skip hash verification. Ignored in production and when strict mode is on. |
 | `BASELITH_ALLOW_UNSIGNED_IN_PROD=true` | Opt out of the production fail-closed default (below) and allow unsigned plugins in production — insecure. |
 
+These flags, and the `BASELITH_ENFORCE_PLUGIN_*` switches below, are read by
+the shared boolean parser: `1`/`true`/`yes`/`on` and `0`/`false`/`no`/`off`,
+and an unrecognised value keeps the flag's default and logs a warning
+([Configuration › Boolean environment flags](config.md#boolean-environment-flags)).
+
 **Production is fail-closed by default.** In a production environment
 `verify_plugin_integrity` refuses to load a plugin that declares no
 `integrity_sha256`, unless the explicit `BASELITH_ALLOW_UNSIGNED_IN_PROD=true`

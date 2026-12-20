@@ -23,13 +23,13 @@ two ways, but without the marker dependency: a handshake carries no
 ``Request`` parameter does not resolve on a WebSocket scope. The ``/v1``
 path is the canonical one; the unprefixed one is deprecated in the docs only.
 
-``API_V1_ENABLED=false`` turns the ``/v1`` copies off; the unprefixed paths
-are then the only ones and are not marked deprecated.
+``API_V1_ENABLED=false`` (or ``0``/``no``/``off``) turns the ``/v1`` copies
+off; the unprefixed paths are then the only ones and are not marked
+deprecated. Any other value, ``on`` included, keeps them mounted.
 """
 
 from __future__ import annotations
 
-import os
 from collections.abc import Iterable
 from typing import Any, Final
 
@@ -60,8 +60,16 @@ async def mark_deprecated_path(request: Request) -> None:
 
 
 def api_v1_enabled() -> bool:
-    """Whether the ``/v1`` copies are mounted (``API_V1_ENABLED``, default on)."""
-    return os.getenv("API_V1_ENABLED", "true").strip().lower() in ("1", "true", "yes")
+    """Whether the ``/v1`` copies are mounted (``API_V1_ENABLED``, default on).
+
+    Parsed by :func:`baselith.core.utils.env_flags.env_bool`: only an explicit
+    ``0``/``false``/``no``/``off`` unmounts ``/v1``; an unrecognised value
+    keeps the default and logs a warning.
+    """
+    # Lazy: ``baselith.core.utils`` sits on a less stable tier than this package.
+    from baselith.core.utils.env_flags import env_bool
+
+    return env_bool("API_V1_ENABLED", True)
 
 
 def legacy_include_kwargs() -> dict[str, Any]:

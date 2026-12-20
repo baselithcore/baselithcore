@@ -105,7 +105,11 @@ class ExecutionMixin:
         return set_plugin_context(owner) if owner else None
 
     def _schedule_memory_write(
-        self, query: str, response_text: str, intent: str | None
+        self,
+        query: str,
+        response_text: str,
+        intent: str | None,
+        context: dict[str, Any] | None = None,
     ) -> None:
         """Persist the interaction to memory off the request path.
 
@@ -116,7 +120,7 @@ class ExecutionMixin:
             schedule_memory_write,
         )
 
-        schedule_memory_write(self, query, response_text, intent)
+        schedule_memory_write(self, query, response_text, intent, context)
 
     # This is provided by IntentMixin
     async def classify_intent_async(self, query: str) -> str:
@@ -367,11 +371,14 @@ class ExecutionMixin:
             result = await guard_output_async(result)
             result[_OUTPUT_GUARDED_KEY] = True
 
-            # 3. Save Interaction to Memory — in the background. Each write
-            #    is an embedding + vector upsert; awaiting them here adds two
-            #    round trips of latency AFTER the answer is already computed.
+            # 3. Save Interaction to Memory — in the background. The exchange
+            #    is one EPISODIC item owned by the caller; with a persistent
+            #    provider that is an embedding + vector upsert, which awaiting
+            #    here would add AFTER the answer is already computed.
             if self.memory_manager:
-                self._schedule_memory_write(query, result.get("response", ""), intent)
+                self._schedule_memory_write(
+                    query, result.get("response", ""), intent, context
+                )
 
             # Stage the completion event: process() emits it after the output
             # guard, so it carries the text the user received (_flow_events).

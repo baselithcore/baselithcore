@@ -160,11 +160,31 @@ spec:
               together and nothing here needs changing.
         {{- end }}
         {{- if not (has "BaselithcoreLlmErrorRatio" $off) }}
+        # Failed calls over all calls. The LLM service records the duration
+        # histogram only for a call that returned, so "all calls" is its
+        # `_count` plus the failures; the failure counter is emitted by the
+        # tracer when an exception leaves a `chat` span, after any fallback
+        # chain has had its turn. Both sides are LLM calls only: embedding
+        # calls share the histogram under gen_ai_operation_name="embeddings".
+        #
+        # Budget and quota refusals are counted under their own error_type and
+        # left out here: a tenant hitting its cap is policy working, not a
+        # provider failing.
+        #
+        # The denominator contains the numerator, so the ratio stays within
+        # [0, 1]; `clamp_min(..., 1e-9)` only turns an idle deployment's 0/0
+        # into 0. A floor of 1 (the HTTP alerts' idiom) would be wrong here:
+        # it is 1 call per second, and on a deployment making fewer LLM calls
+        # than that it would shrink every ratio below the threshold.
         - alert: BaselithcoreLlmErrorRatio
           expr: |-
             (
-              (sum(rate(mas_llm_errors_total{namespace="{{ $ns }}"}[10m])) or vector(0))
-              / clamp_min(sum(rate(mas_llm_requests_total{namespace="{{ $ns }}"}[10m])), 1)
+              (sum(rate(mas_llm_errors_total{namespace="{{ $ns }}",error_type!~".*(Budget|Quota)Exceeded.*"}[10m])) or vector(0))
+              / clamp_min(
+                  (sum(rate(mas_llm_errors_total{namespace="{{ $ns }}",error_type!~".*(Budget|Quota)Exceeded.*"}[10m])) or vector(0))
+                  + (sum(rate(gen_ai_client_operation_duration_seconds_count{namespace="{{ $ns }}",gen_ai_operation_name!="embeddings"}[10m])) or vector(0)),
+                  1e-9
+                )
             ) > {{ $t.llmErrorRatio }}
           for: 15m
           labels:
@@ -173,17 +193,25 @@ spec:
           annotations:
             summary: "More than {{ mulf $t.llmErrorRatio 100 }}% of LLM calls are failing in {{ $ns }}"
             description: >-
-              The `error_type` and `model` labels say whether this is one
-              model, one provider or the credential. A single failing model
+              Calls that failed after every fallback stage. The `error_type`
+              (exception class) and `model` labels of mas_llm_errors_total say
+              whether this is one model, one provider or the credential. A single failing model
               with a fallback chain behind it is not an incident; every model
               failing is.
         {{- end }}
         {{- if not (has "BaselithcoreLlmServedByFallback" $off) }}
+        # Fallback-served calls over the calls that returned (the duration
+        # histogram's `_count`, which a fallback-served call is part of, so
+        # the ratio stays within [0, 1]). Same 1e-9 floor as above, for the
+        # same reason.
         - alert: BaselithcoreLlmServedByFallback
           expr: |-
             (
               (sum(rate(mas_llm_fallback_served_total{namespace="{{ $ns }}"}[15m])) or vector(0))
-              / clamp_min(sum(rate(mas_llm_requests_total{namespace="{{ $ns }}"}[15m])), 1)
+              / clamp_min(
+                  (sum(rate(gen_ai_client_operation_duration_seconds_count{namespace="{{ $ns }}",gen_ai_operation_name!="embeddings"}[15m])) or vector(0)),
+                  1e-9
+                )
             ) > {{ $t.llmFallbackRatio }}
           for: 15m
           labels:

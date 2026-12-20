@@ -218,7 +218,7 @@ async def generate_structured(
         # Opt-in client-side call throttle (RESILIENCE_LLM_RATE_*).
         await acquire_llm_call_slot(service.config.provider)
 
-        input_tokens = await estimate_tokens_async(prompt)
+        input_tokens = await estimate_tokens_async(prompt, model)
         report_tokens_to_middleware(input_tokens, model="input")
         if service.cost_tracker:
             service.cost_tracker.track_tokens(input_tokens, model="input")

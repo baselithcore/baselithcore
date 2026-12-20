@@ -289,6 +289,9 @@ In **production** a bypass **refuses the boot** — a deployment that believes t
 database is isolating tenants and is wrong has no other moment to find out.
 Outside production, or with `BASELITH_ALLOW_RLS_BYPASS=true` (an auditable
 escape hatch, like `BASELITH_ALLOW_UNVALIDATED_HOST`), it logs at ERROR instead.
+The flag is read by the shared boolean parser, so `on`, `yes` and `1` also
+work, and an unrecognised value keeps it off with a warning
+([Configuration › Boolean environment flags](config.md#boolean-environment-flags)).
 With `DB_RLS_ENABLED` off the check is a no-op: nothing was claimed, so there is
 nothing to contradict.
 

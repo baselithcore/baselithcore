@@ -1,6 +1,5 @@
 """Semantic versioning utilities for plugin dependency management."""
 
-import os
 import re
 
 from packaging.version import InvalidVersion
@@ -308,10 +307,6 @@ def check_plugin_dependency(available_version: str, required_constraint: str) ->
         return False
 
 
-#: Values that explicitly *downgrade* a fail-closed gate to warn-only.
-_FALSEY = ("0", "false", "no", "off")
-
-
 def is_compat_enforcement_enabled() -> bool:
     """Whether to refuse loading version-incompatible plugins.
 
@@ -326,8 +321,9 @@ def is_compat_enforcement_enabled() -> bool:
     Returns:
         True unless the environment explicitly disables enforcement.
     """
-    raw = os.environ.get("BASELITH_ENFORCE_PLUGIN_COMPAT", "").strip().lower()
-    return raw not in _FALSEY
+    from baselith.core.utils.env_flags import env_bool
+
+    return env_bool("BASELITH_ENFORCE_PLUGIN_COMPAT", True)
 
 
 def check_plugin_compatibility(

@@ -137,7 +137,7 @@ async def test_analyze_anthropic(vision_service):
 
         mock_response = MagicMock()
         mock_response.json.return_value = {
-            "content": [{"text": "A dog"}],
+            "content": [{"type": "text", "text": "A dog"}],
             "usage": {"input_tokens": 10, "output_tokens": 5},
         }
         mock_response.raise_for_status = MagicMock()
@@ -319,7 +319,7 @@ async def test_http_client_reused_across_calls(vision_service):
 
         mock_response = MagicMock()
         mock_response.json.return_value = {
-            "content": [{"text": "ok"}],
+            "content": [{"type": "text", "text": "ok"}],
             "usage": {"input_tokens": 1, "output_tokens": 1},
         }
         mock_response.raise_for_status = MagicMock()

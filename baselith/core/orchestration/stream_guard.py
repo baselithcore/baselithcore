@@ -32,6 +32,7 @@ import re
 from collections.abc import AsyncIterator
 
 from baselith.core.observability.logging import get_logger
+from baselith.core.utils.env_flags import env_bool
 
 logger = get_logger(__name__)
 
@@ -95,18 +96,11 @@ def _output_moderation_active() -> bool:
     (``BASELITH_ORCHESTRATOR_GUARDRAILS``): disabling the pipeline bypasses
     streaming moderation exactly like the non-streaming output guard.
     """
-    import os
-
     from baselith.core.orchestration.guard_pipeline import _enabled
 
     if not _enabled():
         return False
-    if os.environ.get("BASELITH_MODERATION_OUTPUT", "").strip().lower() not in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    ):
+    if not env_bool("BASELITH_MODERATION_OUTPUT", False):
         return False
     from baselith.core.guardrails import moderation
 

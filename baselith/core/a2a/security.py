@@ -56,6 +56,7 @@ from baselith.core.a2a._nonce_ledger import (
     _RedisNonceLedger,
 )
 from baselith.core.observability.logging import get_logger
+from baselith.core.utils.env_flags import env_bool
 from baselith.core.utils.logsafe import sanitize_log_value
 
 logger = get_logger(__name__)
@@ -102,8 +103,7 @@ def legacy_nonceless_allowed() -> bool:
     explicit operator opt-in. Enabling it logs CRITICAL once so the weakened
     posture is never silent.
     """
-    raw = os.environ.get(_ENV_ALLOW_LEGACY_NONCELESS, "").strip().lower()
-    allowed = raw in ("1", "true", "yes", "on")
+    allowed = env_bool(_ENV_ALLOW_LEGACY_NONCELESS, False)
     global _warned_legacy_nonceless
     if allowed and not _warned_legacy_nonceless:
         logger.critical(
@@ -206,8 +206,7 @@ def unauthenticated_a2a_allowed() -> bool:
     """
     if not _is_production():
         return True
-    raw = os.environ.get(_ENV_ALLOW_UNAUTH, "").strip().lower()
-    return raw in ("1", "true", "yes", "on")
+    return env_bool(_ENV_ALLOW_UNAUTH, False)
 
 
 def warn_if_unauthenticated_in_production() -> None:

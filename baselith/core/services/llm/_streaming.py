@@ -84,7 +84,7 @@ async def stream_response(
         await acquire_llm_call_slot(service.config.provider)
 
         # Track input tokens (large prompts encode off the event loop)
-        stream_input_tokens = await estimate_tokens_async(prompt)
+        stream_input_tokens = await estimate_tokens_async(prompt, model)
         report_tokens_to_middleware(stream_input_tokens, model="input_stream")
         if service.cost_tracker:
             service.cost_tracker.track_tokens(stream_input_tokens, model="input_stream")

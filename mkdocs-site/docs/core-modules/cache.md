@@ -226,6 +226,18 @@ prompt under a different system prompt or model never hits another
 configuration's answer. Direct callers can pass their own `namespace=` to
 `set` / `get_similar` / `get_similar_with_score` the same way.
 
+`LLMService` skips the semantic cache entirely, for both lookup and store,
+when the prompt embeds retrieved or external content. It detects this by the
+untrusted-content envelope (`<untrusted_tool_output …>`), which the RAG
+handler, the chat prompt builder and the history renderer put around retrieved
+chunks, earlier turns and tool output. Such a prompt is mostly shared context
+and only a little question. Two different questions over the same chunks
+therefore match each other on the fingerprint tier (Jaccard above 0.8) and on
+the embedding tier (an audit measured a cosine of 0.97), and the second
+question would be served the first one's answer. The exact-match response
+cache keys on the whole prompt, context included, so it still serves a verbatim
+repeat. The check is in `baselith/core/services/llm/_semantic_scope.py`.
+
 !!! tip "Multi-Tenant Isolation"
     All LLM caching mechanisms (both exact-match `TTLCache` and `SemanticLLMCache`) automatically namespace their keys with the current `tenant_id` to prevent cross-tenant data leakage.
 

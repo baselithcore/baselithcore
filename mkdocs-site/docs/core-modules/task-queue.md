@@ -394,16 +394,33 @@ Lifecycle on the worker:
    `running`. Only the attempt that exhausts the budget — or a job enqueued
    without retries — marks `failed` and emits `agent.failed`. Pollers should
    stop on `completed`, `failed` or `cancelled` only.
-5. **Every attempt is the same durable run.** The run id is derived from the
+5. **A run that pauses for human approval is not completed.** When the
+   checkpointed run stops at an approval gate, the job records the status
+   `awaiting_approval` (message `Agent run <run_id> is awaiting approval`)
+   with the result `{answer, metadata, awaiting_approval: true, run_id,
+   pending_approval: {tool_name, category}}` — `answer` is only the pause
+   notice — and emits `agent.awaiting_approval` with the same fields.
+   `agent.completed` is never emitted for a pause. The job itself has ended,
+   so it stops counting against its tenant's
+   [in-flight cap](#admission-control-task_queue_max_queue_depth-task_queue_max_tenant_inflight).
+   Decide with `POST /approvals/{run_id}/decision` and resume with
+   `POST /approvals/{run_id}/resume`; that route resumes the run in the
+   request and returns its result, but does not update the task record or
+   emit a webhook, so the task stays `awaiting_approval`. If that resume is
+   interrupted and the recovery sweep finishes the run, the sweep's notifier
+   marks the task `completed` / `failed` and emits the terminal webhook.
+6. **Every attempt is the same durable run.** The run id is derived from the
    RQ job id (`agent_job_run_id(job_id)`), so a retry resumes the run's
    checkpoint — completed tool and LLM steps replay, the tool ledger matches
    the effects the failed attempt caused — instead of starting over, and a
    retry of a run that already completed returns its recorded answer (see
    [stable run ids](orchestration.md#stable-run-ids-for-chat-requests-and-queued-jobs)).
-6. **A worker that dies mid-run still reports.** The API's recovery sweep may
+7. **A worker that dies mid-run still reports.** The API's recovery sweep may
    finish the run first; the run carries a `task_queue.agent_run` completion
    notifier, so the sweep calls `notify_resumed_run`, which marks the
-   TaskTracker `completed` / `failed` and emits the same terminal webhook.
+   TaskTracker `completed` / `failed` (or `awaiting_approval`, with
+   `agent.awaiting_approval`, when the resumed run paused) and emits the same
+   terminal webhook.
    Delivery is at-least-once: a later RQ retry of the job returns the recorded
    answer and notifies again.
 

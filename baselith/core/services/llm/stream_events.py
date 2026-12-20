@@ -150,7 +150,7 @@ async def generate_stream_events(
     # branch above takes its slot inside ``service.generate``.
     await acquire_llm_call_slot(service.config.provider)
 
-    input_tokens = await estimate_tokens_async(prompt)
+    input_tokens = await estimate_tokens_async(prompt, model)
     report_tokens_to_middleware(input_tokens, model="input")
     if service.cost_tracker:
         service.cost_tracker.track_tokens(input_tokens, model="input")

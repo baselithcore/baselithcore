@@ -1225,6 +1225,31 @@ OTel `deployment.environment` resource attribute. Keep `ENVIRONMENT` itself on
 a known name too: `DEPLOYMENT_ENVIRONMENT` falls back to it, but so does the
 hardening gate.
 
+### Boolean environment flags {#boolean-environment-flags}
+
+A few dozen on/off switches are read straight from the environment rather
+than through a settings class: kill switches (`BASELITH_ORCHESTRATOR_GUARDRAILS`,
+`BASELITH_INDIRECT_SCAN_TOOL_OUTPUT`), fail-closed opt-outs
+(`BASELITH_ALLOW_UNSIGNED_IN_PROD`, `BASELITH_ALLOW_RLS_BYPASS`,
+`BASELITH_A2A_ALLOW_UNAUTHENTICATED`), `API_V1_ENABLED` and similar. They are
+parsed by one helper, `baselith.core.utils.env_flags.env_bool(name, default)`
+(a handful in the LLM, memory and indirect-injection modules still carry an
+equivalent parser of their own):
+
+| Value (case-insensitive, whitespace ignored) | Result |
+| --- | --- |
+| `1`, `true`, `yes`, `on` | `True` |
+| `0`, `false`, `no`, `off` | `False` |
+| unset or empty | the flag's default |
+| anything else | the flag's default, plus one `WARNING` naming the variable |
+
+Each call site used to carry its own truthy set, so the same spelling meant
+different things on different flags (`API_V1_ENABLED=on` unmounted `/v1`). A
+few env reads keep their own parsing on purpose: tri-state values
+(`DOCS_ENABLED`, `BASELITH_FLAG_<NAME>`), modes (`BASELITH_PLUGIN_PERMISSIONS`,
+`BASELITH_WORKFLOW_VERSION_PINNING`) and `A2A_ALLOW_INTERNAL_ENDPOINTS`, where
+an explicit value that is not truthy denies.
+
 ### Web concurrency and CPU thread pools
 
 `baselith/core/config/concurrency.py` is stdlib-only, like the runtime-environment

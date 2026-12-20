@@ -9,6 +9,11 @@ request on a worker, tracks its lifecycle in the TaskTracker (poll via
 of polling. Webhook delivery is best-effort — a webhook outage never fails
 a finished run.
 
+A run that pauses for human approval is neither: the job records the status
+``awaiting_approval`` (its result carries ``run_id`` and ``pending_approval``)
+and emits ``agent.awaiting_approval``. ``agent.completed`` keeps meaning the
+run produced its answer.
+
 Failure is terminal only on the last attempt. The scheduler enqueues with
 RQ ``Retry`` (``TASK_QUEUE_DEFAULT_RETRY_COUNT``), so an attempt that raises
 while the job still has ``retries_left`` is recorded as the non-terminal
@@ -46,6 +51,8 @@ logger = get_logger(__name__)
 
 AGENT_COMPLETED_EVENT = "agent.completed"
 AGENT_FAILED_EVENT = "agent.failed"
+#: The run paused for human approval: not a completion, not a failure.
+AGENT_AWAITING_APPROVAL_EVENT = "agent.awaiting_approval"
 
 
 def _get_tracker() -> Any:
@@ -84,9 +91,20 @@ async def notify_resumed_run(spec: dict[str, Any], result: dict[str, Any]) -> No
     :mod:`baselith.core.orchestration.run_completion`).
     """
     task_id = str(spec.get("task_id", ""))
-    if not task_id or result.get("awaiting_approval"):
-        return  # not terminal: the approval resume finishes it later
+    if not task_id:
+        return
     tracker = _get_tracker()
+    if result.get("awaiting_approval"):
+        # Not terminal: the approval resume finishes it later.
+        paused = _pause_payload(
+            str(result.get("response", "")),
+            dict(result.get("metadata") or {}),
+            result.get("run_id"),
+            result.get("pending_approval"),
+        )
+        await asyncio.to_thread(_mark_awaiting_approval, tracker, task_id, paused)
+        await _emit(AGENT_AWAITING_APPROVAL_EVENT, {"task_id": task_id, **paused})
+        return
     if result.get("error"):
         error = str(result.get("response", "agent run failed"))
         await asyncio.to_thread(tracker.mark_failed, task_id, error)
@@ -103,6 +121,33 @@ async def notify_resumed_run(spec: dict[str, Any], result: dict[str, Any]) -> No
         message="Agent run completed (resumed by recovery)",
     )
     await _emit(AGENT_COMPLETED_EVENT, {"task_id": task_id, **payload})
+
+
+def _pause_payload(
+    answer: str, metadata: dict[str, Any], run_id: Any, pending: Any
+) -> dict[str, Any]:
+    """The task result of a run paused for approval (the answer is the notice)."""
+    return {
+        "answer": answer,
+        "metadata": metadata,
+        "awaiting_approval": True,
+        "run_id": str(run_id) if run_id is not None else None,
+        "pending_approval": dict(pending) if isinstance(pending, dict) else None,
+    }
+
+
+def _mark_awaiting_approval(
+    tracker: Any, task_id: str, payload: dict[str, Any]
+) -> None:
+    """Record the paused run on the job: ``awaiting_approval``, with its run id."""
+    from baselith.core.task_queue.status import TaskStatus
+
+    tracker.set_status(
+        task_id,
+        TaskStatus.AWAITING_APPROVAL,
+        message=f"Agent run {payload.get('run_id')} is awaiting approval",
+        result=payload,
+    )
 
 
 async def _emit(event: str, data: dict[str, Any]) -> None:
@@ -172,6 +217,13 @@ def run_agent_task(
                 }
             },
         )
+        if getattr(response, "awaiting_approval", False) is True:
+            return _pause_payload(
+                response.answer,
+                dict(response.metadata or {}),
+                response.run_id,
+                response.pending_approval,
+            )
         return {
             "answer": response.answer,
             "metadata": dict(response.metadata or {}),
@@ -188,7 +240,9 @@ def run_agent_task(
                     AGENT_FAILED_EVENT, {"task_id": job_id, "error": str(exc)}
                 )
             raise
-        await _notify(AGENT_COMPLETED_EVENT, {"task_id": job_id, **payload})
+        paused = payload.get("awaiting_approval") is True
+        event = AGENT_AWAITING_APPROVAL_EVENT if paused else AGENT_COMPLETED_EVENT
+        await _notify(event, {"task_id": job_id, **payload})
         return payload
 
     try:
@@ -199,11 +253,15 @@ def run_agent_task(
         else:
             tracker.mark_failed(job_id, str(exc))
         raise
-    tracker.mark_completed(job_id, result=result, message="Agent run completed")
+    if result.get("awaiting_approval") is True:
+        _mark_awaiting_approval(tracker, job_id, result)
+    else:
+        tracker.mark_completed(job_id, result=result, message="Agent run completed")
     return result
 
 
 __all__ = [
+    "AGENT_AWAITING_APPROVAL_EVENT",
     "AGENT_COMPLETED_EVENT",
     "AGENT_FAILED_EVENT",
     "agent_job_run_id",

@@ -26,6 +26,7 @@ baselith/core/workflows/
 ├── serialization.py  # YAML/JSON loading and export (hardened)
 ├── catalog.py        # WorkflowCatalog — named definitions, directory-backed
 ├── runtime.py        # WorkflowRuntime — limits, history, approval pauses
+├── runtime_executor.py # Executor factory for catalog runs + run_budget (per-run LoopBudget)
 ├── triggers.py       # Inbound trigger signature verification (single-use, keyed on the parsed signature; shared across workers with CACHE_BACKEND=redis; verify_async keeps the shared claim off the event loop)
 ├── service.py        # WorkflowService — catalog + runtime + scheduler + MCP sync
 ├── mcp_tools.py      # Catalog workflows as MCP tools
@@ -720,6 +721,7 @@ code it calls.
 | **Cycles / evaluation loops** | Traversal is iterative, so a CONDITION edge looping back to an earlier node (generate → evaluate → refine) executes correctly; `WorkflowExecutor(max_steps=...)` (default 1000) fails a loop that never converges |
 | **Fail-fast**           | A failed node (after its retries) is recorded then re-raised, halting the run (status `FAILED`) |
 | **Context propagation** | Each node reads upstream output via `context.get_last_output()`; non-condition/parallel nodes follow the first outgoing edge |
+| **Run budget**          | A catalog run (`WorkflowRuntime`: workflows API, trigger, scheduler, MCP tool) is charged against its own `LoopBudget` from `run_budget()` in `runtime_executor.py`. That budget enforces the orchestrator's default dollar, token and wall-clock caps on the run's LLM calls. A run started inside an orchestrated request charges that request's budget instead. See [Workflow Catalog › Run budget](workflow-catalog.md#run-budget) |
 
 ### Durable execution (checkpoint replay)
 
