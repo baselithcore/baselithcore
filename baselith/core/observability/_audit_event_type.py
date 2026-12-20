@@ -41,6 +41,10 @@ class AuditEventType(str, Enum):
     # baselith.core.orchestration.checkpoint_approvals with the deciding principal.
     APPROVAL_DECISION = "approval.decision"
 
+    # An operator asked to stop a run (live, paused or orphaned). Emitted by
+    # baselith.core.orchestration.run_cancel with the authenticated principal.
+    RUN_CANCEL = "run.cancel"
+
     # Self-modification: any change the system makes to its own future
     # behavior (skill synthesis, prompt tuning, routing overrides).
     SELF_MODIFY_PROPOSE = "self_modify.propose"

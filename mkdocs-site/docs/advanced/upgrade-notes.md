@@ -15,6 +15,102 @@ v0.4.0 module moves, see the [Migration Guide](migration-guide.md).
 
 ---
 
+## A run can be cancelled and re-attached; a tool body can stop a run; the A2A wire follows spec 0.3.0; webhooks can carry the standard headers
+
+1. **`POST /runs/{run_id}/cancel`.** An operator (admin Basic Auth, like
+   `/approvals`) can now stop a run. It answers `200` with `cancelled` or
+   `already_finished`, or `202` with `cancel_requested` when the run executes
+   in this process or, with `BASELITH_RUN_EVENTS_BRIDGE=redis`, on another
+   replica. Without the bridge a run executing elsewhere answers `409`. Other
+   errors are `401`, `404`, `422` and `503`. A cancelled run is stored as
+   `failed` with `error: cancelled`, so no store or SDK enum changes, and the
+   call writes a `run.cancel` audit event. The stop is `asyncio` cancellation
+   of the executing task: a tool running on a worker thread finishes and its
+   result is discarded, and a remote MCP tool is not told to stop. See
+   [Orchestration](../core-modules/orchestration.md#cancelling-a-live-run).
+2. **`GET /runs/{run_id}/events` answers `404` for a run that does not
+   exist.** It used to hold the connection open and wait. A finished or paused
+   run now returns one synthetic frame with its state and closes; a live run is
+   tailed as before. A client that attached to a run id before starting it must
+   start it first. The Python and TypeScript SDK docstrings say so.
+3. **A tool body that raises run control now stops the run.** An
+   `ApprovalPendingError`, `BudgetExceededError` or `CheckpointConflictError`
+   raised inside a tool, in the typed `Agent` and in `ReActAgent`, used to be
+   turned into an error observation that the model could retry around. It now
+   pauses or ends the run exactly as it does when the gate raises it: the
+   checkpoint keeps `awaiting_approval`, the call is not recorded as a step and
+   the idempotency claim is released. A tool that wants the old behaviour
+   catches the exception and returns a failed `SkillResult`.
+4. **Deferred-tool reveals survive a durable resume.** `reveal_tools` results
+   are saved with the call's checkpoint step, so a resumed run offers the same
+   tools it had. A run resumed from a checkpoint written before this release
+   takes the old path once. The new opt-in `agent_tool()` exposes an agent as a
+   tool of another; depth is capped by `ORCHESTRATOR_AGENT_TOOL_MAX_DEPTH`
+   (default 3) and a cycle fails fast. See [Agent](../core-modules/agent.md).
+5. **The A2A wire follows spec 0.3.0.** Error codes moved: `TaskNotFound` is
+   `-32001` (was `-32003`), `TaskNotCancelable` `-32002` (was `-32004`),
+   `PushNotificationNotSupportedError` `-32003` (was `-32007`), and the HTTP `401`
+   body carries `-32010` (was `-32001`). `TaskStatus.timestamp` is an ISO 8601
+   string instead of a number, and `Message` carries `kind`, `taskId` and
+   `contextId`. The built-in client reads both the old and the new codes. A
+   peer that parses the old codes or the numeric timestamp must be updated, and
+   nodes that share a Postgres A2A task store must be upgraded together. The
+   1.0 binding is not implemented yet. See [A2A](../core-modules/a2a.md).
+6. **Webhooks can send the Standard Webhooks headers.** With
+   `WEBHOOK_STANDARD_HEADERS=true` every delivery also carries `webhook-id`,
+   `webhook-timestamp` and `webhook-signature`, which any Standard Webhooks
+   library verifies. The default is `false`: the wire does not change. New
+   endpoints get a `whsec_` secret that both headers accept; existing secrets
+   keep working, and `standard_webhooks_secret()` converts one for an official
+   library. The three `webhook-*` header names are reserved for the dispatcher
+   whether or not the setting is on, so an endpoint whose static headers use
+   one is refused at registration. A replayed delivery now keeps its original
+   `created_at`. See
+   [Webhooks](../core-modules/webhooks.md#standard-webhooks-headers).
+7. **Retrieval has two opt-in controls and a CI gate.**
+   `CHAT_MIN_RELEVANCE_SCORE` (default `0.0`, off) drops retrieved chunks
+   scoring under the floor; when none reaches it the default RAG handler gives
+   its fixed "no relevant documents" reply without calling the model.
+   `CHAT_QUERY_CONDENSATION` (`off` or `concat`, default `off`) searches a short
+   follow-up together with the previous user question;
+   `CHAT_QUERY_CONDENSATION_MAX_WORDS` (default 12) bounds what counts as
+   short. `llm` is refused at startup. Nothing changes until one is set, and a
+   floor without condensation hurts follow-ups, so enable them together. The
+   `evals` job also runs a retrieval corpus now, so a change that drops recall
+   or precision below `evals/retrieval/floors.yaml` fails the build. See
+   [Chat](../core-modules/chat.md#retrieval-policy-default-rag-handler).
+8. **Erasure and export reach `agent_memory`.** With `PRIVACY_ENABLED` and
+   `MEMORY_PERSISTENCE_ENABLED` both on, a data-subject request now covers the
+   agent-memory vector collection, which it skipped. `VectorMemoryProvider.clear()`
+   also empties the search cache, so a cleared memory no longer answers from it,
+   and memory compaction refuses a batch that mixes owners (a summary inherits
+   its batch's owner). See [Privacy](../core-modules/privacy.md).
+9. **`/v1` operation ids and response titles changed.** The `/v1` routes are
+   named `{tag}_{handler}`, 84 ids and 33 response titles in all, so a generated
+   client gets stable method names. The deprecated unversioned routes keep their
+   ids. A client generated from `openapi.json` renames those methods on its next
+   generation. `RateLimit-*` headers are exposed to browsers through CORS, and
+   the SDK `ChatResponse` gains `run_id`, `awaiting_approval` and
+   `pending_approval`. See [REST API](../api/rest.md).
+10. **Gemini usage is accounted.** Every Gemini call now publishes its usage to
+    the caller's `usage_sink`; thinking tokens count as output and cached
+    tokens are billed as cache reads. Before, thinking tokens were never counted
+    and a cache read was billed at the full input rate, so a deployment on a
+    thinking model sees its Gemini spend go up and well-cached prompts go down.
+    Pricing rows for the current Gemini models were added. A forced
+    `ToolChoice` sends mode `ANY` with the allowed function name, and an
+    abnormal finish reason is logged as `llm_gemini_abnormal_finish`. See
+    [Services](../core-modules/services.md).
+11. **`LLM_OPENAI_API=responses` selects the OpenAI Responses API.** The default
+    `chat` is unchanged. `responses` sends stateless calls (`store=false`),
+    replays the returned reasoning items on the next turn and maps the per-call
+    `effort` to `reasoning.effort`. A custom `LLM_API_BASE` must serve
+    `/v1/responses`, and agent turns are not streamed in this mode. Make one live
+    call before enabling it in production. See
+    [Services](../core-modules/services.md).
+
+---
+
 ## Declared MCP servers are mounted at startup; a stream can carry its sources; effort reaches every LLM path
 
 1. **`MCP_SERVERS` now does something.** The variable was bound and documented,

@@ -37,6 +37,7 @@ baselith/core/evaluation/               # the evaluation toolkit
 ├── promotion.py               # promote_run / scrub_text
 ├── red_team.py                # red-team corpus loader, runner, report
 ├── fairness.py                # evaluate_fairness / FairnessReport / GroupOutcome
+├── retrieval_metrics.py       # recall_at_k / reciprocal_rank / ndcg_at_k over ranked document ids
 └── data/golden_qa.json        # bundled golden QA set
 ```
 
@@ -994,6 +995,99 @@ thresholds fails the job, and an **empty dataset directory fails the gate**.
 
 ---
 
+## Retrieval eval gate
+
+`scripts/run_retrieval_evals.py` grades the **logic** of retrieval over a small
+golden corpus, with no model, no API key and no network. It is the second step
+of the `evals` CI job, after the trajectory gate above, and exits `1` when a
+metric falls below its floor.
+
+!!! warning "What a green run means"
+    The dense leg is a **stand-in embedder** (hashed TF-IDF over canonical
+    words and character trigrams). A passing run says the retrieval logic is
+    intact: the chunker, the BM25 tokenizer, the rank fusion, the relevance
+    floor and query condensation. It says **nothing** about how well a real
+    embedding model or re-ranker retrieves; a regression in either is invisible
+    here because neither runs. The numbers are not comparable with a real
+    model's. Use `--embedder real` (below) to read those.
+
+What it runs, and what is real versus stand-in:
+
+| Piece | In the gate |
+| --- | --- |
+| Chunking | the real `chunk_text` (200 characters, 40 overlap, so the longer passages split into several chunks) |
+| Keyword leg | the real `BM25Index` |
+| Fusion | the real `HybridSearcher` (reciprocal rank fusion) |
+| Relevance floor | the real `apply_relevance_floor`, on the vector similarity |
+| Query condensation | the real `condense_query` (`concat`), fed history in the format the chat service builds |
+| Per-document collapse | the real `build_rag_sources` |
+| Vector leg | **stand-in**: `HashingEmbedder` in `scripts/retrieval_eval_support.py` |
+
+The default document RAG path is a vector search with an optional re-ranker: it
+has no keyword leg. The `hybrid` pipelines below therefore grade the fusion
+building blocks (which `HierarchicalMemory.recall` does use), not a deployed
+document-retrieval path.
+
+### The corpus
+
+`evals/retrieval/` holds three files:
+
+- `corpus.yaml`: 18 short synthetic passages, English and Italian, including
+  near-duplicates that differ by one digit (`ERR-4417`, `ERR-4471`,
+  `ERR-4147`; two part numbers; two release candidates) and four passages long
+  enough to split into several chunks at the harness's chunk size. No real data.
+- `queries.yaml`: 31 queries with the document ids that answer them. `lexical`
+  (identifiers and setting names), `semantic` (paraphrases that share word
+  stems, not the words), `followup` (short questions that only make sense after
+  the `history` they carry) and `offtopic` (nothing answers them; `relevant` is
+  empty).
+- `floors.yaml`: the run settings and one floor per pinned metric. It is a
+  mapping, not a list, so the ratchet hashes it but counts nothing from it:
+  lowering a floor shows up as a changed `dataset_sha256` that has to be
+  re-stamped in the same diff.
+
+### Pipelines and metrics
+
+| Pipeline | What it is |
+| --- | --- |
+| `dense` | vector ranking alone |
+| `hybrid` | BM25 and the vector ranking fused with reciprocal rank fusion |
+| `hybrid_concat` | `hybrid` with `CHAT_QUERY_CONDENSATION=concat` |
+| `recommended` | `hybrid_concat` plus the relevance floor from `floors.yaml` |
+| `condensation_gain` | `hybrid_concat` minus `hybrid` on the follow-ups |
+
+Each pipeline reports `recall_at_5`, `mrr` and `ndcg_at_5`
+(`baselith/core/evaluation/retrieval_metrics.py`, pure functions over a ranked
+list of document ids) for all answerable queries and per kind, and
+`offtopic.abstain_rate`: the share of unanswerable queries that come back with
+no chunk. Chunks are collapsed to documents before grading.
+
+Condensation is measured, not assumed: the follow-ups run with and without it,
+and `condensation_gain` is floored. The floor trades recall for refusing weak
+context, and the `recommended` numbers show that cost at the harness's floor
+value.
+
+```bash
+python scripts/run_retrieval_evals.py                       # the gate
+python scripts/run_retrieval_evals.py --report report.json  # also write the metrics
+python scripts/run_retrieval_evals.py --embedder real --sweep 0.2,0.3,0.4
+```
+
+`--embedder real` runs the same corpus through the configured embedding model
+(`VectorStoreConfig.embedding_model`, needs the `rag` extra). It prints the
+numbers and never applies the floors or fails the build. `--sweep` prints, for
+each candidate value, the recall of answerable queries and how many unanswerable
+ones come back empty: the table to read when choosing
+`CHAT_MIN_RELEVANCE_SCORE` for your own re-ranker.
+
+A degraded tokenizer, a keyword or vector leg weighted out of the fusion, an
+ignored or inverted floor, a no-op condensation or a chunker that loses the
+tail of a document each fail the gate; `tests/unit/test_retrieval_eval_gate.py`
+asserts all of them. BM25's `k1` and `b` are not pinned: on a corpus this size
+they do not move a ranking.
+
+---
+
 ## Eval-corpus ratchet
 
 The CI quality gates are only as strong as their corpora — a deleted
@@ -1001,8 +1095,8 @@ red-team case or a trimmed regression suite weakens the gate without any
 test failing. `scripts/check_eval_baseline.py` freezes the current per-suite
 case counts in `evals/baseline.json` (the same ratchet pattern as
 `scripts/check_file_size.py`): a run fails when any suite under `evals/` —
-`cases/`, `red_team/`, `runs/`, `scenarios/` — has fewer entries than its
-baselined count. Growing a suite is always allowed; after growing one, refresh
+`cases/`, `red_team/`, `retrieval/`, `runs/`, `scenarios/` — has fewer
+entries than its baselined count. Growing a suite is always allowed; after growing one, refresh
 the floor so it sticks:
 
 ```bash
@@ -1019,6 +1113,11 @@ every case still has a run behind it. `scenarios/` is also folded into
 `dataset_sha256`, the hash over every corpus file's path and contents, so
 editing a scenario in place — relaxing an `expect` block, say — fails the gate
 until the baseline is refreshed and the change is declared in the diff.
+
+`retrieval/` counts the entries of its two lists (documents and queries). Its
+`floors.yaml` is a mapping, so it adds nothing to the count; it is hashed like
+every other corpus file, which is what makes lowering a metric floor a visible,
+declared change.
 
 The check runs in CI as part of the **Architecture Boundaries** job, so a
 shrunken corpus fails the build alongside boundary and file-size violations.

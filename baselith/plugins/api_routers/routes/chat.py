@@ -36,8 +36,8 @@ Without a key, or from an anonymous caller, every request is a fresh run and
 a ``Last-Event-ID`` only earns the ``reset`` frame.
 
 **Citations.** ``X-Baselith-Stream-Events: sources`` adds an ``event: sources``
-frame before ``event: done`` when documents were cited. Opt-in: the SDKs and the
-bundled UI read every other frame as answer text (:mod:`baselith.core.chat.stream_sources`).
+frame before ``event: done`` when documents were cited. Opt-in: a client from before
+the SDKs skipped unknown events would read it as answer text (:mod:`baselith.core.chat.stream_sources`).
 """
 
 from __future__ import annotations

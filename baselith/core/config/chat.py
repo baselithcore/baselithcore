@@ -5,6 +5,7 @@ Moved out of ``baselith.core.config.services`` (module size cap), which re-expor
 """
 
 import logging
+from typing import Literal
 
 from pydantic import Field, model_validator
 from pydantic_settings import SettingsConfigDict
@@ -93,6 +94,45 @@ class ChatConfig(AliasedSettings):
             "Reranker model name. Left unset while a rerank server is "
             "configured (BASELITH_RERANK_URL, remote backend), it resolves to "
             "the served model (BASELITH_RERANK_MODEL)"
+        ),
+    )
+
+    min_relevance_score: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Relevance floor of the default retrieval handler: retrieved "
+            "chunks scoring below it are dropped before the prompt is built, "
+            "and when none is left the answer is the fixed 'no relevant "
+            "documents' message with no model call. 0.0 turns it off. The "
+            "score compared is the one the vector store returns: the "
+            "re-ranker's when CHAT_ENABLE_RERANKING is on and the model "
+            "answered, the vector similarity otherwise, so the value is "
+            "specific to your re-ranker and embedding model (measure it with "
+            "scripts/run_retrieval_evals.py --embedder real). Set "
+            "CHAT_QUERY_CONDENSATION too: a floor applied to a bare follow-up "
+            "question ('and the second one?') drops everything."
+        ),
+    )
+
+    query_condensation: Literal["off", "concat"] = Field(
+        default="off",
+        description=(
+            "How the default retrieval handler builds the search text of a "
+            "follow-up question. 'off' searches with the question as typed. "
+            "'concat' appends the previous user question (never an answer) to "
+            "a short question (CHAT_QUERY_CONDENSATION_MAX_WORDS) when the "
+            "conversation has history. The prompt keeps the user's own words."
+        ),
+    )
+
+    query_condensation_max_words: int = Field(
+        default=12,
+        ge=1,
+        description=(
+            "Questions longer than this many whitespace-separated words are "
+            "treated as standalone and searched as typed (CHAT_QUERY_CONDENSATION=concat)"
         ),
     )
 

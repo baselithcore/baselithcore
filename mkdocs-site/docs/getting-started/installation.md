@@ -298,7 +298,14 @@ LLM_PROVIDER=openai
 LLM_OPENAI_API_KEY=sk-your-api-key
 LLM_MODEL=gpt-6-luna
 LLM_OPENAI_REASONING_EFFORT=none
+# LLM_OPENAI_API=responses   # opt in to the Responses API; the default is chat
 ```
+
+`LLM_OPENAI_API` selects the wire API of the `openai` provider: `chat` (Chat
+Completions, the default) or `responses`. Read
+[OpenAI Responses API](../core-modules/services.md#openai-responses-api-llm_openai_api)
+before enabling the latter: it has not been exercised against the live API in
+CI.
 
 ### HuggingFace (Inference API)
 

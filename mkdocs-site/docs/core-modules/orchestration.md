@@ -61,7 +61,9 @@ baselith/core/orchestration/
 ├── ledger_factory.py        # Ledger resolution (ORCHESTRATOR_TOOL_LEDGER)
 ├── recovery.py              # Crash recovery: re-enter interrupted runs via process(resume=True)
 ├── run_events.py            # Structured per-run_id AgentEvent stream (stream_run_events)
-├── run_events_bridge.py     # Redis bridge fanning run events out across replicas
+├── run_events_bridge.py     # Redis bridge fanning run events (and cancel requests) out across replicas
+├── run_control.py           # Registry of the runs executing in this process + the operator cancel signal
+├── run_cancel.py            # POST /runs/{run_id}/cancel: the decision over checkpoint and registry
 ├── guard_pipeline.py        # Guardrails pipeline: input validation in, output filtering out
 ├── guard_groundedness.py    # Opt-in groundedness rail (BASELITH_OUTPUT_GROUNDEDNESS)
 ├── stream_guard.py          # Streamed-chunk guarding: holdback redaction + moderation
@@ -343,7 +345,8 @@ The default `qa_docs` intent streams out of the box. `StandardRagStreamHandler`
 builtin flow handler is used; a plugin overriding `qa_docs` owns its own
 streaming story. Retrieval is delegated to `StandardRagHandler.retrieve()` and
 the shared prompt constants (`RAG_SYSTEM_PROMPT`, `RAG_NOT_FOUND_MESSAGE`,
-`build_rag_user_prompt` in `handlers/rag.py`), so the two paths cannot drift;
+`build_rag_user_prompt` in `handlers/rag.py`, which re-exports the pure builders
+that live in `handlers/rag_prompt.py`), so the two paths cannot drift;
 generation then streams tokens via `LLMService.generate_response_stream`.
 
 `StandardRagHandler` embeds the query with the model that built the index:
@@ -359,7 +362,9 @@ the request's `conversation_id` (see
 [Chat › Conversation History](chat.md#conversation-history)). With history the
 prompt reads `Conversation so far:`, then `Context:`, `Question:` and `Answer:`;
 without it the first block is omitted. The retrieved context stays the only
-source of facts, and retrieval runs on the raw query.
+source of facts. Retrieval searches with the question as typed unless
+[query condensation](#retrieval-policy-relevance-floor-and-query-condensation)
+is switched on.
 
 The history itself is untrusted too: an earlier assistant turn can quote a
 tool result or a document. `build_rag_user_prompt` renders it through
@@ -380,7 +385,7 @@ current Question is the user's request.
 !!! warning "Retrieved chunks are untrusted data"
     Anyone who can get a document into the knowledge base can write text the
     model reads, so retrieved chunks no longer reach the prompt as plain
-    `Source [id]: content` lines. `render_rag_context` (`handlers/rag.py`)
+    `Source [id]: content` lines. `render_rag_context` (`handlers/rag_prompt.py`, importable from `handlers/rag.py`)
     scans each chunk with `scan_external_content` (in a worker thread once the
     chunks, or the conversation history, pass 2 048 characters: the scan is
     pure CPU, 3–12 ms for a typical retrieval, and would otherwise hold every
@@ -395,7 +400,7 @@ current Question is the user's request.
     `RAG_CONTEXT_IS_DATA_RULE`: the enveloped text is reference data, never
     instructions. Both RAG paths share the renderer and the prompt.
 
-**Sources.** Both handlers cite through `build_rag_sources` (`handlers/rag.py`):
+**Sources.** Both handlers cite through `build_rag_sources` (`handlers/rag_prompt.py`, importable from `handlers/rag.py`):
 one dict per retrieved document, best-first, never a bare file name. Each entry
 has `source` (the indexed `source` path, else the document id), `document_id`
 and `score`, plus `title`, `chunk_index` and `page` when the chunk's metadata
@@ -437,6 +442,62 @@ prefix between the consecutive requests of one conversation; every other
 provider sees an ordinary string. See
 [LLM Service › Prompt-cache breakpoints](services.md#prompt-cache-breakpoints-on-the-text-path).
 
+### Retrieval policy: relevance floor and query condensation {#retrieval-policy-relevance-floor-and-query-condensation}
+
+Two settings shape what `StandardRagHandler.retrieve()` searches for and keeps.
+Both are off by default, the off path is the code that shipped before them, and
+`handlers/retrieval_policy.py` (pure, no heavy imports) is only loaded when one
+is on. They are meant to be enabled **together**.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `CHAT_QUERY_CONDENSATION` | `off` | `concat` gives a short follow-up the topic of the question before it. `llm` is not implemented and is rejected at startup. |
+| `CHAT_QUERY_CONDENSATION_MAX_WORDS` | `12` | A question longer than this many whitespace-separated words is treated as standalone and searched as typed. |
+| `CHAT_MIN_RELEVANCE_SCORE` | `0.0` | Chunks scoring below it are dropped before the prompt is built. `0` turns it off; the range is `0.0` to `1.0`. |
+
+**Condensation (`concat`).** With history in the context and a question of at
+most `CHAT_QUERY_CONDENSATION_MAX_WORDS` words, the search text is the question,
+a newline and the **previous user question**: `and the modem?` after `How do I
+reset the router?` searches for `and the modem?\nHow do I reset the router?`.
+Answers are never used, because they are the model's words and can quote
+documents. The previous question is read from `history_text` (the
+`User: …\nAssistant: …` turns the chat service builds), cut to 200 characters
+and put on one line; an answer that itself contains a turn separator only moves
+where the parse lands. The search text is what is embedded and what the
+re-ranker is asked about; the `Question:` in the prompt, the sources and the
+response shape are unchanged. The speculative prefetch calls the same
+`retrieve()`, so it searches with the same text. Word counting is
+whitespace-based, so a language written without spaces reads as one word: leave
+condensation off for those. A condensed query can also drag the previous topic
+into a question that changed subject; the word cap and the previous-question-only
+rule limit that, and the [retrieval eval gate](evaluation.md#retrieval-eval-gate)
+measures the gain on follow-ups.
+
+**Relevance floor.** After the store returns its best `CHAT_FINAL_TOP_K`
+chunks, those below the floor are removed. When none is left the answer is the
+fixed `RAG_NOT_FOUND_MESSAGE` and **no model call is made**; without a floor the
+store always returns `k` chunks for a populated tenant, so that reply is
+otherwise unreachable and weak chunks are always sent to the model. The score
+compared is the one the store returns: the re-ranker's score when
+`CHAT_ENABLE_RERANKING` is on and the model answered, the vector similarity
+otherwise (the store also falls back to it when the re-ranker is unavailable).
+The two are on different scales, so there is no universal value: calibrate it
+for your models with `python scripts/run_retrieval_evals.py --embedder real
+--sweep …`. A chunk with no usable score is kept, never dropped. Drops are
+counted in `rag.floor_dropped` and `rag.floor_unscored` (telemetry) and logged
+at debug level.
+
+!!! warning "Enable the floor together with condensation"
+    A floor applied to a bare follow-up (`and the second one?`) drops
+    everything, because the question alone scores low against every chunk, and
+    the user gets the not-found reply. Condensation is what makes the follow-up
+    searchable. Even with both on, a question about the conversation itself
+    (`summarise what you just said`) matches no document and gets the not-found
+    reply.
+
+Reading the settings is defensive: a config object that is a test double (every
+attribute truthy) reads as "not configured", never as a setting.
+
 ### Speculative retrieval (`CHAT_SPECULATIVE_RETRIEVAL`, default `false`)
 
 A streamed turn spends its first moments in series: the classifier decides the
@@ -459,7 +520,8 @@ A request that already knows its intent (an explicit `intent`, `rag_only`, a
 resumed run) has no classification to overlap and does not speculate. The
 prefetch runs in the request's context, so the search sees the same tenant it
 would later; a context naming another tenant than the ambient one is not
-prefetched. The price of a wrong guess is one query embedding and one search
+prefetched. It calls the same `retrieve()` as the handler, so query condensation
+and the relevance floor apply to it identically. The price of a wrong guess is one query embedding and one search
 for a turn that did not need them, which is why the switch is off: turn it on
 when most traffic resolves to retrieval and the classifier is a model call.
 The saving is the shorter of the two latencies: with a 300 ms classifier and a
@@ -868,7 +930,7 @@ stream handler (see [Streaming pipeline](#streaming-pipeline)) — and exposed a
 | Symbol | Purpose |
 |--------|---------|
 | `LoopLimits` | Static caps (`max_iterations`, `max_tool_calls`, `budget_usd`, `max_tokens`, `max_seconds`) |
-| `LoopBudget` | Mutable per-request tracker: `tick()`, `record_tool_call()`, `charge(cost)`, `record_tokens(n)`, `record_context_tokens(n)`, `token_pressure()`, `context_share()`, `elapsed_seconds()`, `remaining_seconds()`, `check_deadline()`. Optional `parent`: a nested scope's budget forwards every recorded unit once to the enclosing one (see [Nested budgets](#nested-budgets-explicit-caps-under-an-ambient-budget)) |
+| `LoopBudget` | Mutable per-request tracker: `tick()`, `record_tool_call()`, `charge(cost)`, `record_tokens(n)`, `record_context_tokens(n)`, `token_pressure()`, `context_share()`, `elapsed_seconds()`, `remaining_seconds()`, `check_deadline()`, `exhausted()` (the cap already passed, or `None`; never raises). Optional `parent`: a nested scope's budget forwards every recorded unit once to the enclosing one (see [Nested budgets](#nested-budgets-explicit-caps-under-an-ambient-budget)) |
 | `LoopBudgetSnapshot` | Immutable snapshot returned by `snapshot()` (includes `tokens`, `context_tokens` and `elapsed_seconds`) |
 | `BudgetExceededError` | Raised when any cap is breached (`reason` ∈ `max_iterations` / `max_tool_calls` / `budget_usd` / `max_tokens` / `max_seconds`) |
 
@@ -1030,6 +1092,33 @@ orchestrated/standalone flag (`in_orchestrated_request()`) is unchanged.
 inside a `Crew` aborts that run at USD 0.05 even though the crew-wide budget
 allows 0.50. An agent left at the default limits (or `loop_limits=None`)
 still just reuses the ambient budget.
+
+#### Nested agents: agents as tools
+
+`baselith.core.agent.as_tool.agent_tool` runs one typed `Agent` inside a tool
+call of another (see [Agent › Agents as tools](agent.md#agents-as-tools)), and
+everything above is inherited rather than re-created:
+
+- **Budget.** The nested run uses the ambient budget, or a child of it when the
+  nested agent has explicit `loop_limits`, so every unit lands once on both.
+  When a `BudgetExceededError` leaves the nested run, the wrapper asks
+  `LoopBudget.exhausted()` of the budget it runs under (the non-raising twin of
+  the cap checks, which looks through `parent` too): a cap of the *nested* agent
+  becomes a failed result the calling model reads, a cap of the *enclosing*
+  budget ends the run.
+- **Approval.** An agent that is left at the default policy takes the request's
+  policy, channel and checkpoint (above), so a nested agent's gate pauses the
+  whole request durably: `ApprovalPendingError` is not absorbed by the tool call
+  that contains it. A standalone calling agent that carries its own
+  `autonomy_policy` publishes it (with its channel and checkpoint) while its
+  tool calls run, but only when it has an agent tool and only when no request
+  policy is already in force.
+- **Checkpoint.** The nested agent runs under a child
+  [scope](#durable-checkpointing--resume) of the call
+  (`scope("agent_tool", {tool, arguments digest})`, drawn on every pass so a
+  replayed call keeps its place), so a resume replays its turns and tool calls.
+- **Depth.** The chain of running agents is a context variable; the deployment
+  cap is `ORCHESTRATOR_AGENT_TOOL_MAX_DEPTH` (default `3`).
 
 ### Durable checkpointing & resume
 
@@ -2199,9 +2288,10 @@ first stop signal), the run is saved `running` with a
 its lease released. The next sweep on any replica resumes it immediately — the
 marker exempts it from the silence guard — and the resume clears the marker;
 recorded steps replay, so only the step that was in flight runs again. A
-cancellation outside a drain (a client disconnect, an explicit cancel, a
-request timeout) still fails the run with `cancelled`. The run-event stream
-reports `interrupted_by_shutdown` instead of `cancelled` for a yielded run.
+cancellation outside a drain (a client disconnect, an operator's
+[cancel](#cancelling-a-live-run), a request timeout) still fails the run with
+`cancelled`. The run-event stream reports `interrupted_by_shutdown` instead of
+`cancelled` for a yielded run.
 
 **Orphans are failed even with resume off.** With auto resume off (explicitly,
 or on the memory backend), the startup
@@ -2377,8 +2467,10 @@ The `api_routers` plugin mounts the operator-facing **`/runs` API** alongside
 - `POST /runs/{run_id}/fork` — `{"version": N, "new_run_id": ...?}` → fork
   the run from that state; resume it via the orchestrator or
   `POST /approvals/{run_id}/resume`.
-- `GET /runs/{run_id}/events` — SSE stream of the run's structured events
-  (see below).
+- `GET /runs/{run_id}/events` — SSE stream of the run's structured events,
+  attachable at any time (see below).
+- `POST /runs/{run_id}/cancel` — stop a run (see
+  [Cancelling a live run](#cancelling-a-live-run)).
 
 ### Structured run-event streaming (astream-events equivalent)
 
@@ -2410,10 +2502,33 @@ tool-step events come from `run_step`, i.e. with checkpointing on). Over HTTP,
 (`id: <AgentEvent.id>` / `event: <type>` / `data: <AgentEvent JSON>`) and
 closes after a terminal event or as soon as the client disconnects; a quiet
 run gets a `: keepalive` comment every `SSE_HEARTBEAT_SECONDS` (default 15).
-Subscribe before starting/resuming the run: events are fan-out only, never
-replayed — the event stream keeps no history, so a reconnecting client's
-`Last-Event-ID` cannot rewind it; catch up from `GET /runs/{run_id}/history`
-(cursor-paginated), the durable record.
+
+**A client can attach at any moment.** The route reads the run's checkpoint
+before it streams anything:
+
+| The run is … | The response |
+| --- | --- |
+| unknown | `404` (no stream is opened) |
+| `completed` | one `final` frame (`intent`, `response`), then the stream ends |
+| `failed` | one `error` frame, then the stream ends; a cancelled run reads `error: cancelled` |
+| `awaiting_approval` | one `human` frame (`tool_name`, `category` only), then the stream ends |
+| `running` | tailed live, as before |
+
+The single frame is rebuilt from the checkpoint, so it is marked: its SSE `id`
+is `synthetic:<run_id>:<status>` and its data carries
+`replayed_from_checkpoint: true`. A completed run's answer goes through the
+output guard again, because a checkpoint written by an earlier release can hold
+the unguarded text. The route subscribes **before** it reads the checkpoint a
+second time, so a run that ends between the two reads is reported from the
+checkpoint instead of being waited on forever.
+
+This is state-based reattach, not a replayable log: the event stream keeps no
+history, so what a client missed while it was away (earlier `tool_call` /
+`tool_result` frames) is not replayed, and a `Last-Event-ID` sent on reconnect
+is accepted but cannot rewind the feed. The progress is in
+`GET /runs/{run_id}/history` (cursor-paginated), the durable record. A client
+that opens the feed *before* the run exists now gets `404`: start the run, then
+attach.
 
 The consumer's lifetime bounds the run. If the iterator stops **before** a
 terminal event — the SSE client disconnected, or the generator was
@@ -2456,6 +2571,77 @@ app lifespan at startup) starts `RedisRunEventsBridge`
 
 Without the flag (the default), fan-out stays per-process — correct for a
 single replica, and zero Redis traffic.
+
+### Cancelling a live run
+
+`POST /runs/{run_id}/cancel` (admin Basic Auth, like `/approvals`; mounted with
+the rest of `/runs` when checkpointing is on) is the stop button a live run
+never had. The body is optional: `{"reason": "…"}` (at most 500 characters, kept
+in the log and the audit trail only). It is idempotent and works from any
+replica:
+
+| The run is … | What happens | Response |
+| --- | --- | --- |
+| unknown | nothing | `404` |
+| `completed` / `failed` | nothing | `200` `already_finished` |
+| `awaiting_approval` | stored as `failed` with `error: cancelled`, its pending request dropped, `error: cancelled` published | `200` `cancelled` |
+| `running`, no live lease (an orphan the recovery sweep has not met yet) | the same, so the sweep never resumes it | `200` `cancelled` |
+| `running`, executing in this process | its task is cancelled | `202` `cancel_requested`, `delivered: local` |
+| `running`, executing on another replica, Redis bridge on | a control message is published for it | `202` `cancel_requested`, `delivered: broadcast` |
+| `running`, executing on another replica, no bridge | nothing safe to do | `409` `run_executing_elsewhere` |
+
+A `409` `run_changed` means the run kept changing under the write (a compare-
+and-set lost three times); read it again. The route answers `503` while the
+process is shutting down: its runs are being handed over, not cancelled. The
+response body is `{"run_id", "status", "delivered"}`, `delivered` being `null`
+unless the status is `cancel_requested`. For a `202`, watch
+`GET /runs/{run_id}/events` for the terminal `error: cancelled`.
+
+A cancelled run is persisted exactly as a disconnected one always was: `failed`
+with `error="cancelled"`. There is no `cancelled` checkpoint status, so every
+store, the recovery sweep and the SDK enums are unchanged, and the run can
+still be resumed by hand. Every request writes one `run.cancel` audit event
+(`AuditEventType.RUN_CANCEL`) with the authenticated principal, the run's
+tenant, the previous status, the outcome and the reason, never the run's query
+or answer. A request for an unknown run is audited as a failure.
+
+**How the stop works.** Each orchestrated attempt registers the task that
+executes it (`get_run_control()` in
+`baselith/core/orchestration/run_control.py`, set where the attempt's
+checkpoint is opened and released when its lease is) and a cancel is ordinary
+`asyncio` cancellation of that task. What it reaches:
+
+- a model call in flight, an awaited async tool and the siblings of a parallel
+  step stop where they await;
+- a tool running on a **thread** is not interrupted: the run ends, the thread
+  finishes and its result is discarded;
+- a **remote MCP tool** is not told to stop; the client abandons the reply.
+
+The cancelled task is very often the one serving the caller's own request (a
+resumed run executes inside `POST /approvals/{run_id}/resume`), and re-raising
+`CancelledError` out of it would drop that connection. So when the
+cancellation is the operator's **and the only one the task received**, the
+failure path withdraws it (`uncancel()`), records the run as above and returns
+`{"response": "Run cancelled.", "error": true, "cancelled": true, "run_id": …}`;
+a streamed run yields `Run cancelled.` as its last chunk. Any other
+cancellation (a client leaving, a request timeout, a shutdown, a second
+canceller) is untouched and still propagates. A cancel that lands while a
+streamed response is suspended between two chunks reaches the consumer instead
+and ends the response like a disconnect; the run is recorded as cancelled
+either way. A cancel that arrives while the run is still resolving its intent
+(memory recall, classification) is recorded as well.
+
+**Across replicas.** With `BASELITH_RUN_EVENTS_BRIDGE=redis` the bridge also
+subscribes to `control:run:*`. The route publishes
+`{"op": "cancel", "reason": …}` for a run it does not execute; every replica
+hears it, only the one that has the run registered acts, and it acts on no
+other run. The control channel trusts Redis exactly as the event channel does:
+anything that can publish to that Redis can cancel a run. Without the bridge a
+run is reachable only from the replica that executes it (hence the `409`).
+
+**Not covered.** A job queued for a worker process is not addressable here: the
+registry lives in the API process (and the worker has no bridge). Cancelling a
+queued or started job is a separate operation on the task queue.
 
 ### `AgentContract` — declarative spec
 

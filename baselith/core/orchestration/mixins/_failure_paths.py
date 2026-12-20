@@ -5,14 +5,18 @@ Three ways out of the handler, three different obligations:
 * **Budget exceeded** — the caps did their job. The checkpoint is failed with
   the offending cap named, and the caller gets a structured refusal carrying
   the budget snapshot.
-* **Cancelled** — the client disconnected, the request timed out, or the
-  process is shutting down. ``asyncio.CancelledError`` is *not* an
-  ``Exception``, so the generic handler below never saw it and the checkpoint
-  stayed ``running`` until the stale sweep noticed, half an hour later. Record
-  it, then **re-raise**: swallowing a cancellation breaks structured
-  concurrency (the awaiting task never learns it was cancelled). A
-  cancellation while the process is **draining** (SIGTERM, a rolling deploy)
-  is not the run's end: the run is saved ``running`` with a
+* **Cancelled** — the client disconnected, the request timed out, the
+  process is shutting down, or an operator cancelled the run.
+  ``asyncio.CancelledError`` is *not* an ``Exception``, so the generic handler
+  below never saw it and the checkpoint stayed ``running`` until the stale
+  sweep noticed, half an hour later. Record it, then **re-raise**: swallowing a
+  cancellation breaks structured concurrency (the awaiting task never learns
+  it was cancelled). The one exception is an operator's cancel that nothing
+  else joined (see :mod:`baselith.core.orchestration.run_control`): it is
+  absorbed and the run returns a structured "cancelled" result, so the request
+  that carried it is not torn down. A cancellation while the process is
+  **draining** (SIGTERM, a rolling deploy) is not the run's end: the run is
+  saved ``running`` with a
   :data:`~baselith.core.orchestration.checkpoint_lease.YIELDED_KEY` marker
   and its lease released, so another replica's recovery sweep resumes it at
   once. Any other cancellation fails the run with ``cancelled``.
@@ -47,7 +51,12 @@ except ImportError:  # pragma: no cover - optional event bus
 
 logger = get_logger(__name__)
 
+#: What an operator-cancelled run tells its caller.
+CANCELLED_RESPONSE = "Run cancelled."
+
 __all__ = [
+    "CANCELLED_RESPONSE",
+    "cancelled_result",
     "handle_budget_exceeded",
     "handle_cancellation",
     "handle_checkpoint_conflict",
@@ -90,8 +99,16 @@ async def handle_cancellation(
     intent: str | None,
     checkpoint_mgr: Any | None,
     events_run_id: str | None,
-) -> None:
-    """Record a cancelled run on its checkpoint. The caller must re-raise.
+    *,
+    may_absorb: bool = True,
+) -> bool:
+    """Record a cancelled run on its checkpoint.
+
+    Returns True only for an operator's cancel that was **absorbed**: the
+    task's cancellation is withdrawn and the caller returns
+    :func:`cancelled_result` instead of re-raising. On False the caller must
+    re-raise. ``may_absorb=False`` is for a caller that cannot return a result
+    (a generator being closed).
 
     The write is **shielded**. Cancellation arrives in waves — a shutdown
     cancels the task, and the task's own cleanup is a prime target for the
@@ -121,6 +138,22 @@ async def handle_cancellation(
             logger.warning("Failed to persist checkpoint cancellation: %s", exc)
     error = "interrupted_by_shutdown" if draining else "cancelled"
     publish_run_event(events_run_id, EventType.ERROR, {"error": error})
+    if draining or not may_absorb:
+        return False
+    from baselith.core.orchestration.run_control import get_run_control
+
+    return get_run_control().absorb_cancel(events_run_id)
+
+
+def cancelled_result(intent: str | None, run_id: str | None) -> dict[str, Any]:
+    """The structured result of a run an operator cancelled."""
+    return {
+        "response": CANCELLED_RESPONSE,
+        "intent": intent,
+        "error": True,
+        "cancelled": True,
+        "run_id": run_id,
+    }
 
 
 async def _yield_for_shutdown(checkpoint_mgr: Any) -> None:

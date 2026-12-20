@@ -71,6 +71,7 @@ from baselith.core.orchestration.mixins._context_assembly import (
     skip_memory_recall,
 )
 from baselith.core.orchestration.mixins._failure_paths import (
+    CANCELLED_RESPONSE,
     handle_budget_exceeded,
     handle_cancellation,
 )
@@ -332,6 +333,12 @@ async def stream_with_loop_controls(
         if manager is not None:
             context["checkpoint"] = manager
             run_id = manager.run_id
+            # Registered here, not inside the gathered open above: that runs in
+            # a child task that is gone by now, and an operator's cancel must
+            # land on the task that drives this stream.
+            from baselith.core.orchestration.run_control import get_run_control
+
+            get_run_control().attach(manager)
             if resume:
                 # Bound around each step, never across a ``yield``: the consumer
                 # is another context, and what it is handed must not carry it.
@@ -356,11 +363,16 @@ async def stream_with_loop_controls(
     except BudgetExceededError as exc:
         refusal = await handle_budget_exceeded(exc, intent, manager, run_id)
         yield refusal["response"]
-    except (asyncio.CancelledError, GeneratorExit):
-        # The client left or the process is draining: record it (shielded),
-        # then let the cancellation/close proceed.
-        await handle_cancellation(intent, manager, run_id)
-        raise
+    except (asyncio.CancelledError, GeneratorExit) as stop:
+        # The client left, the process is draining or an operator cancelled the
+        # run: record it (shielded). An operator's cancel that nothing else
+        # joined ends the stream with a notice; every other one proceeds.
+        if await handle_cancellation(
+            intent, manager, run_id, may_absorb=isinstance(stop, asyncio.CancelledError)
+        ):
+            yield CANCELLED_RESPONSE
+        else:
+            raise
     except ApprovalPendingError as exc:
         # A durable human-in-the-loop pause, not a failure: the checkpoint is
         # already ``awaiting_approval``. Failing it here (the generic branch

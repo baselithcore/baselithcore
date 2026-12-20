@@ -93,8 +93,10 @@ with BaselithClient("https://api.example.com", basic_auth=("admin", "pw")) as op
             ops.resume_run(pending.run_id)
 ```
 
-Subscribe to the event stream before starting or resuming the run — the feed
-is not replayed (`last_event_id=` is sent but cannot rewind it).
+Attach to the event stream of a run that exists (an unknown run id is a 404).
+A running run is tailed from the moment you attach — the feed is not replayed
+(`last_event_id=` is sent but cannot rewind it) — and a finished or paused run
+answers with its outcome as one frame and ends.
 
 ### Webhooks
 

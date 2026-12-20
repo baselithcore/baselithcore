@@ -9,11 +9,22 @@ export interface ChatRequest {
   max_response_tokens?: number;
 }
 
+/**
+ * The agent's answer (`POST /chat`).
+ *
+ * A run paused for human approval is an outcome of its own, not an answer:
+ * `awaiting_approval` is true, `run_id` names the run to decide and resume
+ * (`decideApproval`, `resumeRun`), `pending_approval` carries the gated
+ * `tool_name` and `category`, and `answer` is only the pause notice.
+ */
 export interface ChatResponse {
   answer: string;
   metadata?: Record<string, unknown>;
   sources?: Array<Record<string, unknown>>;
   conversation_id?: string;
+  run_id?: string | null;
+  awaiting_approval?: boolean;
+  pending_approval?: Record<string, unknown> | null;
 }
 
 export interface FeedbackRequest {

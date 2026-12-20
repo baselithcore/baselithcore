@@ -433,6 +433,61 @@
         "title": "AsyncRunStatus",
         "type": "object"
       },
+      "Body_knowledge_upload_document": {
+        "properties": {
+          "chunking": {
+            "default": "default",
+            "enum": [
+              "default",
+              "auto",
+              "qa"
+            ],
+            "title": "Chunking",
+            "type": "string"
+          },
+          "collection": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Collection"
+          },
+          "document_id": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Document Id"
+          },
+          "file": {
+            "contentMediaType": "application/octet-stream",
+            "description": "txt, md, csv, tsv, json, pdf, docx, xlsx or pptx",
+            "format": "binary",
+            "title": "File",
+            "type": "string"
+          },
+          "metadata": {
+            "default": "{}",
+            "description": "A JSON object",
+            "title": "Metadata",
+            "type": "string"
+          }
+        },
+        "required": [
+          "file"
+        ],
+        "title": "Body_knowledge_upload_document",
+        "type": "object"
+      },
       "Body_upload_document_knowledge_documents_upload_post": {
         "properties": {
           "chunking": {
@@ -486,61 +541,6 @@
           "file"
         ],
         "title": "Body_upload_document_knowledge_documents_upload_post",
-        "type": "object"
-      },
-      "Body_upload_document_v1_knowledge_documents_upload_post": {
-        "properties": {
-          "chunking": {
-            "default": "default",
-            "enum": [
-              "default",
-              "auto",
-              "qa"
-            ],
-            "title": "Chunking",
-            "type": "string"
-          },
-          "collection": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Collection"
-          },
-          "document_id": {
-            "anyOf": [
-              {
-                "maxLength": 200,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Document Id"
-          },
-          "file": {
-            "contentMediaType": "application/octet-stream",
-            "description": "txt, md, csv, tsv, json, pdf, docx, xlsx or pptx",
-            "format": "binary",
-            "title": "File",
-            "type": "string"
-          },
-          "metadata": {
-            "default": "{}",
-            "description": "A JSON object",
-            "title": "Metadata",
-            "type": "string"
-          }
-        },
-        "required": [
-          "file"
-        ],
-        "title": "Body_upload_document_v1_knowledge_documents_upload_post",
         "type": "object"
       },
       "ChatRequest": {
@@ -2977,6 +2977,67 @@
           "total"
         ],
         "title": "RetentionResult",
+        "type": "object"
+      },
+      "RunCancelRequest": {
+        "description": "Optional body of ``POST /runs/{run_id}/cancel``.",
+        "properties": {
+          "reason": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Free text recorded in the audit trail and the server log.",
+            "title": "Reason"
+          }
+        },
+        "title": "RunCancelRequest",
+        "type": "object"
+      },
+      "RunCancelResult": {
+        "description": "``POST /runs/{run_id}/cancel`` \u2014 what the request did to the run.",
+        "properties": {
+          "delivered": {
+            "anyOf": [
+              {
+                "enum": [
+                  "local",
+                  "broadcast"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With ``cancel_requested``: ``local`` when this replica executes the run, ``broadcast`` when the request was published for the replica that does (cross-replica control, Redis bridge on).",
+            "title": "Delivered"
+          },
+          "run_id": {
+            "title": "Run Id",
+            "type": "string"
+          },
+          "status": {
+            "description": "``cancelled``: the run is over now (it was paused or orphaned). ``cancel_requested`` (HTTP 202): the executing task was told to stop; the run's event stream ends on ``error: cancelled``. ``already_finished``: the run had completed or failed; nothing changed.",
+            "enum": [
+              "cancelled",
+              "cancel_requested",
+              "already_finished"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "status"
+        ],
+        "title": "RunCancelResult",
         "type": "object"
       },
       "RunForked": {
@@ -9534,10 +9595,151 @@
         ]
       }
     },
+    "/runs/{run_id}/cancel": {
+      "post": {
+        "deprecated": true,
+        "description": "Stop a run, wherever it is. Idempotent and audited.\n\n* **200 ``cancelled``** \u2014 the run was paused for approval or orphaned (no\n  executor holds it): it is now ``failed`` with ``error: cancelled`` and\n  will not be resumed by the recovery sweep.\n* **202 ``cancel_requested``** \u2014 the run is executing; its task was told to\n  stop (``delivered: local``), or the request was published for the replica\n  that executes it (``delivered: broadcast``, Redis run-events bridge on).\n  The in-flight model call and async tool calls stop where they await; a\n  tool running on a thread finishes and its result is discarded; a remote\n  MCP tool is not told to stop. Watch ``GET /runs/{run_id}/events`` for the\n  terminal ``error: cancelled``.\n* **200 ``already_finished``** \u2014 the run had completed or failed.\n* **404** \u2014 no such run. **409** \u2014 ``run_executing_elsewhere`` (another\n  replica executes it and the cross-replica bridge is off) or\n  ``run_changed`` (the run kept changing under the write). **503** \u2014 the\n  process is shutting down.\n\nCancelling a run that was queued for a worker process is not covered: only\nruns executing in an API process (or paused / orphaned in the store) are.",
+        "operationId": "cancel_runs__run_id__cancel_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "title": "Run Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/RunCancelRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunCancelResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunCancelResult"
+                }
+              }
+            },
+            "description": "The executing task was told to stop (``cancel_requested``); the run's event stream ends on ``error: cancelled``."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "HTTPBasic": []
+          }
+        ],
+        "summary": "Cancel",
+        "tags": [
+          "runs"
+        ]
+      }
+    },
     "/runs/{run_id}/events": {
       "get": {
         "deprecated": true,
-        "description": "Stream a run's structured events as Server-Sent Events.\n\nFrames are ``id: <AgentEvent.id>`` + ``event: <type>`` + ``data:\n<AgentEvent JSON>``; the stream closes after a terminal event (final\nanswer, error, or durable approval pause) or as soon as the client\ndisconnects. A quiet run gets a ``: keepalive`` comment every\n``SSE_HEARTBEAT_SECONDS``.\n\nSubscribe **before** starting/resuming the run \u2014 events are fan-out only,\nnot replayed: the event store keeps no history to resume from, so a\n``Last-Event-ID`` sent on reconnect is accepted but cannot rewind the\nfeed. The checkpoint trajectory (``GET /runs/{run_id}/history``) is the\ndurable record a reconnecting client catches up from.",
+        "description": "Stream a run's structured events as Server-Sent Events, from any moment.\n\nFrames are ``id: <AgentEvent.id>`` + ``event: <type>`` + ``data:\n<AgentEvent JSON>``; the stream closes after a terminal event (final\nanswer, error, or durable approval pause) or as soon as the client\ndisconnects. A quiet run gets a ``: keepalive`` comment every\n``SSE_HEARTBEAT_SECONDS``.\n\n**Attach at any time.** The run's checkpoint is read first. An unknown\nrun answers **404**. A run that already ended or paused answers with its\noutcome as one frame and closes: ``final`` for a completed run, ``error``\nfor a failed one (``error: cancelled`` after ``POST /runs/{run_id}/cancel``),\n``human`` for a run waiting on a reviewer. That frame is rebuilt from the\ncheckpoint: its ``id`` is ``synthetic:<run_id>:<status>`` and its data\ncarries ``replayed_from_checkpoint: true``. A run that is executing is\ntailed live.\n\nEvents are fan-out only \u2014 nothing is stored to rewind \u2014 so the progress a\nclient missed while it was away (earlier ``tool_call`` / ``tool_result``\nframes) stays available from ``GET /runs/{run_id}/history``, and a\n``Last-Event-ID`` sent on reconnect is accepted but cannot rewind the feed.",
         "operationId": "run_events_runs__run_id__events_get",
         "parameters": [
           {
@@ -9576,6 +9778,21 @@
             },
             "description": "Unauthorized"
           },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -9585,6 +9802,21 @@
               }
             },
             "description": "Validation Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Service Unavailable"
           }
         },
         "security": [
@@ -9995,7 +10227,7 @@
     "/v1/admin/tenants": {
       "get": {
         "description": "List tenants, newest first (paginated \u2014 the listing is never unbounded).",
-        "operationId": "list_tenants_v1_admin_tenants_get",
+        "operationId": "admin_list_tenants",
         "parameters": [
           {
             "description": "Page size",
@@ -10033,7 +10265,7 @@
                   "items": {
                     "$ref": "#/components/schemas/Tenant"
                   },
-                  "title": "Response List Tenants V1 Admin Tenants Get",
+                  "title": "Response Admin List Tenants",
                   "type": "array"
                 }
               }
@@ -10084,7 +10316,7 @@
       },
       "post": {
         "description": "Create a new tenant.",
-        "operationId": "create_tenant_v1_admin_tenants_post",
+        "operationId": "admin_create_tenant",
         "requestBody": {
           "content": {
             "application/json": {
@@ -10197,7 +10429,7 @@
     "/v1/agent/async": {
       "post": {
         "description": "Enqueue an agent run; returns the task id to poll (or subscribe).\n\n``202 Accepted`` with the poll URL both in the body (``status_url``) and in\nthe ``Location`` header.",
-        "operationId": "submit_async_run_v1_agent_async_post",
+        "operationId": "agent_submit_async_run",
         "requestBody": {
           "content": {
             "application/json": {
@@ -10301,7 +10533,7 @@
     "/v1/agent/status/{task_id}": {
       "get": {
         "description": "Current TaskTracker record for the run.\n\n404 when the id is unknown *or* belongs to another tenant \u2014 the two are\ndeliberately indistinguishable.",
-        "operationId": "async_run_status_v1_agent_status__task_id__get",
+        "operationId": "agent_async_run_status",
         "parameters": [
           {
             "in": "path",
@@ -10401,7 +10633,7 @@
     "/v1/api/plugins/": {
       "get": {
         "description": "List all plugins with their current state.\n\nReturns:\n    List of plugins with metadata and state information",
-        "operationId": "list_plugins_v1_api_plugins__get",
+        "operationId": "plugin_management_list_plugins",
         "responses": {
           "200": {
             "content": {
@@ -10423,14 +10655,14 @@
     "/v1/api/plugins/metrics/all": {
       "get": {
         "description": "Get metrics for all tracked plugins.\n\nReturns:\n    Dictionary mapping plugin names to their metrics",
-        "operationId": "get_all_metrics_v1_api_plugins_metrics_all_get",
+        "operationId": "plugin_management_get_all_metrics",
         "responses": {
           "200": {
             "content": {
               "application/json": {
                 "schema": {
                   "additionalProperties": true,
-                  "title": "Response Get All Metrics V1 Api Plugins Metrics All Get",
+                  "title": "Response Plugin Management Get All Metrics",
                   "type": "object"
                 }
               }
@@ -10447,14 +10679,14 @@
     "/v1/api/plugins/metrics/system/overview": {
       "get": {
         "description": "Get system-wide plugin metrics.\n\nReturns:\n    Aggregated metrics across all plugins",
-        "operationId": "get_system_metrics_v1_api_plugins_metrics_system_overview_get",
+        "operationId": "plugin_management_get_system_metrics",
         "responses": {
           "200": {
             "content": {
               "application/json": {
                 "schema": {
                   "additionalProperties": true,
-                  "title": "Response Get System Metrics V1 Api Plugins Metrics System Overview Get",
+                  "title": "Response Plugin Management Get System Metrics",
                   "type": "object"
                 }
               }
@@ -10471,14 +10703,14 @@
     "/v1/api/plugins/metrics/system/performance": {
       "get": {
         "description": "Get performance summary for all plugins.\n\nReturns:\n    Performance statistics (load times, reload times, error rates)",
-        "operationId": "get_performance_metrics_v1_api_plugins_metrics_system_performance_get",
+        "operationId": "plugin_management_get_performance_metrics",
         "responses": {
           "200": {
             "content": {
               "application/json": {
                 "schema": {
                   "additionalProperties": true,
-                  "title": "Response Get Performance Metrics V1 Api Plugins Metrics System Performance Get",
+                  "title": "Response Plugin Management Get Performance Metrics",
                   "type": "object"
                 }
               }
@@ -10495,14 +10727,14 @@
     "/v1/api/plugins/metrics/system/reset": {
       "delete": {
         "description": "Reset all plugin metrics.\n\nReturns:\n    Success message",
-        "operationId": "reset_all_metrics_v1_api_plugins_metrics_system_reset_delete",
+        "operationId": "plugin_management_reset_all_metrics",
         "responses": {
           "200": {
             "content": {
               "application/json": {
                 "schema": {
                   "additionalProperties": true,
-                  "title": "Response Reset All Metrics V1 Api Plugins Metrics System Reset Delete",
+                  "title": "Response Plugin Management Reset All Metrics",
                   "type": "object"
                 }
               }
@@ -10519,7 +10751,7 @@
     "/v1/api/plugins/metrics/{plugin_name}": {
       "delete": {
         "description": "Reset metrics for a specific plugin.\n\nArgs:\n    plugin_name: Name of the plugin\n\nReturns:\n    Success message",
-        "operationId": "reset_plugin_metrics_v1_api_plugins_metrics__plugin_name__delete",
+        "operationId": "plugin_management_reset_plugin_metrics",
         "parameters": [
           {
             "in": "path",
@@ -10537,7 +10769,7 @@
               "application/json": {
                 "schema": {
                   "additionalProperties": true,
-                  "title": "Response Reset Plugin Metrics V1 Api Plugins Metrics  Plugin Name  Delete",
+                  "title": "Response Plugin Management Reset Plugin Metrics",
                   "type": "object"
                 }
               }
@@ -10562,7 +10794,7 @@
       },
       "get": {
         "description": "Get detailed metrics for a specific plugin.\n\nArgs:\n    plugin_name: Name of the plugin\n\nReturns:\n    Plugin metrics including timing, errors, state history",
-        "operationId": "get_plugin_metrics_v1_api_plugins_metrics__plugin_name__get",
+        "operationId": "plugin_management_get_plugin_metrics",
         "parameters": [
           {
             "in": "path",
@@ -10580,7 +10812,7 @@
               "application/json": {
                 "schema": {
                   "additionalProperties": true,
-                  "title": "Response Get Plugin Metrics V1 Api Plugins Metrics  Plugin Name  Get",
+                  "title": "Response Plugin Management Get Plugin Metrics",
                   "type": "object"
                 }
               }
@@ -10607,14 +10839,14 @@
     "/v1/api/plugins/reload-all": {
       "post": {
         "description": "Reload all active plugins.\n\nReturns:\n    Dictionary mapping plugin names to reload status",
-        "operationId": "reload_all_plugins_v1_api_plugins_reload_all_post",
+        "operationId": "plugin_management_reload_all_plugins",
         "responses": {
           "200": {
             "content": {
               "application/json": {
                 "schema": {
                   "additionalProperties": true,
-                  "title": "Response Reload All Plugins V1 Api Plugins Reload All Post",
+                  "title": "Response Plugin Management Reload All Plugins",
                   "type": "object"
                 }
               }
@@ -10631,7 +10863,7 @@
     "/v1/api/plugins/status/overview": {
       "get": {
         "description": "Get overview of plugin system status.\n\nReturns:\n    Lifecycle summary and dependency graph",
-        "operationId": "get_plugin_status_v1_api_plugins_status_overview_get",
+        "operationId": "plugin_management_get_plugin_status",
         "responses": {
           "200": {
             "content": {
@@ -10653,7 +10885,7 @@
     "/v1/api/plugins/updates": {
       "get": {
         "description": "Return the last saved check report (no network access).",
-        "operationId": "get_updates_v1_api_plugins_updates_get",
+        "operationId": "plugin_updates_get_updates",
         "responses": {
           "200": {
             "content": {
@@ -10675,7 +10907,7 @@
     "/v1/api/plugins/updates/check": {
       "post": {
         "description": "Run an update check now (throttled per process) and return the report.",
-        "operationId": "check_updates_v1_api_plugins_updates_check_post",
+        "operationId": "plugin_updates_check_updates",
         "responses": {
           "200": {
             "content": {
@@ -10697,7 +10929,7 @@
     "/v1/api/plugins/updates/preflight": {
       "get": {
         "description": "Whether ``subject`` (``core`` or ``plugin:<name>``) can be installed now.\n\nRead-only: it reads the saved report, the run store, the task queue and\nthe disk, and never writes or contacts GitHub.",
-        "operationId": "get_preflight_v1_api_plugins_updates_preflight_get",
+        "operationId": "plugin_updates_get_preflight",
         "parameters": [
           {
             "in": "query",
@@ -10736,7 +10968,7 @@
                   "items": {
                     "$ref": "#/components/schemas/PreflightItem"
                   },
-                  "title": "Response Get Preflight V1 Api Plugins Updates Preflight Get",
+                  "title": "Response Plugin Updates Get Preflight",
                   "type": "array"
                 }
               }
@@ -10763,7 +10995,7 @@
     "/v1/api/plugins/{plugin_name}": {
       "get": {
         "description": "Get detailed information about a specific plugin.\n\nArgs:\n    plugin_name: Name of the plugin\n\nReturns:\n    Plugin details including state, metadata, and dependencies",
-        "operationId": "get_plugin_info_v1_api_plugins__plugin_name__get",
+        "operationId": "plugin_management_get_plugin_info",
         "parameters": [
           {
             "in": "path",
@@ -10781,7 +11013,7 @@
               "application/json": {
                 "schema": {
                   "additionalProperties": true,
-                  "title": "Response Get Plugin Info V1 Api Plugins  Plugin Name  Get",
+                  "title": "Response Plugin Management Get Plugin Info",
                   "type": "object"
                 }
               }
@@ -10808,7 +11040,7 @@
     "/v1/api/plugins/{plugin_name}/dependents": {
       "get": {
         "description": "Get list of plugins that depend on this plugin.\n\nArgs:\n    plugin_name: Name of the plugin\n\nReturns:\n    List of dependent plugin names",
-        "operationId": "get_plugin_dependents_v1_api_plugins__plugin_name__dependents_get",
+        "operationId": "plugin_management_get_plugin_dependents",
         "parameters": [
           {
             "in": "path",
@@ -10826,7 +11058,7 @@
               "application/json": {
                 "schema": {
                   "additionalProperties": true,
-                  "title": "Response Get Plugin Dependents V1 Api Plugins  Plugin Name  Dependents Get",
+                  "title": "Response Plugin Management Get Plugin Dependents",
                   "type": "object"
                 }
               }
@@ -10853,7 +11085,7 @@
     "/v1/api/plugins/{plugin_name}/disable": {
       "post": {
         "description": "Disable an active plugin.\n\nArgs:\n    plugin_name: Name of the plugin to disable\n\nReturns:\n    Action response with success status",
-        "operationId": "disable_plugin_v1_api_plugins__plugin_name__disable_post",
+        "operationId": "plugin_management_disable_plugin",
         "parameters": [
           {
             "in": "path",
@@ -10896,7 +11128,7 @@
     "/v1/api/plugins/{plugin_name}/enable": {
       "post": {
         "description": "Enable a disabled plugin for this process (not persisted to config).\n\nArgs:\n    plugin_name: Name of the plugin to enable\n    request: Enable request with optional configuration\n\nReturns:\n    Action response; ``restart_required`` flags pending app middleware.",
-        "operationId": "enable_plugin_v1_api_plugins__plugin_name__enable_post",
+        "operationId": "plugin_management_enable_plugin",
         "parameters": [
           {
             "in": "path",
@@ -10949,7 +11181,7 @@
     "/v1/api/plugins/{plugin_name}/reload": {
       "post": {
         "description": "Reload a plugin (hot-reload).\n\nArgs:\n    plugin_name: Name of the plugin to reload\n    request: Reload request with optional new configuration\n\nReturns:\n    Action response with success status",
-        "operationId": "reload_plugin_v1_api_plugins__plugin_name__reload_post",
+        "operationId": "plugin_management_reload_plugin",
         "parameters": [
           {
             "in": "path",
@@ -11002,7 +11234,7 @@
     "/v1/approvals": {
       "get": {
         "description": "List runs durably paused awaiting a reviewer decision (cursor-paginated).\n\nNewest first. The cursor is a keyset on ``(updated_at, run_id)``, so a\ndecision landing between two page fetches (which removes that run from\nthe listing) never makes the next page skip or repeat an entry. The\nlisting covers the :data:`_LISTING_WINDOW` most recent pending runs.",
-        "operationId": "list_pending_approvals_v1_approvals_get",
+        "operationId": "approvals_list_pending_approvals",
         "parameters": [
           {
             "in": "query",
@@ -11147,7 +11379,7 @@
     "/v1/approvals/{run_id}/decision": {
       "post": {
         "description": "Record an approve/deny decision on a paused run.\n\nThe decision is consumed by the approval gate on the next resume: the run\ncontinues (approved) or aborts with a denial (denied).\n\nThe reviewer is the **authenticated** admin the Basic Auth dependency\nestablished, not anything the request body claims: an approval is a human\ntaking responsibility for a side effect the policy refused to let the\nagent take alone, and an identity the caller typed is not evidence of who\nthat human was. (Every reviewer of this router shares that one admin\ncredential, so the record says *an administrator* decided, not which\nperson; per-person attribution needs per-person authentication in front of\nthe router.)\n\nA request holds **one** decision: a second one on the same request answers\n**409** (``approval_already_decided``) instead of replacing the first, so a\ndenial cannot be overwritten before the resume. With ``tool_name`` and/or\n``args_digest`` the decision is also bound to the request the reviewer read:\none that no longer matches (the run moved on to another call, a stale tab, a\nretried POST) answers **409** (``approval_mismatch``) and records nothing.\n``bound`` in the response says whether such a check was asked for; omitting\nboth fields still works, is deprecated, and is logged.",
-        "operationId": "decide_v1_approvals__run_id__decision_post",
+        "operationId": "approvals_decide",
         "parameters": [
           {
             "in": "path",
@@ -11270,7 +11502,7 @@
     "/v1/approvals/{run_id}/resume": {
       "post": {
         "description": "Resume a checkpointed run (typically after a recorded decision).\n\nCompleted tool steps replay from the checkpoint; the approval gate\nconsumes the recorded decision and the run continues or aborts.\n\nThe run is re-entered under the tenant that **owns the checkpoint**, not\nthe operator's ambient tenant: this route is admin-authenticated, so the\nrequest carries whatever tenant the admin credentials resolve to, and a\nresumed run inheriting it would read and write another tenant's memory\nand storage. Same binding the crash-recovery sweep applies.\n\nThe request inputs the run started with (strategy, tool names, history,\nattachment references\u2026) are restored from the checkpoint by the\norchestrator, exactly as on a crash-recovery resume. A run another\nexecutor is still running (live lease) answers **409** and is untouched.",
-        "operationId": "resume_v1_approvals__run_id__resume_post",
+        "operationId": "approvals_resume",
         "parameters": [
           {
             "in": "path",
@@ -11393,7 +11625,7 @@
     "/v1/chat": {
       "post": {
         "description": "Main endpoint for querying the agent.\nDelegated to ChatService which handles retrieval, reranking, caching, and response generation.\n\nAn authenticated caller's ``Idempotency-Key`` names the run: a retry with\nthe same key resumes the durable run, or returns its answer when it\nalready finished. A retry while the first attempt still executes\nelsewhere answers **409**. Without a key, or from an anonymous caller,\nevery request is a fresh run.",
-        "operationId": "chat_v1_chat_post",
+        "operationId": "chat",
         "requestBody": {
           "content": {
             "application/json": {
@@ -11512,7 +11744,7 @@
     "/v1/chat/stream": {
       "post": {
         "description": "Stream the agent response as Server-Sent Events.\n\nEmits one ``data:`` frame per model chunk and a final ``event: done``.\nThe response is cut short \u2014 cleanly \u2014 when the client disconnects or when\n``CHAT_STREAM_TIMEOUT_SECONDS`` elapses.\n\n``X-Baselith-Stream-Events: sources`` adds an ``event: sources`` frame\n(``{\"sources\": [...]}``) before ``event: done`` when documents were cited.\n\nAn authenticated caller's ``Idempotency-Key`` names the run: a retry\nreplays a completed answer (honouring ``Last-Event-ID``) or resumes an\ninterrupted run, and answers **409** while the first attempt still\nstreams elsewhere (see the module docstring).",
-        "operationId": "chat_stream_v1_chat_stream_post",
+        "operationId": "chat_stream",
         "requestBody": {
           "content": {
             "application/json": {
@@ -11566,14 +11798,14 @@
     "/v1/compliance/audit/verify": {
       "get": {
         "description": "Verify the audit trail's hash chain (AI Act Art. 12 evidence integrity).",
-        "operationId": "verify_audit_chain_v1_compliance_audit_verify_get",
+        "operationId": "compliance_verify_audit_chain",
         "responses": {
           "200": {
             "content": {
               "application/json": {
                 "schema": {
                   "additionalProperties": true,
-                  "title": "Response Verify Audit Chain V1 Compliance Audit Verify Get",
+                  "title": "Response Compliance Verify Audit Chain",
                   "type": "object"
                 }
               }
@@ -11590,7 +11822,7 @@
     "/v1/compliance/automated-decisions": {
       "get": {
         "description": "List Art. 22 decision-making activities and their safeguard posture.",
-        "operationId": "list_automated_decisions_v1_compliance_automated_decisions_get",
+        "operationId": "compliance_list_automated_decisions",
         "parameters": [
           {
             "in": "query",
@@ -11648,7 +11880,7 @@
               "application/json": {
                 "schema": {
                   "additionalProperties": true,
-                  "title": "Response List Automated Decisions V1 Compliance Automated Decisions Get",
+                  "title": "Response Compliance List Automated Decisions",
                   "type": "object"
                 }
               }
@@ -11676,7 +11908,7 @@
     "/v1/compliance/automated-decisions/{activity_id}/subject-information": {
       "get": {
         "description": "The Art. 15(1)(h) disclosure to hand a data subject on request.",
-        "operationId": "subject_information_v1_compliance_automated_decisions__activity_id__subject_information_get",
+        "operationId": "compliance_subject_information",
         "parameters": [
           {
             "in": "path",
@@ -11694,7 +11926,7 @@
               "application/json": {
                 "schema": {
                   "additionalProperties": true,
-                  "title": "Response Subject Information V1 Compliance Automated Decisions  Activity Id  Subject Information Get",
+                  "title": "Response Compliance Subject Information",
                   "type": "object"
                 }
               }
@@ -11722,7 +11954,7 @@
     "/v1/compliance/pending-registration": {
       "get": {
         "description": "Systems owing an Art. 49 EU-database registration that has not happened.",
-        "operationId": "pending_registration_v1_compliance_pending_registration_get",
+        "operationId": "compliance_pending_registration",
         "parameters": [
           {
             "description": "Page size (default 50, max 200).",
@@ -11770,7 +12002,7 @@
               "application/json": {
                 "schema": {
                   "additionalProperties": true,
-                  "title": "Response Pending Registration V1 Compliance Pending Registration Get",
+                  "title": "Response Compliance Pending Registration",
                   "type": "object"
                 }
               }
@@ -11797,14 +12029,14 @@
     "/v1/compliance/profile": {
       "get": {
         "description": "Check the running configuration against the declared profile.\n\nRead-only: reports gaps with the article behind each, and never switches a\nsubsystem on.",
-        "operationId": "compliance_profile_v1_compliance_profile_get",
+        "operationId": "compliance_profile",
         "responses": {
           "200": {
             "content": {
               "application/json": {
                 "schema": {
                   "additionalProperties": true,
-                  "title": "Response Compliance Profile V1 Compliance Profile Get",
+                  "title": "Response Compliance Profile",
                   "type": "object"
                 }
               }
@@ -11821,14 +12053,14 @@
     "/v1/compliance/summary": {
       "get": {
         "description": "Inventory roll-up: counts by category, and the open Art. 49 duties.",
-        "operationId": "inventory_summary_v1_compliance_summary_get",
+        "operationId": "compliance_inventory_summary",
         "responses": {
           "200": {
             "content": {
               "application/json": {
                 "schema": {
                   "additionalProperties": true,
-                  "title": "Response Inventory Summary V1 Compliance Summary Get",
+                  "title": "Response Compliance Inventory Summary",
                   "type": "object"
                 }
               }
@@ -11845,7 +12077,7 @@
     "/v1/compliance/systems": {
       "get": {
         "description": "List registered AI systems, optionally filtered by risk category.",
-        "operationId": "list_systems_v1_compliance_systems_get",
+        "operationId": "compliance_list_systems",
         "parameters": [
           {
             "in": "query",
@@ -11909,7 +12141,7 @@
               "application/json": {
                 "schema": {
                   "additionalProperties": true,
-                  "title": "Response List Systems V1 Compliance Systems Get",
+                  "title": "Response Compliance List Systems",
                   "type": "object"
                 }
               }
@@ -11934,7 +12166,7 @@
       },
       "post": {
         "description": "Register a system: screens Art. 5, derives the Art. 6 risk category.\n\nA declared prohibited practice yields a ``PROHIBITED`` record rather than a\nrejection \u2014 inventorying a banned system is a prerequisite to retiring it.\nSet ``COMPLIANCE_BLOCK_PROHIBITED_PRACTICES`` to refuse instead.",
-        "operationId": "register_system_v1_compliance_systems_post",
+        "operationId": "compliance_register_system",
         "requestBody": {
           "content": {
             "application/json": {
@@ -11951,7 +12183,7 @@
               "application/json": {
                 "schema": {
                   "additionalProperties": true,
-                  "title": "Response Register System V1 Compliance Systems Post",
+                  "title": "Response Compliance Register System",
                   "type": "object"
                 }
               }
@@ -11978,7 +12210,7 @@
     "/v1/compliance/systems/{system_id}": {
       "get": {
         "description": "Fetch one registered system with the obligations its category carries.",
-        "operationId": "get_system_v1_compliance_systems__system_id__get",
+        "operationId": "compliance_get_system",
         "parameters": [
           {
             "in": "path",
@@ -11996,7 +12228,7 @@
               "application/json": {
                 "schema": {
                   "additionalProperties": true,
-                  "title": "Response Get System V1 Compliance Systems  System Id  Get",
+                  "title": "Response Compliance Get System",
                   "type": "object"
                 }
               }
@@ -12023,7 +12255,7 @@
     "/v1/compliance/systems/{system_id}/lifecycle": {
       "post": {
         "description": "Move a system to a new lifecycle stage, stamping the relevant date.",
-        "operationId": "advance_lifecycle_v1_compliance_systems__system_id__lifecycle_post",
+        "operationId": "compliance_advance_lifecycle",
         "parameters": [
           {
             "in": "path",
@@ -12051,7 +12283,7 @@
               "application/json": {
                 "schema": {
                   "additionalProperties": true,
-                  "title": "Response Advance Lifecycle V1 Compliance Systems  System Id  Lifecycle Post",
+                  "title": "Response Compliance Advance Lifecycle",
                   "type": "object"
                 }
               }
@@ -12078,7 +12310,7 @@
     "/v1/compliance/systems/{system_id}/reclassify": {
       "post": {
         "description": "Re-derive the Art. 6 category after the system's facts changed.",
-        "operationId": "reclassify_system_v1_compliance_systems__system_id__reclassify_post",
+        "operationId": "compliance_reclassify_system",
         "parameters": [
           {
             "in": "path",
@@ -12096,7 +12328,7 @@
               "application/json": {
                 "schema": {
                   "additionalProperties": true,
-                  "title": "Response Reclassify System V1 Compliance Systems  System Id  Reclassify Post",
+                  "title": "Response Compliance Reclassify System",
                   "type": "object"
                 }
               }
@@ -12123,7 +12355,7 @@
     "/v1/evaluation/online/summary": {
       "get": {
         "description": "Per-intent rolling-window quality of the sampled production traffic.",
-        "operationId": "online_summary_v1_evaluation_online_summary_get",
+        "operationId": "evaluation_online_summary",
         "responses": {
           "200": {
             "content": {
@@ -12180,7 +12412,7 @@
     "/v1/feedback": {
       "post": {
         "description": "Records a feedback (positive|negative) for a generated response.\n- Data is saved to the PostgreSQL database (configurable via the dedicated environment variables).\n- `sources` takes at most 50 references, each within its per-field limits\n  (`document_id` 256 characters, `title` 512, `url`/`path` 2048); more is a 422.",
-        "operationId": "feedback_v1_feedback_post",
+        "operationId": "feedback",
         "requestBody": {
           "content": {
             "application/json": {
@@ -12259,7 +12491,7 @@
     "/v1/feedbacks": {
       "get": {
         "description": "Returns the most recent feedback entries for the caller's tenant.\n- If `feedback` is specified, filters by type ('positive' or 'negative').\n- Always bounded: omitting `limit` returns the default page, never the\n  whole table (an unset limit used to translate into no SQL ``LIMIT``).",
-        "operationId": "list_feedbacks_v1_feedbacks_get",
+        "operationId": "feedback_list_feedbacks",
         "parameters": [
           {
             "description": "Filter results by feedback type: 'positive' or 'negative'",
@@ -12307,7 +12539,7 @@
                     "additionalProperties": true,
                     "type": "object"
                   },
-                  "title": "Response List Feedbacks V1 Feedbacks Get",
+                  "title": "Response Feedback List Feedbacks",
                   "type": "array"
                 }
               }
@@ -12334,7 +12566,7 @@
     "/v1/health": {
       "get": {
         "description": "Liveness probe \u2014 process is up. Cheap, no dependency checks, no auth.\n\nUse for Kubernetes ``livenessProbe``: it must only fail if the process is\nwedged, never because a downstream dependency is unavailable (that is the\nreadiness probe's job). ``async def`` on purpose: a sync handler would\ndispatch every probe through the anyio threadpool to return a literal.",
-        "operationId": "health_check_v1_health_get",
+        "operationId": "status_health_check",
         "responses": {
           "200": {
             "content": {
@@ -12343,7 +12575,7 @@
                   "additionalProperties": {
                     "type": "string"
                   },
-                  "title": "Response Health Check V1 Health Get",
+                  "title": "Response Status Health Check",
                   "type": "object"
                 }
               }
@@ -12360,14 +12592,14 @@
     "/v1/health/ready": {
       "get": {
         "description": "Readiness probe \u2014 checks critical dependencies (no auth).\n\nReturns HTTP 503 when the database is unreachable so Kubernetes removes the\npod from Service endpoints (traffic draining) until it recovers. Redis and\nthe vector store are reported but advisory: the framework degrades without\nthem, so they do not gate readiness.\n\nEach check is bounded by ``HEALTH_READY_PROBE_TIMEOUT``, so a hung\ndependency yields a prompt 503 rather than a probe the kubelet times out.\nThe outcome \u2014 failure included \u2014 is cached for ``HEALTH_READY_CACHE_TTL``\nseconds, and concurrent callers during a refresh wait for the one check in\nflight instead of each starting their own.\n\nOnce the process has received SIGTERM/SIGINT (:func:`is_draining`) it\nanswers 503 at once, without touching the cache or the dependencies: a\ndraining pod must leave the endpoints even while its database is fine,\nor the proxy keeps routing new requests to a server that is closing.",
-        "operationId": "readiness_v1_health_ready_get",
+        "operationId": "status_readiness",
         "responses": {
           "200": {
             "content": {
               "application/json": {
                 "schema": {
                   "additionalProperties": true,
-                  "title": "Response Readiness V1 Health Ready Get",
+                  "title": "Response Status Readiness",
                   "type": "object"
                 }
               }
@@ -12387,7 +12619,7 @@
     "/v1/index/bootstrap": {
       "post": {
         "description": "Schedule a bootstrap indexing run; poll ``status_url`` for the outcome.",
-        "operationId": "trigger_bootstrap_v1_index_bootstrap_post",
+        "operationId": "indexing_trigger_bootstrap",
         "parameters": [
           {
             "in": "query",
@@ -12496,7 +12728,7 @@
     "/v1/index/status": {
       "get": {
         "description": "Retrieve the current status of the background indexing engine.",
-        "operationId": "index_status_v1_index_status_get",
+        "operationId": "indexing_index_status",
         "responses": {
           "200": {
             "content": {
@@ -12548,7 +12780,7 @@
     "/v1/knowledge/documents": {
       "post": {
         "description": "Ingest text. Re-posting a ``document_id`` replaces that document.",
-        "operationId": "create_document_v1_knowledge_documents_post",
+        "operationId": "knowledge_create_document",
         "requestBody": {
           "content": {
             "application/json": {
@@ -12670,12 +12902,12 @@
     "/v1/knowledge/documents/upload": {
       "post": {
         "description": "Ingest an uploaded file.\n\nThe type comes from the file *extension*; the name is kept only as a label\n(``filename`` in the metadata) and to pick the splitter for\n``chunking=auto``. Text is extracted from the bytes alone.",
-        "operationId": "upload_document_v1_knowledge_documents_upload_post",
+        "operationId": "knowledge_upload_document",
         "requestBody": {
           "content": {
             "multipart/form-data": {
               "schema": {
-                "$ref": "#/components/schemas/Body_upload_document_v1_knowledge_documents_upload_post"
+                "$ref": "#/components/schemas/Body_knowledge_upload_document"
               }
             }
           },
@@ -12807,7 +13039,7 @@
     "/v1/knowledge/documents/{document_id}": {
       "delete": {
         "description": "Delete every chunk of a document. Deleting an unknown id succeeds.",
-        "operationId": "remove_document_v1_knowledge_documents__document_id__delete",
+        "operationId": "knowledge_remove_document",
         "parameters": [
           {
             "in": "path",
@@ -12931,7 +13163,7 @@
     "/v1/knowledge/search": {
       "post": {
         "description": "Hit testing: the passages retrieval would return for a query, with scores.\n\n``score`` is the vector similarity (or the cross-encoder score when\n``rerank`` is set). An empty ``hits`` list means nothing relevant was\nfound; a store failure answers 503 instead of an empty list.",
-        "operationId": "search_v1_knowledge_search_post",
+        "operationId": "knowledge_search",
         "requestBody": {
           "content": {
             "application/json": {
@@ -13038,7 +13270,7 @@
     "/v1/metrics": {
       "get": {
         "description": "Export Prometheus metrics (aggregated across workers when configured).",
-        "operationId": "prometheus_metrics_v1_metrics_get",
+        "operationId": "metrics_prometheus_metrics",
         "responses": {
           "200": {
             "content": {
@@ -13063,7 +13295,7 @@
     "/v1/privacy/consent/grant": {
       "post": {
         "description": "Record that a subject consented to a purpose.",
-        "operationId": "grant_consent_v1_privacy_consent_grant_post",
+        "operationId": "privacy_grant_consent",
         "requestBody": {
           "content": {
             "application/json": {
@@ -13080,7 +13312,7 @@
               "application/json": {
                 "schema": {
                   "additionalProperties": true,
-                  "title": "Response Grant Consent V1 Privacy Consent Grant Post",
+                  "title": "Response Privacy Grant Consent",
                   "type": "object"
                 }
               }
@@ -13142,7 +13374,7 @@
     "/v1/privacy/consent/withdraw": {
       "post": {
         "description": "Withdraw consent for a purpose (Art. 7(3)).\n\nAppends a withdrawal record instead of deleting the grant: withdrawal\noperates for the future and must not call into question processing that\nwas already lawful. ``404`` when there was no active consent to withdraw.",
-        "operationId": "withdraw_consent_v1_privacy_consent_withdraw_post",
+        "operationId": "privacy_withdraw_consent",
         "requestBody": {
           "content": {
             "application/json": {
@@ -13159,7 +13391,7 @@
               "application/json": {
                 "schema": {
                   "additionalProperties": true,
-                  "title": "Response Withdraw Consent V1 Privacy Consent Withdraw Post",
+                  "title": "Response Privacy Withdraw Consent",
                   "type": "object"
                 }
               }
@@ -13236,7 +13468,7 @@
     "/v1/privacy/consent/{subject_id}": {
       "get": {
         "description": "Return the subject's active purposes and the Art. 7(1) proof chain.",
-        "operationId": "subject_consent_v1_privacy_consent__subject_id__get",
+        "operationId": "privacy_subject_consent",
         "parameters": [
           {
             "in": "path",
@@ -13257,7 +13489,7 @@
               "application/json": {
                 "schema": {
                   "additionalProperties": true,
-                  "title": "Response Subject Consent V1 Privacy Consent  Subject Id  Get",
+                  "title": "Response Privacy Subject Consent",
                   "type": "object"
                 }
               }
@@ -13314,7 +13546,7 @@
     "/v1/privacy/erase": {
       "post": {
         "description": "Erase all data held for a subject (right to erasure).\n\n``202`` when a destruction hold stopped the erasure: nothing was erased and\nthe request stays open until the hold is released.",
-        "operationId": "erase_subject_v1_privacy_erase_post",
+        "operationId": "privacy_erase_subject",
         "requestBody": {
           "content": {
             "application/json": {
@@ -13391,7 +13623,7 @@
     "/v1/privacy/export": {
       "post": {
         "description": "Export all data held for a subject (right to access / portability).",
-        "operationId": "export_subject_v1_privacy_export_post",
+        "operationId": "privacy_export_subject",
         "requestBody": {
           "content": {
             "application/json": {
@@ -13468,7 +13700,7 @@
     "/v1/privacy/object": {
       "post": {
         "description": "Record an Art. 21 objection and apply its outcome.\n\nAn objection to direct marketing (Art. 21(2)/(3)) is absolute: always\nupheld, and any override grounds supplied with it are ignored.",
-        "operationId": "record_objection_v1_privacy_object_post",
+        "operationId": "privacy_record_objection",
         "requestBody": {
           "content": {
             "application/json": {
@@ -13485,7 +13717,7 @@
               "application/json": {
                 "schema": {
                   "additionalProperties": true,
-                  "title": "Response Record Objection V1 Privacy Object Post",
+                  "title": "Response Privacy Record Objection",
                   "type": "object"
                 }
               }
@@ -13547,7 +13779,7 @@
     "/v1/privacy/providers": {
       "get": {
         "description": "List the registered data providers (requires ``privacy:manage``).",
-        "operationId": "list_providers_v1_privacy_providers_get",
+        "operationId": "privacy_list_providers",
         "responses": {
           "200": {
             "content": {
@@ -13599,7 +13831,7 @@
     "/v1/privacy/rectify": {
       "post": {
         "description": "Correct inaccurate personal data across providers (right to rectification).\n\nProviders that hold data but cannot rectify it are reported in\n``unsupported`` rather than skipped: Art. 19 obliges the controller to\ncommunicate the rectification to each recipient.",
-        "operationId": "rectify_subject_v1_privacy_rectify_post",
+        "operationId": "privacy_rectify_subject",
         "requestBody": {
           "content": {
             "application/json": {
@@ -13616,7 +13848,7 @@
               "application/json": {
                 "schema": {
                   "additionalProperties": true,
-                  "title": "Response Rectify Subject V1 Privacy Rectify Post",
+                  "title": "Response Privacy Rectify Subject",
                   "type": "object"
                 }
               }
@@ -13678,7 +13910,7 @@
     "/v1/privacy/restrict": {
       "post": {
         "description": "Restrict or release processing for a subject (right to restriction).\n\nRestriction is not erasure: the data stays, but a provider honouring the\nflag stops processing it beyond storage.",
-        "operationId": "restrict_subject_v1_privacy_restrict_post",
+        "operationId": "privacy_restrict_subject",
         "requestBody": {
           "content": {
             "application/json": {
@@ -13695,7 +13927,7 @@
               "application/json": {
                 "schema": {
                   "additionalProperties": true,
-                  "title": "Response Restrict Subject V1 Privacy Restrict Post",
+                  "title": "Response Privacy Restrict Subject",
                   "type": "object"
                 }
               }
@@ -13757,7 +13989,7 @@
     "/v1/privacy/retention/sweep": {
       "post": {
         "description": "Purge records older than the horizon across retention-aware providers.\n\nThe sweep is deployment-wide \u2014 it deletes expired rows of every tenant \u2014 so\nit is a platform operation: a credential bound to another tenant, whatever\nits scopes, is refused, and a zero horizon (everything) is not accepted.\n\nOnly a caller that passed that check runs the sweep as the system tenant\n(the same scope the background scheduler uses): under row-level security\nthe caller's own tenant would reach only its own rows, which is not what\n\"deployment-wide\" promises. A provider that could not purge makes the\nsweep a failure (``500``, code ``retention_sweep_failed``), never a\n``202`` that purged nothing.",
-        "operationId": "retention_sweep_v1_privacy_retention_sweep_post",
+        "operationId": "privacy_retention_sweep",
         "requestBody": {
           "content": {
             "application/json": {
@@ -13849,7 +14081,7 @@
     "/v1/prompts": {
       "get": {
         "description": "List registered prompts with their versions and labels.\n\nPaginated over the sorted prompt names; ``total`` counts every prompt,\n``count`` the ones on this page.",
-        "operationId": "list_prompts_v1_prompts_get",
+        "operationId": "prompts_list_prompts",
         "parameters": [
           {
             "description": "Page size (default 50, max 200).",
@@ -13962,7 +14194,7 @@
     "/v1/prompts/{name}/labels/{label}": {
       "post": {
         "description": "Point ``label`` at an existing version of ``name`` (durable promote).",
-        "operationId": "promote_label_v1_prompts__name__labels__label__post",
+        "operationId": "prompts_promote_label",
         "parameters": [
           {
             "in": "path",
@@ -14079,7 +14311,7 @@
     "/v1/prompts/{name}/versions": {
       "post": {
         "description": "Register (and persist) a new version of ``name``.\n\nA version is immutable once registered: posting the same ``name`` and\n``version`` with different text answers ``409`` (register a new version and\npromote the label instead). Re-posting identical text is accepted.",
-        "operationId": "register_version_v1_prompts__name__versions_post",
+        "operationId": "prompts_register_version",
         "parameters": [
           {
             "in": "path",
@@ -14187,7 +14419,7 @@
     "/v1/reindex": {
       "post": {
         "description": "Start an incremental indexing of local documents in the background.\n\n- Markdown files are read from the folder configured in ``DOCUMENTS_PATH`` (.env)\n- Paths and vector store parameters are defined via .env (QDRANT_PATH, COLLECTION_NAME)\n\nAnswers ``202`` immediately; ``GET /index/status`` reports progress and,\nonce done, ``last_completed`` and ``last_new_documents``.",
-        "operationId": "reindex_v1_reindex_post",
+        "operationId": "indexing_reindex",
         "responses": {
           "202": {
             "content": {
@@ -14251,10 +14483,150 @@
         ]
       }
     },
+    "/v1/runs/{run_id}/cancel": {
+      "post": {
+        "description": "Stop a run, wherever it is. Idempotent and audited.\n\n* **200 ``cancelled``** \u2014 the run was paused for approval or orphaned (no\n  executor holds it): it is now ``failed`` with ``error: cancelled`` and\n  will not be resumed by the recovery sweep.\n* **202 ``cancel_requested``** \u2014 the run is executing; its task was told to\n  stop (``delivered: local``), or the request was published for the replica\n  that executes it (``delivered: broadcast``, Redis run-events bridge on).\n  The in-flight model call and async tool calls stop where they await; a\n  tool running on a thread finishes and its result is discarded; a remote\n  MCP tool is not told to stop. Watch ``GET /runs/{run_id}/events`` for the\n  terminal ``error: cancelled``.\n* **200 ``already_finished``** \u2014 the run had completed or failed.\n* **404** \u2014 no such run. **409** \u2014 ``run_executing_elsewhere`` (another\n  replica executes it and the cross-replica bridge is off) or\n  ``run_changed`` (the run kept changing under the write). **503** \u2014 the\n  process is shutting down.\n\nCancelling a run that was queued for a worker process is not covered: only\nruns executing in an API process (or paused / orphaned in the store) are.",
+        "operationId": "runs_cancel",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "title": "Run Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/RunCancelRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunCancelResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunCancelResult"
+                }
+              }
+            },
+            "description": "The executing task was told to stop (``cancel_requested``); the run's event stream ends on ``error: cancelled``."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "HTTPBasic": []
+          }
+        ],
+        "summary": "Cancel",
+        "tags": [
+          "runs"
+        ]
+      }
+    },
     "/v1/runs/{run_id}/events": {
       "get": {
-        "description": "Stream a run's structured events as Server-Sent Events.\n\nFrames are ``id: <AgentEvent.id>`` + ``event: <type>`` + ``data:\n<AgentEvent JSON>``; the stream closes after a terminal event (final\nanswer, error, or durable approval pause) or as soon as the client\ndisconnects. A quiet run gets a ``: keepalive`` comment every\n``SSE_HEARTBEAT_SECONDS``.\n\nSubscribe **before** starting/resuming the run \u2014 events are fan-out only,\nnot replayed: the event store keeps no history to resume from, so a\n``Last-Event-ID`` sent on reconnect is accepted but cannot rewind the\nfeed. The checkpoint trajectory (``GET /runs/{run_id}/history``) is the\ndurable record a reconnecting client catches up from.",
-        "operationId": "run_events_v1_runs__run_id__events_get",
+        "description": "Stream a run's structured events as Server-Sent Events, from any moment.\n\nFrames are ``id: <AgentEvent.id>`` + ``event: <type>`` + ``data:\n<AgentEvent JSON>``; the stream closes after a terminal event (final\nanswer, error, or durable approval pause) or as soon as the client\ndisconnects. A quiet run gets a ``: keepalive`` comment every\n``SSE_HEARTBEAT_SECONDS``.\n\n**Attach at any time.** The run's checkpoint is read first. An unknown\nrun answers **404**. A run that already ended or paused answers with its\noutcome as one frame and closes: ``final`` for a completed run, ``error``\nfor a failed one (``error: cancelled`` after ``POST /runs/{run_id}/cancel``),\n``human`` for a run waiting on a reviewer. That frame is rebuilt from the\ncheckpoint: its ``id`` is ``synthetic:<run_id>:<status>`` and its data\ncarries ``replayed_from_checkpoint: true``. A run that is executing is\ntailed live.\n\nEvents are fan-out only \u2014 nothing is stored to rewind \u2014 so the progress a\nclient missed while it was away (earlier ``tool_call`` / ``tool_result``\nframes) stays available from ``GET /runs/{run_id}/history``, and a\n``Last-Event-ID`` sent on reconnect is accepted but cannot rewind the feed.",
+        "operationId": "runs_run_events",
         "parameters": [
           {
             "in": "path",
@@ -14292,6 +14664,21 @@
             },
             "description": "Unauthorized"
           },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -14301,6 +14688,21 @@
               }
             },
             "description": "Validation Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Service Unavailable"
           }
         },
         "security": [
@@ -14317,7 +14719,7 @@
     "/v1/runs/{run_id}/fork": {
       "post": {
         "description": "Fork a run from its state at a version into a fresh resumable run.\n\nThe fork keeps the recorded steps up to that version, so resuming it\nreplays them without re-executing side effects and continues live from\nthe fork point.",
-        "operationId": "fork_v1_runs__run_id__fork_post",
+        "operationId": "runs_fork",
         "parameters": [
           {
             "in": "path",
@@ -14425,7 +14827,7 @@
     "/v1/runs/{run_id}/history": {
       "get": {
         "description": "Version-ascending snapshot summaries for a run (cursor-paginated).\n\nEmpty history for a known run means snapshots are not being recorded\n(``ORCHESTRATOR_CHECKPOINT_HISTORY_ENABLED`` is off).",
-        "operationId": "state_history_v1_runs__run_id__history_get",
+        "operationId": "runs_state_history",
         "parameters": [
           {
             "in": "path",
@@ -14577,7 +14979,7 @@
     "/v1/runs/{run_id}/history/{version}": {
       "get": {
         "description": "The full checkpoint state exactly as recorded at ``version``.",
-        "operationId": "state_at_version_v1_runs__run_id__history__version__get",
+        "operationId": "runs_state_at_version",
         "parameters": [
           {
             "in": "path",
@@ -14684,14 +15086,14 @@
     "/v1/status": {
       "get": {
         "description": "Returns the system status:\n- Number of indexed documents\n- Qdrant collection in use (from .env)\n- Synthetic metrics (no paths/files)",
-        "operationId": "status_v1_status_get",
+        "operationId": "status",
         "responses": {
           "200": {
             "content": {
               "application/json": {
                 "schema": {
                   "additionalProperties": true,
-                  "title": "Response Status V1 Status Get",
+                  "title": "Response Status",
                   "type": "object"
                 }
               }
@@ -14708,7 +15110,7 @@
     "/v1/webhooks": {
       "get": {
         "description": "List webhook endpoints for the tenant, cursor-paginated (``webhooks:read``).",
-        "operationId": "list_webhooks_v1_webhooks_get",
+        "operationId": "webhooks_list_webhooks",
         "parameters": [
           {
             "description": "Page size (default 50, max 200).",
@@ -14829,7 +15231,7 @@
       },
       "post": {
         "description": "Register a webhook endpoint (requires ``webhooks:write``).",
-        "operationId": "create_webhook_v1_webhooks_post",
+        "operationId": "webhooks_create_webhook",
         "requestBody": {
           "content": {
             "application/json": {
@@ -14936,7 +15338,7 @@
     "/v1/webhooks/deliveries": {
       "get": {
         "description": "List delivery records for the tenant, cursor-paginated (``webhooks:read``).\n\nReturns ``deliveries`` plus an opaque ``next_cursor`` (and ``has_more``) to\nfetch the following page; pass it back as the ``cursor`` query parameter.",
-        "operationId": "list_deliveries_v1_webhooks_deliveries_get",
+        "operationId": "webhooks_list_deliveries",
         "parameters": [
           {
             "description": "Page size (default 50, max 200).",
@@ -15059,7 +15461,7 @@
     "/v1/webhooks/deliveries/{delivery_id}/replay": {
       "post": {
         "description": "Re-attempt a failed delivery (requires ``webhooks:write``).",
-        "operationId": "replay_delivery_v1_webhooks_deliveries__delivery_id__replay_post",
+        "operationId": "webhooks_replay_delivery",
         "parameters": [
           {
             "in": "path",
@@ -15147,7 +15549,7 @@
     "/v1/webhooks/{endpoint_id}": {
       "delete": {
         "description": "Delete a webhook endpoint (requires ``webhooks:write``).",
-        "operationId": "delete_webhook_v1_webhooks__endpoint_id__delete",
+        "operationId": "webhooks_delete_webhook",
         "parameters": [
           {
             "in": "path",
@@ -15235,7 +15637,7 @@
     "/v1/workflows": {
       "get": {
         "description": "List catalog workflows (cursor-paginated, ordered by id).",
-        "operationId": "list_workflows_v1_workflows_get",
+        "operationId": "workflows_list_workflows",
         "parameters": [
           {
             "description": "Page size (default 50, max 200).",
@@ -15358,7 +15760,7 @@
     "/v1/workflows/generate": {
       "post": {
         "description": "Draft a definition from a description. Nothing is saved or run.\n\nThe draft is validated; when the model cannot produce a valid one within\nthe allowed attempts the answer is **422** with the last errors. Review the\nresult, then save it with ``PUT /workflows/{id}``. This calls the language\nmodel, so it costs tokens.",
-        "operationId": "generate_v1_workflows_generate_post",
+        "operationId": "workflows_generate",
         "requestBody": {
           "content": {
             "application/json": {
@@ -15470,7 +15872,7 @@
     "/v1/workflows/runs": {
       "get": {
         "description": "Recent runs held in memory, newest first (process-local history).",
-        "operationId": "list_runs_v1_workflows_runs_get",
+        "operationId": "workflows_list_runs",
         "parameters": [
           {
             "in": "query",
@@ -15568,7 +15970,7 @@
     "/v1/workflows/runs/{run_id}": {
       "get": {
         "description": "One run's state. History is process-local and bounded.",
-        "operationId": "get_run_v1_workflows_runs__run_id__get",
+        "operationId": "workflows_get_run",
         "parameters": [
           {
             "in": "path",
@@ -15661,7 +16063,7 @@
     "/v1/workflows/runs/{run_id}/resume": {
       "post": {
         "description": "Resume a run paused at a HUMAN gate once a decision is recorded.\n\nRecord the decision with ``POST /approvals/{run_id}/decision`` first. Nodes\nthat already finished replay from the checkpoint; the gate consumes the\ndecision and the run continues (approved) or fails (denied).",
-        "operationId": "resume_run_v1_workflows_runs__run_id__resume_post",
+        "operationId": "workflows_resume_run",
         "parameters": [
           {
             "in": "path",
@@ -15784,7 +16186,7 @@
     "/v1/workflows/validate": {
       "post": {
         "description": "Validate a definition (JSON or YAML body) without saving it.",
-        "operationId": "validate_workflow_v1_workflows_validate_post",
+        "operationId": "workflows_validate_workflow",
         "requestBody": {
           "content": {
             "application/json": {
@@ -15886,7 +16288,7 @@
     "/v1/workflows/{workflow_id}": {
       "delete": {
         "description": "Remove a workflow from the catalog and delete its file.",
-        "operationId": "delete_workflow_v1_workflows__workflow_id__delete",
+        "operationId": "workflows_delete_workflow",
         "parameters": [
           {
             "in": "path",
@@ -15977,7 +16379,7 @@
       },
       "get": {
         "description": "The full definition (graph included) as JSON.",
-        "operationId": "get_workflow_v1_workflows__workflow_id__get",
+        "operationId": "workflows_get_workflow",
         "parameters": [
           {
             "in": "path",
@@ -15995,7 +16397,7 @@
               "application/json": {
                 "schema": {
                   "additionalProperties": true,
-                  "title": "Response Get Workflow V1 Workflows  Workflow Id  Get",
+                  "title": "Response Workflows Get Workflow",
                   "type": "object"
                 }
               }
@@ -16070,7 +16472,7 @@
       },
       "put": {
         "description": "Create or replace a workflow from a JSON or YAML body.\n\nThe path decides the id. A body that names a different id is refused so a\ntypo cannot overwrite another workflow. The definition is validated first\nand written to the catalog directory when one is configured.",
-        "operationId": "save_workflow_v1_workflows__workflow_id__put",
+        "operationId": "workflows_save_workflow",
         "parameters": [
           {
             "in": "path",
@@ -16183,7 +16585,7 @@
     "/v1/workflows/{workflow_id}/run": {
       "post": {
         "description": "Run a workflow.\n\nWith ``wait`` (the default) the response carries the finished run; a run\nthat stopped at a HUMAN gate answers **202** with status\n``awaiting_approval``. With ``wait: false`` the run starts in the background\nand the response is **202**; poll ``GET /workflows/runs/{run_id}``.",
-        "operationId": "run_workflow_v1_workflows__workflow_id__run_post",
+        "operationId": "workflows_run_workflow",
         "parameters": [
           {
             "in": "path",
@@ -16318,7 +16720,7 @@
     "/v1/workflows/{workflow_id}/trigger": {
       "post": {
         "description": "Start a workflow from an external system.\n\nThe body (JSON, at most 1 MiB) becomes the workflow's input. The request\nmust carry a fresh ``X-Baselith-Signature`` made with the key printed by\n``baselith workflow trigger-secret <id>``; that key is valid for this\nworkflow only, and a signature is accepted once. The workflow must have\n``webhook_trigger: true``. Answers **202** with the run id, or the finished\nrun with ``?wait=true``.",
-        "operationId": "trigger_workflow_v1_workflows__workflow_id__trigger_post",
+        "operationId": "workflows_trigger_workflow",
         "parameters": [
           {
             "in": "path",

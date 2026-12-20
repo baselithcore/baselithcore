@@ -503,6 +503,7 @@ LLM_VLLM_NATIVE_TOOLS=true           # false unless vLLM runs --enable-auto-tool
 LLM_VLLM_ENABLE_THINKING=            # false = no reasoning before the answer on every vLLM request (unset = server default)
 LLM_API_KEY=sk-...                   # Alias: LLM_OPENAI_API_KEY
 LLM_OPENAI_REASONING_EFFORT=none       # Default reasoning_effort on OpenAI requests (empty = not sent; skipped for gpt-3/gpt-4)
+LLM_OPENAI_API=chat                   # Wire API of the openai provider: chat (Chat Completions) or responses (Responses API)
 LLM_FALLBACK_STAGE_TIMEOUT=          # Per-stage bound for LLM_FALLBACK_CHAIN (unset = none)
 LLM_FALLBACK_TOTAL_TIMEOUT=          # Whole-chain wall clock (unset = LLM_REQUEST_TIMEOUT)
 LLM_ENABLE_NATIVE_TOOLS=true         # Native tool-calling in LLMService.generate() (default on)
@@ -585,6 +586,14 @@ CHAT_HISTORY_TRIM_STEP=1             # Turns dropped at once when CHAT_MEMORY_MA
     (`LLM_ANTHROPIC_EXTRA_HEADERS`, a `SecretStr`) add beta flags and gateway
     headers to every Anthropic request; both default to empty.
     See [Services › Anthropic serving backends](services.md#anthropic-serving-backends-llm_anthropic_backend).
+
+!!! note "OpenAI wire API"
+    `openai_api` (default `"chat"`, env `LLM_OPENAI_API`) selects the API the
+    `openai` provider speaks: `chat` is Chat Completions, unchanged;
+    `responses` is the stateless Responses API (`store=false`), which also maps
+    the per-call `effort` hint to `reasoning.effort`. A fallback stage
+    `openai:<model>` follows the same setting.
+    See [Services › OpenAI Responses API](services.md#openai-responses-api-llm_openai_api).
 
 !!! note "Remote Qdrant: auth, TLS, deadline"
     `qdrant_api_key` (`SecretStr`), `qdrant_https` and

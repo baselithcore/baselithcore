@@ -117,9 +117,13 @@ validation errors add an `errors` array.
 
 ## Rate-limit response headers
 
-A `429 Too Many Requests` now carries the IETF `RateLimit-Limit`,
-`RateLimit-Remaining`, `RateLimit-Reset` and standard `Retry-After` headers
-(the reset seconds come from the same atomic Redis round trip). Rate-limit keys
+A `429 Too Many Requests` carries `RateLimit-Limit`, `RateLimit-Remaining`,
+`RateLimit-Reset` and the standard `Retry-After` header (the reset seconds come
+from the same atomic Redis round trip). `Retry-After` is the authoritative
+signal; the three `RateLimit-*` names are those of the early revisions of the
+IETF rate-limit header draft (not its current structured fields) and are sent
+on `429` only, never on a successful response. All four are CORS-exposed to
+browser clients. Rate-limit keys
 are **tenant-scoped** (`{tenant}:{role}:…`) so buckets never collide across
 tenants and per-tenant policies can be layered on later.
 

@@ -1,11 +1,13 @@
 """
-Run state-history and time-travel API.
+Run state-history, live-event and control API.
 
 Operator surface over versioned checkpoint snapshots
 (:mod:`baselith.core.orchestration.checkpoint_history`): inspect a run's state history,
 fetch the full state at a version, and fork a run from any recorded version
 into a fresh resumable run (rewind = fork at an earlier version, then resume
-via the orchestrator or ``POST /approvals/{run_id}/resume``).
+via the orchestrator or ``POST /approvals/{run_id}/resume``). Also the run's
+structured event feed (``GET /runs/{run_id}/events``, which a client may attach
+to at any time) and the operator's stop button (``POST /runs/{run_id}/cancel``).
 
 Mounted only when ``ORCHESTRATOR_CHECKPOINT_ENABLED`` is set (see
 ``ApiRoutersPlugin.get_routers``); snapshots are only recorded when
@@ -17,13 +19,14 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from baselith.core.api.pagination import PageParams, page_params, paginated
 from baselith.core.observability.logging import get_logger
+from baselith.core.orchestration.checkpoint_errors import CheckpointConflictError
 from baselith.core.orchestration.checkpoint_factory import get_default_checkpoint_store
 from baselith.core.orchestration.checkpoint_history import (
     fork_run,
@@ -43,6 +46,7 @@ from baselith.plugins.api_routers.routes._sse import (
 from baselith.plugins.api_routers.routes.admin import verify_credentials
 from baselith.plugins.api_routers.routes.chat import SSEResponse
 from baselith.plugins.api_routers.schemas import (
+    RunCancelResult,
     RunForked,
     RunHistoryPage,
     RunState,
@@ -63,6 +67,16 @@ class ForkRequest(BaseModel):
 
     version: int = Field(ge=1)
     new_run_id: str | None = Field(default=None, max_length=200)
+
+
+class RunCancelRequest(BaseModel):
+    """Optional body of ``POST /runs/{run_id}/cancel``."""
+
+    reason: str | None = Field(
+        default=None,
+        max_length=500,
+        description="Free text recorded in the audit trail and the server log.",
+    )
 
 
 def _require_store() -> Any:
@@ -125,10 +139,10 @@ def _event_frame(event: Any) -> str:
     # Documents the 200 as text/event-stream (a bare StreamingResponse was
     # advertised as application/json).
     response_class=SSEResponse,
-    responses=problem_responses(401),
+    responses=problem_responses(401, 404, 503),
 )
 async def run_events(run_id: str, request: Request) -> StreamingResponse:
-    """Stream a run's structured events as Server-Sent Events.
+    """Stream a run's structured events as Server-Sent Events, from any moment.
 
     Frames are ``id: <AgentEvent.id>`` + ``event: <type>`` + ``data:
     <AgentEvent JSON>``; the stream closes after a terminal event (final
@@ -136,17 +150,45 @@ async def run_events(run_id: str, request: Request) -> StreamingResponse:
     disconnects. A quiet run gets a ``: keepalive`` comment every
     ``SSE_HEARTBEAT_SECONDS``.
 
-    Subscribe **before** starting/resuming the run — events are fan-out only,
-    not replayed: the event store keeps no history to resume from, so a
-    ``Last-Event-ID`` sent on reconnect is accepted but cannot rewind the
-    feed. The checkpoint trajectory (``GET /runs/{run_id}/history``) is the
-    durable record a reconnecting client catches up from.
+    **Attach at any time.** The run's checkpoint is read first. An unknown
+    run answers **404**. A run that already ended or paused answers with its
+    outcome as one frame and closes: ``final`` for a completed run, ``error``
+    for a failed one (``error: cancelled`` after ``POST /runs/{run_id}/cancel``),
+    ``human`` for a run waiting on a reviewer. That frame is rebuilt from the
+    checkpoint: its ``id`` is ``synthetic:<run_id>:<status>`` and its data
+    carries ``replayed_from_checkpoint: true``. A run that is executing is
+    tailed live.
+
+    Events are fan-out only — nothing is stored to rewind — so the progress a
+    client missed while it was away (earlier ``tool_call`` / ``tool_result``
+    frames) stays available from ``GET /runs/{run_id}/history``, and a
+    ``Last-Event-ID`` sent on reconnect is accepted but cannot rewind the feed.
     """
+    # Imported here, not at module level: only an attaching client needs it, and
+    # the app's startup import budget counts every module a router pulls in.
+    from baselith.plugins.api_routers.routes._run_snapshot import snapshot_event
+
+    store = _require_store()
+    checkpoint = await store.load(run_id)
+    if checkpoint is None:
+        raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
     stream = get_run_event_stream()
     interval = heartbeat_seconds()
+    finished = await snapshot_event(checkpoint)
 
     async def event_frames():
+        if finished is not None:
+            yield _event_frame(finished)
+            return
+        # Subscribe, THEN read the checkpoint again: a run that ends between
+        # the first read and the subscription would otherwise be waited on
+        # forever. A terminal event published after this point is queued.
         async with stream.subscribe(run_id) as subscription:
+            latest = await store.load(run_id)
+            ended = await snapshot_event(latest) if latest is not None else None
+            if ended is not None:
+                yield _event_frame(ended)
+                return
             reader = HeartbeatSource(subscription, interval)
             try:
                 while not await request.is_disconnected():
@@ -170,6 +212,104 @@ async def run_events(run_id: str, request: Request) -> StreamingResponse:
         # subscriber in one burst at termination whenever a proxy sat between.
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+def _conflict(code: str, message: str) -> HTTPException:
+    """A 409 whose problem document carries a stable, distinguishable ``code``."""
+    return HTTPException(status_code=409, detail={"code": code, "message": message})
+
+
+@router.post(
+    "/{run_id}/cancel",
+    response_model=RunCancelResult,
+    responses={
+        202: {
+            "model": RunCancelResult,
+            "description": "The executing task was told to stop "
+            "(``cancel_requested``); the run's event stream ends on "
+            "``error: cancelled``.",
+        },
+        **problem_responses(401, 404, 409, 422, 503),
+    },
+)
+async def cancel(
+    run_id: str,
+    response: Response,
+    body: RunCancelRequest | None = None,
+    principal: str = Depends(verify_credentials),
+) -> dict[str, Any]:
+    """Stop a run, wherever it is. Idempotent and audited.
+
+    * **200 ``cancelled``** — the run was paused for approval or orphaned (no
+      executor holds it): it is now ``failed`` with ``error: cancelled`` and
+      will not be resumed by the recovery sweep.
+    * **202 ``cancel_requested``** — the run is executing; its task was told to
+      stop (``delivered: local``), or the request was published for the replica
+      that executes it (``delivered: broadcast``, Redis run-events bridge on).
+      The in-flight model call and async tool calls stop where they await; a
+      tool running on a thread finishes and its result is discarded; a remote
+      MCP tool is not told to stop. Watch ``GET /runs/{run_id}/events`` for the
+      terminal ``error: cancelled``.
+    * **200 ``already_finished``** — the run had completed or failed.
+    * **404** — no such run. **409** — ``run_executing_elsewhere`` (another
+      replica executes it and the cross-replica bridge is off) or
+      ``run_changed`` (the run kept changing under the write). **503** — the
+      process is shutting down.
+
+    Cancelling a run that was queued for a worker process is not covered: only
+    runs executing in an API process (or paused / orphaned in the store) are.
+    """
+    from baselith.core.lifecycle.drain import is_draining
+    from baselith.core.orchestration.run_cancel import (
+        RunExecutingElsewhereError,
+        RunNotFoundError,
+        cancel_run,
+    )
+
+    if is_draining():
+        raise HTTPException(
+            status_code=503,
+            detail="The server is shutting down; its runs are being handed over, "
+            "not cancelled.",
+        )
+    store = _require_store()
+    try:
+        result = await cancel_run(
+            store,
+            run_id,
+            principal=principal,
+            reason=body.reason if body is not None else None,
+        )
+    except RunNotFoundError as exc:
+        raise HTTPException(
+            status_code=404, detail=f"Run '{run_id}' not found."
+        ) from exc
+    except RunExecutingElsewhereError as exc:
+        raise _conflict(
+            "run_executing_elsewhere",
+            f"Run '{run_id}' is executing on another replica and the "
+            "cross-replica control channel is off "
+            "(BASELITH_RUN_EVENTS_BRIDGE=redis).",
+        ) from exc
+    except CheckpointConflictError as exc:
+        raise _conflict(
+            "run_changed",
+            f"Run '{run_id}' changed while it was being cancelled; read it again.",
+        ) from exc
+    if result.status == "cancel_requested":
+        response.status_code = 202
+    logger.info(
+        "run_cancel run=%s status=%s delivered=%s principal=%s",
+        run_id,
+        result.status,
+        result.delivered,
+        principal,
+    )
+    return {
+        "run_id": result.run_id,
+        "status": result.status,
+        "delivered": result.delivered,
+    }
 
 
 @router.post(

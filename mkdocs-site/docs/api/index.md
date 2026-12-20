@@ -142,7 +142,7 @@ baselith docs generate
 
 This prints `Found N endpoints` and writes, under `./mkdocs-site/docs/api/specs/`:
 
-- `openapi.json` - the maintained artefact (currently `0.29.0`)
+- `openapi.json` - the maintained artefact (its `info.version` is the server version it was generated from)
 - `openapi.yaml` - the same schema, written only when PyYAML is installed
 
 No Postman collection is generated; import `openapi.json` into Postman directly.
@@ -152,7 +152,7 @@ routers the `api_routers` plugin mounts at startup (`/prompts`, `/chat/ws`,
 missing from what it writes. `python scripts/export_openapi.py` includes them —
 it mounts those routers explicitly with every feature gate opened — and is what
 produces the committed `sdk/openapi.json` and the specs under
-`mkdocs-site/docs/api/specs/` (101 paths).
+`mkdocs-site/docs/api/specs/`.
 
 ### Plugin Documentation
 

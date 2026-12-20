@@ -1,0 +1,22 @@
+{
+  "id": "resp_failed",
+  "object": "response",
+  "created_at": 1766000000.0,
+  "model": "gpt-5-2025-08-07",
+  "status": "failed",
+  "error": {
+    "code": "rate_limit_exceeded",
+    "message": "Rate limit reached for gpt-5."
+  },
+  "incomplete_details": null,
+  "instructions": null,
+  "metadata": {},
+  "parallel_tool_calls": true,
+  "temperature": 1.0,
+  "top_p": 1.0,
+  "tool_choice": "auto",
+  "tools": [],
+  "store": false,
+  "output": [],
+  "usage": null
+}

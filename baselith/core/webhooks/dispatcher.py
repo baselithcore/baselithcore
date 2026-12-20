@@ -32,6 +32,7 @@ from baselith.core.webhooks.signing import (
     RESERVED_DELIVERY_HEADERS,
     SIGNATURE_HEADER,
     build_signature_header,
+    build_standard_headers,
 )
 from baselith.core.webhooks.store import WebhookStore
 from baselith.core.webhooks.types import (
@@ -188,7 +189,7 @@ class WebhookDispatcher:
         for attempt in range(1, self._config.max_attempts + 1):
             delivery.attempts = attempt
             status_code, failure = await self._attempt(
-                endpoint, body, pinned_url, pin_host, attempt
+                endpoint, body, pinned_url, pin_host, attempt, event.id
             )
             if status_code is None:
                 last_error = failure
@@ -218,6 +219,7 @@ class WebhookDispatcher:
         pinned_url: str,
         pin_host: str,
         attempt: int,
+        event_id: str,
     ) -> tuple[int | None, str | None]:
         """One POST: ``(status, None)``, or ``(None, error code)`` when it failed.
 
@@ -226,7 +228,10 @@ class WebhookDispatcher:
         endpoint's, and must not turn a delivered event into a retry.
         """
         try:
-            return await self._post(endpoint, body, pinned_url, pin_host), None
+            return (
+                await self._post(endpoint, body, pinned_url, pin_host, event_id),
+                None,
+            )
         except TimeoutError:
             logger.info(
                 "webhook_delivery_attempt_timed_out",
@@ -261,12 +266,42 @@ class WebhookDispatcher:
             if k.lower() not in RESERVED_DELIVERY_HEADERS
         }
 
+    def _standard_headers(
+        self,
+        endpoint: WebhookEndpoint,
+        secret: str,
+        event_id: str,
+        body: bytes,
+        timestamp: int,
+    ) -> dict[str, str]:
+        """The Standard Webhooks headers, or ``{}`` when off or on any failure.
+
+        They are additive: should building them ever fail, the delivery still
+        goes out with ``X-Baselith-Signature`` and the operator log says so
+        (the class name only; the secret is never logged).
+        """
+        if not self._config.standard_headers:
+            return {}
+        try:
+            return build_standard_headers(secret, event_id, body, timestamp=timestamp)
+        except Exception as e:
+            logger.warning(
+                "webhook_standard_headers_failed",
+                extra={
+                    "endpoint_id": endpoint.id,
+                    "tenant_id": endpoint.tenant_id,
+                    "error": type(e).__name__,
+                },
+            )
+            return {}
+
     async def _post(
         self,
         endpoint: WebhookEndpoint,
         body: bytes,
         pinned_url: str,
         pin_host: str,
+        event_id: str,
     ) -> int:
         """Send one signed POST to the pinned IP and return the HTTP status.
 
@@ -281,13 +316,15 @@ class WebhookDispatcher:
         # Endpoint-supplied headers go first and are filtered case-insensitively
         # against the reserved set, so a stored record can neither override the
         # signature/Host/framing nor smuggle a second, differently-cased copy.
+        # One timestamp per attempt feeds both signature schemes.
+        timestamp = int(time.time())
+        secret = endpoint.secret.get_secret_value()
         headers = {
             **self._static_headers(endpoint),
             "Content-Type": "application/json",
             "User-Agent": "baselith-webhooks/1.0",
-            SIGNATURE_HEADER: build_signature_header(
-                endpoint.secret.get_secret_value(), body
-            ),
+            SIGNATURE_HEADER: build_signature_header(secret, body, timestamp=timestamp),
+            **self._standard_headers(endpoint, secret, event_id, body, timestamp),
             "Host": pin_host,
         }
         # The status line is all a delivery needs, so the body is never read:

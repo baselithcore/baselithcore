@@ -496,6 +496,11 @@ jobs:
         run: uv pip install --system -e .
       - name: Run deterministic eval gate
         run: python scripts/run_regression_evals.py
+      # Retrieval logic (chunker, BM25, rank fusion, relevance floor, query
+      # condensation) over evals/retrieval/ with a stand-in embedder: it pins
+      # the logic, not the quality of a real embedding model.
+      - name: Run deterministic retrieval gate
+        run: python scripts/run_retrieval_evals.py
 
   red_team:
     # Adversarial regression gate: replays evals/red_team/ through the

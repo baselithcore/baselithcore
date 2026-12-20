@@ -152,8 +152,10 @@ class BaselithClient(_SyncBase):
     ) -> Iterator[RunEvent]:
         """Stream a run's structured events (SSE) until its terminal event.
 
-        Subscribe before starting or resuming the run: the feed is fan-out
-        only, not replayed (``last_event_id`` is sent but cannot rewind it).
+        The run must exist (an unknown run id is a 404). A running run is
+        tailed from the moment of attachment: the feed is fan-out only, not
+        replayed (``last_event_id`` is sent but cannot rewind it). A finished
+        or paused run answers with its outcome as a single frame and ends.
         """
         events_url = self._url("/runs/{run_id}/events", path_params={"run_id": run_id})
         kw = self._stream_kwargs(self._stream_headers(last_event_id))

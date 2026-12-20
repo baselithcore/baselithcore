@@ -453,6 +453,9 @@ class VectorMemoryProvider(MemoryProvider):
                 value=value,
                 tenant_id=tenant_id,
             )
+            # Written through the backend, so the service's search cache is not
+            # told: without this a cleared memory is still recalled for the TTL.
+            await self.vector_service.invalidate_search_cache(self.collection_name)
             logger.info(
                 f"Cleared vector memory in {self.collection_name} "
                 f"(tenant={tenant_id}, type={memory_type.value if memory_type else '*'})"

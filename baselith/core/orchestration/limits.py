@@ -185,6 +185,38 @@ class LoopBudget:
         if self.parent is not None:
             self.parent.check_deadline()
 
+    def exhausted(self) -> str | None:
+        """The cap this budget, or one enclosing it, has already passed.
+
+        The non-raising twin of the checks in :meth:`tick`,
+        :meth:`record_tool_call`, :meth:`charge` and :meth:`record_tokens`,
+        for a caller that caught a :class:`BudgetExceededError` and has to tell
+        whether *this* budget ran out or only a nested one with caps of its own
+        did. Counters are compared the way the raising checks compare them, so
+        a budget that raised answers with the reason it raised for. Reads the
+        counters only; it never ticks, charges or raises.
+
+        Returns:
+            The :attr:`BudgetExceededError.reason` of a passed cap
+            (``"max_iterations"``, ``"max_tool_calls"``, ``"budget_usd"``,
+            ``"max_tokens"``, ``"max_seconds"``), else ``None``.
+        """
+        limits = self.limits
+        if self.iterations > limits.max_iterations:
+            return "max_iterations"
+        if self.tool_calls > limits.max_tool_calls:
+            return "max_tool_calls"
+        if self.cost_usd > limits.budget_usd:
+            return "budget_usd"
+        if limits.max_tokens is not None and self.tokens > limits.max_tokens:
+            return "max_tokens"
+        if (
+            limits.max_seconds is not None
+            and self.elapsed_seconds() > limits.max_seconds
+        ):
+            return "max_seconds"
+        return self.parent.exhausted() if self.parent is not None else None
+
     def tick(self) -> None:
         """Advance one iteration. Raises if iteration or deadline cap reached."""
         self.check_deadline()

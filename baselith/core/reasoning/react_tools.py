@@ -26,7 +26,7 @@ from baselith.core.orchestration.durable_fanout import (
     run_durable_fanout,
 )
 from baselith.core.orchestration.tool_output import escape_untrusted_markers
-from baselith.core.reasoning.react_failure import failure_fragment
+from baselith.core.reasoning.react_failure import control_flow_errors, failure_fragment
 from baselith.core.reasoning.react_ledger import ToolLedgerMixin, observation_is_error
 from baselith.core.reasoning.react_tool_gate import (
     ArgumentRewrite,
@@ -453,6 +453,10 @@ class ToolExecutionMixin(ToolLedgerMixin):
                 observation, ok = render_observation(name, result)
                 # Hooks read the tool's own value, not the envelope around it.
                 return await _finish(observation, ok, result)
+            except control_flow_errors():
+                # Run control, not a tool failure. First on purpose:
+                # ``ApprovalPendingError`` is an ``OSError`` and would be retried.
+                raise
             except TimeoutError:
                 # Also reachable via a tool's own socket timeout (builtin
                 # TimeoutError subclasses OSError, so this clause must come

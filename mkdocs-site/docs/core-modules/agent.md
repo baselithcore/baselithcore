@@ -131,6 +131,99 @@ agent.reveal_tools(["stocks"])         # from inside a tool: advertised from the
   it newly revealed. The loop rebuilds the specs on every round trip, so a tool
   that reveals others (a "find tools" meta-tool) changes the very next model
   call of the same run.
+- **Resume.** Under a [checkpoint](#how-a-tool-call-runs) the tools a call
+  revealed are stored with the record of that call (a `revealed` list beside the
+  observation; a call that revealed nothing stores exactly what it stored
+  before). A resumed run replays the call without running its body, and reveals
+  the same tools again before it builds the next turn, so each replayed turn is
+  offered the tool set it was offered the first time and finds its recorded
+  answer. A checkpoint written before reveals were stored has no such list: the
+  first resume of such a run takes the old path: the turn after the reveal
+  misses its record and the run goes live from there.
+
+!!! warning "A tool list that changes during a run costs you the prompt cache"
+    The tool definitions sit at the head of the prompt a provider caches, so
+    revealing a tool between two turns of one conversation changes that head and
+    invalidates the cache for everything after it: every later turn is paid at
+    the uncached price. On models that carry thinking blocks from turn to turn
+    (Anthropic's extended thinking with preserved thinking), editing `tools`
+    mid-conversation can also invalidate the thinking that follows and the
+    provider may reject the request. Keep the tool set constant while a run is in
+    flight where you can: choose the advertised set before `run` (per request,
+    from the task) with `defer_tools`, and treat `reveal_tools` as the exception
+    for a model that cannot cope with the whole list, not as the default way to
+    shrink it.
+
+### Agents as tools
+
+`agent_tool` turns an agent into a tool another agent can call, so a planner can
+hand a sub-task to a specialist that has its own prompt, tools and limits:
+
+```python
+from baselith.core.agent import Agent
+from baselith.core.agent.as_tool import agent_tool
+
+researcher = Agent(system_prompt="You research.", tools=[search])
+planner = Agent(
+    tools=[agent_tool(researcher, name="researcher", description="Research a topic.")]
+)
+await planner.run("Summarise the state of the art in X")
+```
+
+Nothing changes for an agent that does not use it, and the module is not imported
+by `baselith.core.agent` (import it from `baselith.core.agent.as_tool`). The
+calling model sees one tool taking a `task` string and an optional `context`
+string (pass `input_schema=` for another shape). The wrapper is an ordinary tool:
+arguments are validated, the call goes through the approval gate, the ledger and
+a checkpoint step like any other, and the nested agent's answer reaches the
+model once, inside the usual untrusted-output envelope. The model cannot choose
+the tenant or the principal; the nested run inherits both.
+
+- **The category is derived, never assumed.** The wrapper's autonomy category is
+  the most restrictive of the nested agent's tools (`read_only` < `mutating` <
+  `external_side_effect` < `self_modify` < `destructive`; an agent with no tools
+  is `read_only`). A tool nobody declared counts as `destructive` and keeps the
+  wrapper undeclared, like a plain callable. `category=` may raise it; lowering
+  it below that raises `ValueError` unless `allow_lower_category=True`, because
+  a lowered wrapper skips approvals its own tools would need. An agent built
+  with `autonomy_policy=None` (its tools run ungated) is refused unless
+  `allow_ungated=True`.
+- **Depth and cycles are bounded.** An agent that is already running higher up
+  the call chain is refused (`agent_cycle`; calling itself included), and so is
+  a chain more than `max_depth` agents deep below the one that started the run
+  (`agent_depth_exceeded`). `max_depth` defaults to `3` and is capped by the
+  deployment setting `ORCHESTRATOR_AGENT_TOOL_MAX_DEPTH` (default `3`), so a
+  plugin cannot raise it past the operator's limit. Both refusals reach the
+  calling model as a tool error it can act on, not as an exception.
+- **One budget.** The nested run charges the budget it runs under (the
+  request's, or the calling agent's) once, plus any `loop_limits` of its own.
+  When the nested agent's *own* cap runs out the calling model is told and the
+  run goes on; when the enclosing budget is the one that ran out the run ends
+  with `BudgetExceededError`, as it would for any other tool.
+- **A pause in the nested run pauses the whole run.** If the nested agent
+  reaches an approval gate the exception is `ApprovalPendingError` of the *outer*
+  run, whose checkpoint stays `awaiting_approval` (see [run control raised by a
+  tool](#how-a-tool-call-runs)). After the decision the resumed run replays the
+  nested agent's recorded turns and tool calls instead of paying for them again.
+- **Durable under a checkpoint.** The nested agent runs under a child
+  [checkpoint scope](orchestration.md#durable-resume-of-the-typed-agent) of the
+  call (inside a request that has an ambient checkpoint but a parent that is
+  not itself checkpointed, under a child of that one), so a resume replays a
+  finished nested run as one recorded observation and a half-finished one up to
+  its last recorded step. Two identical calls in one run keep separate scopes.
+- **The approval policy it follows is the one around it.** Inside an
+  orchestrated request that is the request's policy, as for any agent a handler
+  builds. For a *standalone* parent that carries its own `autonomy_policy` (and
+  its own channel or checkpoint), the parent publishes them for the duration of
+  its tool calls so the nested agent is gated by the same policy instead of
+  falling back to the destructive-tool guard. A parent with no policy of its own
+  publishes nothing, and an agent that nests by hand (calling `agent.run` inside
+  a tool body) is unchanged.
+
+The calling agent's `tool_timeout` (120 s by default) bounds one nested run
+from start to finish; raise it for a nested agent that takes several model turns.
+Nested agents are not exposed to the model as a catalogue: each one is a tool you
+list on purpose.
 
 ## What `run()` raises
 
@@ -148,6 +241,12 @@ The last two are new failure modes for callers that previously only had to handl
 validation and iteration exhaustion. Both come from the shared enforcement
 chokepoint (`baselith.core.orchestration.enforcement`), so an `Agent` embedded in an
 orchestrated request is subject to exactly the same caps as any other path.
+
+`ApprovalPendingError`, `BudgetExceededError` and `CheckpointConflictError` also
+leave `run()` when a **tool body** raises one (a nested agent that paused for
+approval, a plugin that spent past the request's budget): they steer the run, so
+the model is not told the tool "failed" and asked to retry. Any other exception
+a tool raises is still an error observation the model can read.
 
 !!! note "Effectful tools are deduplicated by default now"
     `tool_ledger=None` used to mean *no ledger at all*, so a typed agent re-ran
@@ -186,7 +285,9 @@ orchestrated request is subject to exactly the same caps as any other path.
     no durable ledger configured — and continues from the first turn that was
     never recorded. A replayed turn charges no cost or tokens (it still counts
     as an iteration). `run_id` defaults to the checkpoint's. Turns run their
-    calls sequentially in this mode. Without a checkpoint nothing changes.
+    calls sequentially in this mode. The tools a call revealed
+    ([deferred tools](#deferred-tools)) are replayed with it. Without a
+    checkpoint nothing changes.
 
 ## Safe defaults for a standalone run
 
@@ -352,6 +453,19 @@ the [ReAct executor](reasoning.md#concurrent-multi-tool-turns) already had:
     fail-closed refusals that abort the turn, and a refusal is worthless if a
     later tool in the same turn has already run its side effect. Unknown-tool
     and denial observations are filled in at their own index.
+
+!!! warning "Behaviour change: run control raised inside a tool stops the run"
+    A tool whose body raises `ApprovalPendingError`, `BudgetExceededError` or
+    `CheckpointConflictError` used to have it turned into an `is_error`
+    observation: the run carried on, the model was told to try something else,
+    and the next recorded step wrote `running` over the persisted
+    `awaiting_approval`. These three now propagate out of the loop exactly as
+    they do when the gate raises them: the checkpoint keeps its pause, the call
+    is not recorded as done (the resume runs it), and the idempotency-ledger
+    claim of an effectful call is released so the resume is not told it is still
+    in flight. A tool that wants to report such a condition to the model rather
+    than stop the run catches it and returns a failed `SkillResult` itself. The
+    ReAct loop follows the same rule ([Reasoning](reasoning.md#gated-tool-execution)).
 
 !!! note "Ledger keys do not depend on completion order — or on position"
     Each call draws its occurrence (how many identical calls the run already

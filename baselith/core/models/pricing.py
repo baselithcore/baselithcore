@@ -200,13 +200,49 @@ def qualified_model_id(provider: str | None, model: str) -> str:
 
 # Date of the most recent vendor price table DEFAULT_PRICING was checked
 # against. Consumers (e.g. dashboards) display this instead of hand-syncing a
-# copy. It is NOT a full re-verification of every row: the 2026-11-03 pass
+# copy. It is NOT a full re-verification of every row. The 2026-12-20 pass
+# covered only the Google rows (read from the Gemini Developer API pricing page
+# and its deprecations page, both listed beside the rows). The 2026-11-03 pass
 # covered only claude-opus-5-5, claude-fable-5-2, claude-mythos-5-2, the
 # claude-mythos-5-1 cache-read rate, claude-sonnet-5-5 and claude-haiku-5-5
 # (plus the 1.25x cache-write / 0.5x batch multipliers). The other Anthropic
-# rows were last verified on 2026-09-13; other vendors carry over from the
-# 2026-05-16 snapshot unless their row says otherwise.
-PRICING_AS_OF: Final[str] = "2026-11-03"
+# rows were last verified on 2026-09-13; the other vendors' rows carry over
+# from the 2026-05-16 snapshot unless their row says otherwise.
+PRICING_AS_OF: Final[str] = "2026-12-20"
+
+# Google Gemini rate cards shared by several ids below. Standard tier, paid,
+# USD per 1M tokens, read from https://ai.google.dev/gemini-api/docs/pricing on
+# 2026-12-20; the page lists one card per model and its output rate already
+# includes thinking tokens. Only generateContent text models are listed. Notes
+# that apply to every Google row:
+#
+# * Cache reads are named explicitly: Gemini 4 bills them at 0.05x input and
+#   the Gemini 3 / 2.5 text rows at 0.1x, so no row leans on a derivation.
+# * Cache writes keep the derived default and nothing reads it: the API's
+#   usage metadata has no cache-write bucket (explicit caching bills storage by
+#   the token-hour, which is not a token rate and is not modelled). Gemini 4
+#   starts billing cache writes at 1.25x input on 2027-01-12, which is that
+#   same default.
+# * Batch and Flex are half the Standard rates, which is the default
+#   ``batch_multiplier``. Priority is dearer and is not modelled.
+# * Rows with an audio input rate (gemini-3.1-flash-lite, gemini-3-flash-preview,
+#   gemini-2.5-flash-lite) carry the text / image / video rate; audio prompt
+#   tokens bill higher and are not reported apart, so an audio-heavy prompt is
+#   under-estimated.
+# * gemini-3.8-flash and gemini-3.6-flash are half price through 2026-12-31
+#   (0.75 / 3.75, cache read 0.075). The rows carry the standing rate from
+#   2027-01-01, which over-states the last eleven days of 2026: the safe side
+#   of a budget gate.
+_GEMINI_FLASH = ModelPrice(1.50, 7.50, cache_read_usd_per_million=0.15)
+_GEMINI_FLASH_LITE_3_5 = ModelPrice(0.30, 2.50, cache_read_usd_per_million=0.03)
+# Prompts over 200,000 tokens bill the whole request on the second card.
+_GEMINI_PRO_3_1 = ModelPrice(
+    2.0,
+    12.0,
+    cache_read_usd_per_million=0.20,
+    long_prompt_threshold_tokens=200_000,
+    long_prompt_price=ModelPrice(4.0, 18.0, cache_read_usd_per_million=0.40),
+)
 
 DEFAULT_PRICING: Final[Mapping[str, ModelPrice]] = {
     # Anthropic ($/1M tokens, input/output), first-party list prices. Cache
@@ -258,9 +294,30 @@ DEFAULT_PRICING: Final[Mapping[str, ModelPrice]] = {
     "gpt-6-luna": ModelPrice(0.10, 0.50),
     "gpt-4o": ModelPrice(2.50, 10.0),
     "gpt-4o-mini": ModelPrice(0.15, 0.60),
-    # Google
-    "gemini-2.5-pro": ModelPrice(3.50, 10.50),
-    "gemini-2.5-flash": ModelPrice(0.075, 0.30),
+    # Google: every row was read on 2026-12-20 from
+    # https://ai.google.dev/gemini-api/docs/pricing; the notes above the
+    # shared cards apply to all of them.
+    "gemini-4-carbon": ModelPrice(4.0, 20.0, cache_read_usd_per_million=0.20),
+    "gemini-4-neon": ModelPrice(3.0, 15.0, cache_read_usd_per_million=0.15),
+    "gemini-4-hydrogen": ModelPrice(1.50, 7.50, cache_read_usd_per_million=0.075),
+    "gemini-helium": ModelPrice(1.50, 7.50, cache_read_usd_per_million=0.075),
+    "gemini-3.8-flash": _GEMINI_FLASH,
+    "gemini-3.6-flash": _GEMINI_FLASH,
+    "gemini-3.5-flash-lite": _GEMINI_FLASH_LITE_3_5,
+    "gemini-3.1-flash-lite": ModelPrice(0.25, 1.50, cache_read_usd_per_million=0.025),
+    # The Custom Tools endpoint is billed as 3.1 Pro Preview; it is its own id,
+    # and an id with a further suffix never prices from a shorter row.
+    "gemini-3.1-pro-preview": _GEMINI_PRO_3_1,
+    "gemini-3.1-pro-preview-customtools": _GEMINI_PRO_3_1,
+    "gemini-3-flash-preview": ModelPrice(0.50, 3.0, cache_read_usd_per_million=0.05),
+    "gemini-2.5-flash-lite": ModelPrice(0.10, 0.40, cache_read_usd_per_million=0.01),
+    # Shut down on 2026-12-01. The endpoints still answer, routed to the
+    # replacement "at Gemini 3.8 Flash rates" and "at Gemini 3.5 Flash-Lite
+    # rates" (https://ai.google.dev/gemini-api/docs/deprecations), so that is
+    # what these ids bill. They used to carry the 2.5 list prices. Retired ids
+    # without a stated routed rate (gemini-2.0-*, gemini-3.7-flash) have no row.
+    "gemini-2.5-pro": _GEMINI_FLASH,
+    "gemini-2.5-flash": _GEMINI_FLASH_LITE_3_5,
     # Local models need no rows: every ``<local-provider>/<model>`` id is
     # priced at zero by ``get_price`` (see LOCAL_PROVIDERS). Listing a few tags
     # here used to imply the opposite — that an unlisted local tag was

@@ -67,6 +67,7 @@ Declared in `baselith.core.config._llm_ext`.
 | --- | --- | --- | --- |
 | `LLM_ANTHROPIC_BETAS` | `Annotated[list[str], NoDecode]` | `[]` | Anthropic beta feature flags sent on every request (comma-separated or a JSON array, e.g. 'files-api-2025-04-14,context-1m-2025-08-07'). When set, requests go through the SDK's beta Messages endpoint with these flags in the anthropic-beta header; empty (the default) keeps the stable endpoint and sends no beta header. Per-call betas are merged on top. Anthropic provider only. |
 | `LLM_ANTHROPIC_EXTRA_HEADERS` :material-key: | `SecretStr \| None` | *empty* | Extra HTTP headers added to every Anthropic request, as a JSON object of string values (e.g. '{"X-Gateway-Route": "team-a"}'): gateway routing, cost attribution. Held as a secret because values may be gateway credentials; never logged. Empty (the default) adds none. Anthropic provider only. |
+| `LLM_OPENAI_API` | `Literal['chat', 'responses']` | `chat` | Wire API the openai provider uses: 'chat' (Chat Completions, the default and the long-standing behaviour) or 'responses' (the Responses API: stateless calls with store=false, reasoning items replayed verbatim, the per-call effort hint mapped to reasoning.effort). A fallback stage 'openai:&lt;model>' follows the same setting. A custom LLM_API_BASE must serve /v1/responses. Agent turns are not streamed in 'responses' mode. openai provider only. |
 | `LLM_VLLM_ENABLE_THINKING` | `bool \| None` | *empty* | Whether a thinking model served by vLLM (Qwen3) reasons before it answers, sent as chat_template_kwargs.enable_thinking on every request. false is faster and cheaper; true forces it on. Unset leaves the server's own default. A call that sets enable_thinking itself keeps its choice. |
 
 ## General Application Configuration
@@ -221,6 +222,9 @@ Declared in `baselith.core.config.chat`.
 | `CHAT_INITIAL_SEARCH_K` | `int` | `20` | Deprecated, no effect: nothing reads it; the default retrieval handler asks the store for CHAT_FINAL_TOP_K chunks and the vector store widens its own candidate pool when re-ranking |
 | `CHAT_LONG_TERM_MEMORY_ENABLED` | `bool` | `False` | Give the chat Orchestrator an AgentMemory so runs recall past interactions and write new ones back. Off by default: it adds an embedding + store round-trip per request. Distinct from CHAT_MEMORY_ENABLED, which governs per-conversation history. |
 | `CHAT_MAX_HISTORY_LENGTH` | `int` | `10` | Deprecated, no effect: nothing reads it; conversation history is sized by CHAT_MEMORY_MAX_TURNS |
+| `CHAT_MIN_RELEVANCE_SCORE` | `float` | `0.0` | Relevance floor of the default retrieval handler: retrieved chunks scoring below it are dropped before the prompt is built, and when none is left the answer is the fixed 'no relevant documents' message with no model call. 0.0 turns it off. The score compared is the one the vector store returns: the re-ranker's when CHAT_ENABLE_RERANKING is on and the model answered, the vector similarity otherwise, so the value is specific to your re-ranker and embedding model (measure it with scripts/run_retrieval_evals.py --embedder real). Set CHAT_QUERY_CONDENSATION too: a floor applied to a bare follow-up question ('and the second one?') drops everything. |
+| `CHAT_QUERY_CONDENSATION` | `Literal['off', 'concat']` | `off` | How the default retrieval handler builds the search text of a follow-up question. 'off' searches with the question as typed. 'concat' appends the previous user question (never an answer) to a short question (CHAT_QUERY_CONDENSATION_MAX_WORDS) when the conversation has history. The prompt keeps the user's own words. |
+| `CHAT_QUERY_CONDENSATION_MAX_WORDS` | `int` | `12` | Questions longer than this many whitespace-separated words are treated as standalone and searched as typed (CHAT_QUERY_CONDENSATION=concat) |
 | `CHAT_RERANKER_MODEL` | `str` | `cross-encoder/ms-marco-MiniLM-L-6-v2` | Reranker model name. Left unset while a rerank server is configured (BASELITH_RERANK_URL, remote backend), it resolves to the served model (BASELITH_RERANK_MODEL) |
 | `CHAT_RERANK_MAX_CANDIDATES` | `int` | `50` | Maximum number of candidates to rerank |
 | `CHAT_SERVICE_CONFIG_FILE` | `str \| None` | *empty* | Path to an external YAML/JSON chat config file |
@@ -535,6 +539,7 @@ Declared in `baselith.core.config.orchestration`.
 
 | Variable | Type | Default | Description |
 | --- | --- | --- | --- |
+| `ORCHESTRATOR_AGENT_TOOL_MAX_DEPTH` | `int` | `3` | Deployment ceiling on how deeply agents may be nested through agent_tool(): an agent that calls an agent that calls an agent... Counted below the agent that started the run, so 3 allows three levels of nested agents. A wrapper's own max_depth can lower it, never raise it past this; a call that would go deeper is refused with an error the calling model can read, not an exception. Inert unless agent_tool() is used. |
 | `ORCHESTRATOR_CHECKPOINT_BACKEND` | `str` | `auto` | Checkpoint store backend: 'postgres', 'sqlite', 'memory', or 'auto' (postgres when Postgres storage is enabled, else memory). 'sqlite' gives durable runs from a single file, with no Postgres — for development, air-gapped or single-node deployments. |
 | `ORCHESTRATOR_CHECKPOINT_ENABLED` | `bool` | `True` | Wire a checkpoint store into the chat orchestrator: runs persist resumable checkpoints, approval gates pause durably and the /approvals API is mounted. |
 | `ORCHESTRATOR_CHECKPOINT_HISTORY_ENABLED` | `bool` | `False` | Also append an immutable snapshot of the checkpoint at every version (time-travel / state history; requires checkpoint_enabled). |
@@ -1129,6 +1134,7 @@ Declared in `baselith.core.config.webhooks`.
 | `WEBHOOK_OUTBOX_POLL_SECONDS` | `float` | `2.0` | Seconds between polls when the outbox is empty. |
 | `WEBHOOK_RETRY_BACKOFF_SECONDS` | `float` | `1.0` | Base backoff (seconds); exponential with jitter between attempts. |
 | `WEBHOOK_SIGNATURE_TOLERANCE_SECONDS` | `int` | `300` | Signature freshness window enforced by verify_signature (seconds). |
+| `WEBHOOK_STANDARD_HEADERS` | `bool` | `False` | Also send the Standard Webhooks headers (webhook-id, webhook-timestamp, webhook-signature) next to X-Baselith-Signature, so any Standard Webhooks library can verify a delivery. Additive: the legacy header is unchanged. |
 | `WEBHOOK_STORE` | `Literal['memory', 'postgres']` | `memory` | Where endpoints and delivery records live. "memory" is process-local: lost on restart and invisible to other replicas and to the RQ worker. "postgres" needs migration 011 applied. |
 | `WEBHOOK_TIMEOUT_SECONDS` | `float` | `10.0` | Deadline of one delivery attempt (seconds): connect, TLS, request and the response headers, all together. The response body is never read. |
 
@@ -1190,4 +1196,4 @@ baselith config env        # unknown or misspelled variables in the environment
 baselith doctor            # connectivity and configuration diagnostics
 ```
 
-788 settings documented.
+794 settings documented.

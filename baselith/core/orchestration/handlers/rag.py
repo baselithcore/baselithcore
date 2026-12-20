@@ -5,7 +5,6 @@ Implements the default Question Answering logic over documents.
 """
 
 import asyncio
-import re
 from typing import TYPE_CHECKING, Any
 
 from baselith.core.observability.logging import get_logger
@@ -15,7 +14,24 @@ if TYPE_CHECKING:
 
 from baselith.core.config.services import get_chat_config
 from baselith.core.orchestration.handlers import BaseFlowHandler
-from baselith.core.orchestration.tool_output import UNTRUSTED_CLOSE_TAG
+
+# The prompt and citation builders live in ``rag_prompt``; every name stays
+# importable from here.
+from baselith.core.orchestration.handlers.rag_prompt import (
+    RAG_CONTEXT_SOURCE as RAG_CONTEXT_SOURCE,
+)
+from baselith.core.orchestration.handlers.rag_prompt import (
+    build_rag_sources as build_rag_sources,
+)
+from baselith.core.orchestration.handlers.rag_prompt import (
+    build_rag_user_prompt as build_rag_user_prompt,
+)
+from baselith.core.orchestration.handlers.rag_prompt import (
+    render_rag_context as render_rag_context,
+)
+from baselith.core.orchestration.handlers.rag_prompt import (
+    render_rag_document as render_rag_document,
+)
 from baselith.core.services.llm import get_llm_service
 from baselith.core.services.llm.prompt_parts import SegmentedPrompt
 from baselith.core.services.vectorstore import get_vectorstore_service
@@ -48,194 +64,9 @@ RAG_SYSTEM_PROMPT = (
 #: Spelled here so the handler does not import the guard pipeline at module
 #: scope; a test keeps the two equal.
 _GROUNDING_CONTEXT_KEY = "_grounding_context"
-#: Envelope ``tool`` attribute for retrieved chunks.
-RAG_CONTEXT_SOURCE = "document_retrieval"
 RAG_NOT_FOUND_MESSAGE = (
     "I couldn't find relevant information in the documents to answer your question."
 )
-
-
-#: Control characters and brackets are not allowed in a ``Source [id]`` label.
-_LABEL_UNSAFE = re.compile(r"[\x00-\x1f\x7f\[\]]")
-
-
-def render_rag_document(doc_id: Any, content: str) -> str:
-    """Render one retrieved chunk as a citable, enveloped context entry.
-
-    The chunk is scanned for indirect prompt injection with
-    :func:`~baselith.core.guardrails.indirect.scan_external_content` (findings logged
-    with the document id; flagged content sanitized under the
-    ``BASELITH_SANITIZE_EXTERNAL_CONTENT`` policy, on by default), then sealed
-    in the untrusted envelope by
-    :func:`~baselith.core.orchestration.tool_output.wrap_untrusted`, which escapes any
-    envelope marker inside the text so a document cannot close its envelope
-    and write outside it. The ``Source [id]`` label stays outside the envelope
-    so the model can still cite it; it is scrubbed of markers too, because a
-    document id is not guaranteed to be ours.
-
-    Args:
-        doc_id: The document id the model cites.
-        content: The chunk text.
-
-    Returns:
-        ``Source [id]:`` followed by the enveloped chunk on the next line.
-    """
-    from baselith.core.guardrails.indirect import scan_external_content
-    from baselith.core.orchestration.tool_output import (
-        escape_untrusted_markers,
-        wrap_untrusted,
-    )
-
-    # The label sits outside the envelope: a newline or a closing bracket in
-    # an id derived from a path or URL could otherwise forge prompt lines.
-    label = _LABEL_UNSAFE.sub(" ", escape_untrusted_markers(str(doc_id)))
-    scanned = scan_external_content(content or "", source=f"rag_document:{label}")
-    return f"Source [{label}]:\n{wrap_untrusted(scanned, source=RAG_CONTEXT_SOURCE)}"
-
-
-def render_rag_context(results: list[Any]) -> str:
-    """Join retrieved results into the context block, one envelope per chunk.
-
-    Args:
-        results: Vector-store hits carrying ``document.id`` and
-            ``document.content``.
-
-    Returns:
-        The context block for :func:`build_rag_user_prompt`.
-    """
-    return "\n\n".join(
-        render_rag_document(r.document.id, r.document.content) for r in results
-    )
-
-
-def _first_page(metadata: dict[str, Any]) -> Any | None:
-    """The chunk's page: ``page`` when set, else the first of ``pages``."""
-    page = metadata.get("page")
-    if page is not None:
-        return page
-    pages = metadata.get("pages")
-    if isinstance(pages, list | tuple) and pages:
-        return pages[0]
-    return None
-
-
-def build_rag_sources(results: list[Any]) -> list[dict[str, Any]]:
-    """One citation descriptor per retrieved document, best-first.
-
-    Several chunks of one document collapse into a single entry that keeps the
-    best-scoring chunk's score, ``chunk_index`` and ``page``. Every entry has
-    ``source`` (the document's locator: the indexed ``source`` path, else its
-    id), ``document_id`` and ``score``; ``title``, ``chunk_index`` and
-    ``page`` are added when the chunk's metadata has them. This is the shape
-    ``ChatResponse.sources`` declares and the one the RAG workflow returns
-    (``chat.rag_workflow._source_entry``), so both answer paths agree.
-
-    Args:
-        results: Vector-store hits carrying ``document`` and ``score``.
-
-    Returns:
-        The deduplicated descriptors, in the order the documents first appear.
-    """
-    entries: dict[str, dict[str, Any]] = {}
-    for result in results:
-        document = result.document
-        metadata = document.metadata or {}
-        document_id = str(metadata.get("document_id") or document.id or "")
-        raw_score = getattr(result, "score", None)
-        score = float(raw_score) if raw_score is not None else None
-        entry = entries.get(document_id)
-        if entry is not None:
-            best = entry.get("score")
-            if score is None or (best is not None and score <= best):
-                continue
-            entry.pop("chunk_index", None)
-            entry.pop("page", None)
-        else:
-            entry = {
-                "source": str(metadata.get("source") or document_id),
-                "document_id": document_id,
-            }
-            title = metadata.get("title")
-            if title:
-                entry["title"] = str(title)
-            entries[document_id] = entry
-        entry["score"] = score
-        if metadata.get("chunk_index") is not None:
-            entry["chunk_index"] = metadata["chunk_index"]
-        page = _first_page(metadata)
-        if page is not None:
-            entry["page"] = page
-    return list(entries.values())
-
-
-#: Opens the history section of the user prompt.
-_HISTORY_LABEL = "Conversation so far:\n"
-#: Where one turn ends and the next begins in the formatted history
-#: (``ChatHistoryManager.load``): a blank line, then the user's label.
-_TURN_SEPARATOR = "\n\nUser: "
-
-
-def _history_cache_boundaries(rendered: str) -> list[int]:
-    """Offsets, inside the enveloped history, where a reusable prefix ends.
-
-    History is the only part of this prompt that repeats from one turn of a
-    conversation to the next (the retrieved chunks and the question change
-    every time), and it only ever grows at the end. Two boundaries therefore
-    make consecutive requests share a cacheable prefix: the end of the history
-    (just before the closing tag, which the next request moves) is what this
-    request lets the provider cache, and the start of the newest turn is the
-    point the *previous* request cached, so this one reads it back.
-
-    A turn separator that appears inside an answer only moves a boundary; the
-    text sent is the same wherever the boundaries fall, so the worst outcome
-    is a prefix that does not repeat.
-
-    Args:
-        rendered: The history as :func:`render_history_context` returned it.
-
-    Returns:
-        Offsets into ``rendered`` (the caller shifts them to the prompt).
-    """
-    marks: list[int] = []
-    newest = rendered.rfind(_TURN_SEPARATOR)
-    if newest > 0:
-        marks.append(newest)
-    if rendered.endswith(UNTRUSTED_CLOSE_TAG):
-        marks.append(len(rendered) - len(UNTRUSTED_CLOSE_TAG))
-    return marks
-
-
-def build_rag_user_prompt(
-    context_text: str, query: str, history: str = ""
-) -> SegmentedPrompt:
-    """Compose the user prompt from the context block, prior turns and the query.
-
-    The result is the prompt string, character for character, plus the offsets
-    where its history prefix ends (see :func:`_history_cache_boundaries`) so a
-    provider with prompt caching can reuse that prefix across a conversation.
-
-    Args:
-        context_text: The retrieved document fragments, already enveloped by
-            :func:`render_rag_context`.
-        query: The user's current question.
-        history: Prior turns of this conversation, oldest first (the chat
-            service puts them in the context under ``history_text``). They
-            let a follow-up ("and the second one?") resolve against what was
-            already said; the retrieved context stays the only source of
-            facts. Earlier turns can quote tool output or documents, so they
-            are scanned and sealed in one untrusted envelope by
-            :func:`~baselith.core.orchestration.history_context.render_history_context`
-            — pass the raw turns, never an already-enveloped block.
-    """
-    from baselith.core.orchestration.history_context import render_history_context
-
-    rendered = render_history_context(history)
-    history_block = f"{_HISTORY_LABEL}{rendered}\n\n" if rendered else ""
-    boundaries = [len(_HISTORY_LABEL) + m for m in _history_cache_boundaries(rendered)]
-    return SegmentedPrompt(
-        f"{history_block}Context:\n{context_text}\n\nQuestion: {query}\n\nAnswer:",
-        boundaries,
-    )
 
 
 #: Characters of untrusted text above which the injection scan leaves the
@@ -265,6 +96,57 @@ async def build_rag_user_prompt_async(
     if len(history or "") < SCAN_OFFLOAD_CHARS:
         return build_rag_user_prompt(context_text, query, history)
     return await asyncio.to_thread(build_rag_user_prompt, context_text, query, history)
+
+
+def _number_setting(config: Any, name: str, default: float) -> float:
+    """``config.<name>`` when it is a real number, else ``default``.
+
+    A test double (``MagicMock``) answers every attribute with a truthy
+    object, which must read as "not configured", never as a setting.
+    """
+    value = getattr(config, name, default)
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return default
+    return float(value)
+
+
+def _search_text(query: str, context: dict[str, Any], config: Any) -> str:
+    """The text to embed and re-rank with: the question, condensed when configured."""
+    if getattr(config, "query_condensation", "off") != "concat":
+        return query
+    from baselith.core.orchestration.handlers.retrieval_policy import condense_query
+
+    history = context.get("history_text", "")
+    return condense_query(
+        query,
+        history if isinstance(history, str) else "",
+        max_words=int(_number_setting(config, "query_condensation_max_words", 12)),
+    )
+
+
+def _enforce_floor(results: list[Any], config: Any) -> list[Any]:
+    """Apply ``CHAT_MIN_RELEVANCE_SCORE`` to the hits (a no-op while it is 0)."""
+    floor = _number_setting(config, "min_relevance_score", 0.0)
+    if floor <= 0.0:
+        return results
+    from baselith.core.observability import telemetry
+    from baselith.core.orchestration.handlers.retrieval_policy import (
+        apply_relevance_floor,
+    )
+
+    outcome = apply_relevance_floor(results, floor)
+    if outcome.dropped:
+        telemetry.increment("rag.floor_dropped", value=outcome.dropped)
+    if outcome.unscored:
+        telemetry.increment("rag.floor_unscored", value=outcome.unscored)
+    logger.debug(
+        "rag_relevance_floor floor=%s kept=%d dropped=%d unscored=%d",
+        floor,
+        len(outcome.kept),
+        outcome.dropped,
+        outcome.unscored,
+    )
+    return outcome.kept
 
 
 class StandardRagHandler(BaseFlowHandler):
@@ -377,7 +259,10 @@ class StandardRagHandler(BaseFlowHandler):
             raise RuntimeError("Embedder not initialized")
         from baselith.core.nlp.roles import aencode_query  # search side: query prefix
 
-        query_vector = await aencode_query(embedder, query)
+        # What is searched may differ from what is asked (CHAT_QUERY_CONDENSATION);
+        # the prompt always carries the question as the user typed it.
+        search_text = _search_text(query, context, self.config)
+        query_vector = await aencode_query(embedder, search_text)
         if hasattr(query_vector, "tolist"):
             query_vector = query_vector.tolist()
         from typing import cast
@@ -398,7 +283,7 @@ class StandardRagHandler(BaseFlowHandler):
         limit = self.config.final_top_k
         results = await self.vector_store.search(
             query_vector=query_vector,
-            query_text=query,
+            query_text=search_text,
             rerank=rerank,
             k=limit,
             collection_name=kb_label,  # Filter by specific KB if label provided
@@ -406,7 +291,9 @@ class StandardRagHandler(BaseFlowHandler):
         if not results:
             return [], "", []
         # Best-first, so a store that over-returns costs nothing but the slice.
-        results = results[:limit]
+        results = _enforce_floor(results[:limit], self.config)
+        if not results:
+            return [], "", []
 
         context_text = await render_rag_context_async(results)
         return results, context_text, build_rag_sources(results)

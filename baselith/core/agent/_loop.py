@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 from pydantic import ValidationError
 
 from baselith.core.agent._durable_turns import durable_turn, turn_identity
+from baselith.core.agent._nested import published_gate
 from baselith.core.agent._repeat_guard import (
     AgentIterationLimitError,
     RepeatedToolCallError,
@@ -307,8 +308,10 @@ async def drive(
                     stop.tool_calls_made = list(tool_calls_made)
                     raise
             runnable = [c for i, c in enumerate(calls) if i not in refused]
-            ran = iter(
-                await execute_tool_calls(
+            # No yield inside: a ``ContextVar`` set here cannot leak into the
+            # consumer between events.
+            with published_gate(agent, context):
+                executed = await execute_tool_calls(
                     agent,
                     runnable,
                     context=context,
@@ -317,7 +320,7 @@ async def drive(
                     occurrences=occurrences,
                     checkpoint=checkpoint,
                 )
-            )
+            ran = iter(executed)
             outcomes = [
                 refused[i] if i in refused else next(ran) for i in range(len(calls))
             ]

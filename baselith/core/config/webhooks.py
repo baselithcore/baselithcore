@@ -74,6 +74,11 @@ class WebhookConfig(AliasedSettings):
         default=300, alias="WEBHOOK_SIGNATURE_TOLERANCE_SECONDS", ge=0
     )
 
+    # Also send the Standard Webhooks headers (webhook-id, webhook-timestamp,
+    # webhook-signature) next to X-Baselith-Signature, so any Standard Webhooks
+    # library can verify a delivery. Additive: the legacy header is unchanged.
+    standard_headers: bool = Field(default=False, alias="WEBHOOK_STANDARD_HEADERS")
+
     # SSRF: by default reject loopback/private/link-local/reserved targets and
     # non-http(s) schemes. Enable only for trusted local development.
     allow_internal: bool = Field(default=False, alias="WEBHOOK_ALLOW_INTERNAL")

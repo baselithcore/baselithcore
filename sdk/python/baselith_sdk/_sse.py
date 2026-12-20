@@ -3,8 +3,10 @@
 Split out of ``client.py`` (which was pushing the 500-line file-size cap):
 frames the wire format emitted by ``baselith/plugins/api_routers/routes/chat.py`` — splits on
 blank lines, reassembles multi-line ``data:`` fields, ignores ``: keepalive``
-comment lines, stops at ``event: done`` and raises :class:`ChatStreamError` on
-``event: error`` — shared by the sync and async ``chat_stream`` methods.
+comment lines, stops at ``event: done``, raises :class:`ChatStreamError` on
+``event: error`` and skips any other named event (``reset``, ``sources``, …),
+so a frame the client does not know can never land in the answer text —
+shared by the sync and async ``chat_stream`` methods.
 """
 
 from __future__ import annotations
@@ -149,8 +151,17 @@ class _StreamDone(Exception):
     """Internal signal only: the ``event: done`` frame was seen."""
 
 
-def _handle_sse_event(event: _SSEEvent) -> str:
+#: Event names that carry answer text: a frame with no ``event:`` field is the
+#: SSE default (``message``), which is how the server sends every text chunk.
+_ANSWER_EVENTS: frozenset[str | None] = frozenset({None, "", "message"})
+
+
+def _handle_sse_event(event: _SSEEvent) -> str | None:
     """Turn one decoded event into the text chunk it yields, or raise.
+
+    Returns ``None`` for a named event the client does not handle (the server
+    can add frames such as ``event: reset`` or ``event: sources``): such a
+    frame is skipped, never read as answer text.
 
     Raises :class:`_StreamDone` on the terminal ``event: done`` frame (caught
     by the callers below to end the generator cleanly) and
@@ -160,6 +171,8 @@ def _handle_sse_event(event: _SSEEvent) -> str:
         raise _StreamDone
     if event.event == "error":
         raise ChatStreamError.from_event_data(event.data)
+    if event.event not in _ANSWER_EVENTS:
+        return None
     return event.data
 
 
@@ -168,16 +181,21 @@ def _iter_sse_chunks(raw_chunks: Iterator[str]) -> Iterator[str]:
 
     Frames the wire format emitted by ``baselith/plugins/api_routers/routes/chat.py``: splits
     on blank lines, reassembles multi-line ``data:`` fields, ignores
-    ``: keepalive`` comment lines, stops at ``event: done`` and raises
-    :class:`ChatStreamError` on ``event: error``.
+    ``: keepalive`` comment lines, stops at ``event: done``, raises
+    :class:`ChatStreamError` on ``event: error`` and skips every other named
+    event.
     """
     decoder = _SSEDecoder()
     try:
         for raw in raw_chunks:
             for event in decoder.feed(raw):
-                yield _handle_sse_event(event)
+                chunk = _handle_sse_event(event)
+                if chunk is not None:
+                    yield chunk
         for event in decoder.flush():
-            yield _handle_sse_event(event)
+            chunk = _handle_sse_event(event)
+            if chunk is not None:
+                yield chunk
     except _StreamDone:
         return
 
@@ -188,9 +206,13 @@ async def _aiter_sse_chunks(raw_chunks: AsyncIterator[str]) -> AsyncIterator[str
     try:
         async for raw in raw_chunks:
             for event in decoder.feed(raw):
-                yield _handle_sse_event(event)
+                chunk = _handle_sse_event(event)
+                if chunk is not None:
+                    yield chunk
         for event in decoder.flush():
-            yield _handle_sse_event(event)
+            chunk = _handle_sse_event(event)
+            if chunk is not None:
+                yield chunk
     except _StreamDone:
         return
 

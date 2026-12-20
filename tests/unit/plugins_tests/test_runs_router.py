@@ -89,7 +89,7 @@ class TestStateAtVersion:
 
 class TestEventStream:
     @pytest.mark.asyncio
-    async def test_sse_stream_until_terminal(self, monkeypatch):
+    async def test_sse_stream_until_terminal(self, monkeypatch, store):
         import asyncio
 
         from httpx import ASGITransport, AsyncClient
@@ -99,6 +99,8 @@ class TestEventStream:
 
         stream = RunEventStream()
         monkeypatch.setattr(runs_module, "get_run_event_stream", lambda: stream)
+        monkeypatch.setattr(runs_module, "get_default_checkpoint_store", lambda: store)
+        await store.save(Checkpoint(run_id="r1", query="hello"))  # running
         app = FastAPI()
         app.include_router(router)
         app.dependency_overrides[verify_credentials] = lambda: "admin"
@@ -139,13 +141,15 @@ class TestEventStream:
 class TestEventStreamKeepaliveAndDisconnect:
     @pytest.mark.asyncio
     async def test_quiet_run_gets_keepalives_then_disconnect_unsubscribes(
-        self, monkeypatch
+        self, monkeypatch, store
     ):
         from baselith.core.orchestration.run_events import RunEventStream
 
         stream = RunEventStream()
         monkeypatch.setattr(runs_module, "get_run_event_stream", lambda: stream)
         monkeypatch.setattr(runs_module, "heartbeat_seconds", lambda: 0.01)
+        monkeypatch.setattr(runs_module, "get_default_checkpoint_store", lambda: store)
+        await store.save(Checkpoint(run_id="quiet", query="hello"))  # running
 
         disconnected = False
         checks = 0

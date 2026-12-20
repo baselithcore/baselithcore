@@ -166,12 +166,18 @@ that made it.
   burning CPU on every batch.
 - An optional **`MeterProvider`** (`TELEMETRY_METRICS_ENABLED=true`) pushing
   OTel-native metrics over OTLP — independent of the Prometheus `/metrics`
-  scrape, which is always available.
+  scrape, which is always available. Nothing in the framework records through
+  the OpenTelemetry metrics API, so the push carries the instrumentors' own HTTP
+  metrics only; none of the Prometheus series reaches it. To ship those over
+  OTLP, scrape `/metrics` with a Collector (see
+  [Observability › Metrics over OTLP](../advanced/observability.md#metrics-over-otlp)).
 - An optional **`LoggerProvider`** (`TELEMETRY_LOGS_ENABLED=true`, see
   "Log export over OTLP" below) shipping log records as the third signal, on
   the same `Resource` as traces and metrics.
 - **Auto-instrumentation** for FastAPI, HTTPX, Redis and (opportunistically)
-  psycopg — the *what* and *how* of it living in `otel_instrumentation.py`, so
+  psycopg, which is active only when you install
+  `opentelemetry-instrumentation-psycopg` yourself (no extra pulls it in) — the
+  *what* and *how* of it living in `otel_instrumentation.py`, so
   `otel.py` keeps to provider configuration. The FastAPI instrumentor skips `/health`, `/health/ready` and
   `/metrics` (anchored regexes, so a route merely *containing* "health" is
   still traced): probes and scrapes hit every pod every 10–30 s and carry no

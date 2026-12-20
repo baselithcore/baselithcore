@@ -63,8 +63,10 @@ def test_jsonrpc_request_factories():
         {"text": "hi"}, context_id="ctx-1", metadata={"priority": "high"}
     )
     assert req1.method == A2AMethod.MESSAGE_SEND.value
-    assert req1.params["message"] == {"text": "hi"}
-    assert req1.params["contextId"] == "ctx-1"
+    # The context travels on the message (``MessageSendParams`` has no
+    # ``contextId`` member).
+    assert req1.params["message"] == {"text": "hi", "contextId": "ctx-1"}
+    assert "contextId" not in req1.params
     assert req1.params["metadata"] == {"priority": "high"}
 
     req2 = JSONRPCRequest.tasks_get("task-1", history_length=10)

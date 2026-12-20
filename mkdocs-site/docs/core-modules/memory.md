@@ -411,15 +411,30 @@ refused, because there the summary replaces the originals.
 ### What compaction requires
 
 `compress_old_memories` is destructive — the items folded into a summary are
-deleted once it is written — so three preconditions gate a run. None of them
-degrades the run: the first two abort it and return `None`, the third leaves
-the sources in place:
+deleted once it is written — so four preconditions gate a run. None of them
+degrades the run: the first, second and fourth abort it and return `None`, the
+third leaves the sources in place:
 
 | Precondition | Why | Without it |
 | --- | --- | --- |
 | A provider that can enumerate (`list_items`) | What gets deleted must be what was read | Returns `None`, logged as `memory_compression_unsupported` |
 | An `llm_service` on the `AgentMemory` | A summary that is a truncation of three items is data loss, not compression | Returns `None`, logged as `memory_compression_skipped_no_summarizer` |
 | Summaries that record their `source_ids` | Only the items a summary actually absorbed may be deleted | The summary is written and nothing is deleted — space, not a memory, is what is lost |
+| A batch with one owner | A summary is a new item built from several; folding different owners' items puts one owner's text where another can recall it | Returns `None`, logged as `memory_compression_unsupported` |
+
+**One owner per batch.** The compressor does not stamp its summaries with an
+owner, so a summary of items owned by different `memory_scope` values (see
+[Owner scoping](#owner-scoping-recallscope)) would be recallable by all of them —
+or, with no scope at all, by every caller of the tenant — and the originals would
+be deleted. `_enumerate_for_compression` therefore raises
+`MemoryCompactionUnsupported` when the batch carries more than one distinct
+`memory_scope`; shared items (no `memory_scope`) count as an owner of their own,
+because folding a user's memory into shared knowledge publishes it. A batch with
+exactly one owner compacts, and its summaries are stamped with that
+`memory_scope`, so they stay as private as their sources. The batch is read in
+provider order, so on a collection that holds several users' items a run
+normally refuses; compaction there needs a read that is scoped to one owner
+first.
 
 The batch used to come from `provider.search("")` — the nearest neighbours of
 the empty string's embedding, an arbitrary slice that changed between runs —
@@ -534,7 +549,14 @@ tenant, so it issues a filtered delete through the vector backend's
 `delete_by_filter` — every point owned by the ambient tenant, or only those whose
 `type` payload matches `memory_type`. It never drops the collection (it used to,
 wiping all tenants and ignoring `memory_type`). On a backend without filtered
-deletion it deletes nothing and logs `vector_memory_clear_unsupported`.
+deletion it deletes nothing and logs `vector_memory_clear_unsupported`. The
+delete goes through the backend rather than the service, so `clear()` also calls
+`VectorStoreService.invalidate_search_cache()` for the collection; without that a
+cleared memory was still recalled from the 300-second search cache.
+
+The `agent_memory` collection is personal data once chat memory is on, and it is
+reachable by a data-subject request: see
+[Privacy › Built-in providers](privacy.md#built-in-providers).
 
 !!! note "A recalled item keeps the id it was stored under"
     Items are written with `Document.id = str(item.id)`, so the identity

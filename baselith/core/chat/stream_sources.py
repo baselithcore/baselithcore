@@ -13,10 +13,11 @@ text chunk and before the terminal ``event: done``::
     event: sources
     data: {"sources":[{"source":"manual.pdf","document_id":"d1","score":0.91}]}
 
-It is **opt-in per request**. The hand-written SDKs and the bundled web UI
-decode every frame that is not ``done`` or ``error`` as a text chunk, so an
-unannounced ``event: sources`` would appear inside the answer text of every
-client already deployed. A client that understands the event says so with the
+It is **opt-in per request**. The current SDKs and the bundled web UI skip
+named events they do not know, but a client deployed before that reads every
+frame that is not ``done`` or ``error`` as a text chunk, so an unannounced
+``event: sources`` would appear inside its answer text. A client that
+understands the event says so with the
 ``X-Baselith-Stream-Events: sources`` request header (a comma-separated list,
 so later optional events can share it); a request without it receives the
 stream it always received, byte for byte.

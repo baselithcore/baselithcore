@@ -468,6 +468,13 @@ validation error, streaming — carries the headers; a request that never
 reached one (a `404`, an outer guard's refusal, any `/v1/...` path) does not.
 With `API_V1_ENABLED=false` nothing is versioned and nothing is marked.
 
+The OpenAPI `operationId` follows the same split. `generate_operation_id` (same
+module, passed to `FastAPI(generate_unique_id_function=...)` in `create_app`)
+names a `/v1` operation `{tag}_{handler}` — `webhooks_create_webhook` — and
+leaves every other operation, the deprecated unprefixed copy included, with the
+id FastAPI derives from the path, so the two copies never share an id. See
+[REST › API Versioning](../api/rest.md#api-versioning).
+
 ---
 
 ## StaticCacheMiddleware & SmartGzipMiddleware

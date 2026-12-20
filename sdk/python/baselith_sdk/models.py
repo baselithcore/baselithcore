@@ -26,12 +26,22 @@ class ChatRequest(BaseModel):
 
 
 class ChatResponse(BaseModel):
-    """The agent's answer (`POST /chat`)."""
+    """The agent's answer (`POST /chat`).
+
+    A run paused for human approval is an outcome of its own, not an answer:
+    ``awaiting_approval`` is true, ``run_id`` names the run to decide and
+    resume (``decide_approval``, ``resume_run``), ``pending_approval`` carries
+    the gated ``tool_name`` and ``category``, and ``answer`` is only the pause
+    notice.
+    """
 
     answer: str
     metadata: dict[str, Any] | None = None
     sources: list[dict[str, Any]] | None = None
     conversation_id: str | None = None
+    run_id: str | None = None
+    awaiting_approval: bool = False
+    pending_approval: dict[str, Any] | None = None
 
     model_config = ConfigDict(extra="allow")
 

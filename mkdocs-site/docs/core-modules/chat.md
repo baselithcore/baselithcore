@@ -222,6 +222,13 @@ whose items are all ranked below other owners' can still miss recall.
     user scope (without `conversation_id`) and an anonymous caller's is not
     written.
 
+!!! note "Subject access and erasure"
+    The persisted exchanges are personal data. With `PRIVACY_ENABLED` the
+    `agent_memory` collection is part of the data-subject export and erasure of
+    a `user:<id>` scope (the `agent_memory` provider); a `conversation:<id>`
+    scope names no person and is reached only by a tenant purge. See
+    [Privacy › Built-in providers](privacy.md#built-in-providers).
+
 Without an embedder, working-buffer recall is a whole-query substring match;
 the chat memory always has one, but if the model cannot load (no `[rag]` extra
 and no remote embedder) each encode fails with a warning and recall degrades
@@ -251,7 +258,9 @@ CHAT_LONG_TERM_MEMORY_ENABLED=true
     code by registering it for an intent, as its docstring shows:
     `orchestrator.register_handler("rag_full", RagWorkflowHandler(service))`.
     Until then the steps below, the answer caches and the `CHAT_GUARDRAILS_*`
-    keyword guard (`baselith/core/chat/guardrails.py`) do not run.
+    keyword guard (`baselith/core/chat/guardrails.py`) do not run. What the
+    default `/chat` path does instead is `StandardRagHandler`; its retrieval
+    settings are under [Retrieval policy](#retrieval-policy-default-rag-handler).
 
 The RAG pipeline is implemented natively as an **Orchestrator-compatible
 `FlowHandler`** (`RagWorkflowHandler` in `baselith/core/chat/rag_workflow.py`) driving a
@@ -458,7 +467,10 @@ under `history_text` (oldest first, preceded by the rolling summary when there i
 one). The default `qa_docs` handler places them in the prompt as
 `Conversation so far:` ahead of the retrieved context — see
 [Orchestration › Streaming pipeline](orchestration.md#streaming-pipeline).
-Retrieval itself still runs on the raw query; there is no query rewriting.
+By default retrieval runs on the question as typed, so a bare follow-up
+("and the second one?") searches without its topic. `CHAT_QUERY_CONDENSATION=concat`
+appends the previous user question to a short follow-up for the search only; see
+[Retrieval policy](#retrieval-policy-default-rag-handler).
 
 Replayed turns and retrieved documents are **data, not instructions**: both the
 `qa_docs` handler and the chat workflow's `build_prompt` (`baselith/core/chat/prompt.py`)
@@ -597,10 +609,14 @@ print(stream.sources)  # [{"source": "manual.pdf", "document_id": "d1", "score":
 `POST /chat/stream` forwards them as one extra SSE event, `event: sources`,
 sent after the last text chunk and before `event: done`
 (`baselith/core/chat/stream_sources.py`). It is **opt-in per request**: send
-`X-Baselith-Stream-Events: sources`. The SDKs and the bundled web UI read every
-frame that is not `done` or `error` as answer text, so an unannounced event would
-land inside the answer of every client already deployed; a request without the
-header gets the stream it always got. The event is also withheld when nothing was
+`X-Baselith-Stream-Events: sources`. Clients released before the SDKs and the
+bundled web UI learned to skip a named event they do not handle read every frame
+that is not `done` or `error` as answer text, so an unannounced event would land
+inside the answer of every client already deployed; a request without the header
+gets the stream it always got. The current Python and TypeScript SDKs and the
+web UI ignore any named event other than `done` and `error` (and send no such
+header), so only a frame with no `event:` field, or `event: message`, is answer
+text to them. The event is also withheld when nothing was
 cited and when the stream did not end on its own (client gone, timeout, failure).
 See [REST › chat streaming](../api/rest.md#post-chatstream-sse-streaming).
 
@@ -745,6 +761,35 @@ its device (8 off CUDA, 32 on CUDA) — see
     else in the runtime: the setting is deprecated and has no effect (the opt-in
     `RagWorkflowHandler` pipeline sizes its sweep with the `ChatService.INITIAL_SEARCH_K`
     class constant).
+
+### Retrieval policy (default RAG handler) {#retrieval-policy-default-rag-handler}
+
+Three `ChatConfig` settings (`baselith/core/config/chat.py`) tune what the default
+`qa_docs` handler searches for and keeps. Both behaviours are **off by default**;
+enable them together:
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `CHAT_QUERY_CONDENSATION` | `off` | `concat`: a short follow-up is searched together with the previous user question. `llm` is not implemented and fails at startup. |
+| `CHAT_QUERY_CONDENSATION_MAX_WORDS` | `12` | Longer questions are treated as standalone. |
+| `CHAT_MIN_RELEVANCE_SCORE` | `0.0` | Drop retrieved chunks scoring below this (`0.0`-`1.0`); `0.0` is off. |
+
+```bash
+CHAT_QUERY_CONDENSATION=concat
+CHAT_MIN_RELEVANCE_SCORE=0.35   # calibrate for YOUR re-ranker, see below
+```
+
+The floor compares the score the vector store returns: the re-ranker's when
+`CHAT_ENABLE_RERANKING` is on and the model answered, the vector similarity
+otherwise. A value that suits one is wrong for the other, so measure it with
+`python scripts/run_retrieval_evals.py --embedder real --sweep 0.2,0.3,0.4`.
+When no chunk reaches the floor the handler answers with its fixed "no relevant
+documents" reply and does not call the model. **A floor without condensation
+hurts follow-ups**: the bare question (`and the second one?`) scores low against
+everything and is answered "not found". Details, limits and the exact search
+text are in [Orchestration](orchestration.md#retrieval-policy-relevance-floor-and-query-condensation);
+the logic is covered by the [retrieval eval gate](evaluation.md#retrieval-eval-gate),
+which does not measure the quality of any real embedding model.
 
 !!! tip "Plugin Extension"
     Register custom `FlowHandler`s in your plugin to intercept or augment the RAG pipeline at specific graph nodes without modifying core code.

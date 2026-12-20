@@ -1,21 +1,25 @@
 """Backend-specific request settings split out of ``services.py``.
 
-Kept apart so ``services.py`` stays under the size cap. Each class here is a
-base of :class:`~baselith.core.config.services.LLMConfig`: its fields are
-LLMConfig fields, read from the environment like the ones declared in
-``services.py``; the generated reference lists them under this module's own
-section.
+Kept apart so ``services.py`` stays under the size cap. Each class here is
+folded into :class:`~baselith.core.config.services.LLMConfig` through
+:class:`LLMExtensionSettings`: its fields are LLMConfig fields, read from the
+environment like the ones declared in ``services.py``; the generated reference
+lists them under this module's own section.
 
 * :class:`VLLMThinkingSettings` - whether a thinking model served by vLLM
   reasons before it answers.
 * :class:`AnthropicRequestSettings` - beta flags and extra headers for every
   Anthropic request. Both default to *empty*, which is exactly today's
   behaviour: the stable Messages endpoint, no beta header, no extra header.
+* :class:`OpenAIApiSettings` - which OpenAI wire API the ``openai`` provider
+  speaks. ``chat`` (Chat Completions) is the default and today's behaviour.
+* :class:`LLMExtensionSettings` - the three above as the one base
+  ``LLMConfig`` inherits from.
 """
 
 from __future__ import annotations
 
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from pydantic import AliasChoices, Field, SecretStr, field_validator
 from pydantic_settings import NoDecode
@@ -23,7 +27,12 @@ from pydantic_settings import NoDecode
 from baselith.core.config._aliased import AliasedSettings
 from baselith.core.config._collections import csv_list
 
-__all__ = ["AnthropicRequestSettings", "VLLMThinkingSettings"]
+__all__ = [
+    "AnthropicRequestSettings",
+    "LLMExtensionSettings",
+    "OpenAIApiSettings",
+    "VLLMThinkingSettings",
+]
 
 
 class VLLMThinkingSettings(AliasedSettings):
@@ -83,3 +92,38 @@ class AnthropicRequestSettings(AliasedSettings):
     def _parse_betas(cls, value: Any) -> Any:
         """Accept a comma-separated string, a JSON array or a blank value."""
         return csv_list(value)
+
+
+class OpenAIApiSettings(AliasedSettings):
+    """Which OpenAI wire API the ``openai`` provider speaks."""
+
+    openai_api: Literal["chat", "responses"] = Field(
+        default="chat",
+        validation_alias="LLM_OPENAI_API",
+        description=(
+            "Wire API the openai provider uses: 'chat' (Chat Completions, the "
+            "default and the long-standing behaviour) or 'responses' (the "
+            "Responses API: stateless calls with store=false, reasoning items "
+            "replayed verbatim, the per-call effort hint mapped to "
+            "reasoning.effort). A fallback stage 'openai:<model>' follows the "
+            "same setting. A custom LLM_API_BASE must serve /v1/responses. "
+            "Agent turns are not streamed in 'responses' mode. openai provider "
+            "only."
+        ),
+    )
+
+    @field_validator("openai_api", mode="before")
+    @classmethod
+    def _normalise_openai_api(cls, value: Any) -> Any:
+        """Accept any letter case and stray whitespace around the name."""
+        return value.strip().lower() if isinstance(value, str) else value
+
+
+class LLMExtensionSettings(
+    VLLMThinkingSettings, AnthropicRequestSettings, OpenAIApiSettings
+):
+    """Every backend-specific request setting :class:`LLMConfig` inherits.
+
+    One combined base keeps ``services.py`` (at the module size cap) from
+    growing a base-class list each time a backend gains a setting.
+    """

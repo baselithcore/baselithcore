@@ -134,12 +134,22 @@ class SseDecoder {
 }
 
 /**
+ * Whether a frame carries answer text: one with no `event:` field (the SSE
+ * default, `message`), which is how the server sends every text chunk. Any
+ * other named event (`reset`, `sources`, ...) is not answer text.
+ */
+function isAnswerEvent(event: SseEvent): boolean {
+  return event.event === null || event.event === '' || event.event === 'message';
+}
+
+/**
  * Decode a raw `/chat/stream` text stream into plain text chunks.
  *
  * Frames the wire format emitted by `plugins/api_routers/chat.py`: splits on
  * blank lines, reassembles multi-line `data:` fields, ignores `: keepalive`
- * comment lines, stops at `event: done` and throws {@link ChatStreamError} on
- * `event: error`.
+ * comment lines, stops at `event: done`, throws {@link ChatStreamError} on
+ * `event: error` and skips every other named event (`reset`, `sources`, ...),
+ * so a frame this client does not know can never land in the answer text.
  */
 export async function* decodeSseStream(
   rawChunks: AsyncIterable<string> | Iterable<string>
@@ -149,13 +159,13 @@ export async function* decodeSseStream(
     for (const event of sse.feed(raw)) {
       if (event.event === 'done') return;
       if (event.event === 'error') throw ChatStreamError.fromEventData(event.data);
-      yield event.data;
+      if (isAnswerEvent(event)) yield event.data;
     }
   }
   for (const event of sse.flush()) {
     if (event.event === 'done') return;
     if (event.event === 'error') throw ChatStreamError.fromEventData(event.data);
-    yield event.data;
+    if (isAnswerEvent(event)) yield event.data;
   }
 }
 

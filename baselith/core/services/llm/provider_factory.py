@@ -100,9 +100,24 @@ def create_provider(config: Any) -> LLMProviderProtocol:
     if config.provider == "openai":
         if not api_key_str:
             raise LLMProviderError("OpenAI API key is required")
-        from baselith.core.services.llm.providers.openai_provider import OpenAIProvider
+        # ``LLM_OPENAI_API`` picks the wire API; only the exact value
+        # ``responses`` leaves Chat Completions (a test-double config answers
+        # every attribute with a truthy object, and must not switch it).
+        openai_cls: type[Any]
+        if getattr(config, "openai_api", "chat") == "responses":
+            from baselith.core.services.llm.providers.openai_responses_provider import (
+                OpenAIResponsesProvider,
+            )
 
-        return OpenAIProvider(
+            openai_cls = OpenAIResponsesProvider
+        else:
+            from baselith.core.services.llm.providers.openai_provider import (
+                OpenAIProvider,
+            )
+
+            openai_cls = OpenAIProvider
+
+        provider: LLMProviderProtocol = openai_cls(
             api_key=api_key_str,
             request_timeout=request_timeout,
             connect_timeout=connect_timeout,
@@ -111,6 +126,7 @@ def create_provider(config: Any) -> LLMProviderProtocol:
             base_url=getattr(config, "api_base", None),
             reasoning_effort=getattr(config, "openai_reasoning_effort", None),
         )
+        return provider
     elif config.provider == "ollama":
         from baselith.core.services.llm.providers.ollama_provider import OllamaProvider
 

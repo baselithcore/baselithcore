@@ -192,7 +192,10 @@ except AuthenticationError as e:
 `POST /chat/stream` is [Server-Sent Events](rest.md#post-chatstream-sse-streaming),
 and both clients decode the wire format for you: `data:` frames become text
 chunks, multi-line frames are rejoined, `: keepalive` comments are ignored, and
-`event: done` ends the iteration. A stream that fails *after* the 200 headers
+`event: done` ends the iteration. A frame with an `event:` name the client does
+not handle (`event: reset`, `event: sources`, or one added later) is skipped, so
+it is never read as answer text; only a frame with no `event:` field, or
+`event: message`, is. A stream that fails *after* the 200 headers
 went out carries `event: error` instead — which the clients raise rather than
 yield, so a failure can never masquerade as model output:
 
@@ -265,10 +268,18 @@ with BaselithClient("https://api.example.com", basic_auth=("admin", "pw")) as op
             )
             ops.resume_run(pending.run_id)
 
-    # Structured events (SSE): subscribe before starting/resuming the run
+    # Structured events (SSE): attach to a run that exists, at any time
     for event in ops.stream_run_events("run-123"):
         print(event.id, event.type, event.content)  # ends after final/error/human
 ```
+
+A chat that reaches a gated tool does not return an answer: `chat` returns a
+`ChatResponse` with `awaiting_approval` set, the `run_id` to decide and resume,
+and the gated `tool_name` and `category` under `pending_approval` (`answer` is
+only the pause notice). The three fields are optional, so a response without
+them reads as an ordinary answer (in Python `awaiting_approval` is `False` and
+the others `None`; in the TypeScript client all three are optional properties of
+`ChatResponse`).
 
 `wait_for_run` polls `get_agent_run` until the status is `completed`,
 `failed` or `cancelled` and raises `RunTimeoutError` (carrying `last_status`)
@@ -276,7 +287,10 @@ once `timeout` seconds pass. `stream_run_events` reuses the chat stream's SSE
 decoder — keepalive comments are skipped, multi-line `data:` is rejoined — but
 reads each frame's `id:` into `RunEvent.id`, yields `event: error` as an
 ordinary terminal event rather than raising, and stops after the terminal
-`final` / `error` / `human` event. The feed is fan-out only: the
+`final` / `error` / `human` event. Attaching to a run that already ended or
+paused yields its outcome as one frame (`id` `synthetic:<run_id>:<status>`,
+`replayed_from_checkpoint: true`) and ends, and an unknown run is a `404`, so
+start the run before attaching. The feed is fan-out only: the
 `last_event_id` argument is sent as `Last-Event-ID` but cannot rewind it, so
 catch up from `get_run_history` after a reconnect. Pages expose `items`,
 `next_cursor` and `has_more`; `iter_pages(fetch, *args, **kwargs)` (also a
@@ -402,6 +416,23 @@ npx openapi-typescript sdk/openapi.json -o client.d.ts
 # Python client
 openapi-python-client generate --path sdk/openapi.json
 ```
+
+Generators name methods and types after the operation's `operationId`, so the
+ids are shaped for that:
+
+- A `/v1` operation is `{tag}_{handler}` — `webhooks_create_webhook`,
+  `approvals_decide`, `runs_fork`; an untagged route is grouped by its first
+  path segment, and `chat` stays `chat`. The id carries no path, no HTTP verb
+  and no version, so it survives a new API version.
+- The deprecated unprefixed copy of each operation keeps the id FastAPI derives
+  from its path (`create_webhook_webhooks_post`), unchanged: a client already
+  generated from the unprefixed paths sees no renamed method.
+- Every id in the schema is unique. A form upload's request model is named
+  after the id too (`Body_knowledge_upload_document`).
+
+Generate from the `/v1` operations, which are the ones to pin to. Renaming a
+route handler or its router tag renames the id, so the `openapi_drift` diff
+shows it in review.
 
 ### The clients stay in step with the schema
 

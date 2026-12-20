@@ -50,7 +50,11 @@ from baselith.core.orchestration.idempotency import (
     claim_call,
 )
 from baselith.core.orchestration.tool_output import escape_untrusted_markers
-from baselith.core.reasoning.react_failure import failure_fragment
+from baselith.core.reasoning.react_failure import (
+    control_flow_errors,
+    failure_fragment,
+    release_claim,
+)
 from baselith.core.reasoning.react_tool_gate import (
     dispatch_post_hook,
     gate_denial,
@@ -447,6 +451,13 @@ async def _dispatch(
         from baselith.core.agent._tool_runtime import invoke_tool
 
         raw = await invoke_tool(agent, definition, call)
+    except control_flow_errors() as exc:
+        # Run control, not a tool failure (a nested agent that paused for
+        # approval, a cap that was hit): the run stops here, so the model is
+        # told nothing and the claim is released for the resume.
+        if key is not None and ledger is not None:
+            await release_claim(ledger, key, exc)
+        raise
     except Exception as exc:
         logger.warning(f"agent tool {call.name} failed: {exc}")
         if key is not None and ledger is not None:

@@ -136,6 +136,21 @@ describe('chat', () => {
     expect(res.sources).toEqual([{ id: 1 }]);
   });
 
+  it('returns the approval-pause fields of a run waiting for a reviewer', async () => {
+    const c = clientWith(() =>
+      json({
+        answer: 'Waiting for approval.',
+        run_id: 'run-7',
+        awaiting_approval: true,
+        pending_approval: { tool_name: 'send_email', category: 'external_side_effect' },
+      })
+    );
+    const res = await c.chat('send the report');
+    expect(res.awaiting_approval).toBe(true);
+    expect(res.run_id).toBe('run-7');
+    expect(res.pending_approval?.tool_name).toBe('send_email');
+  });
+
   it('decodes SSE data frames into text chunks, stopping at event: done', async () => {
     const c = clientWith(() =>
       sseResponse(['data: Hello\n\ndata:  world\n\n', 'event: done\ndata: [DONE]\n\n'])
@@ -199,6 +214,69 @@ describe('chat', () => {
     expect((err as ChatStreamError).message).toBe('stream failed');
     expect((err as ChatStreamError).code).toBe('stream_failed');
     expect((err as ChatStreamError).requestId).toBe('req-9');
+  });
+
+  it('does not read an event: reset frame as answer text', async () => {
+    const c = clientWith(() =>
+      sseResponse([
+        'event: reset\ndata: {"reason":"regenerated"}\n\n',
+        'id: 1\ndata: Hello\n\nid: 2\ndata:  world\n\n',
+        'id: 3\nevent: done\ndata: [DONE]\n\n',
+      ])
+    );
+    const out: string[] = [];
+    for await (const chunk of c.chatStream('q')) out.push(chunk);
+    expect(out).toEqual(['Hello', ' world']);
+  });
+
+  it('does not read an event: sources frame as answer text', async () => {
+    const c = clientWith(() =>
+      sseResponse([
+        'id: 1\ndata: Hello\n\n',
+        'id: 2\nevent: sources\ndata: {"sources":[{"source":"a.pdf"}]}\n\n',
+        'id: 3\nevent: done\ndata: [DONE]\n\n',
+      ])
+    );
+    const out: string[] = [];
+    for await (const chunk of c.chatStream('q')) out.push(chunk);
+    expect(out).toEqual(['Hello']);
+  });
+
+  it('skips any unknown named event, split across reads or left unterminated', async () => {
+    const c = clientWith(() =>
+      sseResponse([
+        'event: progre',
+        'ss\ndata: one\ndata: two\n\ndata: kept\n\n',
+        'event: sources\ndata: {}',
+      ])
+    );
+    const out: string[] = [];
+    for await (const chunk of c.chatStream('q')) out.push(chunk);
+    expect(out).toEqual(['kept']);
+  });
+
+  it('reads a frame with no event field, or event: message, as answer text', async () => {
+    const c = clientWith(() =>
+      sseResponse(['data: a\n\nevent: message\ndata: b\n\nevent:\ndata: c\n\n'])
+    );
+    const out: string[] = [];
+    for await (const chunk of c.chatStream('q')) out.push(chunk);
+    expect(out).toEqual(['a', 'b', 'c']);
+  });
+
+  it('still ends at done and still throws on error after an unknown event', async () => {
+    const ended = clientWith(() =>
+      sseResponse(['event: reset\ndata: {}\n\nevent: done\ndata: [DONE]\n\ndata: never\n\n'])
+    );
+    const out: string[] = [];
+    for await (const chunk of ended.chatStream('q')) out.push(chunk);
+    expect(out).toEqual([]);
+
+    const failed = clientWith(() =>
+      sseResponse(['event: reset\ndata: {}\n\nevent: error\ndata: stream failed\n\n'])
+    );
+    const iter = failed.chatStream('q')[Symbol.asyncIterator]();
+    await expect(iter.next()).rejects.toBeInstanceOf(ChatStreamError);
   });
 
   it('merges a CRLF line split exactly at the \\r/\\n boundary (regression)', async () => {

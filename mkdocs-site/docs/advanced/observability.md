@@ -160,7 +160,9 @@ TELEMETRY_OTEL_PROTOCOL=grpc
 # Unset: 1.0 outside production, 0.1 when APP_ENV/ENVIRONMENT is production.
 # TELEMETRY_TRACES_SAMPLE_RATE=1.0
 
-# Push OTel-native metrics over OTLP (independent of Prometheus /metrics)
+# Push OTel-native metrics over OTLP: only what the OpenTelemetry
+# instrumentors record (HTTP server/client), NOT the Prometheus series
+# (see "Metrics over OTLP" below for what carries what)
 TELEMETRY_METRICS_ENABLED=false
 
 # Ship log records over OTLP as well as to stdout
@@ -178,8 +180,10 @@ SERVICE_VERSION=                    # service.version (defaults to package versi
     Provider configuration is centralized in `baselith/core/observability/otel.py`:
     a rich `Resource` (`service.name/version/namespace/instance.id`,
     `deployment.environment`), a `ParentBased(TraceIdRatio)` sampler, OTLP
-    span + metric + log export, FastAPI/HTTPX/Redis/psycopg
-    auto-instrumentation, and W3C TraceContext+Baggage propagation — installed
+    span + metric + log export, FastAPI/HTTPX/Redis auto-instrumentation
+    (psycopg only if you install `opentelemetry-instrumentation-psycopg`
+    yourself; it is not a dependency of any extra), and W3C
+    TraceContext+Baggage propagation — installed
     idempotently on startup and flushed on shutdown. The homegrown `Tracer`
     spans bridge into this provider, so custom spans reach the collector too.
     All three signals share one `Resource`, so a backend can join a log line to
@@ -241,6 +245,112 @@ Access UI: `http://localhost:16686`
     fresh span exporters in behind that provider instead of silently exporting
     to the one that was shut down. Metric push cannot be re-armed after shutdown:
     the second setup logs a warning and leaves metrics off.
+
+### Metrics over OTLP
+
+Two metric pipelines exist and they are **not** mirrors of each other.
+
+- **`/metrics` (Prometheus, always on).** Every series the framework and the
+  plugins define with `prometheus_client`: the `http_*` request series, the
+  `mas_*` series (chat, LLM errors, guardrails, ...), the LLM
+  `gen_ai_client_token_usage`, `gen_ai_client_operation_duration_seconds` and
+  `gen_ai_client_cost_usd_total` series, the evaluation and update counters,
+  the runtime gauges (`baselith_db_pool_*`, `baselith_circuit_breaker_state`,
+  `baselith_event_bridge_*`) and any plugin metric (see
+  [Creating Custom Metrics](#creating-custom-metrics)).
+- **OTLP metric push (`TELEMETRY_METRICS_ENABLED=true`).** A `MeterProvider`
+  with a periodic OTLP exporter, installed before the instrumentors run. The
+  application code itself records **nothing** through the OpenTelemetry metrics
+  API, so what leaves is what the installed instrumentors record: the HTTP
+  server metrics of the FastAPI instrumentor (with the instrumentation
+  releases in the current lock: `http.server.duration`,
+  `http.server.active_requests` and `http.server.response.size`; with
+  `OTEL_SEMCONV_STABILITY_OPT_IN=http` the stable
+  `http.server.request.duration` and `http.server.response.body.size`
+  instead, and `http/dup` emits both families) and the HTTP client metrics of
+  the HTTPX instrumentor. The exact names are the instrumentation package's,
+  not ours. Probe and scrape paths (`/health`, `/health/ready`, `/metrics`) are
+  excluded, as they are for spans.
+
+| Series | `/metrics` | OTLP push |
+| ------ | :--------: | :-------: |
+| `http_requests_total`, `http_request_duration_seconds`, `http_requests_in_progress` | yes | no |
+| `gen_ai_client_*` (tokens, duration, cost by tenant) | yes | no |
+| `mas_*` (chat, LLM errors, guardrails), evaluation, update and plugin series | yes | no |
+| `baselith_db_pool_*`, `baselith_circuit_breaker_state`, `baselith_event_bridge_*` | yes (single-process mode only) | no |
+| `http.server.*` / `http.client.*` from the OpenTelemetry instrumentors | no | yes |
+
+None of the Prometheus series is forwarded to OTLP by the application. The
+HTTP traffic is described by both pipelines under different names
+(`http_request_duration_seconds` against `http.server.duration`), so a backend
+that receives both counts every request twice: ingest one of the two families.
+The runtime gauges are left out of the multiprocess aggregate on purpose
+(`PROMETHEUS_MULTIPROC_DIR`, below), so a Collector that scrapes a
+multi-worker deployment does not see them either.
+
+**Getting the Prometheus series into an OTLP backend.** Run an OpenTelemetry
+Collector with the `prometheus` receiver scraping `/metrics` and an OTLP
+exporter. This covers every core and plugin series, reads the same aggregate a
+Prometheus server would (so multiprocess mode keeps working), and adds nothing
+to the application process:
+
+```yaml title="otel-collector.yaml"
+receivers:
+  prometheus:
+    config:
+      scrape_configs:
+        - job_name: baselith-core        # becomes the service.name resource attribute
+          metrics_path: /metrics
+          scrape_interval: 15s
+          static_configs:
+            - targets: ["api:8000"]
+          # /metrics wants the admin basic auth by default (METRICS_AUTH_REQUIRED).
+          # Leave this block out only if you set METRICS_AUTH_REQUIRED=false on a
+          # network that only the Collector can reach.
+          basic_auth:
+            username: admin
+            password_file: /etc/otelcol/secrets/admin_password
+
+processors:
+  batch: {}
+
+exporters:
+  otlp:
+    endpoint: otel-backend:4317          # your OTLP/gRPC backend; use tls: for https
+
+service:
+  pipelines:
+    metrics:
+      receivers: [prometheus]
+      processors: [batch]
+      exporters: [otlp]
+```
+
+Notes on the recipe:
+
+- `job_name` becomes `service.name` on the exported metrics. The application's
+  own `service.name` is `baselith-core`, so using that job name lets a backend
+  join the scraped metrics to the traces and logs of the same service.
+- The Collector accepts the Prometheus scrape syntax as is, but it expands
+  `$` as an environment reference: write a literal `$` as `$$`. Reading the
+  password from a file (`password_file`) keeps it out of the Collector's
+  configuration, which is why the recipe uses it.
+- Metric names arrive as exposed (`http_requests_total`, not
+  `http.server.*`), and labels stay labels. The `tenant` label is already
+  bounded at the source: only tenants in `METRICS_TENANT_LABEL_ALLOWLIST` appear
+  by id, every other tenant collapses to `other`.
+- With `TELEMETRY_METRICS_ENABLED=true` on the application **and** this
+  Collector, route only one of the two HTTP families to the backend (see
+  above). The usual choice is to leave `TELEMETRY_METRICS_ENABLED=false` and
+  push traces and logs from the application while the Collector carries the
+  metrics.
+
+!!! note "Not verified here"
+    The recipe follows the Collector's documented `prometheus` receiver and
+    `otlp` exporter configuration; it has not been run against a live
+    Collector in this repository's tests. Newer Collector releases also spell
+    the exporter `otlp_grpc`; use `otlphttp` with the HTTP port (4318) instead
+    if your backend only takes OTLP/HTTP.
 
 ### LLM observability backends (OpenInference)
 
@@ -834,7 +944,7 @@ LOG_MASKING_ENABLED=true
 TELEMETRY_ENABLED=true
 TELEMETRY_OTEL_ENDPOINT=http://jaeger:4317
 TELEMETRY_TRACES_SAMPLE_RATE=0.1   # 0.0–1.0 head sampling (the production default when unset)
-TELEMETRY_METRICS_ENABLED=false    # OTLP metric push (Prometheus /metrics always on)
+TELEMETRY_METRICS_ENABLED=false    # OTLP push of the instrumentors' HTTP metrics only (Prometheus /metrics always on)
 TELEMETRY_LOGS_ENABLED=false       # OTLP log push (stdout logging always on)
 TELEMETRY_OTEL_PROTOCOL=grpc       # or http/protobuf (endpoint port becomes 4318)
 TELEMETRY_CONSOLE_EXPORT=false

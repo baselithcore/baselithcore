@@ -373,6 +373,38 @@ def rag_only_intent(orchestrator: Any, context: dict[str, Any]) -> str | None:
     return default_intent if isinstance(default_intent, str) else None
 
 
+async def resolve_intent_with_recall(
+    orchestrator: Any,
+    query: str,
+    context: dict[str, Any],
+    intent: str | None,
+    budget: LoopBudget,
+) -> str:
+    """Resolve the request's intent while recalling memory for it.
+
+    ``rag_only`` pins the default (retrieval) intent and skips the classifier;
+    an explicitly passed (or checkpoint-restored) intent wins. Memory recall
+    (embedding + vector search) and intent classification (which consumes only
+    ``query``) are independent, so they overlap instead of paying both
+    latencies in series; when the intent is already known, recall runs alone.
+
+    Returns:
+        The resolved intent — always set by the time this returns.
+    """
+    intent = intent or rag_only_intent(orchestrator, context)
+    if not intent:
+        _, intent = await asyncio.gather(
+            inject_memory_context(orchestrator, query, context, budget),
+            orchestrator.classify_intent_async(query),
+        )
+    else:
+        await inject_memory_context(orchestrator, query, context, budget)
+    # Resolved by here (provided, restored, pinned or classified); the assert
+    # restores the concrete type after gather's Any unpacking.
+    assert intent is not None
+    return intent
+
+
 __all__ = [
     "annotate_modality",
     "consumes_memory_context",
@@ -380,6 +412,7 @@ __all__ = [
     "inject_capabilities",
     "inject_memory_context",
     "rag_only_intent",
+    "resolve_intent_with_recall",
     "resolve_memory_scope",
     "skip_memory_recall",
 ]

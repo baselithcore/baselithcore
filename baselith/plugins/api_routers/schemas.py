@@ -32,7 +32,7 @@ documentation only — the error handlers render the body.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -316,6 +316,25 @@ class RunForked(BaseModel):
     run_id: str
     status: str
     steps: int = Field(description="Recorded steps carried into the fork")
+
+
+class RunCancelResult(BaseModel):
+    """``POST /runs/{run_id}/cancel`` — what the request did to the run."""
+
+    run_id: str
+    status: Literal["cancelled", "cancel_requested", "already_finished"] = Field(
+        description="``cancelled``: the run is over now (it was paused or "
+        "orphaned). ``cancel_requested`` (HTTP 202): the executing task was "
+        "told to stop; the run's event stream ends on ``error: cancelled``. "
+        "``already_finished``: the run had completed or failed; nothing "
+        "changed."
+    )
+    delivered: Literal["local", "broadcast"] | None = Field(
+        default=None,
+        description="With ``cancel_requested``: ``local`` when this replica "
+        "executes the run, ``broadcast`` when the request was published for "
+        "the replica that does (cross-replica control, Redis bridge on).",
+    )
 
 
 # ----------------------------------------------------------------- approvals

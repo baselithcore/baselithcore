@@ -104,6 +104,15 @@ handshake has no response a client reliably reads `Deprecation`/`Link`
 headers from, so the deprecation is announced here only. Move WebSocket
 clients to `/v1/chat/ws`.
 
+Each `/v1` operation has a short, version-free OpenAPI `operationId`,
+`{tag}_{handler}` — `webhooks_create_webhook`, `approvals_decide`, `chat` (an
+untagged router is grouped by its first path segment) — so a client generated
+from the schema gets readable method names and a future `/v2` does not rename
+them. The deprecated unprefixed copies keep the id FastAPI derives from the
+path (`create_webhook_webhooks_post`), unchanged, and the operational surface
+(probes, `/admin/*`, discovery, MCP) keeps its ids too. The ids are still
+distinct, so a schema never carries a duplicate.
+
 Set `API_V1_ENABLED=false` (or `0`/`no`/`off`) to disable the `/v1` copies;
 the unprefixed paths are then the only ones and are not marked deprecated.
 Any other value keeps `/v1` mounted: `on` and `1`/`true`/`yes` mean enabled,
@@ -135,14 +144,16 @@ credential that authenticates and that match a route are stored; `404`, `405`,
 `5xx` and retryable statuses never are. See
 [IdempotencyMiddleware](../core-modules/middleware.md#idempotencymiddleware).
 
-Seven response headers are **exposed** to the calling script, since a browser
+Ten response headers are **exposed** to the calling script, since a browser
 cannot read any other: `X-Request-ID` (the correlation id to quote in a bug
 report), `traceresponse` (the W3C trace of the call, present when the request
 was traced — see
 [RequestIdMiddleware](../core-modules/middleware.md#requestidmiddleware)),
 `Idempotency-Replayed`, `Retry-After`, `Mcp-Session-Id` (how an
-MCP browser client learns its session id from the `initialize` response), and
-`Deprecation` / `Link` (the [deprecated-path signal](#api-versioning)).
+MCP browser client learns its session id from the `initialize` response),
+`Deprecation` / `Link` (the [deprecated-path signal](#api-versioning)), and
+`RateLimit-Limit` / `RateLimit-Remaining` / `RateLimit-Reset` (the
+[429 field set](#rate-limiting)).
 
 A preflight answer stays cacheable in the browser for **7200 seconds**. The
 framework default is Starlette's 600s, at which a dashboard making
@@ -602,10 +613,14 @@ The entries are the ones `ChatResponse.sources` documents (`source`,
 `document_id`, `score`, plus `title`, `chunk_index`, `page` when known). Nothing
 is sent when no document was cited, when the stream ended early (client gone,
 `CHAT_STREAM_TIMEOUT_SECONDS`, an `event: error`), or for a replayed run (the
-recorded answer holds no citations). The event is opt-in because the SDKs and
-the bundled web UI treat every frame other than `done` and `error` as answer
-text: they send no such header, so their streams are unchanged. A cross-origin
-browser client must also list the header in the server's CORS allow-list.
+recorded answer holds no citations). The event is opt-in because a client
+released before the SDKs and the bundled web UI learned to skip a named event it
+does not handle treats every frame other than `done` and `error` as answer text.
+The current SDKs and web UI skip such an event (`reset`, `sources`, any name
+added later) and send no such header, so their streams are unchanged; only a
+frame with no `event:` field, or `event: message`, is answer text to them. A
+cross-origin browser client must also list the header in the server's CORS
+allow-list.
 
 ---
 
@@ -1233,7 +1248,7 @@ omits it leaves these routers unmounted (the table rows marked "mounted by
 | `POST`/`GET /webhooks`, `DELETE /webhooks/{endpoint_id}`, `GET /webhooks/deliveries`, `POST /webhooks/deliveries/{delivery_id}/replay` — [Webhooks › Management API](../core-modules/webhooks.md#management-api) | API key / Bearer (`require_user`) + `webhooks:read` / `webhooks:write` scope | `WEBHOOKS_ENABLED=true` |
 | `GET /privacy/providers`, `POST /privacy/export`, `POST /privacy/erase`, `POST /privacy/retention/sweep` (`202`) — [Privacy › Admin API](../core-modules/privacy.md#admin-api) | API key / Bearer (`require_user`) + `privacy:manage` scope | `PRIVACY_ENABLED=true` |
 | `/compliance/*` — systems, summary, pending registration, automated decisions, profile, audit — [Compliance › Admin API](../core-modules/compliance.md#admin-api) | API key / Bearer (`require_user`) + `compliance:manage` scope, on a credential of the platform tenant (`default`): the registers are deployment-wide, so one bound to another tenant gets `403` whatever its scopes | `COMPLIANCE_ENABLED=true` |
-| `GET /runs/{run_id}/history`, `GET /runs/{run_id}/history/{version}`, `GET /runs/{run_id}/events` (SSE), `POST /runs/{run_id}/fork` — [Orchestration › Durable checkpointing](../core-modules/orchestration.md#durable-checkpointing-resume) | HTTP Basic (`verify_credentials`) | `ORCHESTRATOR_CHECKPOINT_ENABLED=true` (default) |
+| `GET /runs/{run_id}/history`, `GET /runs/{run_id}/history/{version}`, `GET /runs/{run_id}/events` (SSE), `POST /runs/{run_id}/fork`, `POST /runs/{run_id}/cancel` — [Orchestration › Durable checkpointing](../core-modules/orchestration.md#durable-checkpointing-resume) | HTTP Basic (`verify_credentials`) | `ORCHESTRATOR_CHECKPOINT_ENABLED=true` (default) |
 | `GET /approvals`, `POST /approvals/{run_id}/decision`, `POST /approvals/{run_id}/resume` — [Orchestration › Durable approvals](../core-modules/orchestration.md#durable-human-in-the-loop-approvals-pause-decide-resume) | HTTP Basic (`verify_credentials`) | `ORCHESTRATOR_CHECKPOINT_ENABLED=true` (default) |
 | `GET /workflows`, `POST /workflows/validate`, `POST /workflows/generate`, `GET`/`PUT`/`DELETE /workflows/{id}`, `POST /workflows/{id}/run`, `GET /workflows/runs`, `GET /workflows/runs/{run_id}`, `POST /workflows/runs/{run_id}/resume` — [Workflow Catalog & API](../core-modules/workflow-catalog.md#http-api) | HTTP Basic (`verify_credentials`) | `WORKFLOWS_ENABLED=true` |
 | `POST /workflows/{id}/trigger` — signed inbound webhook, `X-Baselith-Signature` with a per-workflow derived key — [Workflow Catalog & API › Inbound trigger](../core-modules/workflow-catalog.md#inbound-trigger) | HMAC signature (no Basic Auth); answers `503` without `WORKFLOWS_TRIGGER_SECRET` | `WORKFLOWS_ENABLED=true` |
@@ -1244,6 +1259,21 @@ Ops note: when running more than one replica, set
 `BASELITH_RUN_EVENTS_BRIDGE=redis` so the `GET /runs/{run_id}/events` SSE feed
 can be served by **any** replica, not only the one executing the run — see
 [cross-replica delivery](../core-modules/orchestration.md#cross-replica-delivery-the-redis-bridge).
+The same bridge carries `POST /runs/{run_id}/cancel` to the replica that
+executes the run; without it a run executing elsewhere answers `409`.
+
+**Run events and cancel.** `GET /runs/{run_id}/events` can be opened at any
+time: an unknown run answers `404`; a run that already completed, failed
+(a cancelled one reads `error: cancelled`) or paused for approval answers with
+its outcome as one frame (`final`, `error` or `human`, id
+`synthetic:<run_id>:<status>`, `replayed_from_checkpoint: true`) and the stream
+ends; a running one is tailed live. `Last-Event-ID` is accepted and ignored.
+`POST /runs/{run_id}/cancel` takes an optional `{"reason": "…"}` and answers
+`200` `{"run_id", "status": "cancelled" | "already_finished", "delivered": null}`,
+`202` `{"status": "cancel_requested", "delivered": "local" | "broadcast"}`,
+`404`, `409` (`run_executing_elsewhere`, `run_changed`) or `503` while the
+server is draining. It is idempotent and audited as `run.cancel` — see
+[Cancelling a live run](../core-modules/orchestration.md#cancelling-a-live-run).
 
 ---
 
@@ -1253,7 +1283,7 @@ can be served by **any** replica, not only the one executing the run — see
 | ----- | --------------------- | ----------------------------------- |
 | `200` | OK                    | Request completed successfully      |
 | `201` | Created               | Resource created (`POST /admin/tenants`, `POST /prompts/{name}/versions`, `POST /webhooks`) |
-| `202` | Accepted              | Work enqueued (`POST /agent/async`, `POST /privacy/retention/sweep`) |
+| `202` | Accepted              | Work enqueued (`POST /agent/async`, `POST /privacy/retention/sweep`) or a stop signalled to a live run (`POST /runs/{run_id}/cancel`) |
 | `400` | Bad Request           | Invalid parameters                  |
 | `401` | Unauthorized          | Missing or invalid API Key          |
 | `403` | Forbidden             | Insufficient permissions            |
@@ -1314,9 +1344,10 @@ by its /64, so rotating through one prefix buys no extra budget.
 There is no hourly budget; persistent per-window budgets are the separate
 [usage quotas](#usage-quotas) feature.
 
-A throttled request gets **429** with code `rate_limited` and the IETF
-`RateLimit` headers plus `Retry-After`. Successful responses carry no
-rate-limit headers:
+A throttled request gets **429** with code `rate_limited`, `Retry-After` and
+the `RateLimit-Limit` / `RateLimit-Remaining` / `RateLimit-Reset` trio.
+Successful responses carry no rate-limit headers, so there is no way to read
+the remaining budget ahead of a `429`:
 
 ```http
 HTTP/1.1 429 Too Many Requests
@@ -1326,6 +1357,15 @@ RateLimit-Limit: 60
 RateLimit-Remaining: 0
 RateLimit-Reset: 42
 ```
+
+`Retry-After` is the authoritative signal: it is the number of seconds until
+one more request fits, and the one both SDKs honour. The `RateLimit-*` trio
+uses the field names of the early revisions of the IETF *RateLimit header
+fields for HTTP* draft (`draft-ietf-httpapi-ratelimit-headers`, before
+revision 07). Later revisions replaced them with the structured `RateLimit`
+and `RateLimit-Policy` fields, which are not sent, so a client should not
+parse `RateLimit-*` as the current draft's syntax. They are CORS-exposed (see
+[Browser clients](#browser-clients-cors)), so a browser client can read them on the `429`.
 
 All limits live in `SecurityConfig` (`baselith/core/config/security.py`).
 
@@ -1417,9 +1457,9 @@ them, so they keep their pre-model spelling (`Decimal` as a number, a UTC
 `datetime` as `+00:00`, an arbitrary object as its attribute dict) instead of
 pydantic's (`"1.5"`, `Z`, or a 500 on an unserializable object). The same operations document their
 error statuses as `ProblemDetails` under `application/problem+json` (see
-[Error Envelope](#error-envelope)). Operation ids are unchanged: every API
-route is mounted twice (`/v1` and unprefixed), so a `<tag>_<function>`
-scheme would collide.
+[Error Envelope](#error-envelope)). Operation ids follow the
+[versioning rule](#api-versioning): `{tag}_{handler}` under `/v1`, the
+path-derived id on the deprecated unprefixed copy, so the two never collide.
 
 !!! warning "Disabled in production — and when the environment is undeclared"
     `create_app()` turns all three endpoints **off** when the runtime

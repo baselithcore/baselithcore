@@ -390,6 +390,19 @@ runtime gates as the parallel executor before it runs:
   propagates and aborts the run — fail-closed, a runaway loop cannot keep
   dispatching tools.
 
+**Run control raised inside a tool body.** The three gates above raise
+`ApprovalPendingError` and `BudgetExceededError` out of the loop; a tool body
+that raises one of them (or `CheckpointConflictError`) is treated the same way.
+A nested agent that reached an approval gate, say, pauses the run instead of being
+reported to the model as `Error executing '<tool>'` and retried. The exception
+is not retried as a transient failure either (`ApprovalPendingError` is an
+`OSError`, which `tool_retries` would otherwise cover), the call is not recorded
+as a finished checkpoint step, and the idempotency-ledger claim of an effectful
+call is released so the resume can run it. Every other exception a tool raises
+is still an error observation. This is a behaviour change for a tool that used
+to swallow one of these three into an observation; such a tool can catch it
+itself and return its own failure message.
+
 The orchestrated path (`ReasoningHandler`, strategy `"react"`) wires all of
 these automatically from the request context (`autonomy_policy`,
 `human_intervention`, `contract_validator`, `loop_budget`, `checkpoint`), so

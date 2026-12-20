@@ -85,8 +85,10 @@ for await (const page of ops.iterPages((o) => ops.listApprovals(o))) {
 }
 ```
 
-Subscribe before starting or resuming the run: the feed is not replayed
-(`lastEventId` is sent as `Last-Event-ID` but cannot rewind it).
+Attach to the event stream of a run that exists (an unknown run id is a 404).
+A running run is tailed from the moment you attach — the feed is not replayed
+(`lastEventId` is sent as `Last-Event-ID` but cannot rewind it) — and a finished
+or paused run answers with its outcome as one frame and ends.
 
 ### Webhooks
 

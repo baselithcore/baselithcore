@@ -1753,10 +1753,14 @@
       "WebhookService",
       "WebhookStore",
       "build_signature_header",
+      "build_standard_headers",
+      "generate_signing_secret",
       "get_webhook_service",
       "resolve_pinned_target",
+      "standard_webhooks_secret",
       "validate_webhook_url",
-      "verify_signature"
+      "verify_signature",
+      "verify_standard_webhook"
     ],
     "baselith.core.workflows": [
       "ColonyNodeAdapter",

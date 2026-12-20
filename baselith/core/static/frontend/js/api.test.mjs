@@ -140,6 +140,62 @@ test('streamChat exposes code and requestId from a JSON error event', async () =
   assert.deepEqual(chunks, ['partial']);
 });
 
+test('streamChat does not read an event: reset frame as answer text', async () => {
+  const res = fakeStreamResponse([
+    'event: reset\ndata: {"reason":"regenerated"}\n\n',
+    'id: 1\ndata: Hello\n\nid: 2\ndata:  world\n\n',
+    'id: 3\nevent: done\ndata: [DONE]\n\n',
+  ]);
+  const chunks = [];
+  const used = await withFakeFetch(res, () => streamChat({ query: 'q' }, (c) => chunks.push(c)));
+  assert.equal(used, true);
+  assert.deepEqual(chunks, ['Hello', ' world']);
+});
+
+test('streamChat does not read an event: sources frame as answer text', async () => {
+  const res = fakeStreamResponse([
+    'id: 1\ndata: Hello\n\n',
+    'id: 2\nevent: sources\ndata: {"sources":[{"source":"a.pdf"}]}\n\n',
+    'id: 3\nevent: done\ndata: [DONE]\n\n',
+  ]);
+  const chunks = [];
+  await withFakeFetch(res, () => streamChat({ query: 'q' }, (c) => chunks.push(c)));
+  assert.deepEqual(chunks, ['Hello']);
+});
+
+test('streamChat skips any unknown named event, split across reads or left unterminated', async () => {
+  const res = fakeStreamResponse([
+    'event: progre',
+    'ss\ndata: one\ndata: two\n\ndata: kept\n\n',
+    'event: sources\ndata: {}',
+  ]);
+  const chunks = [];
+  await withFakeFetch(res, () => streamChat({ query: 'q' }, (c) => chunks.push(c)));
+  assert.deepEqual(chunks, ['kept']);
+});
+
+test('streamChat reads a frame with no event field, or event: message, as answer text', async () => {
+  const res = fakeStreamResponse(['data: a\n\nevent: message\ndata: b\n\nevent:\ndata: c\n\n']);
+  const chunks = [];
+  await withFakeFetch(res, () => streamChat({ query: 'q' }, (c) => chunks.push(c)));
+  assert.deepEqual(chunks, ['a', 'b', 'c']);
+});
+
+test('streamChat still stops at done and still throws on error after an unknown event', async () => {
+  const ended = fakeStreamResponse([
+    'event: reset\ndata: {}\n\nevent: done\ndata: [DONE]\n\ndata: never\n\n',
+  ]);
+  const chunks = [];
+  await withFakeFetch(ended, () => streamChat({ query: 'q' }, (c) => chunks.push(c)));
+  assert.deepEqual(chunks, []);
+
+  const failed = fakeStreamResponse(['event: reset\ndata: {}\n\nevent: error\ndata: stream failed\n\n']);
+  await assert.rejects(
+    () => withFakeFetch(failed, () => streamChat({ query: 'q' }, () => {})),
+    (err) => err instanceof ApiError && err.message === 'stream failed'
+  );
+});
+
 test('streamChat returns false (caller falls back) when the body cannot be streamed', async () => {
   const res = {
     ok: true,

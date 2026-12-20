@@ -332,8 +332,10 @@ export class BaselithClient {
   /**
    * Stream a run's structured events (SSE) until its terminal event.
    *
-   * Subscribe before starting or resuming the run: the feed is fan-out only,
-   * not replayed (`lastEventId` is sent but cannot rewind it).
+   * The run must exist (an unknown run id is a 404). A running run is tailed
+   * from the moment of attachment: the feed is fan-out only, not replayed
+   * (`lastEventId` is sent but cannot rewind it). A finished or paused run
+   * answers with its outcome as a single frame and ends.
    */
   async *streamRunEvents(
     runId: string,

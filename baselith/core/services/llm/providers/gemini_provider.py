@@ -7,7 +7,14 @@ on ``google-genai``.
 
 Native tool-calling and structured outputs are supported: tool specs map to
 Gemini ``function_declarations`` and a ``ResponseFormat`` maps to
-``response_mime_type="application/json"`` + ``response_schema``.
+``response_mime_type="application/json"`` + ``response_schema``. A forced
+single tool (``ToolChoice.forced``) is mode ``ANY`` restricted to that
+function through ``allowed_function_names``.
+
+Every call publishes its metered usage (uncached input, output with thinking
+tokens, cached input) to the caller's ``usage_sink`` and, for the structured
+path, on ``LLMResult.usage``; see
+:func:`~baselith.core.services.llm.providers._gemini_response.usage_from_gemini`.
 
 The API key is held as a :class:`pydantic.SecretStr` and unwrapped only when
 the SDK client is built. SDK failures go through the neutral error taxonomy
@@ -17,7 +24,9 @@ connection is retryable, and any other 4xx is a breaker-neutral
 candidate's finish reason is mapped onto the neutral stop reasons:
 ``MAX_TOKENS`` is a truncation, and the safety-type reasons (and a blocked
 prompt) are a refusal, handled exactly like an Anthropic ``refusal`` or an
-OpenAI refusal.
+OpenAI refusal. Any other finish reason (``MALFORMED_FUNCTION_CALL``,
+``MISSING_THOUGHT_SIGNATURE`` ...) still passes through lower-cased and also
+logs an ``llm_gemini_abnormal_finish`` warning.
 """
 
 from __future__ import annotations
@@ -40,6 +49,10 @@ from baselith.core.services.llm.errors import (
     retry_after_from_exception,
 )
 from baselith.core.services.llm.exceptions import LLMProviderError, describe_exception
+from baselith.core.services.llm.providers._gemini_response import (
+    usage_from_gemini,
+    warn_abnormal_finish,
+)
 from baselith.core.services.llm.stop_reasons import (
     STOP_MAX_TOKENS,
     STOP_REFUSAL,
@@ -52,6 +65,7 @@ from baselith.core.services.llm.tool_calling import (
     ToolCall,
     ToolChoice,
 )
+from baselith.core.services.llm.usage import Usage
 
 logger = get_logger(__name__)
 
@@ -198,6 +212,30 @@ def _to_function_declarations(tools: list[LLMToolSpec]) -> list[dict[str, Any]]:
     ]
 
 
+def _function_calling_config(
+    tool_choice: ToolChoice | None,
+) -> dict[str, Any] | None:
+    """Map a neutral tool choice to Gemini's ``function_calling_config``.
+
+    ``any`` is mode ``ANY`` (some declared function must be called). ``tool``
+    is the same mode narrowed with ``allowed_function_names`` to the one named
+    function; without the name the model could call any of them, so a forced
+    single tool was not forced at all.
+
+    Returns:
+        The config dict, or ``None`` for ``auto`` (Gemini's default) and for
+        no choice.
+    """
+    mode = getattr(tool_choice, "mode", None)
+    if mode == "any":
+        return {"mode": "ANY"}
+    if mode == "tool" and tool_choice is not None:
+        return {"mode": "ANY", "allowed_function_names": [tool_choice.name]}
+    if mode == "none":
+        return {"mode": "NONE"}
+    return None
+
+
 class GeminiProvider:
     """LLM provider backed by the Google Gemini API (google-genai SDK)."""
 
@@ -243,14 +281,16 @@ class GeminiProvider:
         self._client = None
 
     @staticmethod
-    def _usage_tokens(response: Any) -> int:
-        """Total tokens from usage metadata, tolerating missing fields."""
-        usage = getattr(response, "usage_metadata", None)
-        if usage is None:
-            return 0
-        prompt = getattr(usage, "prompt_token_count", 0) or 0
-        candidates = getattr(usage, "candidates_token_count", 0) or 0
-        return int(prompt) + int(candidates)
+    def _record_usage(kwargs: dict[str, Any], usage: Usage) -> None:
+        """Publish the metered usage to a caller-supplied sink, when there is one.
+
+        The ``(text, total_tokens)`` return type cannot carry the
+        input/output/cache split, and re-deriving it from a tokenizer estimate
+        drops thinking tokens and bills cache reads at the full input rate.
+        """
+        sink = kwargs.get("usage_sink")
+        if isinstance(sink, list) and not usage.is_empty:
+            sink.append(usage)
 
     def _config(
         self,
@@ -275,11 +315,9 @@ class GeminiProvider:
             config["tools"] = [
                 {"function_declarations": _to_function_declarations(tools)}
             ]
-            mode = getattr(tool_choice, "mode", None)
-            if mode in ("any", "tool"):
-                config["tool_config"] = {"function_calling_config": {"mode": "ANY"}}
-            elif mode == "none":
-                config["tool_config"] = {"function_calling_config": {"mode": "NONE"}}
+            calling = _function_calling_config(tool_choice)
+            if calling is not None:
+                config["tool_config"] = {"function_calling_config": calling}
         if response_format is not None:
             config["response_mime_type"] = "application/json"
             config["response_schema"] = response_format.schema
@@ -308,6 +346,9 @@ class GeminiProvider:
                     max_tokens=kwargs.get("max_tokens"),
                 ),
             )
+            # Booked before the refusal check: a declined answer was billed.
+            usage = usage_from_gemini(response)
+            self._record_usage(kwargs, usage)
             stop_reason, stop_details = _response_stop(response)
             if not kwargs.get("allow_refusal", False):
                 raise_for_refusal(stop_reason, stop_details, model=model)
@@ -316,7 +357,8 @@ class GeminiProvider:
                     "llm_response_truncated",
                     extra={"model": model, "stop_reason": stop_reason},
                 )
-            return response.text or "", self._usage_tokens(response)
+            warn_abnormal_finish(stop_reason, model=model)
+            return response.text or "", usage.total
         except LLMRefusalError:
             # Billed and answered; ``raise_for_refusal`` already logged it.
             raise
@@ -351,7 +393,10 @@ class GeminiProvider:
                 ),
             )
             tool_calls = self._extract_tool_calls(response)
+            usage = usage_from_gemini(response)
+            self._record_usage(kwargs, usage)
             stop_reason, stop_details = _response_stop(response)
+            warn_abnormal_finish(stop_reason, model=model)
             # The refusal/truncation policy is applied by the caller
             # (``apply_stop_reason``), as for every other provider.
             if tool_calls and stop_reason == "end_turn":
@@ -361,7 +406,8 @@ class GeminiProvider:
                 tool_calls=tool_calls,
                 stop_reason=stop_reason,
                 stop_details=stop_details,
-                tokens_used=self._usage_tokens(response),
+                tokens_used=usage.total,
+                usage=usage,
                 native=True,
                 raw=response,
             )
@@ -400,19 +446,31 @@ class GeminiProvider:
                 ),
             )
             total = 0
-            async for chunk in stream:
-                text = getattr(chunk, "text", None) or ""
-                total = self._usage_tokens(chunk) or total
-                if text:
-                    yield text, total
-                stop_reason, stop_details = _response_stop(chunk)
-                if stop_reason == STOP_REFUSAL and not kwargs.get("allow_refusal"):
-                    raise_for_refusal(stop_reason, stop_details, model=model)
-                if stop_reason == STOP_MAX_TOKENS:
-                    logger.warning(
-                        "llm_response_truncated",
-                        extra={"model": model, "stop_reason": stop_reason},
-                    )
+            metered = Usage()
+            try:
+                async for chunk in stream:
+                    text = getattr(chunk, "text", None) or ""
+                    # Every chunk carries the cumulative metadata so far; the
+                    # last one is the billed figure.
+                    chunk_usage = usage_from_gemini(chunk)
+                    if not chunk_usage.is_empty:
+                        metered = chunk_usage
+                        total = chunk_usage.total
+                    if text:
+                        yield text, total
+                    stop_reason, stop_details = _response_stop(chunk)
+                    if stop_reason == STOP_REFUSAL and not kwargs.get("allow_refusal"):
+                        raise_for_refusal(stop_reason, stop_details, model=model)
+                    if stop_reason == STOP_MAX_TOKENS:
+                        logger.warning(
+                            "llm_response_truncated",
+                            extra={"model": model, "stop_reason": stop_reason},
+                        )
+                    warn_abnormal_finish(stop_reason, model=model)
+            finally:
+                # Once per call, also when the stream ends in a refusal or an
+                # error: what was metered up to there was billed.
+                self._record_usage(kwargs, metered)
         except LLMRefusalError:
             raise
         except Exception as e:

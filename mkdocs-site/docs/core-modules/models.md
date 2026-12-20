@@ -179,6 +179,52 @@ a mostly cached prompt is still a long one, and a prompt of exactly 100,000
 tokens still bills the cheap card. A reader that shows one flat rate, such as a
 price list, shows the cheap card; `estimate` and `estimate_cost` apply the tier.
 
+**Gemini rows.** The table prices the current Gemini text models at their
+Standard-tier list rates (USD per 1M tokens; the output rate already includes
+thinking tokens), read from Google's pricing page on 2026-12-20:
+
+| Row | Input / output | Cache read |
+|---|---|---|
+| `gemini-4-carbon` | 4 / 20 | 0.20 (`0.05 ×`) |
+| `gemini-4-neon` | 3 / 15 | 0.15 (`0.05 ×`) |
+| `gemini-4-hydrogen`, `gemini-helium` | 1.50 / 7.50 | 0.075 (`0.05 ×`) |
+| `gemini-3.8-flash`, `gemini-3.6-flash` | 1.50 / 7.50 | 0.15 |
+| `gemini-3.5-flash-lite` | 0.30 / 2.50 | 0.03 |
+| `gemini-3.1-flash-lite` | 0.25 / 1.50 | 0.025 |
+| `gemini-3.1-pro-preview`, `gemini-3.1-pro-preview-customtools` | 2 / 12 up to 200,000 prompt tokens, 4 / 18 over | 0.20, then 0.40 |
+| `gemini-3-flash-preview` | 0.50 / 3 | 0.05 |
+| `gemini-2.5-flash-lite` | 0.10 / 0.40 | 0.01 |
+
+Every Gemini row names its cache-read rate. `gemini-3.1-pro-preview` is the
+second row with a long-prompt band (the whole request moves to the dearer card
+above 200,000 prompt tokens, cache reads counted). A few caveats are part of the
+rows, not hidden in them:
+
+- `gemini-3.8-flash` and `gemini-3.6-flash` are half price through 2026-12-31
+  (0.75 / 3.75). The rows carry the standing rate from 2027-01-01, so the last
+  days of 2026 are over-estimated, which is the safe side of a budget gate.
+- `gemini-3.1-flash-lite`, `gemini-3-flash-preview` and `gemini-2.5-flash-lite`
+  bill audio input higher. The rows carry the text, image and video rate, and
+  audio prompt tokens are not reported apart, so an audio-heavy prompt is
+  under-estimated.
+- Priority-tier rates are dearer and Batch and Flex half; only Standard is
+  priced, with the default `0.5 ×` batch multiplier. A Gemini call reports no
+  cache-write bucket, so the cache-write rate is never used.
+- `gemini-2.5-pro` and `gemini-2.5-flash` were shut down on 2026-12-01. Google
+  still answers them, routed to `gemini-3.8-flash` and `gemini-3.5-flash-lite`
+  at those models' rates, so the two ids now carry those rates (they used to
+  carry the 2.5 list prices). Other retired ids (`gemini-2.0-*`,
+  `gemini-3.7-flash`, `gemini-4-argon`) have no row.
+
+An id with no row is not guessed from a neighbour: `gemini-2.0-flash`,
+`gemini-3.1-flash-lite-preview` and `gemini-3.8-flash-tts` are all unpriced, and
+bill at `UNKNOWN_PRICE` under the default unknown-model policy
+(`BASELITH_UNKNOWN_MODEL_COST_POLICY`: `charge`, `zero` or `reject`), with a
+once-per-id `unknown_model_cost` warning whatever the policy. Check
+`is_priced(model_id)` before pointing a deployment at a new Gemini id; the
+Gemini provider reports thinking and cached tokens in the buckets these rates
+price (see [Services](services.md)).
+
 `claude-mythos-5-1` used the derived `0.1 ×` rate until its cache-read price
 was published ($0.25, verified against the 2026-11-03 table). When a rate is
 unknown, the derivation is the safe direction to be wrong in: over-charging
@@ -197,15 +243,16 @@ cache_write_tokens=0, batch=False) -> float`. A negative token count raises
   sites read it, and your own code can pass `table=` to `estimate_cost` or
   `get_price` to price with negotiated rates.
 - `PRICING_AS_OF` — the date of the most recent vendor price table that
-  `DEFAULT_PRICING` was checked against (ISO string, currently `2026-11-03`).
+  `DEFAULT_PRICING` was checked against (ISO string, currently `2026-12-20`).
   Display this in dashboards/reports instead of hand-syncing a copy. It is
-  **not** a re-verification of every row. The 2026-11-03 pass covered
+  **not** a re-verification of every row. The 2026-12-20 pass covered the
+  Google rows only. The 2026-11-03 pass covered
   `claude-opus-5-5`, `claude-fable-5-2`, `claude-mythos-5-2`, the
   `claude-mythos-5-1` cache-read rate, `claude-sonnet-5-5` and
   `claude-haiku-5-5`. The other Anthropic rows were last verified on
-  2026-09-13, and other vendors carry over from the 2026-05-16 snapshot unless
-  their row says otherwise. The comment beside the constant in `pricing.py`
-  lists the coverage of each pass.
+  2026-09-13, and the other vendors' rows carry over from the 2026-05-16
+  snapshot unless their row says otherwise. The comment beside the constant in
+  `pricing.py` lists the coverage of each pass.
 - `UNKNOWN_PRICE` — a deliberately high fallback so missing entries are visible.
 - `LOCAL_PROVIDERS` / `LOCAL_PRICE` / `qualified_model_id(provider, model)` —
   self-hosted inference is capacity-bound, not price-bound, so any

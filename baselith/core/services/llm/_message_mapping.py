@@ -13,7 +13,10 @@ Three asymmetries are worth knowing before reading the code:
   such field, so the flag is rendered into the text instead of being dropped —
   a failure the model cannot see is a failure it will not correct.
 * **Thinking blocks** replay verbatim on Anthropic (the signature is validated
-  server-side) and are dropped on OpenAI, which has no surface for them.
+  server-side) and are dropped on OpenAI Chat Completions, which has no surface
+  for them. A block is only meaningful to the provider that produced it: the
+  OpenAI Responses provider stores its replayable output items in a
+  ``ThinkingBlock`` of its own ``type``, and Anthropic must never see it.
 """
 
 from __future__ import annotations
@@ -43,6 +46,13 @@ __all__ = [
     "to_anthropic",
     "to_openai",
 ]
+
+#: The only ``ThinkingBlock`` payload types Anthropic can take back. A thinking
+#: block is a carrier for whichever provider produced it (the OpenAI Responses
+#: provider keeps its replayable output items in one); after a fallback stage or
+#: a model switch a foreign payload must be dropped, never sent: the API
+#: answers an unknown block type with HTTP 400.
+_ANTHROPIC_THINKING_TYPES = frozenset({"thinking", "redacted_thinking"})
 
 #: Prefix that carries ``is_error`` to providers without an error flag.
 _ERROR_PREFIX = "Error: "
@@ -99,7 +109,11 @@ def _anthropic_block(block: ContentBlock) -> dict[str, Any] | None:
         return None
     if isinstance(block, ThinkingBlock):
         # Verbatim: the payload is signed and re-validated on the next turn.
-        return dict(block.payload) or None
+        # Only Anthropic's own block types: another provider's carrier is
+        # opaque to it and would be rejected.
+        if block.payload.get("type") not in _ANTHROPIC_THINKING_TYPES:
+            return None
+        return dict(block.payload)
     return None
 
 

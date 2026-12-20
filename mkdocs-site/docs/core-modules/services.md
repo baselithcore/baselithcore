@@ -315,7 +315,40 @@ first candidate's finish reason is mapped by `gemini_stop`: `MAX_TOKENS` is
 `IMAGE_*` variants) and a blocked prompt are `refusal`. A refusal raises
 `LLMRefusalError` unless the caller passes `allow_refusal=True`, as with
 Anthropic and OpenAI. `generate_structured` reports the mapped stop reason and
-leaves the policy to `apply_stop_reason`.
+leaves the policy to `apply_stop_reason`. Any other finish reason
+(`MALFORMED_FUNCTION_CALL`, `UNEXPECTED_TOOL_CALL`, `TOO_MANY_TOOL_CALLS`,
+`MISSING_THOUGHT_SIGNATURE`, `MALFORMED_RESPONSE`, `OTHER` and so on) keeps
+passing through lower-cased as the stop reason and now also logs a
+`llm_gemini_abnormal_finish` warning carrying the model and the reason, so an
+empty answer from a malformed tool call is no longer unexplained.
+
+**Gemini forced tool.** `ToolChoice.forced("name")` is function-calling mode
+`ANY` restricted to that function (`allowed_function_names`). It used to send
+`ANY` alone, which lets the model call any declared function. `any` stays
+unrestricted, `none` is mode `NONE`, and `auto` sends no `tool_config`.
+
+**Gemini usage accounting.** Every Gemini call publishes the metered usage the
+way the Anthropic and OpenAI providers do: to the caller's `usage_sink` (text,
+streaming and structured paths) and on `LLMResult.usage` (structured path), so
+the `LoopBudget`, the tenant ledger and the spans price the real buckets
+instead of an estimate. Gemini reports the prompt as one figure that already
+contains the cached tokens, so `usage_metadata` is split as follows:
+
+| `Usage` bucket | Gemini fields |
+|---|---|
+| `input_tokens` | `prompt_token_count` minus `cached_content_token_count`, plus `tool_use_prompt_token_count` |
+| `output_tokens` | `candidates_token_count` plus `thoughts_token_count` (thinking is billed as output) |
+| `cache_read_tokens` | `cached_content_token_count` (implicit cache hits included) |
+| `cache_write_tokens` | always 0: `generateContent` reports no cache-write bucket |
+
+`tokens_used` is the sum of the buckets, so thinking and tool-use tokens are in
+it. Before this, `tokens_used` was `prompt_token_count + candidates_token_count`
+and nothing reached `usage_sink`: thinking tokens never counted and a cache read
+was billed at the full input rate, so a deployment on a thinking model sees its
+Gemini spend go up, and well-cached prompts go down in price. A streamed call
+publishes once, from the last chunk's cumulative metadata, also when the stream
+ends in a refusal or an error. The pricing rows these numbers are priced against
+are listed in [Models, Pricing](models.md#pricing).
 
 When native tools are off or the provider lacks support, `generate()` falls back
 to **prompt coercion**: the tool catalog (and any response schema) is injected
@@ -799,6 +832,165 @@ provider = OpenAIProvider(
 or fallback stage that switches provider resolves the endpoint that belongs to
 the provider actually called, via `api_base_for` (see
 [Central Per-Plugin LLM Policy](#central-per-plugin-llm-policy)).
+
+#### OpenAI Responses API (`LLM_OPENAI_API`)
+
+The `openai` provider speaks Chat Completions by default. `LLM_OPENAI_API=responses`
+makes it speak the Responses API instead (`LLMConfig.openai_api`, values `chat`
+and `responses`, default `chat`). Nothing else changes for the rest of the stack:
+the provider keeps its name (`openai`), key, `LLM_API_BASE`, error taxonomy and
+circuit breaker (`openai_provider`, so a fallback chain that skips an open
+`openai` stage still sees it), and a fallback stage `openai:<model>` follows the
+same setting. With the default, `create_provider` returns the same
+`OpenAIProvider` as before and `client.responses` is never touched.
+
+```env
+LLM_PROVIDER=openai
+LLM_OPENAI_API=responses
+```
+
+| | `chat` (default) | `responses` |
+| --- | --- | --- |
+| Provider class | `OpenAIProvider` | `OpenAIResponsesProvider` (subclass, imported only when selected) |
+| Endpoint | `/v1/chat/completions` | `/v1/responses` |
+| System prompt | leading `system` message | `instructions` |
+| Tool definition | nested `function` object, `strict` only when set | flat, `strict` **always sent explicitly** (omitted, the Responses API tries strict mode and silently falls back) |
+| Structured output | `response_format` | `text.format` (`json_schema`; `json_object` for JSON mode) |
+| Output cap | `max_completion_tokens` | `max_output_tokens`, which **includes reasoning tokens**; values below the API floor of 16 are raised to 16 |
+| Per-call `effort` hint | ignored | mapped to `reasoning.effort` |
+| State | none | none: every call sends `store=false` and never a `previous_response_id` |
+| Streamed agent turns | yes | no, see below |
+
+**Stateless, with the reasoning replayed.** A reasoning model's tool loop only
+works when the reasoning items it returned come back with the tool results. The
+provider keeps each response's complete `output` list, exactly as the API
+returned it, in one carrier `ThinkingBlock` (payload type `responses_output`)
+placed first in the assistant `Message` that `generate_messages` returns, next to
+the ordinary `TextBlock` and `ToolUseBlock`s the agent loop reads. On the next
+request those items are sent back verbatim and the message's own text and tool
+blocks are skipped, since they describe the same items. The carrier is replayed
+only to the model that produced it; a different model, a history compacted with
+`strip_thinking`, a turn rebuilt from durable storage, or a turn that came from
+another provider is rebuilt from its neutral blocks (`function_call` and
+`function_call_output` items correlated by `call_id`, no reasoning), which is
+always valid and loses only the reasoning. The carrier holds encrypted
+reasoning: it is persisted like any thinking block, counted by history
+compaction, and never logged. History compaction rewrites earlier turns, and
+OpenAI documents that on newer models an edit before a reasoning item makes the
+API drop that reasoning (it does not reject the request).
+
+The carrier is private to this provider: the Anthropic mapping only replays
+`thinking` and `redacted_thinking` payloads, so a fallback to Anthropic drops
+it, and Chat Completions ignores it.
+
+**Effort.** The per-call `effort` hint (`generate_response(effort=...)`, the
+`effort` of `generate_messages`, or one derived from `task_category`) becomes
+`reasoning.effort`; Chat Completions never sends it. A `reasoning_effort` kwarg
+passed by the caller wins over the hint, and the hint wins over the provider
+default `LLM_OPENAI_REASONING_EFFORT`. Nothing is sent to gpt-3, gpt-4 or chatgpt
+models. Whether a given model accepts a given value is the model's rule (some
+reject `none` or `minimal`); a rejected value is an HTTP 400, classified as a
+client error and not retried.
+
+| `effort` | `reasoning.effort` |
+| --- | --- |
+| `off` | `none` |
+| `low`, `medium`, `high`, `xhigh` | the same value |
+| `max` | `xhigh` (which models take `max` is per model, so the portable value is sent) |
+
+**Results.** Text comes from the `output_text` parts of `message` items and tool
+calls from `function_call` items (their `arguments` JSON string is parsed, with
+the same `_raw` fallback as Chat Completions). Usage splits `input_tokens` into
+fresh input and cached input (`input_tokens_details.cached_tokens`, a cache read)
+and takes `output_tokens` whole: reasoning tokens are already inside it and are
+billed as output. `cache_write_tokens` is not mapped, because how it is billed is
+not documented. Stop reasons: a completed response is `tool_use` when it holds a
+`function_call` and `end_turn` otherwise; `incomplete` is `max_tokens`
+(`max_output_tokens` can be spent on reasoning before any text, so a small cap
+yields an empty answer more often than on Chat Completions) and so follows the
+usual truncation policy; a `refusal` part, or `incomplete` for `content_filter`,
+is `refusal`.
+
+**Errors.** SDK exceptions map through the same table as Chat Completions
+(429 to `LLMRateLimitError`, 5xx to `LLMServerError`, other 4xx to
+`LLMClientError`, connection and timeout errors). A response whose `status` is
+`failed` arrives inside a successful HTTP call and is raised from its
+`error.code`: `rate_limit_exceeded` as `LLMRateLimitError`, `server_error` as
+`LLMServerError`, the request-rejection codes (`invalid_prompt`, the image codes,
+`bio_policy`, `data_residency_mismatch`) as `LLMClientError`, anything else as
+`LLMProviderError`. Both kinds count against the `openai_provider` breaker the
+same way; a rejected request is breaker-neutral. A response left `cancelled`,
+`queued` or `in_progress` is an error.
+
+**Streaming.** Plain text streaming (`generate_response_stream`, backed by
+`generate_stream`) works: text arrives as `response.output_text.delta` events,
+and the final `response.completed` event supplies the exact usage and stop
+reason through the same reader as a buffered call. Streaming a turn that
+carries tools is **not implemented**: `OpenAIResponsesProvider` declares
+`supports_streaming_tools = False`, so `generate_messages_stream` is never used
+by the agent loop and raises `NotImplementedError` if called directly. Agent
+turns therefore run buffered, and `on_text` receives nothing until the turn is
+done (the whole answer is returned at once, as for any provider without
+streaming tools). Provider-side state (`previous_response_id`), the built-in
+tools (web search, file search, code interpreter, MCP) and background mode are
+not used.
+
+**Endpoint requirement.** A custom `LLM_API_BASE` (a gateway, LiteLLM, Azure)
+must itself serve `/v1/responses`; many OpenAI-compatible servers only serve
+Chat Completions, and the failure is an ordinary 404, a client error.
+
+!!! warning "Not exercised against the live API in CI"
+    The test suite builds every response with the installed SDK's own
+    `Response.model_validate` from fixtures shaped like the documented API and
+    drives the provider through a fake client; it needs no key and never calls
+    OpenAI. It proves the request shapes, the mapping and the replay logic, and
+    that every request validates against the SDK's request types. It cannot
+    prove that the live service accepts a replayed turn (the pairing rules for
+    reasoning and function-call items are not documented in full). Make one live
+    smoke call before enabling `LLM_OPENAI_API=responses` in production: a tool
+    round trip on a reasoning model, with the second request carrying the first
+    response's items.
+
+A smoke script for that check (one tool round trip, the second request replaying the first response; it reads `OPENAI_API_KEY`):
+
+```python
+import asyncio, os
+
+from baselith.core.services.llm import LLMToolSpec, Message, ToolResultBlock
+from baselith.core.services.llm.messages import message_from_result
+from baselith.core.services.llm.providers.openai_responses_provider import (
+    OpenAIResponsesProvider,
+)
+
+tool = LLMToolSpec(
+    name="get_weather",
+    description="Current weather for a city",
+    parameters={
+        "type": "object",
+        "properties": {"city": {"type": "string"}},
+        "required": ["city"],
+    },
+)
+
+
+async def main(model: str) -> None:
+    provider = OpenAIResponsesProvider(api_key=os.environ["OPENAI_API_KEY"])
+    history = [Message.user("What is the weather in Rome? Use the tool.")]
+    first = await provider.generate_messages(history, model, tools=[tool])
+    assert first.tool_calls, "the model did not call the tool"
+    history.append(message_from_result(first))
+    history.append(
+        Message.tool_results(
+            [ToolResultBlock(first.tool_calls[0].id, "21 C, clear")]
+        )
+    )
+    second = await provider.generate_messages(history, model, tools=[tool])
+    print(second.text, second.usage)
+    await provider.close()
+
+
+asyncio.run(main("<a reasoning model your key can reach>"))
+```
 
 #### vLLM (`LLM_PROVIDER=vllm`)
 
@@ -1605,9 +1797,12 @@ On `generate_messages()` the tier also survives the degraded transcript path
 (a provider without the message API) and reaches every fallback-chain stage. The
 Anthropic provider renders it on all four of its request builders (buffered text,
 structured, message turns, streams). Only providers with a thinking API honour
-the hint (currently Anthropic); the OpenAI and vLLM providers strip it, and the
-selective-kwargs providers (Ollama, HuggingFace, Gemini) ignore it, so passing
-`effort=` is safe whichever provider is configured. The applied tier is recorded
+the hint: Anthropic, and OpenAI when `LLM_OPENAI_API=responses` (it becomes
+`reasoning.effort`, see
+[OpenAI Responses API](#openai-responses-api-llm_openai_api)). OpenAI on Chat
+Completions (the default) and vLLM strip it, and the selective-kwargs providers
+(Ollama, HuggingFace, Gemini) ignore it, so passing `effort=` is safe whichever
+provider is configured. The applied tier is recorded
 on the LLM span as `gen_ai.baselith.thinking_effort`, and the text path's
 response cache key includes the effort so tiers never share cached answers.
 

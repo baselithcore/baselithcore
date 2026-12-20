@@ -230,51 +230,13 @@ class A2AServer(ABC):
         The underlying ``handle_message`` runs to completion, then the result is
         surfaced as a spec-shaped event sequence: the task object, followed by a
         terminal ``status-update`` event carrying the final state. Conformant
-        peers read events until ``final: true``.
+        peers read events until ``final: true``. Implemented beside the other
+        stream handlers in :mod:`baselith.core.a2a.task_streams`.
         """
-        params = request.params or {}
+        from baselith.core.a2a.task_streams import stream_message
 
-        message_data = params.get("message")
-        if not message_data:
-            yield JSONRPCResponse.failure(
-                request.id, JSONRPCError.invalid_params("Missing 'message' in params")
-            ).to_dict()
-            return
-        try:
-            message = Message.from_dict(message_data)
-        except (KeyError, ValueError) as e:
-            yield JSONRPCResponse.failure(
-                request.id,
-                JSONRPCError.invalid_params(f"Invalid message format: {e}"),
-            ).to_dict()
-            return
-
-        context_id = params.get("contextId") or str(uuid.uuid4())
-        metadata = params.get("metadata")
-
-        try:
-            task = await self.handle_message(message, context_id, metadata)
-            await self.task_store.save(task)
-        except Exception as e:
-            logger.exception(f"Error processing streamed message: {e}")
-            yield JSONRPCResponse.failure(
-                request.id, JSONRPCError.internal_error()
-            ).to_dict()
-            return
-
-        # Event 1: the task snapshot.
-        yield JSONRPCResponse.success(request.id, task.to_dict()).to_dict()
-        # Event 2 (terminal): status-update with final=true.
-        yield JSONRPCResponse.success(
-            request.id,
-            {
-                "kind": "status-update",
-                "taskId": task.id,
-                "contextId": task.contextId,
-                "status": task.status.to_dict(),
-                "final": True,
-            },
-        ).to_dict()
+        async for event in stream_message(self, request):
+            yield event
 
     async def _handle_method(self, request: JSONRPCRequest) -> JSONRPCResponse:
         """Route request to appropriate handler."""
@@ -296,7 +258,7 @@ class A2AServer(ABC):
 
             return await handle_tasks_resubscribe(self, request)
         elif method in PUSH_NOTIFICATION_METHODS:
-            # Spec error (-32007), not method_not_found: the card advertises
+            # Spec error (-32003), not method_not_found: the card advertises
             # pushNotifications=false, and this is the conformant answer. Both
             # the 0.3.0 ``tasks/pushNotificationConfig/*`` names and the 0.2
             # ``tasks/pushNotification/*`` spellings land here, so a peer
@@ -311,6 +273,37 @@ class A2AServer(ABC):
                 request.id,
                 JSONRPCError.method_not_found(method),
             )
+
+    async def resolve_context(
+        self, message: Message, params: dict[str, Any]
+    ) -> str | JSONRPCError:
+        """Pick the conversation context an incoming message belongs to.
+
+        The message's own ``contextId`` wins (that is where the specification
+        puts it); a ``taskId`` with no ``contextId`` continues that task's
+        context; the pre-0.3.0 ``params.contextId`` is still honoured; otherwise
+        a new context starts.
+
+        Args:
+            message: The parsed incoming message.
+            params: The request's ``params`` object.
+
+        Returns:
+            The context id, or a ``TaskNotFoundError`` when ``message.taskId``
+            names a task this server does not hold.
+        """
+        inherited: str | None = None
+        if message.taskId:
+            known = await self.task_store.get(message.taskId)
+            if known is None:
+                return JSONRPCError.task_not_found(message.taskId)
+            inherited = known.contextId
+        return (
+            message.contextId
+            or inherited
+            or params.get("contextId")
+            or str(uuid.uuid4())
+        )
 
     # --- Method Handlers ---
 
@@ -338,12 +331,13 @@ class A2AServer(ABC):
                 JSONRPCError.invalid_params(f"Invalid message format: {e}"),
             )
 
-        # Get or create context
-        context_id = params.get("contextId") or str(uuid.uuid4())
         metadata = params.get("metadata")
 
         # Process message
         try:
+            context_id = await self.resolve_context(message, params)
+            if isinstance(context_id, JSONRPCError):
+                return JSONRPCResponse.failure(request.id, context_id)
             task = await self.handle_message(message, context_id, metadata)
             await self.task_store.save(task)
             return JSONRPCResponse.success(request.id, task.to_dict())

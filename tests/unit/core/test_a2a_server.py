@@ -77,7 +77,7 @@ class TestJSONRPC:
             context_id="ctx-123",
         )
         assert msg_req.method == "message/send"
-        assert msg_req.params["contextId"] == "ctx-123"
+        assert msg_req.params["message"]["contextId"] == "ctx-123"
 
         # tasks_get
         get_req = JSONRPCRequest.tasks_get("task-456")
@@ -268,7 +268,7 @@ class TestA2AServer:
         response = await echo_server.dispatch(request)
 
         assert "error" in response
-        assert response["error"]["code"] == -32003  # TASK_NOT_FOUND
+        assert response["error"]["code"] == -32001  # TASK_NOT_FOUND
 
     @pytest.mark.asyncio
     async def test_method_not_found(self, echo_server):

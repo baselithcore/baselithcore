@@ -62,6 +62,15 @@ message carry thinking, text and several tool calls at once.
     the next turn. Replay it exactly as received. Providers without a thinking
     surface drop it entirely.
 
+    A thinking block belongs to the provider that produced it. Anthropic's
+    payloads have the type `thinking` or `redacted_thinking`; with
+    `LLM_OPENAI_API=responses` the OpenAI provider stores the complete `output`
+    of a response in a block of type `responses_output`, replayed verbatim to
+    the same model on the next request. `to_anthropic` sends only the two
+    Anthropic types, so a history that crosses a fallback stage or a model
+    switch never hands one provider's block to another; `to_openai` (Chat
+    Completions) and `render_as_prompt` ignore thinking blocks altogether.
+
 ### Constructors and views
 
 | Helper | Returns |

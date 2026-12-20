@@ -247,16 +247,32 @@ class WebhookService:
         endpoint = await self._store.get_endpoint(original.endpoint_id)
         if endpoint is None:
             return None
+        # The replayed envelope is the original one: same id and same
+        # ``created_at``, so a receiver sees one event delivered again, not a
+        # new one (Standard Webhooks wants the payload stable across retries).
         event = WebhookEvent(
             id=original.event_id,
             type=original.event_type,
             tenant_id=original.tenant_id,
             data=original.payload.get("data", {}),
+            **_original_created_at(original.payload),
         )
         return await self._dispatcher.deliver(endpoint, event)
 
     async def aclose(self) -> None:
         await self._dispatcher.aclose()
+
+
+def _original_created_at(payload: dict[str, Any]) -> dict[str, float]:
+    """``{"created_at": ...}`` from a stored envelope; empty when it has none.
+
+    A stored record without a usable timestamp (older rows, a hand-edited
+    payload) falls back to the event's default of "now", as before.
+    """
+    created = payload.get("created_at")
+    if isinstance(created, bool) or not isinstance(created, int | float):
+        return {}
+    return {"created_at": float(created)}
 
 
 _webhook_service: WebhookService | None = None

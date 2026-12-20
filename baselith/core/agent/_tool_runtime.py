@@ -39,6 +39,12 @@ import inspect
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
+from baselith.core.agent._nested import (
+    bind_call_scope,
+    calling_agent,
+    draw_call_scope,
+)
+from baselith.core.agent._reveal import capture_reveals
 from baselith.core.agent._tool_dispatch import gate_tool_call, run_prepared_call
 from baselith.core.orchestration.call_keys import CallOccurrences
 from baselith.core.orchestration.durable_fanout import (
@@ -123,8 +129,9 @@ async def invoke_tool(
         return await result if inspect.isawaitable(result) else result
 
     # ``asyncio.timeout(None)`` is a no-op deadline: one path, not two.
-    async with asyncio.timeout(effective_tool_timeout(agent)):
-        return await _run()
+    with calling_agent(agent, definition):
+        async with asyncio.timeout(effective_tool_timeout(agent)):
+            return await _run()
 
 
 async def execute_tool_calls(
@@ -332,6 +339,8 @@ async def _run_checkpointed(
     if occurrence is None:
         occurrence = checkpoint.next_occurrence(call.name, arguments)
     drawn = occurrence
+    # Drawn on every pass, a replayed call included (see ``draw_call_scope``).
+    call_scope = draw_call_scope(definition, checkpoint, call.name, arguments)
 
     async def _execute() -> dict[str, Any]:
         if gate is None:
@@ -340,18 +349,24 @@ async def _run_checkpointed(
             return await _prepared()
 
     async def _prepared() -> dict[str, Any]:
-        observation, is_error = await run_prepared_call(
-            agent,
-            definition,
-            call,
-            run_id=run_id,
-            step=step,
-            occurrence=drawn,
-            tenant_id=tenant_id,
-            run_arguments=run_arguments,
-            hook_context=hook_context,
-        )
-        return {"observation": observation, "is_error": is_error}
+        with capture_reveals(agent) as revealed, bind_call_scope(call_scope):
+            observation, is_error = await run_prepared_call(
+                agent,
+                definition,
+                call,
+                run_id=run_id,
+                step=step,
+                occurrence=drawn,
+                tenant_id=tenant_id,
+                run_arguments=run_arguments,
+                hook_context=hook_context,
+            )
+        record: dict[str, Any] = {"observation": observation, "is_error": is_error}
+        if revealed:
+            # Kept with the call that revealed them, so a replay of this step
+            # (which does not run the body) reveals them again.
+            record["revealed"] = list(dict.fromkeys(revealed))
+        return record
 
     # The key stays the model's arguments (a resumed run asks for the same
     # call again); what is stored is what the tool received, so a value a
@@ -366,5 +381,9 @@ async def _run_checkpointed(
         **stored,
     )
     if isinstance(recorded, dict):
+        if recorded.get("revealed"):
+            # A no-op for a live call (its body already did), a reveal for a
+            # replayed one: the next turn is offered what the recorded run saw.
+            agent.reveal_tools(recorded["revealed"])
         return str(recorded.get("observation", "")), bool(recorded.get("is_error"))
     return str(recorded), False

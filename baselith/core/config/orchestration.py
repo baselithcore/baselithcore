@@ -226,6 +226,17 @@ class OrchestrationConfig(BaseSettings):
         "when they ran, so a run recorded under one setting resumes under "
         "the other.",
     )
+    agent_tool_max_depth: int = Field(
+        default=3,
+        ge=1,
+        description="Deployment ceiling on how deeply agents may be nested "
+        "through agent_tool(): an agent that calls an agent that calls an "
+        "agent... Counted below the agent that started the run, so 3 allows "
+        "three levels of nested agents. A wrapper's own max_depth can lower "
+        "it, never raise it past this; a call that would go deeper is "
+        "refused with an error the calling model can read, not an "
+        "exception. Inert unless agent_tool() is used.",
+    )
     crew_max_parallel: int = Field(
         default=8,
         ge=1,

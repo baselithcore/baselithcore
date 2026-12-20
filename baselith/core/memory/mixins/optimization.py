@@ -9,6 +9,7 @@ graceful 'forgetting' (deletion).
 
 from typing import TYPE_CHECKING, Any, Optional
 
+from baselith.core.memory.mixins.search import SCOPE_METADATA_KEY
 from baselith.core.memory.optimization_batch import add_items, delete_items
 from baselith.core.memory.types import MemoryItem, MemoryType
 from baselith.core.observability.logging import get_logger
@@ -25,6 +26,41 @@ _PROVIDER_FANOUT_LIMIT = 8
 
 class MemoryCompactionUnsupported(RuntimeError):
     """The configured provider cannot support a safe compaction run."""
+
+
+def _batch_owner(batch: list[MemoryItem]) -> str | None:
+    """The one owner a compaction batch belongs to.
+
+    A summary is a new item built from several others, and the compressor does
+    not stamp it with an owner. Folding items of different owners therefore
+    writes one summary of their combined text that every one of those owners
+    (or, unscoped, every caller of the tenant) can recall, and then deletes the
+    originals. Shared memories (no ``memory_scope``) count as an owner of their
+    own: folding a user's private memory into shared knowledge publishes it.
+
+    Args:
+        batch: The items a compaction run is about to read from.
+
+    Returns:
+        The single ``memory_scope`` the batch carries, or ``None`` when every
+        item is shared (or the batch is empty).
+
+    Raises:
+        MemoryCompactionUnsupported: The batch mixes owners.
+    """
+    owners = {
+        item.metadata.get(SCOPE_METADATA_KEY)
+        if isinstance(item.metadata, dict)
+        else None
+        for item in batch
+    }
+    if len(owners) > 1:
+        raise MemoryCompactionUnsupported(
+            f"the batch mixes {len(owners)} owners (memory_scope values, shared "
+            "memories counting as one); folding them would put one owner's text "
+            "in a summary another can recall"
+        )
+    return next(iter(owners), None)
 
 
 def _pruned_ids(
@@ -104,9 +140,10 @@ class OptimizationMixin:
         """Read the batch compaction will act on, in provider order.
 
         Raises:
-            MemoryCompactionUnsupported: The provider cannot enumerate. Not a
-                soft failure: compaction deletes what it reads, so an
-                approximate read is a silent data-loss path.
+            MemoryCompactionUnsupported: The provider cannot enumerate, or the
+                batch mixes owners (see :func:`_batch_owner`). Not a soft
+                failure: compaction deletes what it reads, so an approximate
+                read is a silent data-loss path.
         """
         list_items = getattr(self.provider, "list_items", None)
         if not callable(list_items):
@@ -116,7 +153,9 @@ class OptimizationMixin:
                 "delete."
             )
         page, _next_offset = await list_items(limit=safe_limit)
-        return list(page)
+        batch = list(page)
+        _batch_owner(batch)
+        return batch
 
     async def compress_old_memories(
         self,
@@ -190,6 +229,7 @@ class OptimizationMixin:
         _start = _time.monotonic()
         try:
             all_memories = await self._enumerate_for_compression(safe_limit)
+            owner = _batch_owner(all_memories)
         except MemoryCompactionUnsupported as e:
             logger.warning("memory_compression_unsupported", extra={"reason": str(e)})
             return None
@@ -219,6 +259,11 @@ class OptimizationMixin:
         new_summaries = [
             item for item in compressed_items if item.metadata.get("is_summary")
         ]
+        if owner is not None:
+            # The compressor does not stamp its summaries; an unstamped one is
+            # shared, which would publish the owner's text to everyone else.
+            for summary in new_summaries:
+                summary.metadata[SCOPE_METADATA_KEY] = owner
         if not removable and not new_summaries:
             logger.info(
                 "memory_compression_noop",
