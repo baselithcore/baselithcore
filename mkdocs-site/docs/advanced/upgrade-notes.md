@@ -15,6 +15,28 @@ v0.4.0 module moves, see the [Migration Guide](migration-guide.md).
 
 ---
 
+## The Gemini SDK range reaches google-genai 3.x
+
+1. **`baselith-core[gemini]` accepts `google-genai>=1.16.0,<4.0`.** The upper
+   bound was `<2.0`, which kept the extra from installing next to a package that
+   needs a newer SDK. The lock does not move: it stays on 1.75.0, so an image
+   or CI run built from `uv.lock` is unchanged. A deployment that installs from
+   the range resolves the newest release inside it.
+2. **The client names its API version.** google-genai 3.0 changed the SDK's
+   default from `v1beta` to `v1`. The provider now sends `api_version="v1beta"`
+   (`GEMINI_API_VERSION`), the version 1.x and 2.x used, so the API that answers
+   does not change with the SDK release. Nothing changes for a deployment that
+   stays on 1.x or 2.x. The provider was checked offline against 1.16, 1.30,
+   1.75, 2.34 and 3.12; make one live call before moving production onto 2.x or
+   3.x. See [Services](../core-modules/services.md).
+3. **The `test` dependency group includes `google-genai`.** The test that checks
+   the provider against the SDK's real types used to be skipped in CI because
+   nothing installed the package; it now runs. A contributor who installs the
+   group gets five more packages (`google-genai`, `google-auth`, `pyasn1`,
+   `pyasn1-modules`, `tenacity`), all already in the lock.
+
+---
+
 ## Follow-up questions can be rewritten by a model
 
 1. **`CHAT_QUERY_CONDENSATION=llm`.** Off by default; `off` and `concat` behave

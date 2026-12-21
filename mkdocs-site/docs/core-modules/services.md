@@ -350,6 +350,17 @@ publishes once, from the last chunk's cumulative metadata, also when the stream
 ends in a refusal or an error. The pricing rows these numbers are priced against
 are listed in [Models, Pricing](models.md#pricing).
 
+**Gemini SDK range and API version.** The `gemini` extra accepts
+`google-genai>=1.16.0,<4.0` (it was `<2.0`). The provider's Gemini tests,
+including `test_gemini_sdk_contract.py`, which checks what the provider builds
+and reads against the SDK's real types, pass on 1.16, 1.30, 1.75, 2.34 and
+3.12; `uv.lock` stays on 1.75.0. google-genai 3.0 changed the SDK's default API
+version from `v1beta` to `v1`, so the client is built with an explicit
+`api_version` of `v1beta` (`GEMINI_API_VERSION`), the one 1.x and 2.x already
+used: which API answers a request no longer depends on the SDK release a
+deployment resolves. No request was sent to the live API with a 2.x or 3.x SDK,
+so make one real call before moving a production deployment onto one.
+
 When native tools are off or the provider lacks support, `generate()` falls back
 to **prompt coercion**: the tool catalog (and any response schema) is injected
 into the system prompt, JSON mode is requested via the legacy string path, and a

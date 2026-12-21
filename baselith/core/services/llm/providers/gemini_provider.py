@@ -49,6 +49,7 @@ from baselith.core.services.llm.errors import (
     retry_after_from_exception,
 )
 from baselith.core.services.llm.exceptions import LLMProviderError, describe_exception
+from baselith.core.services.llm.providers._gemini_client import gemini_http_options
 from baselith.core.services.llm.providers._gemini_response import (
     usage_from_gemini,
     warn_abnormal_finish,
@@ -269,10 +270,9 @@ class GeminiProvider:
                     "google-genai is not installed — "
                     'install with: pip install "baselith-core[gemini]"'
                 ) from exc
-            # http_options timeout is milliseconds in google-genai.
             self._client = genai.Client(
                 api_key=self._api_key.get_secret_value(),
-                http_options={"timeout": int(self._request_timeout * 1000)},
+                http_options=gemini_http_options(self._request_timeout),
             )
         return self._client
 

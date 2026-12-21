@@ -109,6 +109,25 @@ class TestSecretKey:
         assert captured["api_key"] == "AIza-secret"
 
 
+class TestClientOptions:
+    def test_the_client_gets_the_deadline_and_the_pinned_api_version(
+        self, monkeypatch
+    ) -> None:
+        captured = {}
+        genai = ModuleType("google.genai")
+        genai.Client = lambda **kw: captured.update(kw) or object()  # type: ignore[attr-defined]
+        google = ModuleType("google")
+        google.genai = genai  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "google", google)
+        monkeypatch.setitem(sys.modules, "google.genai", genai)
+        provider = GeminiProvider(api_key=SecretStr("AIza-secret"))
+        provider._request_timeout = 12.5
+
+        provider._ensure_client()
+
+        assert captured["http_options"] == {"timeout": 12500, "api_version": "v1beta"}
+
+
 class TestErrorMapping:
     @pytest.mark.parametrize(
         ("error", "expected", "retryable"),

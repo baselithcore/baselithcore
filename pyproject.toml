@@ -194,7 +194,11 @@ nlp = [
   "spacy>=3.8.15,<4",
 ]
 gemini = [
-  "google-genai>=1.16.0,<2.0",
+  # <4.0: the provider is exercised against 1.16, 1.30, 1.75, 2.34 and 3.12
+  # (tests/unit/core/services/llm/test_gemini_sdk_contract.py). 3.0 moved the
+  # SDK's default API version from v1beta to v1, which the provider pins back
+  # (GEMINI_API_VERSION), so a newer SDK does not change which API answers.
+  "google-genai>=1.16.0,<4.0",
 ]
 # Exact token counting in `baselith/core/utils/tokens.py`. The import is guarded and
 # falls back to a character-class heuristic, so this stays opt-in — install it
@@ -319,6 +323,11 @@ test = [
   # scripts/migrate_namespace.py (the 1.0 namespace codemod) parses with
   # libcst; tests/unit/scripts/test_migrate_namespace_*.py import it.
   "libcst>=1.5.0",
+  # tests/unit/core/services/llm/test_gemini_sdk_contract.py validates what the
+  # Gemini provider builds and reads against the real SDK types; without the
+  # package it is skipped, which is how it went unrun in CI. Same range as the
+  # `gemini` extra.
+  "google-genai>=1.16.0,<4.0",
 ]
 dev = [
   # Everything the test group installs, plus the toolchain.

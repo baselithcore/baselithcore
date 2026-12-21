@@ -3,8 +3,8 @@
 The rest of the Gemini tests use ``SimpleNamespace`` responses, which prove the
 provider's own logic but not that the SDK accepts the request it builds nor
 that its response objects carry the field names the provider reads. This module
-closes that gap and is skipped, loudly, where the optional ``gemini`` extra is
-not installed (it is not part of the default test group).
+closes that gap. ``google-genai`` is in the ``test`` dependency group, so it
+runs in CI; it is skipped, loudly, only where the package is not installed.
 """
 
 from __future__ import annotations
@@ -18,6 +18,10 @@ pytest.importorskip(
 
 from google.genai import types
 
+from baselith.core.services.llm.providers._gemini_client import (
+    GEMINI_API_VERSION,
+    gemini_http_options,
+)
 from baselith.core.services.llm.providers._gemini_response import (
     usage_from_gemini,
 )
@@ -131,3 +135,25 @@ class TestResponseShape:
         calls = GeminiProvider._extract_tool_calls(_response(calls=True))
 
         assert [(c.name, c.arguments) for c in calls] == [("lookup", {"q": "x"})]
+
+
+class TestClientOptions:
+    """The options the provider hands the client are the ones the SDK ends up using."""
+
+    def test_the_sdk_uses_the_pinned_api_version_and_deadline(self) -> None:
+        from google import genai
+
+        client = genai.Client(
+            api_key="test-key", http_options=gemini_http_options(12.5)
+        )
+
+        options = client._api_client._http_options
+        assert options.api_version == GEMINI_API_VERSION == "v1beta"
+        assert options.timeout == 12500
+
+    def test_the_pin_is_what_keeps_the_api_version_stable(self) -> None:
+        # google-genai 3.0 changed the default API version from v1beta to v1.
+        # Without the pin the answer to "which API do my requests go to" would
+        # depend on which SDK release the deployment resolved; this test fails
+        # if the options ever stop naming one.
+        assert gemini_http_options(30)["api_version"] == GEMINI_API_VERSION
