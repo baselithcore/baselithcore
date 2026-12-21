@@ -490,7 +490,7 @@ Declared in `baselith.core.config.multimodal`.
 | `VISION_ANTHROPIC_API_KEY` :material-key:<br>also accepts `ANTHROPIC_API_KEY` | `SecretStr \| None` | *empty* | Each provider credential accepts the prefixed name first and the bare vendor name as a fallback. A plain `alias` would REPLACE the `env_prefix`, so `VISION_ANTHROPIC_API_KEY` — the name the template and the docs advertise — would silently bind nothing. |
 | `VISION_ANTHROPIC_MODEL` | `str` | `claude-opus-5` | Anthropic vision model identifier. |
 | `VISION_GOOGLE_API_KEY` :material-key:<br>also accepts `GOOGLE_API_KEY` | `SecretStr \| None` | *empty* |  |
-| `VISION_GOOGLE_MODEL` | `str` | `gemini-2.0-flash` | Google vision model identifier. |
+| `VISION_GOOGLE_MODEL` | `str` | `gemini-3.8-flash` | Google vision model identifier. |
 | `VISION_OLLAMA_HOST`<br>also accepts `OLLAMA_HOST` | `str` | `http://localhost:11434` |  |
 | `VISION_OLLAMA_MODEL` | `str` | `llava` | Ollama vision model tag (e.g. 'llava', 'llava:7b', 'llama3.2-vision'). |
 | `VISION_OPENAI_API_KEY` :material-key:<br>also accepts `OPENAI_API_KEY` | `SecretStr \| None` | *empty* |  |

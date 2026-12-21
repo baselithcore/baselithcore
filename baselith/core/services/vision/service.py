@@ -100,8 +100,8 @@ class VisionService(MediaAnalysisMixin):
     # Default models per provider
     DEFAULT_MODELS = {
         VisionProvider.OPENAI: "gpt-4o",
-        VisionProvider.ANTHROPIC: "claude-3-5-sonnet-20241022",
-        VisionProvider.GOOGLE: "gemini-2.0-flash",
+        VisionProvider.ANTHROPIC: "claude-opus-5",
+        VisionProvider.GOOGLE: "gemini-3.8-flash",
         VisionProvider.OLLAMA: "llava",
     }
 

@@ -5,6 +5,7 @@ Provides signal handling for clean application shutdown.
 """
 
 import asyncio
+import inspect
 import signal
 from collections.abc import Callable
 
@@ -99,7 +100,7 @@ class GracefulShutdown:
         for callback in reversed(self._callbacks):
             try:
                 logger.debug(f"Executing: {callback.__name__}")
-                if asyncio.iscoroutinefunction(callback):
+                if inspect.iscoroutinefunction(callback):
                     await asyncio.wait_for(
                         callback(), timeout=self._timeout / len(self._callbacks)
                     )

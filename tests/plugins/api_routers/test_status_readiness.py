@@ -1,5 +1,7 @@
 """Tests for the liveness/readiness probes in the status router."""
 
+import inspect
+
 import pytest
 
 from baselith.plugins.api_routers.routes import status
@@ -22,9 +24,7 @@ def _fresh_health_cache():
 async def test_liveness_is_cheap_and_unconditional():
     # async def: a sync route handler would hop through the anyio threadpool
     # on the single highest-frequency endpoint just to return a literal.
-    import asyncio
-
-    assert asyncio.iscoroutinefunction(status.health_check)
+    assert inspect.iscoroutinefunction(status.health_check)
     assert await status.health_check() == {"status": "ok"}
 
 

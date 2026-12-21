@@ -2478,14 +2478,14 @@ models.
 
 ### Model Selection
 
-Per-provider vision model identifiers are configuration-driven (no hardcoded model strings). Override them via environment variables; unset values fall back to the built-in defaults so existing deployments keep their current models.
+Per-provider vision model identifiers are configuration-driven (no hardcoded model strings). Override them via environment variables; unset values fall back to the built-in defaults. Every default is a model that is still served and has a price row, so cost accounting never falls to `UNKNOWN_PRICE`; `VISION_GOOGLE_MODEL` is `gemini-3.8-flash` (it was `gemini-2.0-flash`, shut down on 2026-06-01).
 
 | Env var | Default | Provider |
 | ------- | ------- | -------- |
 | `VISION_OPENAI_MODEL`    | `gpt-4o`                       | OpenAI |
 | `VISION_OPENAI_AUDIO_MODEL` | `gpt-4o-audio-preview`      | OpenAI (native audio — `gpt-4o` cannot take `input_audio`) |
 | `VISION_ANTHROPIC_MODEL` | `claude-opus-5`                | Anthropic |
-| `VISION_GOOGLE_MODEL`    | `gemini-2.0-flash`             | Google |
+| `VISION_GOOGLE_MODEL`    | `gemini-3.8-flash`             | Google |
 | `VISION_OLLAMA_MODEL`    | `llava`                        | Ollama (local) |
 
 `VisionService` resolves these into `service.models` at init, so the same instance honours whatever the deployment configures.
@@ -3441,7 +3441,7 @@ VECTORSTORE_TIMEOUT_SECONDS=30.0
 VISION_PROVIDER=openai
 VISION_OPENAI_MODEL=gpt-4o
 VISION_ANTHROPIC_MODEL=claude-opus-5
-VISION_GOOGLE_MODEL=gemini-2.0-flash
+VISION_GOOGLE_MODEL=gemini-3.8-flash
 VISION_OLLAMA_MODEL=llava
 
 # Voice — there is no language setting; pass language= per call to

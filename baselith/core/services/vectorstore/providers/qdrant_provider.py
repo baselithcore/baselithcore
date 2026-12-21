@@ -33,6 +33,9 @@ from baselith.core.services.vectorstore.providers._qdrant_options import (
 from baselith.core.services.vectorstore.providers._qdrant_queries import (
     is_missing_collection as _is_missing_collection,
 )
+from baselith.core.services.vectorstore.providers._qdrant_queries import (
+    scope_filter_to_tenant,
+)
 
 logger = get_logger(__name__)
 
@@ -243,19 +246,7 @@ class QdrantProvider:
             query_filter = kwargs.pop("query_filter", kwargs.pop("filter", None))
 
             if tenant_id:
-                tenant_condition = FieldCondition(
-                    key="tenant_id", match=MatchValue(value=tenant_id)
-                )
-                if query_filter and isinstance(query_filter, Filter):
-                    if query_filter.must:
-                        if isinstance(query_filter.must, list):
-                            query_filter.must.append(tenant_condition)
-                        else:
-                            query_filter.must = [query_filter.must, tenant_condition]
-                    else:
-                        query_filter.must = [tenant_condition]
-                else:
-                    query_filter = Filter(must=[tenant_condition])
+                query_filter = scope_filter_to_tenant(query_filter, tenant_id)
 
             if query_filter:
                 kwargs["query_filter"] = query_filter
@@ -451,19 +442,7 @@ class QdrantProvider:
             scroll_filter = kwargs.pop("scroll_filter", kwargs.pop("filter", None))
 
             if tenant_id:
-                tenant_condition = FieldCondition(
-                    key="tenant_id", match=MatchValue(value=tenant_id)
-                )
-                if scroll_filter and isinstance(scroll_filter, Filter):
-                    if scroll_filter.must:
-                        if isinstance(scroll_filter.must, list):
-                            scroll_filter.must.append(tenant_condition)
-                        else:
-                            scroll_filter.must = [scroll_filter.must, tenant_condition]
-                    else:
-                        scroll_filter.must = [tenant_condition]
-                else:
-                    scroll_filter = Filter(must=[tenant_condition])
+                scroll_filter = scope_filter_to_tenant(scroll_filter, tenant_id)
 
             if scroll_filter:
                 kwargs["scroll_filter"] = scroll_filter

@@ -6,6 +6,7 @@ to ease adoption and ensure consistency.
 """
 
 import asyncio
+import inspect
 from typing import Any
 
 from baselith.core.observability.logging import get_logger
@@ -167,7 +168,7 @@ class LifecycleMixin:
         # Notify hooks
         for hook in self._hooks.on_state_change:
             try:
-                if asyncio.iscoroutinefunction(hook):
+                if inspect.iscoroutinefunction(hook):
                     await hook(old_state, new_state)
                 else:
                     hook(old_state, new_state)

@@ -15,6 +15,33 @@ v0.4.0 module moves, see the [Migration Guide](migration-guide.md).
 
 ---
 
+## The Google vision default is a current, priced model
+
+1. **`VISION_GOOGLE_MODEL` defaults to `gemini-3.8-flash`.** The default was
+   `gemini-2.0-flash`, which Google shut down on 2026-06-01 and which has no
+   price row, so a deployment that never set the variable either failed on the
+   call or billed it at `UNKNOWN_PRICE`. A deployment that sets
+   `VISION_GOOGLE_MODEL` is unaffected. One that relied on the default now
+   calls `gemini-3.8-flash`; set the variable to keep a different model, and
+   check `is_priced(model_id)` first so its calls are costed. The built-in
+   Anthropic fallback in `VisionService.DEFAULT_MODELS` follows the configured
+   default (`claude-opus-5`) instead of a retired Sonnet. See
+   [Services](../core-modules/services.md).
+2. **A tenant filter is merged into a copy.** `QdrantProvider.search`,
+   `scroll`, `query_points` and `query_points_groups` used to add the
+   `tenant_id` condition to the caller's own `Filter` object, so a filter reused
+   across scroll pages, calls or retries grew one more condition each time.
+   They now merge into a copy and the caller's filter is left as it was; the
+   query that reaches Qdrant is the same. See
+   [Services](../core-modules/services.md).
+3. **`asyncio.iscoroutinefunction` is replaced by `inspect.iscoroutinefunction`**
+   in the plugin and lifecycle hooks, the event bus, the retry decorators, the
+   shutdown callbacks and the human-interaction callback. The first is
+   deprecated from Python 3.14. A synchronous hook, an `async def` hook and a
+   `functools.partial` of either are classified as before.
+
+---
+
 ## A run can be cancelled and re-attached; a tool body can stop a run; the A2A wire follows spec 0.3.0; webhooks can carry the standard headers
 
 1. **`POST /runs/{run_id}/cancel`.** An operator (admin Basic Auth, like
