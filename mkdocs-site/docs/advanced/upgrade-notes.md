@@ -15,6 +15,34 @@ v0.4.0 module moves, see the [Migration Guide](migration-guide.md).
 
 ---
 
+## Follow-up questions can be rewritten by a model
+
+1. **`CHAT_QUERY_CONDENSATION=llm`.** Off by default; `off` and `concat` behave
+   as before. With `llm`, a short question asked in the middle of a conversation
+   (at most `CHAT_QUERY_CONDENSATION_MAX_WORDS` words, with history) is
+   rewritten by one small model call into a standalone search query, and that
+   text is what is embedded and re-ranked. The answer prompt still carries the
+   question as the user typed it. The value used to be refused at startup, so a
+   deployment that set it to see what happens now starts, and makes one extra
+   call per follow-up.
+2. **Two settings bound the call.** `CHAT_QUERY_CONDENSATION_MODEL` (empty: the
+   deployment default, or the `classification` tier with routing on) and
+   `CHAT_QUERY_CONDENSATION_TIMEOUT_SECONDS` (default `5`, above `0` and at most
+   `60`). The call is capped at 96 output tokens and runs at temperature 0. The
+   history it reads is sealed as untrusted data like any replayed turn.
+3. **It fails open.** A timeout, a provider or budget error, or a reply that is
+   not one printable line of at most 512 characters leaves the question to be
+   searched as typed. The counters `rag.condense_llm`, `rag.condense_rejected`
+   and `rag.condense_failed` say which happened.
+4. **Speculative retrieval skips these turns.** With `CHAT_SPECULATIVE_RETRIEVAL`
+   on, a follow-up in `llm` mode is searched when the handler runs rather than
+   ahead of the intent classifier, because a prefetch the request then cancels
+   would have paid for the rewrite. First turns and long questions are still
+   prefetched. Measure the added latency before enabling it. See
+   [Orchestration](../core-modules/orchestration.md#retrieval-policy-relevance-floor-and-query-condensation).
+
+---
+
 ## The Google vision default is a current, priced model
 
 1. **`VISION_GOOGLE_MODEL` defaults to `gemini-3.8-flash`.** The default was
@@ -98,10 +126,11 @@ v0.4.0 module moves, see the [Migration Guide](migration-guide.md).
    `CHAT_MIN_RELEVANCE_SCORE` (default `0.0`, off) drops retrieved chunks
    scoring under the floor; when none reaches it the default RAG handler gives
    its fixed "no relevant documents" reply without calling the model.
-   `CHAT_QUERY_CONDENSATION` (`off` or `concat`, default `off`) searches a short
-   follow-up together with the previous user question;
+   `CHAT_QUERY_CONDENSATION` (`off`, `concat` or `llm`, default `off`) searches
+   a short follow-up together with the previous user question (`concat`) or with
+   a query a model wrote ([below](#follow-up-questions-can-be-rewritten-by-a-model));
    `CHAT_QUERY_CONDENSATION_MAX_WORDS` (default 12) bounds what counts as
-   short. `llm` is refused at startup. Nothing changes until one is set, and a
+   short. Nothing changes until one is set, and a
    floor without condensation hurts follow-ups, so enable them together. The
    `evals` job also runs a retrieval corpus now, so a change that drops recall
    or precision below `evals/retrieval/floors.yaml` fails the build. See

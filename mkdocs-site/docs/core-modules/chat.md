@@ -469,7 +469,9 @@ one). The default `qa_docs` handler places them in the prompt as
 [Orchestration › Streaming pipeline](orchestration.md#streaming-pipeline).
 By default retrieval runs on the question as typed, so a bare follow-up
 ("and the second one?") searches without its topic. `CHAT_QUERY_CONDENSATION=concat`
-appends the previous user question to a short follow-up for the search only; see
+appends the previous user question to a short follow-up for the search only, and
+`CHAT_QUERY_CONDENSATION=llm` has a model write a standalone search query for
+it (one extra, small call per follow-up); see
 [Retrieval policy](#retrieval-policy-default-rag-handler).
 
 Replayed turns and retrieved documents are **data, not instructions**: both the
@@ -770,8 +772,10 @@ enable them together:
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `CHAT_QUERY_CONDENSATION` | `off` | `concat`: a short follow-up is searched together with the previous user question. `llm` is not implemented and fails at startup. |
+| `CHAT_QUERY_CONDENSATION` | `off` | `concat`: a short follow-up is searched together with the previous user question. `llm`: a model rewrites it into a standalone search query (one small call; on any failure the question is searched as typed). |
 | `CHAT_QUERY_CONDENSATION_MAX_WORDS` | `12` | Longer questions are treated as standalone. |
+| `CHAT_QUERY_CONDENSATION_MODEL` | empty | Model for the `llm` rewrite; empty is the deployment default. |
+| `CHAT_QUERY_CONDENSATION_TIMEOUT_SECONDS` | `5.0` | Time the `llm` rewrite may take before the question is searched as typed. |
 | `CHAT_MIN_RELEVANCE_SCORE` | `0.0` | Drop retrieved chunks scoring below this (`0.0`-`1.0`); `0.0` is off. |
 
 ```bash

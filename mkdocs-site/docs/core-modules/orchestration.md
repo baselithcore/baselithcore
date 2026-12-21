@@ -451,8 +451,10 @@ is on. They are meant to be enabled **together**.
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| `CHAT_QUERY_CONDENSATION` | `off` | `concat` gives a short follow-up the topic of the question before it. `llm` is not implemented and is rejected at startup. |
+| `CHAT_QUERY_CONDENSATION` | `off` | `concat` gives a short follow-up the topic of the question before it. `llm` has a model write the search query. |
 | `CHAT_QUERY_CONDENSATION_MAX_WORDS` | `12` | A question longer than this many whitespace-separated words is treated as standalone and searched as typed. |
+| `CHAT_QUERY_CONDENSATION_MODEL` | empty | Model for the `llm` rewrite; empty is the deployment default (or the `classification` tier with routing on). |
+| `CHAT_QUERY_CONDENSATION_TIMEOUT_SECONDS` | `5.0` | How long the `llm` rewrite may take before the question is searched as typed (above `0`, at most `60`). |
 | `CHAT_MIN_RELEVANCE_SCORE` | `0.0` | Chunks scoring below it are dropped before the prompt is built. `0` turns it off; the range is `0.0` to `1.0`. |
 
 **Condensation (`concat`).** With history in the context and a question of at
@@ -472,6 +474,29 @@ condensation off for those. A condensed query can also drag the previous topic
 into a question that changed subject; the word cap and the previous-question-only
 rule limit that, and the [retrieval eval gate](evaluation.md#retrieval-eval-gate)
 measures the gain on follow-ups.
+
+**Condensation (`llm`).** The same condition as `concat` (history present and
+at most `CHAT_QUERY_CONDENSATION_MAX_WORDS` words), but the search text is
+written by a model. One call: at most 96 output tokens, temperature 0, the
+`classification` cost tier, the model from `CHAT_QUERY_CONDENSATION_MODEL` and
+`CHAT_QUERY_CONDENSATION_TIMEOUT_SECONDS` to answer. It reads the end of the
+history (about the last 2000 characters, starting on a turn), which is sealed as
+untrusted data like any replayed turn (scanned, one envelope), and the latest
+question, and it replies with one line. The reply is used only when it is one
+non-empty printable line of at most 512 characters, with one pair of surrounding
+quotes removed. A timeout, a provider or budget error and a reply that is not
+such a line all leave the question to be searched as typed, counted in
+`rag.condense_failed` or `rag.condense_rejected`; a rewrite that was used is
+counted in `rag.condense_llm`. The rewrite changes only what is embedded and
+re-ranked: it never reaches the answer prompt, which keeps the user's words, so a
+bad rewrite costs recall, not an injected instruction. The price is one call on
+the path of every follow-up; measure the added latency before enabling it and
+keep the timeout short. With `CHAT_SPECULATIVE_RETRIEVAL` on, a follow-up in
+this mode is not prefetched (a prefetch the request then cancels would have paid
+for the call) and is searched when the handler runs; a first turn or a long
+question is still prefetched. The [retrieval eval
+gate](evaluation.md#retrieval-eval-gate) uses a stand-in embedder and no model,
+so it does not measure this mode.
 
 **Relevance floor.** After the store returns its best `CHAT_FINAL_TOP_K`
 chunks, those below the floor are removed. When none is left the answer is the
@@ -515,6 +540,12 @@ parallel. What happens next depends on the intent that comes back:
   or closes the stream: the task is cancelled and awaited, so nothing outlives
   the request. A handler that has no `prefetch` coroutine never speculates, and
   a failure to start it never fails the request.
+
+A handler can also decline a particular turn with an optional
+`may_prefetch(query, context)`: when it answers `False` nothing starts and the
+search runs when the handler does. `StandardRagStreamHandler` declines a
+follow-up under `CHAT_QUERY_CONDENSATION=llm`, because a prefetch that is then
+cancelled would have paid for the rewrite.
 
 A request that already knows its intent (an explicit `intent`, `rag_only`, a
 resumed run) has no classification to overlap and does not speculate. The

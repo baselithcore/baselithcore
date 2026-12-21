@@ -67,6 +67,18 @@ class StandardRagStreamHandler:
             embedder=embedder,
         )
 
+    def may_prefetch(self, query: str, context: dict[str, Any]) -> bool:
+        """Whether a speculative retrieval for ``query`` is free of a model call.
+
+        A follow-up under ``CHAT_QUERY_CONDENSATION=llm`` is not: its search
+        text is written by a model, and a prefetch that the request then
+        cancels would have paid for that call for nothing. The retrieval
+        simply starts when the handler runs.
+        """
+        # A custom retrieval delegate that predates the check never rewrites.
+        costs_a_call = getattr(self._rag, "rewrites_with_llm", None)
+        return not (callable(costs_a_call) and costs_a_call(query, context) is True)
+
     async def prefetch(
         self, query: str, context: dict[str, Any]
     ) -> tuple[list[Any], str, list[dict[str, Any]]]:

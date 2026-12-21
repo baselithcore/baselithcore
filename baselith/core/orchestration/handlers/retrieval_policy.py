@@ -114,6 +114,24 @@ def previous_user_question(history_text: str) -> str:
     return question[:PREVIOUS_QUESTION_MAX_CHARS].rstrip()
 
 
+def needs_condensation(query: str, history_text: str, *, max_words: int = 12) -> bool:
+    """Whether ``query`` is a short question asked in the middle of a conversation.
+
+    The one test both condensation modes share: there is history to read, and
+    the question has at most ``max_words`` whitespace-separated words. A longer
+    question is treated as standalone, and a first turn has nothing to add.
+
+    Args:
+        query: The user's question as typed.
+        history_text: The formatted history (``""`` for a first turn).
+        max_words: Longer questions are standalone.
+
+    Returns:
+        ``True`` when the search text may be built from the history.
+    """
+    return bool(history_text.strip()) and len(query.split()) <= max_words
+
+
 def condense_query(
     query: str,
     history_text: str,
@@ -134,6 +152,9 @@ def condense_query(
     Word counting is whitespace-based, so a language written without spaces
     reads as one word: leave condensation ``off`` for those.
 
+    The ``llm`` mode (``CHAT_QUERY_CONDENSATION=llm``) is not here: it calls a
+    model, so it lives in :mod:`~baselith.core.orchestration.handlers.query_rewrite`.
+
     Args:
         query: The user's question as typed.
         history_text: The formatted history (``""`` for a first turn).
@@ -148,7 +169,9 @@ def condense_query(
     """
     if mode not in CONDENSATION_MODES:
         raise ValueError(f"unknown query condensation mode: {mode!r}")
-    if mode == "off" or not history_text or len(query.split()) > max_words:
+    if mode == "off" or not needs_condensation(
+        query, history_text, max_words=max_words
+    ):
         return query
     previous = previous_user_question(history_text)
     if not previous or previous.casefold() in query.casefold():
@@ -162,5 +185,6 @@ __all__ = [
     "FloorOutcome",
     "apply_relevance_floor",
     "condense_query",
+    "needs_condensation",
     "previous_user_question",
 ]

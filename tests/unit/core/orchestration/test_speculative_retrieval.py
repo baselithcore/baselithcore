@@ -357,3 +357,69 @@ async def test_an_unbound_tenant_under_strict_isolation_does_not_break_the_strea
     _flag(monkeypatch, True)
 
     assert "answer" in "".join(await _drain(orch))
+
+
+class _RewritingLLM(_LLM):
+    """The answer stream plus the one-line rewrite call of ``CHAT_QUERY_CONDENSATION=llm``."""
+
+    def __init__(self) -> None:
+        self.rewrites = 0
+
+    async def generate_response(self, prompt: Any, **kwargs: Any) -> str:
+        self.rewrites += 1
+        return "capital of Italy"
+
+
+def _llm_mode_orchestrator(
+    monkeypatch: pytest.MonkeyPatch, store: _Store, llm: _LLM, events: list[str]
+) -> Orchestrator:
+    orch = _orchestrator(monkeypatch, store, events)
+    config = SimpleNamespace(
+        **vars(_config()),
+        query_condensation="llm",
+        query_condensation_model="",
+        query_condensation_timeout_seconds=5.0,
+    )
+    orch._stream_handlers["qa_docs"] = StandardRagStreamHandler(
+        vector_store=store, llm_service=llm, config=config, embedder=_Embedder()
+    )
+    return orch
+
+
+@pytest.mark.asyncio
+async def test_a_follow_up_in_llm_mode_is_not_searched_before_the_intent_is_known(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The search text of this turn is written by a model. A prefetch that the
+    # request then cancels would have paid for that call, so the search waits
+    # for the classifier and runs once, rewritten once.
+    events: list[str] = []
+    store, llm = _Store(events), _RewritingLLM()
+    orch = _llm_mode_orchestrator(monkeypatch, store, llm, events)
+    _flag(monkeypatch, True)
+
+    out = await _drain(
+        orch, "and the capital?", history_text="User: Italy?\nAssistant: A country."
+    )
+
+    assert "answer" in "".join(out)
+    assert events.index("classified") < events.index("search")
+    assert store.calls == 1
+    assert llm.rewrites == 1
+    assert not _stray_tasks()
+
+
+@pytest.mark.asyncio
+async def test_a_first_turn_in_llm_mode_is_still_prefetched(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    store, llm = _Store(events), _RewritingLLM()
+    orch = _llm_mode_orchestrator(monkeypatch, store, llm, events)
+    _flag(monkeypatch, True)
+
+    await _drain(orch, "capital of Italy?")
+
+    assert events.index("search") < events.index("classified")
+    assert store.calls == 1
+    assert llm.rewrites == 0

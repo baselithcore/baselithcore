@@ -11,6 +11,8 @@ _NAMES = (
     "CHAT_MIN_RELEVANCE_SCORE",
     "CHAT_QUERY_CONDENSATION",
     "CHAT_QUERY_CONDENSATION_MAX_WORDS",
+    "CHAT_QUERY_CONDENSATION_MODEL",
+    "CHAT_QUERY_CONDENSATION_TIMEOUT_SECONDS",
 )
 
 
@@ -26,6 +28,8 @@ def test_both_are_off_by_default() -> None:
     assert config.min_relevance_score == 0.0
     assert config.query_condensation == "off"
     assert config.query_condensation_max_words == 12
+    assert config.query_condensation_model == ""
+    assert config.query_condensation_timeout_seconds == 5.0
 
 
 def test_the_environment_binds_them(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -50,12 +54,36 @@ def test_the_floor_is_a_unit_interval_value(
         ChatConfig()
 
 
-@pytest.mark.parametrize("mode", ["llm", "rewrite", ""])
+def test_the_llm_mode_and_its_settings_bind(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CHAT_QUERY_CONDENSATION", "llm")
+    monkeypatch.setenv("CHAT_QUERY_CONDENSATION_MODEL", "small-model")
+    monkeypatch.setenv("CHAT_QUERY_CONDENSATION_TIMEOUT_SECONDS", "2.5")
+
+    config = ChatConfig()
+
+    assert config.query_condensation == "llm"
+    assert config.query_condensation_model == "small-model"
+    assert config.query_condensation_timeout_seconds == 2.5
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "61"])
+def test_the_rewrite_timeout_is_bounded(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    # A rewrite sits on the critical path of every follow-up: no zero (it would
+    # fail every call) and no minute-long wait.
+    monkeypatch.setenv("CHAT_QUERY_CONDENSATION_TIMEOUT_SECONDS", value)
+
+    with pytest.raises(ValidationError):
+        ChatConfig()
+
+
+@pytest.mark.parametrize("mode", ["rewrite", "summary", ""])
 def test_a_mode_that_is_not_implemented_fails_at_startup(
     monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
-    # Silently accepting "llm" would run as "off" while the operator believes
-    # follow-ups are being rewritten.
+    # Silently accepting an unknown mode would run as "off" while the operator
+    # believes follow-ups are being rewritten.
     monkeypatch.setenv("CHAT_QUERY_CONDENSATION", mode)
 
     with pytest.raises(ValidationError):

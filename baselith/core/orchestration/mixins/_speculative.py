@@ -142,6 +142,9 @@ def _start(
     prefetch = getattr(handler, "prefetch", None)
     if handler is None or not inspect.iscoroutinefunction(prefetch):
         return None
+    may_prefetch = getattr(handler, "may_prefetch", None)
+    if callable(may_prefetch) and may_prefetch(query, context) is False:
+        return None  # the handler says this turn's search is not free to waste
     if not _tenant_matches(context):
         return None
     task = asyncio.get_running_loop().create_task(

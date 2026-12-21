@@ -116,14 +116,18 @@ class ChatConfig(AliasedSettings):
         ),
     )
 
-    query_condensation: Literal["off", "concat"] = Field(
+    query_condensation: Literal["off", "concat", "llm"] = Field(
         default="off",
         description=(
             "How the default retrieval handler builds the search text of a "
             "follow-up question. 'off' searches with the question as typed. "
             "'concat' appends the previous user question (never an answer) to "
             "a short question (CHAT_QUERY_CONDENSATION_MAX_WORDS) when the "
-            "conversation has history. The prompt keeps the user's own words."
+            "conversation has history. 'llm' asks a model to rewrite the "
+            "question into a standalone search query: one extra, small call "
+            "per follow-up turn (CHAT_QUERY_CONDENSATION_MODEL, "
+            "CHAT_QUERY_CONDENSATION_TIMEOUT_SECONDS), and on any failure the "
+            "question is searched as typed. The prompt keeps the user's own words."
         ),
     )
 
@@ -132,7 +136,29 @@ class ChatConfig(AliasedSettings):
         ge=1,
         description=(
             "Questions longer than this many whitespace-separated words are "
-            "treated as standalone and searched as typed (CHAT_QUERY_CONDENSATION=concat)"
+            "treated as standalone and searched as typed "
+            "(CHAT_QUERY_CONDENSATION=concat or llm)"
+        ),
+    )
+
+    query_condensation_model: str = Field(
+        default="",
+        description=(
+            "Model for the query rewrite call (CHAT_QUERY_CONDENSATION=llm). "
+            "Empty uses the deployment default, or the 'classification' tier "
+            "when LLM_ROUTING_ENABLED; a per-plugin policy pin still decides "
+            "the provider."
+        ),
+    )
+
+    query_condensation_timeout_seconds: float = Field(
+        default=5.0,
+        gt=0.0,
+        le=60.0,
+        description=(
+            "Seconds the query rewrite may take (CHAT_QUERY_CONDENSATION=llm) "
+            "before the question is searched as typed. The rewrite sits on "
+            "the critical path of every follow-up, so keep it short."
         ),
     )
 

@@ -110,17 +110,64 @@ def _number_setting(config: Any, name: str, default: float) -> float:
     return float(value)
 
 
-def _search_text(query: str, context: dict[str, Any], config: Any) -> str:
-    """The text to embed and re-rank with: the question, condensed when configured."""
-    if getattr(config, "query_condensation", "off") != "concat":
-        return query
-    from baselith.core.orchestration.handlers.retrieval_policy import condense_query
-
+def _history_of(context: dict[str, Any]) -> str:
+    """The context's formatted history, ``""`` when it has none."""
     history = context.get("history_text", "")
-    return condense_query(
+    return history if isinstance(history, str) else ""
+
+
+def _condensation_mode(config: Any) -> str:
+    """``CHAT_QUERY_CONDENSATION`` when it is a real mode, else ``"off"``.
+
+    A test double answers every attribute with a truthy object, which must read
+    as "not configured", never as a mode.
+    """
+    mode = getattr(config, "query_condensation", "off")
+    return mode if mode in ("concat", "llm") else "off"
+
+
+def _rewrites_with_llm(query: str, context: dict[str, Any], config: Any) -> bool:
+    """Whether searching for ``query`` costs a model call (``llm`` mode, a follow-up)."""
+    if _condensation_mode(config) != "llm":
+        return False
+    from baselith.core.orchestration.handlers.retrieval_policy import (
+        needs_condensation,
+    )
+
+    return needs_condensation(
         query,
-        history if isinstance(history, str) else "",
+        _history_of(context),
         max_words=int(_number_setting(config, "query_condensation_max_words", 12)),
+    )
+
+
+async def _search_text(
+    query: str, context: dict[str, Any], config: Any, llm_service: Any
+) -> str:
+    """The text to embed and re-rank with: the question, condensed when configured."""
+    mode = _condensation_mode(config)
+    if mode == "off":
+        return query
+    max_words = int(_number_setting(config, "query_condensation_max_words", 12))
+    if mode == "concat":
+        from baselith.core.orchestration.handlers.retrieval_policy import (
+            condense_query,
+        )
+
+        return condense_query(query, _history_of(context), max_words=max_words)
+    if not _rewrites_with_llm(query, context, config):
+        return query
+    from baselith.core.orchestration.handlers.query_rewrite import rewrite_query
+
+    model = getattr(config, "query_condensation_model", "")
+    return await rewrite_query(
+        llm_service,
+        query,
+        _history_of(context),
+        model=model if isinstance(model, str) else "",
+        timeout_seconds=_number_setting(
+            config, "query_condensation_timeout_seconds", 5.0
+        ),
     )
 
 
@@ -233,6 +280,16 @@ class StandardRagHandler(BaseFlowHandler):
                 self._embedder = False
         return None if self._embedder is False else self._embedder
 
+    def rewrites_with_llm(self, query: str, context: dict[str, Any]) -> bool:
+        """Whether retrieving for ``query`` would spend a model call on the search text.
+
+        True for a follow-up under ``CHAT_QUERY_CONDENSATION=llm``. The
+        orchestrator asks before it speculates: a prefetch that is cancelled
+        because the request needs another handler would have paid for a rewrite
+        nobody reads.
+        """
+        return _rewrites_with_llm(query, context, self.config)
+
     async def retrieve(
         self, query: str, context: dict[str, Any]
     ) -> tuple[list[Any], str, list[dict[str, Any]]]:
@@ -261,7 +318,7 @@ class StandardRagHandler(BaseFlowHandler):
 
         # What is searched may differ from what is asked (CHAT_QUERY_CONDENSATION);
         # the prompt always carries the question as the user typed it.
-        search_text = _search_text(query, context, self.config)
+        search_text = await _search_text(query, context, self.config, self.llm_service)
         query_vector = await aencode_query(embedder, search_text)
         if hasattr(query_vector, "tolist"):
             query_vector = query_vector.tolist()

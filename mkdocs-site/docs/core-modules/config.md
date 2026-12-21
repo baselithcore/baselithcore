@@ -545,7 +545,8 @@ CHAT_HISTORY_TRIM_STEP=1             # Turns dropped at once when CHAT_MEMORY_MA
     `speculative_retrieval` (default `False`, env `CHAT_SPECULATIVE_RETRIEVAL`)
     starts the default intent's embedding and vector search while the classifier
     runs, keeps the result when the intent resolves to retrieval and cancels it
-    otherwise — see
+    otherwise (a follow-up under `CHAT_QUERY_CONDENSATION=llm` is not prefetched,
+    since its search text costs a model call) — see
     [Orchestration › Speculative retrieval](orchestration.md#speculative-retrieval-chat_speculative_retrieval-default-false).
     `history_trim_step` (default `1`, `ge=1`, env `CHAT_HISTORY_TRIM_STEP`) drops
     that many turns at once when the history window overflows, which keeps the
