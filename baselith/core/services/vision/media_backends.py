@@ -23,6 +23,7 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 from baselith.core.observability.logging import get_logger
+from baselith.core.services.vision._anthropic import answer_text, output_limits
 from baselith.core.services.vision.media_models import (
     AudioContent,
     DocumentContent,
@@ -61,7 +62,7 @@ async def analyze_document_anthropic(
         },
         json={
             "model": model,
-            "max_tokens": _MAX_TOKENS,
+            **output_limits(model, _MAX_TOKENS),
             "messages": [{"role": "user", "content": content}],
         },
         timeout=120.0,
@@ -71,7 +72,7 @@ async def analyze_document_anthropic(
 
     return VisionResponse(
         success=True,
-        content=data["content"][0]["text"],
+        content=answer_text(data),
         provider="anthropic",
         model=model,
         tokens_used=data.get("usage", {}).get("input_tokens", 0)

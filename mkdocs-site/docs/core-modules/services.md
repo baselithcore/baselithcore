@@ -2062,6 +2062,7 @@ baselith/core/services/vision/
 ├── __init__.py
 ├── service.py          # VisionService (routing, prompts, shared HTTP client)
 ├── backends.py         # Image provider calls (OpenAI, Anthropic, Google, Ollama)
+├── _anthropic.py       # Anthropic output limits and answer text (thinking-aware)
 ├── media_service.py    # MediaAnalysisMixin: analyze_document / analyze_audio
 ├── media_backends.py   # Document/audio provider calls + support matrix
 ├── media_models.py     # DocumentContent/AudioContent/UnsupportedContentError
@@ -2092,6 +2093,12 @@ print(response.tokens_used)
 description = await vision.describe_image(image)
 ocr_text = await vision.extract_text(image)
 ```
+
+`VisionRequest.max_tokens` sizes the visible answer. The current Claude families
+think before they answer and count that thinking in the same cap, so for them the
+service adds head-room on top of it. For a short answer where latency matters, set
+`effort="low"`; models without an effort setting ignore it. An answer that carries
+no text raises `ValueError` naming the `stop_reason`.
 
 ### Screenshot Analysis
 

@@ -16,6 +16,7 @@ from baselith.core.observability.logging import get_logger
 from baselith.core.services.llm.providers._openai_request import (
     apply_reasoning_defaults,
 )
+from baselith.core.services.vision._anthropic import answer_text, output_limits
 from baselith.core.services.vision.models import (
     VisionProvider,
     VisionRequest,
@@ -97,7 +98,7 @@ async def analyze_anthropic(
         },
         json={
             "model": model,
-            "max_tokens": request.max_tokens,
+            **output_limits(model, request.max_tokens, request.effort),
             "messages": [{"role": "user", "content": content}],
         },
         timeout=60.0,
@@ -107,7 +108,7 @@ async def analyze_anthropic(
 
     return VisionResponse(
         success=True,
-        content=data["content"][0]["text"],
+        content=answer_text(data),
         provider="anthropic",
         model=model,
         tokens_used=data.get("usage", {}).get("input_tokens", 0)

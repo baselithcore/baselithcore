@@ -150,6 +150,11 @@ class VisionRequest:
     Request for vision analysis.
 
     Supports single or multiple images with a text prompt.
+
+    ``max_tokens`` sizes the visible answer: a provider whose models think
+    first adds its own room for that. ``effort`` (``"low"``, ``"medium"``…)
+    asks such a model to think less or more; None keeps the model's default,
+    and a provider or model without the setting ignores it.
     """
 
     prompt: str
@@ -159,6 +164,7 @@ class VisionRequest:
     temperature: float = 0.0
     json_mode: bool = False
     provider: VisionProvider | None = None  # None = use default
+    effort: str | None = None
 
     def add_image(self, image: ImageContent) -> VisionRequest:
         """Add an image to the request (fluent API)."""
