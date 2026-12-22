@@ -24,10 +24,16 @@ operator's and nothing else cancelled the task, the failure path calls
 return a structured "cancelled" result. Any other cancellation (shutdown,
 client disconnect, request timeout) is untouched and still propagates.
 
+**A message for a run** reaches it through the same entry (:meth:`RunControl.
+add_message`): the executing attempt's own checkpoint manager stores it, so it
+queues behind the run's other writes instead of competing with them for the
+checkpoint's version.
+
 The registry is per process. Reaching a run that executes on another replica
 goes through the Redis control channel of
 :mod:`baselith.core.orchestration.run_events_bridge`; see
-:mod:`baselith.core.orchestration.run_cancel` for the operator-facing decision.
+:mod:`baselith.core.orchestration.run_cancel` and
+:mod:`baselith.core.orchestration.run_messages` for the decisions.
 """
 
 from __future__ import annotations
@@ -37,6 +43,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from baselith.core.observability.logging import get_logger
+from baselith.core.orchestration.run_inbox import RunFinishedError
 
 logger = get_logger(__name__)
 
@@ -66,6 +73,7 @@ class ActiveRun:
     tenant_id: str | None
     requested: bool = False
     reason: str | None = None
+    manager: Any = None
 
 
 class RunControl:
@@ -90,6 +98,7 @@ class RunControl:
             checkpoint=checkpoint,
             owner=getattr(manager, "owner", None),
             tenant_id=getattr(checkpoint, "tenant_id", None),
+            manager=manager,
         )
 
     def detach(self, run_id: str, owner: str | None) -> None:
@@ -131,6 +140,37 @@ class RunControl:
         )
         _cancel_task(active.task)
         return "signalled"
+
+    async def add_message(self, run_id: str, entry: dict[str, Any]) -> bool:
+        """Store a user's message on ``run_id``, if this process executes it.
+
+        Runs on the executing task's loop and in a copy of its context, so the
+        write is made as every other write of the run is, whoever asked. Once
+        started it is never cancelled with its caller: a save cut in half would
+        leave the run holding a version the store has already moved past.
+
+        Returns:
+            False when no attempt of the run executes here.
+
+        Raises:
+            RunFinishedError: The run ended, or was told to stop.
+            RunInboxFullError: The run holds as many messages as it takes.
+            CheckpointConflictError: The run is executed elsewhere now.
+        """
+        active = self._active.get(run_id)
+        if active is None:
+            return False
+        if active.requested:
+            raise RunFinishedError(run_id)
+        # A copy: the original can be entered right now, by the run itself.
+        context = active.task.get_context().copy()
+        saved = context.run(
+            asyncio.run_coroutine_threadsafe,
+            active.manager.add_user_message(entry),
+            active.task.get_loop(),
+        )
+        await asyncio.shield(asyncio.wrap_future(saved))
+        return True
 
     def cancel_requested(self, run_id: str) -> bool:
         """Whether an operator asked to cancel ``run_id`` in this process."""

@@ -43,6 +43,7 @@ __all__ = [
     "from_openai_message",
     "message_from_result",
     "render_as_prompt",
+    "render_for_completion",
     "to_anthropic",
     "to_openai",
 ]
@@ -64,11 +65,33 @@ _ERROR_PREFIX = "Error: "
 #: has already been answered until the iteration cap. Deliberately kept out of
 #: :func:`render_as_prompt`, which also feeds the input-token estimate — an
 #: instruction is not part of the conversation being measured — so every
-#: transcript caller appends it explicitly.
+#: transcript caller goes through :func:`render_for_completion`.
 CONVERGENCE_NUDGE = (
     "Continue. Use the tool results above; when you have enough information, "
     "answer without calling more tools."
 )
+
+
+def render_for_completion(messages: list[Message]) -> str:
+    """:func:`render_as_prompt`, with the nudge a flattened tool loop needs.
+
+    The nudge is left out when the user has just spoken, mid-run, on the turn being
+    sent: it tells the model to answer from the results it has, and what the user
+    said may be exactly that those results are about the wrong thing.
+    """
+    from baselith.core.orchestration.run_inbox import is_framed
+
+    transcript = render_as_prompt(messages)
+    has_results = any(
+        isinstance(block, ToolResultBlock) for m in messages for block in m.content
+    )
+    user_spoke = bool(messages) and any(
+        isinstance(block, TextBlock) and is_framed(block.text)
+        for block in messages[-1].content
+    )
+    if has_results and not user_spoke:
+        return f"{transcript}\n\n{CONVERGENCE_NUDGE}"
+    return transcript
 
 
 def _anthropic_block(block: ContentBlock) -> dict[str, Any] | None:

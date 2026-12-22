@@ -44,6 +44,9 @@ class AuditEventType(str, Enum):
     # An operator asked to stop a run (live, paused or orphaned). Emitted by
     # baselith.core.orchestration.run_cancel with the authenticated principal.
     RUN_CANCEL = "run.cancel"
+    # A user added a message to a run they started. Emitted by
+    # baselith.core.orchestration.run_messages; never carries the text.
+    RUN_MESSAGE = "run.message"
 
     # Self-modification: any change the system makes to its own future
     # behavior (skill synthesis, prompt tuning, routing overrides).

@@ -648,7 +648,8 @@ model and configuration.
 **A user's cancel is never metered.** `POST /agent/runs/{run_id}/cancel` passes
 through without a check or a unit: it ends spending, and refusing it to whoever has
 no units left would leave the run that used them up going. The rate limiter still
-applies.
+applies. A message to a run (`POST /agent/runs/{run_id}/messages`) is metered: it asks
+for more work. Its `404` and `409` refusals are refunded like any other.
 
 **Refund when no work was done.** The unit is taken *before* the route runs
 (the check must precede the work), then given back via

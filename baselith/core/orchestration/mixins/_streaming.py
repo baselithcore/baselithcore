@@ -55,7 +55,10 @@ from baselith.core.orchestration.budget_context import (
 from baselith.core.orchestration.checkpoint_errors import CheckpointConflictError
 from baselith.core.orchestration.checkpoint_lease import end_checkpoint_attempt
 from baselith.core.orchestration.checkpoint_principal import resumed_principal
-from baselith.core.orchestration.checkpoint_scope import bind_checkpoint
+from baselith.core.orchestration.checkpoint_scope import (
+    bind_checkpoint,
+    save_checkpoint,
+)
 from baselith.core.orchestration.limits import (
     BudgetExceededError,
     LoopBudget,
@@ -390,7 +393,7 @@ async def stream_with_loop_controls(
         if manager is not None:
             try:
                 manager.update_budget(budget.snapshot())
-                await asyncio.shield(manager.store.save(manager.checkpoint))
+                await asyncio.shield(save_checkpoint(manager))
             except Exception as cp_err:
                 logger.warning("stream_pause_budget_not_saved error=%s", cp_err)
         context["awaiting_approval"] = True

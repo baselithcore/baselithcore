@@ -1,8 +1,8 @@
 """Run methods of both clients: live events, state history and cancellation.
 
 ``/runs/...`` is the operator's surface (admin Basic credentials);
-``/agent/runs/...`` is the same feed and a cancel for the user who started the run,
-behind the credentials ``chat`` takes.
+``/agent/runs/...`` is the same feed, a cancel and a way to add to the request for
+the user who started the run, behind the credentials ``chat`` takes.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ import httpx
 
 from ._base import _asse_body, _AsyncBase, _sse_body, _SyncBase
 from ._sse import _aiter_run_events, _iter_run_events
-from .models import RunCancelResult, RunEvent, RunHistoryPage
+from .models import RunCancelResult, RunEvent, RunHistoryPage, RunMessageResult
 
 
 def notify_run_id(
@@ -89,6 +89,26 @@ class RunsMixin(_SyncBase):
         )
         return RunCancelResult.model_validate(resp.json())
 
+    def message_run(
+        self, run_id: str, message: str, *, idempotency_key: str | None = None
+    ) -> RunMessageResult:
+        """Tell a run you started something while it works.
+
+        The agent reads it before its next model call, or before it answers. The
+        feed of :meth:`attach_run` then carries a ``UserMessageEvent`` with the
+        returned ``message_id``; a run that ends without it did not read it.
+
+        Auto ``Idempotency-Key``; never re-sent after a timeout or ``5xx``.
+        """
+        resp = self._request(
+            "POST",
+            "/agent/runs/{run_id}/messages",
+            path_params={"run_id": run_id},
+            json={"message": message},
+            **self._unsafe_call(idempotency_key),
+        )
+        return RunMessageResult.model_validate(resp.json())
+
 
 class AsyncRunsMixin(_AsyncBase):
     """Run methods of :class:`~baselith_sdk.AsyncBaselithClient`."""
@@ -136,3 +156,15 @@ class AsyncRunsMixin(_AsyncBase):
             json={"reason": reason},
         )
         return RunCancelResult.model_validate(resp.json())
+
+    async def message_run(
+        self, run_id: str, message: str, *, idempotency_key: str | None = None
+    ) -> RunMessageResult:
+        resp = await self._request(
+            "POST",
+            "/agent/runs/{run_id}/messages",
+            path_params={"run_id": run_id},
+            json={"message": message},
+            **self._unsafe_call(idempotency_key),
+        )
+        return RunMessageResult.model_validate(resp.json())

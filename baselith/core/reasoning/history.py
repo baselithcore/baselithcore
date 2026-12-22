@@ -21,6 +21,7 @@ import os
 from typing import TYPE_CHECKING, Any
 
 from baselith.core.observability.logging import get_logger
+from baselith.core.orchestration.run_inbox import is_framed
 from baselith.core.utils.tokens import estimate_tokens
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -112,7 +113,8 @@ def compact_messages(
     """Message-list variant of :func:`compact_history`.
 
     The ``system`` message and the first user turn (the task itself) are
-    never compacted; the newest ``keep_recent`` messages stay intact. Returns
+    never compacted, nor is a message the user sent while the run was working;
+    the newest ``keep_recent`` messages stay intact. Returns
     a new list with copied (never shared-mutated) message dicts.
     """
     budget = history_token_budget() if max_tokens is None else max_tokens
@@ -137,7 +139,7 @@ def compact_messages(
             first_user_seen = True  # the original task — always intact
             continue
         content = message.get("content", "")
-        if content.startswith(_COMPACT_MARKER):
+        if content.startswith(_COMPACT_MARKER) or is_framed(content):
             continue
         replacement = _compact_entry(content)
         if replacement == content:
@@ -253,12 +255,13 @@ def _compact_blocks(message: Message) -> tuple[Message, int]:
     saved = 0
     blocks = []
     for block in message.content:
-        if isinstance(block, TextBlock):
+        gained = 0
+        if isinstance(block, TextBlock) and is_framed(block.text):
+            pass  # the user's own words, sent mid-run: part of the task
+        elif isinstance(block, TextBlock):
             block, gained = _shorten(block, "text", block.text)
         elif isinstance(block, ToolResultBlock):
             block, gained = _shorten(block, "content", block.content)
-        else:
-            gained = 0
         saved += gained
         blocks.append(block)
 

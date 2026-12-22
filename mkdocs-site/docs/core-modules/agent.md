@@ -59,6 +59,11 @@ result.iterations        # LLM round-trips used
   (`baselith/core/services/llm/message_transport.py`), now shared with the
   [ReAct loop](reasoning.md#the-turn-is-a-message-not-a-rebuilt-prompt) —
   same transport, same degradation, no behaviour change on this side.
+- **A user who speaks mid-run** — in a run started through the orchestrator the loop
+  reads [the messages its user sends](orchestration.md#a-message-from-the-user) before
+  each model call, and does not end on an answer given without them while a turn is
+  left. A consumer of `run_events` then sees the text of the held-back answer followed
+  by the final one; `Completed.result` is the final one.
 - **Conversations** — `agent.run(prompt, history=[...])` continues a stored
   conversation: prior `Message`s are sent verbatim before the new prompt
   (the caller's list is never mutated; a history ending on an unanswered

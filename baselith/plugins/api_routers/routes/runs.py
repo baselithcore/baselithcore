@@ -11,7 +11,9 @@ to at any time) and the operator's stop button (``POST /runs/{run_id}/cancel``).
 
 **The user's own runs.** :data:`owner_router` serves ``GET /agent/runs/{run_id}/events``
 and ``POST /agent/runs/{run_id}/cancel``: the same feed and the same cancel for
-the user who started the run, behind the credentials the chat surface takes. The
+the user who started the run, behind the credentials the chat surface takes, and
+``POST /agent/runs/{run_id}/messages``, which adds that user's words to the run while
+it works. An operator has no such route: a message speaks as the user. The
 rule is :func:`~baselith.core.orchestration.checkpoint_principal.run_started_by`,
 over the principal the server recorded when the run started. Every other case
 answers the **404** an unknown id does, so a run id cannot be probed: another
@@ -34,7 +36,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 
 from baselith.core.api.pagination import PageParams, page_params, paginated
 from baselith.core.auth.principal import AgentPrincipal, principal_from_user
@@ -56,6 +58,7 @@ from baselith.plugins.api_routers.schemas import (
     RunCancelResult,
     RunForked,
     RunHistoryPage,
+    RunMessageAccepted,
     RunState,
     problem_responses,
 )
@@ -98,6 +101,14 @@ class RunCancelRequest(BaseModel):
         max_length=500,
         description="Free text recorded in the audit trail and the server log.",
     )
+
+
+class RunMessageRequest(BaseModel):
+    """Body of ``POST /agent/runs/{run_id}/messages``."""
+
+    message: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=8000)
+    ] = Field(description="What to tell the agent, in the user's words.")
 
 
 def require_store() -> Any:
@@ -388,3 +399,33 @@ async def cancel_own_run(
         auth_method="api_key_or_bearer",
         owner=caller,
     )
+
+
+@owner_router.post(
+    "/{run_id}/messages",
+    status_code=202,
+    dependencies=[Depends(require_scope(SCOPE_CHAT_WRITE))],
+    response_model=RunMessageAccepted,
+    responses=problem_responses(401, 403, 404, 409, 422, 429, 503),
+)
+async def message_own_run(
+    run_id: str, body: RunMessageRequest, request: Request
+) -> dict[str, Any]:
+    """Tell a run you started something while it works.
+
+    The agent reads the message before its next model call, or before it answers;
+    the step in progress is not interrupted. **202** means the message is stored with
+    the run. ``user_message`` on the run's event stream, with the same
+    ``message_id``, means the agent read it; a run that ends without that event did
+    not. A run paused for approval reads it once resumed.
+
+    **404** for a run you did not start. **409** ``run_finished`` (ended or being
+    cancelled), ``too_many_messages`` (a run takes 20), ``run_executing_elsewhere``
+    (the replica executing it did not confirm the message; look for the event
+    before sending again) or ``run_changed``. **422** ``message_blocked``: the
+    input guardrails refused it. **503** while the server is shutting down.
+    """
+    from baselith.plugins.api_routers.routes._run_http import message_over_http
+
+    caller = _caller(request, run_id)
+    return await message_over_http(require_store(), run_id, body.message, owner=caller)

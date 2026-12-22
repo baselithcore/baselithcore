@@ -203,6 +203,21 @@ class RunCancelResult(BaseModel):
     model_config = ConfigDict(extra="allow")
 
 
+class RunMessageResult(BaseModel):
+    """What `POST /agent/runs/{run_id}/messages` stored with the run.
+
+    ``message_id`` comes back in a ``user_message`` event when the agent reads
+    the message; a run that ends without it did not. ``run_status`` is
+    ``running``, or ``awaiting_approval`` for a run that reads it once resumed.
+    """
+
+    run_id: str
+    message_id: str
+    run_status: str
+
+    model_config = ConfigDict(extra="allow")
+
+
 # --- Approvals (`/approvals`) ---
 
 

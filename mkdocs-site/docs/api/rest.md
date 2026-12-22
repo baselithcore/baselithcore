@@ -401,7 +401,8 @@ caller's role (`user`, `admin`, `job` — a `service` identity is treated as
 `job` — or `scoped` for least-privilege keys, which only `require_user`
 admits) — a `scoped` identity is then held to the route's capability: `chat:write`
 for `POST /chat`, `POST /chat/stream`, the chat WebSocket and
-`POST /agent/async` and `POST /agent/runs/{run_id}/cancel`, `chat:read` for
+`POST /agent/async`, `POST /agent/runs/{run_id}/cancel` and
+`POST /agent/runs/{run_id}/messages`, `chat:read` for
 `GET /agent/status/{task_id}` and `GET /agent/runs/{run_id}/events`,
 `feedback:write` for `POST /feedback`; without it the answer is `403`
 `insufficient_scope` (close code `4403` on the WebSocket) — and applies per-role rate limits through the sliding-window
@@ -774,8 +775,9 @@ see [Task Queue › Async Agent Runs](../core-modules/task-queue.md#async-agent-
 
 ### Stop or follow your own run
 
-`GET /agent/runs/{run_id}/events` and `POST /agent/runs/{run_id}/cancel` let the
-user who started a run attach to it and stop it, with the credentials they chat
+`GET /agent/runs/{run_id}/events`, `POST /agent/runs/{run_id}/cancel` and
+[`POST /agent/runs/{run_id}/messages`](#correct-a-run-while-it-works) let the user
+who started a run attach to it, stop it and correct it, with the credentials they chat
 with (`ORCHESTRATOR_CHECKPOINT_ENABLED=true`, the default). The admin `/runs`
 routes are unchanged.
 
@@ -829,7 +831,47 @@ arrive twice under the same `id`.
 cancels its run, so attaching afterwards shows `error: cancelled`; re-send the
 request with its `Idempotency-Key` to resume it. A plain `POST /chat` learns no id
 until it has answered. A run executing in a queue worker (`POST /agent/async`) is
-not reached by a cancel.
+not reached by a cancel or a message.
+
+### Correct a run while it works
+
+`POST /agent/runs/{run_id}/messages` tells a run its user started something more,
+without stopping it. The agent keeps what it has done and takes the message into
+account from its next step.
+
+```bash
+curl -X POST http://localhost:8000/v1/agent/runs/chat-5f0c…/messages \
+  -H "X-API-Key: $KEY" -H "Content-Type: application/json" \
+  -d '{"message": "Only the 2025 figures, and answer in Italian"}'
+# 202 {"run_id": "chat-5f0c…", "message_id": "42eb…", "run_status": "running"}
+```
+
+`message` is 1 to 8000 characters, trimmed; a run takes 20 messages.
+
+| Answer | Meaning |
+| --- | --- |
+| `202`, `run_status: running` | stored with the run; read before the agent's next model call, or before it answers |
+| `202`, `run_status: awaiting_approval` | stored with the run; read once the run is resumed |
+| `404` | no such run, or not one you started ([the rule above](#stop-or-follow-your-own-run)) |
+| `409` `run_finished` | the run has ended or is being cancelled |
+| `409` `too_many_messages` | the run already holds 20 |
+| `409` `run_executing_elsewhere` | another replica executes the run and did not confirm the message within about three seconds. It may still arrive: look for its event before sending it again |
+| `409` `run_changed` | the run kept changing while the message was being stored; send it again |
+| `422` `message_blocked` | the input guardrails, the ones a chat query passes, refused it |
+| `503` | the server is shutting down; send it again |
+
+**Stored is not read.** The run's event feed carries `user_message` with the same
+`message_id` when the agent reads the message. A run that ends without that event
+did not read it: it had made its last model call, had no step left, or does not read
+messages at all ([which agents do](../core-modules/orchestration.md#a-message-from-the-user)).
+Send the text as a new request then.
+
+**What it is not.** The step in progress is not interrupted: a tool that is running
+finishes first. Text already streamed is not taken back. The message belongs to the
+run, not to the conversation, so a later chat turn does not see it in the history.
+The route counts against the caller's [quota](../core-modules/quotas.md) like a chat
+request. Each message, refused ones included, is audited as `run.message` with the
+user's id, the message id and its length, never its text.
 
 ---
 
@@ -1311,7 +1353,7 @@ omits it leaves these routers unmounted (the table rows marked "mounted by
 | `GET /privacy/providers`, `POST /privacy/export`, `POST /privacy/erase`, `POST /privacy/retention/sweep` (`202`) — [Privacy › Admin API](../core-modules/privacy.md#admin-api) | API key / Bearer (`require_user`) + `privacy:manage` scope | `PRIVACY_ENABLED=true` |
 | `/compliance/*` — systems, summary, pending registration, automated decisions, profile, audit — [Compliance › Admin API](../core-modules/compliance.md#admin-api) | API key / Bearer (`require_user`) + `compliance:manage` scope, on a credential of the platform tenant (`default`): the registers are deployment-wide, so one bound to another tenant gets `403` whatever its scopes | `COMPLIANCE_ENABLED=true` |
 | `GET /runs/{run_id}/history`, `GET /runs/{run_id}/history/{version}`, `GET /runs/{run_id}/events` (SSE), `POST /runs/{run_id}/fork`, `POST /runs/{run_id}/cancel` — [Orchestration › Durable checkpointing](../core-modules/orchestration.md#durable-checkpointing-resume) | HTTP Basic (`verify_credentials`) | `ORCHESTRATOR_CHECKPOINT_ENABLED=true` (default) |
-| `GET /agent/runs/{run_id}/events` (SSE), `POST /agent/runs/{run_id}/cancel` — [Stop or follow your own run](#stop-or-follow-your-own-run) | API key / Bearer (`require_user`), scope `chat:read` / `chat:write`, only for a run the caller started | `ORCHESTRATOR_CHECKPOINT_ENABLED=true` (default) |
+| `GET /agent/runs/{run_id}/events` (SSE), `POST /agent/runs/{run_id}/cancel`, `POST /agent/runs/{run_id}/messages` — [Stop or follow your own run](#stop-or-follow-your-own-run), [Correct a run while it works](#correct-a-run-while-it-works) | API key / Bearer (`require_user`), scope `chat:read` / `chat:write`, only for a run the caller started | `ORCHESTRATOR_CHECKPOINT_ENABLED=true` (default) |
 | `GET /approvals`, `POST /approvals/{run_id}/decision`, `POST /approvals/{run_id}/resume` — [Orchestration › Durable approvals](../core-modules/orchestration.md#durable-human-in-the-loop-approvals-pause-decide-resume) | HTTP Basic (`verify_credentials`) | `ORCHESTRATOR_CHECKPOINT_ENABLED=true` (default) |
 | `GET /workflows`, `POST /workflows/validate`, `POST /workflows/generate`, `GET`/`PUT`/`DELETE /workflows/{id}`, `POST /workflows/{id}/run`, `GET /workflows/runs`, `GET /workflows/runs/{run_id}`, `POST /workflows/runs/{run_id}/resume` — [Workflow Catalog & API](../core-modules/workflow-catalog.md#http-api) | HTTP Basic (`verify_credentials`) | `WORKFLOWS_ENABLED=true` |
 | `POST /workflows/{id}/trigger` — signed inbound webhook, `X-Baselith-Signature` with a per-workflow derived key — [Workflow Catalog & API › Inbound trigger](../core-modules/workflow-catalog.md#inbound-trigger) | HMAC signature (no Basic Auth); answers `503` without `WORKFLOWS_TRIGGER_SECRET` | `WORKFLOWS_ENABLED=true` |
@@ -1322,8 +1364,8 @@ Ops note: when running more than one replica, set
 `BASELITH_RUN_EVENTS_BRIDGE=redis` so the `GET /runs/{run_id}/events` SSE feed
 can be served by **any** replica, not only the one executing the run — see
 [cross-replica delivery](../core-modules/orchestration.md#cross-replica-delivery-the-redis-bridge).
-The same bridge carries `POST /runs/{run_id}/cancel` to the replica that
-executes the run; without it a run executing elsewhere answers `409`.
+The same bridge carries `POST /runs/{run_id}/cancel` and
+`POST /agent/runs/{run_id}/messages` to the replica that executes the run; without it a run executing elsewhere answers `409`.
 
 **Run events and cancel.** `GET /runs/{run_id}/events` can be opened at any
 time: an unknown run answers `404`; a run that already completed, failed
@@ -1351,7 +1393,7 @@ server is draining. It is idempotent and audited as `run.cancel` — see
 | ----- | --------------------- | ----------------------------------- |
 | `200` | OK                    | Request completed successfully      |
 | `201` | Created               | Resource created (`POST /admin/tenants`, `POST /prompts/{name}/versions`, `POST /webhooks`) |
-| `202` | Accepted              | Work enqueued (`POST /agent/async`, `POST /privacy/retention/sweep`) or a stop signalled to a live run (`POST /runs/{run_id}/cancel`, `POST /agent/runs/{run_id}/cancel`) |
+| `202` | Accepted              | Work enqueued (`POST /agent/async`, `POST /privacy/retention/sweep`) a stop signalled to a live run (`POST /runs/{run_id}/cancel`, `POST /agent/runs/{run_id}/cancel`) or a message stored with a run (`POST /agent/runs/{run_id}/messages`) |
 | `400` | Bad Request           | Invalid parameters                  |
 | `401` | Unauthorized          | Missing or invalid API Key          |
 | `403` | Forbidden             | Insufficient permissions            |

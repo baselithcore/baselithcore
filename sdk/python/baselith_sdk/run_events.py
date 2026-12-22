@@ -29,6 +29,7 @@ __all__ = [
     "ThoughtEvent",
     "ToolCallEvent",
     "ToolResultEvent",
+    "UserMessageEvent",
     "typed_run_event",
 ]
 
@@ -79,6 +80,15 @@ class ToolResultEvent(ToolCallEvent):
         return bool(self.data.get("replayed"))
 
 
+class UserMessageEvent(RunEvent):
+    """``user_message``: the agent read a message sent with ``message_run``."""
+
+    @property
+    def message_id(self) -> str | None:
+        """The id ``message_run`` returned. The text is never sent."""
+        return self.data.get("message_id")
+
+
 class ApprovalRequestedEvent(RunEvent):
     """``human``: the run paused for an approval. Ends the stream."""
 
@@ -121,6 +131,7 @@ _CLASSES: dict[str, type[RunEvent]] = {
     "thought": ThoughtEvent,
     "tool_call": ToolCallEvent,
     "tool_result": ToolResultEvent,
+    "user_message": UserMessageEvent,
     "human": ApprovalRequestedEvent,
     "final": RunFinalEvent,
     "error": RunErrorEvent,

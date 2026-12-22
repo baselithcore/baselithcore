@@ -39,6 +39,7 @@ from typing import Any
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.checkpoint_errors import CheckpointConflictError
 from baselith.core.orchestration.checkpoint_lease import YIELDED_KEY
+from baselith.core.orchestration.checkpoint_scope import save_checkpoint
 from baselith.core.orchestration.limits import BudgetExceededError
 from baselith.core.orchestration.run_events import EventType, publish_run_event
 
@@ -170,11 +171,7 @@ async def _yield_for_shutdown(checkpoint_mgr: Any) -> None:
     sync = getattr(checkpoint_mgr, "_sync_budget", None)
     if sync is not None:
         sync()
-    persist = getattr(checkpoint_mgr, "_persist", None)
-    if persist is not None:
-        await persist()
-    else:
-        await checkpoint_mgr.store.save(checkpoint)
+    await save_checkpoint(checkpoint_mgr)
 
 
 def handle_checkpoint_conflict(

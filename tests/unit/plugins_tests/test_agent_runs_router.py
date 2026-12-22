@@ -311,3 +311,64 @@ def test_the_plugin_mounts_them_only_with_checkpointing(monkeypatch) -> None:
 
     assert "/v1/agent/runs/{run_id}/cancel" in paths(True)
     assert not any("/agent/runs/" in p for p in paths(False))
+
+
+class TestMessages:
+    async def _send(self, client, user="alice", run="r", text="use metres"):
+        return await client.post(
+            f"/agent/runs/{run}/messages",
+            json={"message": text},
+            headers={"x-user": user},
+        )
+
+    async def test_a_message_is_stored_with_a_paused_run(self, client, store) -> None:
+        await _seed(store, "r", STATUS_AWAITING_APPROVAL)
+        response = await self._send(client, text="  use metres ")
+        assert response.status_code == 202
+        body = response.json()
+        (stored,) = (await store.load("r")).plugin_data["user_messages"]
+        assert (stored["id"], stored["text"]) == (body["message_id"], "use metres")
+        assert body["run_status"] == "awaiting_approval" and body["run_id"] == "r"
+
+    @pytest.mark.parametrize("user", STRANGERS)
+    async def test_a_stranger_reads_the_unknown_404(self, client, store, user) -> None:
+        await _seed(store, "r", STATUS_AWAITING_APPROVAL)
+        mine, unknown = [await self._send(client, user, run) for run in ("r", "x")]
+        assert mine.status_code == unknown.status_code == 404
+        assert mine.json()["detail"].replace("'r'", "'x'") == unknown.json()["detail"]
+        assert "user_messages" not in (await store.load("r")).plugin_data
+
+    async def test_reading_is_not_enough(self, client, store) -> None:
+        await _seed(store, "r", STATUS_AWAITING_APPROVAL)
+        assert (await self._send(client, "reader")).status_code == 403
+
+    @pytest.mark.parametrize("text", ["", "   ", "x" * 8001])
+    async def test_a_message_has_a_size(self, client, store, text) -> None:
+        await _seed(store, "r", STATUS_AWAITING_APPROVAL)
+        assert (await self._send(client, text=text)).status_code == 422
+
+    @pytest.mark.parametrize(
+        ("error", "status", "code"),
+        [
+            ("RunFinishedError", 409, "run_finished"),
+            ("RunInboxFullError", 409, "too_many_messages"),
+            ("RunExecutingElsewhereError", 409, "run_executing_elsewhere"),
+            ("RunMessageBlockedError", 422, "message_blocked"),
+        ],
+    )
+    async def test_each_refusal_has_its_code(
+        self, client, store, monkeypatch, error, status, code
+    ) -> None:
+        from baselith.core.orchestration import run_messages
+
+        async def refuse(*_: Any, **__: Any) -> None:
+            raise getattr(run_messages, error)("r")
+
+        monkeypatch.setattr(run_messages, "send_run_message", refuse)
+        response = await self._send(client)
+        assert response.status_code == status and response.json()["code"] == code
+
+    async def test_not_while_shutting_down(self, client, store, monkeypatch) -> None:
+        await _seed(store, "r", STATUS_AWAITING_APPROVAL)
+        monkeypatch.setattr("baselith.core.lifecycle.drain.is_draining", lambda: True)
+        assert (await self._send(client)).status_code == 503

@@ -134,7 +134,7 @@ This is a **degradation**, not an equivalent: a provider on this path cannot
 honour `is_error` (a failure becomes a `tool_error` label in text) and cannot
 replay thinking.
 
-`CONVERGENCE_NUDGE` is a constant every transcript caller appends explicitly
+`CONVERGENCE_NUDGE` is what `render_for_completion(history)` adds to the transcript
 once the conversation contains tool results:
 
 > Continue. Use the tool results above; when you have enough information, answer
@@ -145,6 +145,11 @@ back, and without the instruction it keeps re-requesting calls it has already
 been answered until the iteration cap. It is deliberately kept **out** of
 `render_as_prompt`, which also feeds the input-token estimate — an instruction is
 not part of the conversation being measured.
+
+The instruction is left out when the turn being sent carries a message the user
+[sent while the run was working](orchestration.md#a-message-from-the-user). "Answer from
+the results above" contradicts a user who has just said those results are about the
+wrong thing.
 
 ---
 

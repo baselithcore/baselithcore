@@ -15,6 +15,30 @@ v0.4.0 module moves, see the [Migration Guide](migration-guide.md).
 
 ---
 
+## Users can send a message to a run while it works
+
+1. **A new route for end users**, `POST /agent/runs/{run_id}/messages`
+   (`chat:write`), mounted with the `/runs` routes when
+   `ORCHESTRATOR_CHECKPOINT_ENABLED` is on (the default). It serves only the identity
+   that started the run. Unlike the cancel it is metered: the message leads to work.
+2. **An agent may take more turns than before**, within the same limits: an answer
+   given while a message waits is held back for one more turn when the loop has an
+   iteration left. A run nobody writes to behaves as it did.
+3. **A new run event, `user_message`**, carries `message_id` and nothing else. A
+   client that rejects unknown event types must learn it; the SDKs keep an unknown
+   type as a plain event.
+4. **The text is personal data at rest.** It is stored in the run's checkpoint, next
+   to the query, and leaves with it (retention, erasure). It is not logged and not in
+   the audit trail, which gains `run.message`.
+5. **With `BASELITH_RUN_EVENTS_BRIDGE=redis` the text crosses Redis** once, on the
+   pub/sub channel `control:run:<run_id>`, to reach the replica that executes the run;
+   it is not kept there. Whatever can publish to that Redis could already cancel a
+   run and can now speak to it as its user. Without the bridge a run on another
+   replica answers `409`. During a rolling upgrade a replica on the older release
+   ignores the message, and the sender gets the same `409`.
+
+---
+
 ## A run's event feed catches up after a disconnect
 
 Only a deployment with `BASELITH_RUN_EVENTS_BRIDGE=redis` is affected.

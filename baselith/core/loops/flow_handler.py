@@ -45,6 +45,7 @@ from baselith.core.loops.escalation import build_default_escalation
 from baselith.core.loops.goal import HardenedGoal
 from baselith.core.loops.priming import prime_lessons
 from baselith.core.observability.logging import get_logger
+from baselith.core.orchestration.checkpoint_scope import save_checkpoint
 
 if TYPE_CHECKING:
     from baselith.core.skill_evolution.store import PatternStore
@@ -185,7 +186,7 @@ class LoopFlowHandler:
         if checkpoint is not None:
             try:
                 checkpoint.checkpoint.plugin_data["loop_last_progress_at"] = time.time()
-                await checkpoint.store.save(checkpoint.checkpoint)
+                await save_checkpoint(checkpoint)
             except Exception as exc:  # heartbeat must never fail the attempt
                 logger.debug("loop_heartbeat_write_failed error=%s", exc)
         try:
@@ -206,7 +207,7 @@ class LoopFlowHandler:
             return
         try:
             checkpoint.checkpoint.plugin_data["loop_outcome"] = outcome.to_state()
-            await checkpoint.store.save(checkpoint.checkpoint)
+            await save_checkpoint(checkpoint)
         except Exception as exc:
             logger.warning("loop_outcome_persist_failed error=%s", exc)
 

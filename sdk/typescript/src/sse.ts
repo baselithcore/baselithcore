@@ -207,6 +207,7 @@ const KNOWN_EVENT_TYPES: Record<keyof RunEventData, true> = {
   thought: true,
   tool_call: true,
   tool_result: true,
+  user_message: true,
   human: true,
   final: true,
   error: true,

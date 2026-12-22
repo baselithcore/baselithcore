@@ -337,6 +337,20 @@ class RunCancelResult(BaseModel):
     )
 
 
+class RunMessageAccepted(BaseModel):
+    """``POST /agent/runs/{run_id}/messages`` — the message is stored with the run."""
+
+    run_id: str
+    message_id: str = Field(
+        description="The run's event stream carries it in ``user_message`` when the "
+        "agent reads the message. A run that ends without that event did not read it."
+    )
+    run_status: Literal["running", "awaiting_approval"] = Field(
+        description="``running``: read before the agent's next model call. "
+        "``awaiting_approval``: read once the run is resumed."
+    )
+
+
 # ----------------------------------------------------------------- approvals
 
 

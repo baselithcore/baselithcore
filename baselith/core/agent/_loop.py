@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import aclosing
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
@@ -23,6 +24,7 @@ from baselith.core.agent._repeat_guard import (
     RepeatedToolCallError,
     RepeatGuard,
 )
+from baselith.core.agent._run_messages import TurnMessages
 from baselith.core.agent._tool_dispatch import gate_context, system_prompt_for
 from baselith.core.agent._tool_runtime import execute_tool_calls
 from baselith.core.agent.events import (
@@ -123,14 +125,18 @@ def _turn_call(
     specs: list[LLMToolSpec] | None,
     response_format: ResponseFormat | None,
     system: str | None,
+    on_live: Callable[[], None] | None = None,
 ) -> Callable[[Callable[[str], None] | None], Awaitable[LLMResult]]:
     """The model call for one turn: direct, or a recorded checkpoint step.
 
     ``messages`` is a snapshot of the conversation sent for this turn; under
-    a checkpoint it is also what the step key digests.
+    a checkpoint it is also what the step key digests. ``on_live`` is called
+    when the turn goes to the model, and not when it is replayed.
     """
 
     def _generate(on_text: Callable[[str], None] | None) -> Awaitable[LLMResult]:
+        if on_live is not None:
+            on_live()
         return agent._generate(
             service,
             messages,
@@ -244,6 +250,8 @@ async def drive(
     retries_left = agent.max_retries
     last_error: Exception | None = None
     plain_text = agent.output_type is None
+    # What the run's user adds while it works, read between turns.
+    inbox = TurnMessages(checkpoint)
 
     for iteration in range(1, agent.max_iterations + 1):
         # Charges the ambient request budget for this round trip (a no-op
@@ -252,6 +260,14 @@ async def drive(
         enforce_iteration(context)
         # Per round trip: a tool may reveal deferred tools for the next call.
         specs = agent._tool_specs()
+        identity = partial(
+            turn_identity,
+            model=agent.model,
+            system=system,
+            specs=specs,
+            response_format=response_format,
+        )
+        messages = inbox.read(iteration - 1, messages, identity)
         streamed = False
         result: LLMResult | None = None
         model_call = _turn_call(
@@ -263,6 +279,7 @@ async def drive(
             specs=specs,
             response_format=response_format,
             system=system,
+            on_live=inbox.went_live,
         )
         if stream_text and plain_text:
             async with aclosing(_turn_events(model_call)) as turn:
@@ -346,7 +363,18 @@ async def drive(
             continue
 
         text = result.text or ""
+        # An answer is not final while the user has said something it does not
+        # know about: the next turn reads it, if there is a turn left.
+        reopened = inbox.outstanding(
+            iteration,
+            messages,
+            identity,
+            turns_left=agent.max_iterations - iteration,
+            budget=context.get("loop_budget"),
+        )
         if plain_text:
+            if reopened:
+                continue
             yield Completed(
                 result=AgentResult(
                     output=text,
@@ -378,6 +406,8 @@ async def drive(
                     f"the schema."
                 )
             )
+            continue
+        if reopened:
             continue
         yield Completed(
             result=AgentResult(

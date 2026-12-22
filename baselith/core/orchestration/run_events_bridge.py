@@ -21,12 +21,14 @@ local fan-out (see ``run_events.publish_run_event``); a dropped listener
 connection is retried with backoff. Opt-in via
 ``BASELITH_RUN_EVENTS_BRIDGE=redis`` (wired in the app lifespan).
 
-The same connection carries one control message: ``control:run:<run_id>`` with
+The same connection carries the control messages: ``control:run:<run_id>`` with
 ``{"op": "cancel", "reason": ...}`` asks whichever replica executes the run to
 cancel it (see :mod:`baselith.core.orchestration.run_control`). Every replica
 hears it; only the one that has the run registered acts, and it acts on no
-other run. The control channel trusts Redis exactly as the event channel does:
-anything that can publish to this Redis can cancel a run.
+other run. ``{"op": "message", "id": ..., "text": ...}`` hands that replica a
+message from the run's user (:mod:`baselith.core.orchestration.run_messages`).
+The control channel trusts Redis exactly as the event channel does: anything that
+can publish to this Redis can cancel a run or speak to it as its user.
 """
 
 from __future__ import annotations
@@ -100,6 +102,7 @@ class RedisRunEventsBridge:
         # overtake each other on different connections.
         self._outbox: deque[tuple[str, AgentEvent]] = deque()
         self._sender: asyncio.Task[None] | None = None
+        self._receiving: set[asyncio.Task[None]] = set()
 
     def _build_client(self) -> Any:
         from baselith.core.cache.redis_cache import create_redis_client
@@ -227,13 +230,26 @@ class RedisRunEventsBridge:
         listener included). True means it was published — not that a replica
         acted: the caller watches the run's event stream for the outcome.
         """
+        return await self._publish_control(run_id, {"op": "cancel", "reason": reason})
+
+    async def publish_message(self, run_id: str, message_id: str, text: str) -> bool:
+        """Hand the replica executing ``run_id`` a message from its user.
+
+        Returns what :meth:`publish_cancel` does; the sender finds the message on
+        the run's checkpoint once the replica has stored it.
+        """
+        return await self._publish_control(
+            run_id, {"op": "message", "id": message_id, "text": text}
+        )
+
+    async def _publish_control(self, run_id: str, message: dict[str, Any]) -> bool:
+        """Publish one control message; False when it certainly reached nobody."""
         publisher = self._publisher
         if publisher is None:
             return False
-        payload = json.dumps({"op": "cancel", "reason": reason})
         try:
             receivers = await publisher.publish(
-                f"{RUN_CONTROL_CHANNEL_PREFIX}{run_id}", payload
+                f"{RUN_CONTROL_CHANNEL_PREFIX}{run_id}", json.dumps(message)
             )
         except Exception as exc:
             logger.warning(
@@ -243,22 +259,29 @@ class RedisRunEventsBridge:
             return False
         return not (isinstance(receivers, int) and receivers == 0)
 
-    @staticmethod
-    def _handle_control(run_id: str, data: Any) -> None:
+    def _handle_control(self, run_id: str, data: Any) -> None:
         """Apply one control message to the run registered in this process."""
         from baselith.core.orchestration.run_control import get_run_control
+        from baselith.core.orchestration.run_messages import receive_message
 
         try:
             message = json.loads(data)
         except (TypeError, ValueError):
             logger.warning("run_control_malformed_message", extra={"run_id": run_id})
             return
-        if not isinstance(message, dict) or message.get("op") != "cancel":
+        if not isinstance(message, dict):
             return
-        reason = message.get("reason")
-        get_run_control().request_cancel(
-            run_id, reason if isinstance(reason, str) else None
-        )
+        control = get_run_control()
+        if message.get("op") == "cancel":
+            reason = message.get("reason")
+            control.request_cancel(run_id, reason if isinstance(reason, str) else None)
+        elif message.get("op") == "message" and control.is_local(run_id):
+            # On its own task: a slow store must not hold the listener up.
+            task = asyncio.get_running_loop().create_task(
+                receive_message(run_id, message), name="run-message-receive"
+            )
+            self._receiving.add(task)
+            task.add_done_callback(self._receiving.discard)
 
     # -- listen side -------------------------------------------------------
 

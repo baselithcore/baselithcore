@@ -341,6 +341,8 @@ async def run_native_loop(agent: ReActAgent, query: str) -> ReActResult:
     executed sequentially in emission order (observations may feed the next
     reasoning turn), each through the agent's guarded executor.
     """
+    from baselith.core.orchestration.checkpoint_scope import resolve_checkpoint
+    from baselith.core.orchestration.run_inbox import RunInbox
     from baselith.core.reasoning.history_summary import compact_history_for_loop
     from baselith.core.reasoning.react import (
         LLM_ERROR_ANSWER,
@@ -378,6 +380,7 @@ async def run_native_loop(agent: ReActAgent, query: str) -> ReActResult:
     # flattened prompt lost all three, and changed the prefix on every
     # iteration so nothing could ever be served from the provider's cache.
     history: list[Message] = [Message.user(query)]
+    inbox = RunInbox(resolve_checkpoint(agent._checkpoint))
 
     for iteration in range(1, agent.max_iterations + 1):
         # Same per-pass budget tick as the text-parsed loop (react.py): a
@@ -391,7 +394,7 @@ async def run_native_loop(agent: ReActAgent, query: str) -> ReActResult:
         # runs. It shortens the *contents* of older blocks and never drops a
         # message: a provider rejects a conversation whose ``tool_use`` has no
         # answering ``tool_result``. Opt-in: ORCHESTRATOR_COMPACTION_SUMMARIZE.
-        history = await compact_history_for_loop(history, llm)
+        history = await compact_history_for_loop(inbox.read_into(history), llm)
 
         try:
             result = await generate_over_messages(
@@ -414,7 +417,13 @@ async def run_native_loop(agent: ReActAgent, query: str) -> ReActResult:
         if text:
             trace.append(TraceStep(StepType.THOUGHT, iteration, text))
 
+        # Verbatim, before anything else: the API requires the turn that
+        # requested the tools to come back unchanged alongside their results.
+        history.append(message_from_result(result))
+
         if not result.tool_calls:
+            if inbox.wants_another_turn(agent.max_iterations - iteration, budget):
+                continue
             answer = text or _last_observation(trace)
             trace.append(TraceStep(StepType.FINAL_ANSWER, iteration, answer))
             return ReActResult(
@@ -423,10 +432,6 @@ async def run_native_loop(agent: ReActAgent, query: str) -> ReActResult:
                 iterations_used=iteration,
                 hit_limit=False,
             )
-
-        # Verbatim, before anything else: the API requires the turn that
-        # requested the tools to come back unchanged alongside their results.
-        history.append(message_from_result(result))
 
         calls = list(result.tool_calls)
         # The model emitted these without seeing any of their results, so they

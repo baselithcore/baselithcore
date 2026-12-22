@@ -3121,6 +3121,53 @@
         "title": "RunHistoryPage",
         "type": "object"
       },
+      "RunMessageAccepted": {
+        "description": "``POST /agent/runs/{run_id}/messages`` \u2014 the message is stored with the run.",
+        "properties": {
+          "message_id": {
+            "description": "The run's event stream carries it in ``user_message`` when the agent reads the message. A run that ends without that event did not read it.",
+            "title": "Message Id",
+            "type": "string"
+          },
+          "run_id": {
+            "title": "Run Id",
+            "type": "string"
+          },
+          "run_status": {
+            "description": "``running``: read before the agent's next model call. ``awaiting_approval``: read once the run is resumed.",
+            "enum": [
+              "running",
+              "awaiting_approval"
+            ],
+            "title": "Run Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "message_id",
+          "run_status"
+        ],
+        "title": "RunMessageAccepted",
+        "type": "object"
+      },
+      "RunMessageRequest": {
+        "description": "Body of ``POST /agent/runs/{run_id}/messages``.",
+        "properties": {
+          "message": {
+            "description": "What to tell the agent, in the user's words.",
+            "maxLength": 8000,
+            "minLength": 1,
+            "title": "Message",
+            "type": "string"
+          }
+        },
+        "required": [
+          "message"
+        ],
+        "title": "RunMessageRequest",
+        "type": "object"
+      },
       "RunResumed": {
         "description": "``POST /approvals/{run_id}/resume`` \u2014 the resumed run's outcome.",
         "properties": {
@@ -5579,6 +5626,155 @@
           }
         },
         "summary": "Own Run Events",
+        "tags": [
+          "runs"
+        ]
+      }
+    },
+    "/agent/runs/{run_id}/messages": {
+      "post": {
+        "deprecated": true,
+        "description": "Tell a run you started something while it works.\n\nThe agent reads the message before its next model call, or before it answers;\nthe step in progress is not interrupted. **202** means the message is stored with\nthe run. ``user_message`` on the run's event stream, with the same\n``message_id``, means the agent read it; a run that ends without that event did\nnot. A run paused for approval reads it once resumed.\n\n**404** for a run you did not start. **409** ``run_finished`` (ended or being\ncancelled), ``too_many_messages`` (a run takes 20), ``run_executing_elsewhere``\n(the replica executing it did not confirm the message; look for the event\nbefore sending again) or ``run_changed``. **422** ``message_blocked``: the\ninput guardrails refused it. **503** while the server is shutting down.",
+        "operationId": "message_own_run_agent_runs__run_id__messages_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "title": "Run Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RunMessageRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunMessageAccepted"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "summary": "Message Own Run",
         "tags": [
           "runs"
         ]
@@ -11147,6 +11343,154 @@
           }
         },
         "summary": "Own Run Events",
+        "tags": [
+          "runs"
+        ]
+      }
+    },
+    "/v1/agent/runs/{run_id}/messages": {
+      "post": {
+        "description": "Tell a run you started something while it works.\n\nThe agent reads the message before its next model call, or before it answers;\nthe step in progress is not interrupted. **202** means the message is stored with\nthe run. ``user_message`` on the run's event stream, with the same\n``message_id``, means the agent read it; a run that ends without that event did\nnot. A run paused for approval reads it once resumed.\n\n**404** for a run you did not start. **409** ``run_finished`` (ended or being\ncancelled), ``too_many_messages`` (a run takes 20), ``run_executing_elsewhere``\n(the replica executing it did not confirm the message; look for the event\nbefore sending again) or ``run_changed``. **422** ``message_blocked``: the\ninput guardrails refused it. **503** while the server is shutting down.",
+        "operationId": "runs_message_own_run",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "title": "Run Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RunMessageRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunMessageAccepted"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "summary": "Message Own Run",
         "tags": [
           "runs"
         ]

@@ -220,6 +220,17 @@ describe('runs the calling user started', () => {
     expect(calls[0]!.body).toEqual({ reason: 'wrong question' });
     expect(result.status).toBe('cancel_requested');
   });
+
+  it('sends a message to a run', async () => {
+    const { client, calls } = recording([
+      () => json({ run_id: 'r1', message_id: 'm1', run_status: 'running' }, 202),
+    ]);
+    const result = await client.messageRun('r1', 'use metres');
+    expect(calls[0]!.url).toBe(`${BASE}/v1/agent/runs/r1/messages`);
+    expect(calls[0]!.body).toEqual({ message: 'use metres' });
+    expect(calls[0]!.headers['Idempotency-Key']).toBeTruthy();
+    expect(result.message_id).toBe('m1');
+  });
 });
 
 describe('run events', () => {

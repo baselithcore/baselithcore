@@ -61,10 +61,12 @@ baselith/core/orchestration/
 ├── ledger_factory.py        # Ledger resolution (ORCHESTRATOR_TOOL_LEDGER)
 ├── recovery.py              # Crash recovery: re-enter interrupted runs via process(resume=True)
 ├── run_events.py            # Structured per-run_id AgentEvent stream (stream_run_events)
-├── run_events_bridge.py     # Redis bridge fanning run events (and cancel requests) out across replicas
+├── run_events_bridge.py     # Redis bridge fanning run events (and cancels, user messages) out across replicas
 ├── run_event_log.py         # Expiring Redis log of a run's progress + the catch-up of a reconnecting feed
 ├── run_control.py           # Registry of the runs executing in this process + the operator cancel signal
 ├── run_cancel.py            # POST /runs/{run_id}/cancel: the decision over checkpoint and registry
+├── run_messages.py          # POST /agent/runs/{run_id}/messages: who may write to a run, and through whom
+├── run_inbox.py             # The messages stored on a run, and how an agent loop reads them
 ├── guard_pipeline.py        # Guardrails pipeline: input validation in, output filtering out
 ├── guard_groundedness.py    # Opt-in groundedness rail (BASELITH_OUTPUT_GROUNDEDNESS)
 ├── stream_guard.py          # Streamed-chunk guarding: holdback redaction + moderation
@@ -2511,7 +2513,8 @@ The `api_routers` plugin mounts the operator-facing **`/runs` API** alongside
 Token streaming tells a client what the agent is *saying*; the structured
 event stream tells it what the agent is *doing*. `baselith/core/orchestration/run_events.py`
 fans out `AgentEvent`s (`baselith/core/api/events.py`) per `run_id`: `run_started`,
-`tool_call` / `tool_result` (emitted by `CheckpointManager.run_step`,
+`user_message` (an agent read [what its user added](#a-message-from-the-user); the
+message id, not the text), `tool_call` / `tool_result` (emitted by `CheckpointManager.run_step`,
 including replays flagged `replayed: true`), `final`, `error`, and `human`
 (durable approval pause). `final` carries the answer after the output guard
 (PII redaction, harmful-content filter, opt-in moderation): `process()` guards
@@ -2570,7 +2573,7 @@ then attach.
 
 **Catching up.** With the [Redis bridge](#cross-replica-delivery-the-redis-bridge)
 on, the feed first sends the progress the client missed (`run_started`,
-`tool_call`, `tool_result`, `thought`) and then goes on as above:
+`user_message`, `tool_call`, `tool_result`, `thought`) and then goes on as above:
 
 | The client sends | It receives first |
 | --- | --- |
@@ -2720,12 +2723,75 @@ subscribes to `control:run:*`. The route publishes
 `{"op": "cancel", "reason": …}` for a run it does not execute; every replica
 hears it, only the one that has the run registered acts, and it acts on no
 other run. The control channel trusts Redis exactly as the event channel does:
-anything that can publish to that Redis can cancel a run. Without the bridge a
+anything that can publish to that Redis can cancel a run. The same channel carries
+[a message from the user](#a-message-from-the-user). Without the bridge a
 run is reachable only from the replica that executes it (hence the `409`).
 
 **Not covered.** A job queued for a worker process is not addressable here: the
 registry lives in the API process (and the worker has no bridge). Cancelling a
 queued or started job is a separate operation on the task queue.
+
+### A message from the user
+
+`POST /agent/runs/{run_id}/messages`
+([REST › Correct a run while it works](../api/rest.md#correct-a-run-while-it-works))
+adds the user's words to a run that has not finished. `send_run_message`
+(`baselith/core/orchestration/run_messages.py`) decides, by the ownership rule of the
+user's [cancel](#cancelling-a-live-run):
+
+| The run is … | What happens |
+| --- | --- |
+| unknown, or started by someone else | `RunNotFoundError` |
+| `completed`, `failed` or being cancelled | `RunFinishedError` |
+| executing in this process | its own checkpoint manager stores the message, in line with its other writes |
+| executing on another replica | handed over on `control:run:<run_id>` as `{"op": "message", "id": …, "text": …}`; accepted once it is seen on the checkpoint, otherwise `RunExecutingElsewhereError` |
+| `awaiting_approval`, or `running` with no live lease | written to the checkpoint under its version, read when the run resumes |
+
+An accepted message is therefore always a stored one: it lives in the checkpoint
+(`plugin_data["user_messages"]`) and survives a crash, a deploy or a pause. There is
+no operator variant, because a message speaks as the user.
+
+**How a loop reads it.** `RunInbox` (`run_inbox.py`) is one loop's reading position.
+The loop reads just before a model call and just before it returns an answer, so a
+step in progress is never cut. The text goes on the turn about to be sent, next to
+the tool results, framed as what it is: part of the request, which wins over what was
+asked before. An answer given while a message waits is held back for one more turn if
+the loop has an iteration left and the `LoopBudget` allows it;
+without room the answer stands. The first read publishes `user_message`.
+
+| Reads messages | Does not |
+| --- | --- |
+| the typed [`Agent`](agent.md), alone, in a crew, in a group chat or as another agent's tool | Tree-of-Thoughts and the plain RAG answer, which have no turns to add one to |
+| the [ReAct loop](reasoning.md), native and text | the coding agent, whose steps are checked against tests frozen at the start |
+| the browser agent, once per step | a handler with a loop of its own, until it uses `RunInbox` |
+
+Every loop of a run reads every message, so the agent that starts next in a crew also
+knows what the user said. A run whose handler reads none still accepts them; the
+absence of `user_message` tells the client.
+
+**In your own handler:**
+
+```python
+from baselith.core.orchestration.checkpoint_scope import current_checkpoint
+from baselith.core.orchestration.run_inbox import RunInbox
+
+inbox = RunInbox(current_checkpoint())
+for turn in range(max_turns):
+    history = inbox.read_into(history)       # framed, on the turn about to be sent
+    answer = await ask_model(history)
+    if answer.is_final and not inbox.wants_another_turn(max_turns - turn - 1, budget):
+        return answer
+    history = [*history, answer.message, *run_tools(answer)]
+```
+
+**On resume** a typed agent finds each message on the turn that first carried it, so
+recorded turns are replayed and not paid for again, and a message sent while the
+process was down is read at the first new turn.
+
+**Trust.** The text passes the input guardrails of a chat query. The control channel
+trusts Redis exactly as it does for a cancel: anything that can publish to that Redis
+can speak to a run as its user. The text is not logged, and the audit event
+`run.message` holds its id and length.
 
 ### `AgentContract` — declarative spec
 

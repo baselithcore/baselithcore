@@ -175,9 +175,9 @@ async def run_feed(
     )
 
 
-def _conflict(code: str, message: str) -> HTTPException:
+def _conflict(code: str, message: str, status: int = 409) -> HTTPException:
     """A 409 whose problem document carries a stable, distinguishable ``code``."""
-    return HTTPException(status_code=409, detail={"code": code, "message": message})
+    return HTTPException(status_code=status, detail={"code": code, "message": message})
 
 
 async def cancel_over_http(
@@ -244,6 +244,62 @@ async def cancel_over_http(
     }
 
 
+async def message_over_http(
+    store: Any, run_id: str, text: str, *, owner: Any
+) -> dict[str, Any]:
+    """Run :func:`~baselith.core.orchestration.run_messages.send_run_message` for a route.
+
+    Raises:
+        HTTPException: 404, 409, 422 or 503 (see the route).
+    """
+    from baselith.core.lifecycle.drain import is_draining
+    from baselith.core.orchestration.run_messages import (
+        RunExecutingElsewhereError,
+        RunFinishedError,
+        RunInboxFullError,
+        RunMessageBlockedError,
+        RunNotFoundError,
+        send_run_message,
+    )
+
+    if is_draining():
+        raise HTTPException(
+            status_code=503,
+            detail="The server is shutting down; its runs are being handed over. "
+            "Send the message again.",
+        )
+    try:
+        result = await send_run_message(store, run_id, text, owner=owner)
+    except RunNotFoundError as exc:
+        raise not_found(run_id) from exc
+    except RunFinishedError as exc:
+        raise _conflict(
+            "run_finished", f"Run '{run_id}' has ended or is being cancelled."
+        ) from exc
+    except RunInboxFullError as exc:
+        raise _conflict(
+            "too_many_messages", f"Run '{run_id}' takes no more messages."
+        ) from exc
+    except RunMessageBlockedError as exc:
+        raise _conflict("message_blocked", str(exc), status=422) from exc
+    except RunExecutingElsewhereError as exc:
+        raise _conflict(
+            "run_executing_elsewhere",
+            f"Run '{run_id}' is executing on another replica, which did not confirm "
+            "the message.",
+        ) from exc
+    except CheckpointConflictError as exc:
+        raise _conflict(
+            "run_changed",
+            f"Run '{run_id}' changed while the message was being added; send it again.",
+        ) from exc
+    return {
+        "run_id": result.run_id,
+        "message_id": result.message_id,
+        "run_status": result.run_status,
+    }
+
+
 def not_found(run_id: str) -> HTTPException:
     """The one 404 of these routes: unknown and not-yours read the same."""
     return HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
@@ -252,6 +308,7 @@ def not_found(run_id: str) -> HTTPException:
 __all__ = [
     "cancel_over_http",
     "event_frame",
+    "message_over_http",
     "not_found",
     "public_event",
     "run_feed",

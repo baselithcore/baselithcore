@@ -12,7 +12,10 @@ from baselith.core.orchestration.autonomy import ApprovalPendingError
 from baselith.core.orchestration.checkpoint_errors import CheckpointConflictError
 from baselith.core.orchestration.checkpoint_lease import end_checkpoint_attempt
 from baselith.core.orchestration.checkpoint_principal import RunPrincipalScope
-from baselith.core.orchestration.checkpoint_scope import bind_checkpoint
+from baselith.core.orchestration.checkpoint_scope import (
+    bind_checkpoint,
+    save_checkpoint,
+)
 from baselith.core.orchestration.limits import (
     BudgetExceededError,
     LoopBudget,
@@ -411,7 +414,7 @@ class ExecutionMixin:
             )
             if checkpoint_mgr is not None:
                 checkpoint_mgr.update_budget(budget.snapshot())
-                await checkpoint_mgr.store.save(checkpoint_mgr.checkpoint)
+                await save_checkpoint(checkpoint_mgr)
             publish_run_event(
                 events_run_id,
                 EventType.HUMAN_REQUEST,

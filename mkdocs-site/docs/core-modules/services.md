@@ -618,10 +618,10 @@ Everything after `history` is keyword-only, and the return is the ordinary
 **Two paths, one contract.** `service_supports_messages(service)` decides:
 `service.generate_messages(...)` when the service advertises
 `supports_messages` **and** that method is callable, otherwise
-`render_as_prompt(history)` through the legacy `generate(prompt=...)`. The
-degraded path appends
-[`CONVERGENCE_NUDGE`](messages.md#degradation-render_as_prompt) whenever the
-history contains a `ToolResultBlock` — a flattened conversation has no
+`render_for_completion(history)` through the legacy `generate(prompt=...)`. It
+appends
+[`CONVERGENCE_NUDGE`](messages.md#degradation-render_as_prompt) when the
+history contains a `ToolResultBlock` and the user has not just spoken mid-run — a flattened conversation has no
 `tool_result` block to say the work came back, so without the instruction the
 model re-requests calls it has already been answered until the iteration cap.
 It loses the structure, not the conversation.

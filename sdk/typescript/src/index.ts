@@ -25,6 +25,7 @@ export type {
   RunEvent,
   RunEventData,
   RunHistoryPage,
+  RunMessageResult,
   RunResumeResult,
   WebhookCreated,
   WebhookCreateRequest,

@@ -54,11 +54,11 @@ from baselith.core.services.llm.exceptions import (
     StreamInterruptedError,
 )
 from baselith.core.services.llm.messages import (
-    CONVERGENCE_NUDGE,
     Message,
     ToolResultBlock,
     ToolUseBlock,
     render_as_prompt,
+    render_for_completion,
 )
 from baselith.core.services.llm.model_capabilities import configured_max_tokens
 from baselith.core.services.llm.rate_limit import acquire_llm_call_slot
@@ -209,9 +209,7 @@ async def _degrade_to_prompt(
         "llm_messages_degraded_to_prompt",
         extra={"model": model, "provider": service.config.provider},
     )
-    transcript = render_as_prompt(messages)
-    if any(isinstance(block, ToolResultBlock) for m in messages for block in m.content):
-        transcript = f"{transcript}\n\n{CONVERGENCE_NUDGE}"
+    transcript = render_for_completion(messages)
     return await generate_structured(
         service,
         transcript,

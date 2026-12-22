@@ -544,7 +544,9 @@ Both loop variants bound their resource use on long runs:
   conversation whose `tool_use` has no answering `tool_result`, so
   `compact_message_history()` shortens the *contents* of older blocks
   (`TextBlock.text`, `ToolResultBlock.content`) rather than removing anything.
-  Three things are left alone: a `ToolUseBlock` (it carries the correlation id
+  Four things are left alone: a message the user sent
+  [while the run was working](orchestration.md#a-message-from-the-user) (the text
+  loop's pass spares it as well), a `ToolUseBlock` (it carries the correlation id
   its result is paired by), any message holding a `ThinkingBlock` (so
   compaction starts after it and the oldest thinking blocks survive), and index
   `0` — the task itself, which the model would otherwise be left guessing at.
@@ -568,6 +570,8 @@ Both loop variants bound their resource use on long runs:
       opens on an assistant turn, so no `tool_result` loses its `tool_use`.
       The newest `keep_recent` messages stay verbatim; index `0` (the task) is
       never summarised and the system prompt is not in the history at all.
+      A message the user sent mid-run moves to the task, word for word, when its
+      turn is dropped: the summary is untrusted data, and the user's words are not.
     - **The summary is untrusted data.** The dropped span contains tool
       output, so the summary goes back as a *user* turn labelled
       `[conversation summary]` and wrapped in the `<untrusted_tool_output>`

@@ -87,7 +87,7 @@ export interface RunEvent extends RunEventFields {
 
 /** The declared fields of a {@link RunEvent}. */
 export interface RunEventFields {
-  /** `run_started`, `thought`, `tool_call`, `tool_result`, `memory`, `human`, `chunk`, `final`, `error`. */
+  /** `run_started`, `thought`, `tool_call`, `tool_result`, `memory`, `user_message`, `human`, `chunk`, `final`, `error`. */
   type: string;
   /** The SSE `id:` (the `AgentEvent` id). */
   id?: string;
@@ -112,6 +112,8 @@ export type RunEventData = {
     /** The result came from the checkpoint instead of a new call. */
     replayed?: boolean;
   };
+  /** The agent read a message sent with `messageRun`. The text is never sent. */
+  user_message: { message_id?: string };
   human: { tool_name?: string | null; category?: string | null };
   final: { intent?: string | null; response?: string };
   /** `error` is `cancelled` for a run an operator stopped. */
@@ -142,6 +144,19 @@ export interface RunCancelResult {
   /** `cancelled`: over now. `cancel_requested`: told to stop, the feed ends the run. */
   status: 'cancelled' | 'cancel_requested' | 'already_finished';
   delivered?: 'local' | 'broadcast' | null;
+}
+
+/**
+ * What `POST /agent/runs/{run_id}/messages` stored with the run.
+ *
+ * `message_id` comes back in a `user_message` event when the agent reads the
+ * message; a run that ends without it did not.
+ */
+export interface RunMessageResult {
+  run_id: string;
+  message_id: string;
+  /** `awaiting_approval`: read once the run is resumed. */
+  run_status: 'running' | 'awaiting_approval';
 }
 
 /** Version-ascending snapshot summaries (`GET /runs/{run_id}/history`). */

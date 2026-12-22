@@ -217,6 +217,15 @@ class LoopBudget:
             return "max_seconds"
         return self.parent.exhausted() if self.parent is not None else None
 
+    def allows_iteration(self) -> bool:
+        """Whether one more :meth:`tick` would pass, here and in every parent."""
+        if (
+            self.exhausted() is not None
+            or self.iterations >= self.limits.max_iterations
+        ):
+            return False
+        return self.parent is None or self.parent.allows_iteration()
+
     def tick(self) -> None:
         """Advance one iteration. Raises if iteration or deadline cap reached."""
         self.check_deadline()

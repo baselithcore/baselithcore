@@ -825,7 +825,10 @@ is `tool_hooks.args`, `success` says whether the views are granted and
 the request during which the grant happened to be resolved did not decide
 it, so the registry builds the `AuditEvent` itself with `user_id="system"`
 and no tenant and hands it to `AuditLogger.log_event`, which does not fill
-in the request-bound identity the way `log` does. The full list of events
+in the request-bound identity the way `log` does. A run has two:
+`RUN_CANCEL` (`run.cancel`) and `RUN_MESSAGE` (`run.message`), one per request to
+stop it or to [tell it something](orchestration.md#a-message-from-the-user), refused
+ones included; the message's id and length are recorded, its text is not. The full list of events
 and their sources is in
 [Audit Trail › What gets recorded](audit-trail.md#what-gets-recorded).
 

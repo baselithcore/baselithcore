@@ -41,6 +41,7 @@ import type {
   RunCancelResult,
   RunEvent,
   RunHistoryPage,
+  RunMessageResult,
   RunResumeResult,
   WebhookCreated,
   WebhookCreateRequest,
@@ -253,6 +254,27 @@ export class BaselithClient extends Transport {
       body: { reason: opts.reason ?? null },
     });
     return (await res.json()) as RunCancelResult;
+  }
+
+  /**
+   * Tell a run you started something while it works.
+   *
+   * The agent reads it before its next model call, or before it answers. The
+   * feed of {@link attachRun} then carries a `user_message` event with the
+   * returned `message_id`; a run that ends without it did not read it.
+   */
+  async messageRun(
+    runId: string,
+    message: string,
+    opts: { idempotencyKey?: string } = {}
+  ): Promise<RunMessageResult> {
+    const res = await this.request('POST', '/agent/runs/{run_id}/messages', {
+      pathParams: { run_id: runId },
+      body: { message },
+      idempotencyKey: opts.idempotencyKey ?? crypto.randomUUID(),
+      unsafe: true,
+    });
+    return (await res.json()) as RunMessageResult;
   }
 
   // --- Approvals ---

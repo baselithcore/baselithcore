@@ -30,6 +30,7 @@ Python names are listed; the TypeScript client uses the camelCase spelling
 | Async run | `wait_for_run` (polls `get_agent_run`) | —                                                   | API key / bearer |
 | Own runs  | `attach_run` (SSE → `RunEvent`)        | `GET /v1/agent/runs/{run_id}/events`                | API key / bearer |
 | Own runs  | `cancel_run`                           | `POST /v1/agent/runs/{run_id}/cancel`               | API key / bearer |
+| Own runs  | `message_run`                          | `POST /v1/agent/runs/{run_id}/messages`             | API key / bearer |
 | Runs      | `stream_run_events` (SSE → `RunEvent`) | `GET /v1/runs/{run_id}/events`                      | admin Basic      |
 | Runs      | `get_run_history` (paginated)          | `GET /v1/runs/{run_id}/history`                     | admin Basic      |
 | Approvals | `list_approvals` (paginated)           | `GET /v1/approvals`                                 | admin Basic      |
@@ -44,7 +45,7 @@ Python names are listed; the TypeScript client uses the camelCase spelling
 
 Run events are typed. In Python each frame is a subclass of `RunEvent`
 (`RunStartedEvent`, `ThoughtEvent`, `ToolCallEvent`, `ToolResultEvent`,
-`ApprovalRequestedEvent`, `RunFinalEvent`, `RunErrorEvent`) with named
+`UserMessageEvent`, `ApprovalRequestedEvent`, `RunFinalEvent`, `RunErrorEvent`) with named
 properties, so `match event: case ToolCallEvent(tool_name=name)` works. In
 TypeScript `isKnownRunEvent(event)` narrows to `KnownRunEvent`, a union
 discriminated on `type`. An event type the SDK does not know stays a plain
@@ -275,6 +276,29 @@ an unknown one. The callback is not called when the server names no run
 `chat_stream` before it ends does. An `error` event from `attach_run` carries a code, never the
 text of an exception; see
 [REST › Stop or follow your own run](rest.md#stop-or-follow-your-own-run).
+
+To correct the run instead of stopping it, send it a message:
+
+```python
+sent = client.message_run(run[0], "Only the 2025 figures")
+for event in client.attach_run(run[0]):
+    if isinstance(event, UserMessageEvent) and event.message_id == sent.message_id:
+        print("the agent has read it")
+```
+
+```typescript
+const sent = await client.messageRun(runId, "Only the 2025 figures");
+for await (const event of client.attachRun(runId)) {
+  if (isKnownRunEvent(event) && event.type === "user_message" &&
+      event.data.message_id === sent.message_id) console.log("the agent has read it");
+}
+```
+
+The call returns when the message is stored with the run; the event says that the
+agent read it (attach before sending if the server runs without the Redis bridge, or
+the event may be gone by then). A refusal is a `BaselithAPIError` whose `code` tells the cases apart
+([REST › Correct a run while it works](rest.md#correct-a-run-while-it-works)). Both
+clients send an `Idempotency-Key`, so a retry does not say it twice.
 
 ### Async runs, run events, approvals and webhooks
 

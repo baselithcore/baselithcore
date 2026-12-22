@@ -4,6 +4,8 @@ import json
 
 import httpx
 import pytest
+from baselith_sdk import BaselithError, UserMessageEvent
+from baselith_sdk.run_events import typed_run_event
 from test_resources import _EVENTS, Recorder, aclient, ok, sync
 
 
@@ -67,3 +69,28 @@ async def test_async_owner_run_calls():
         result = await c.cancel_run(seen[0])
     assert rec.last.url.path == "/v1/agent/runs/chat-7/cancel"
     assert events[-1].is_terminal and result.status == "cancelled"
+
+
+def test_message_run_posts_the_text_once():
+    accepted = {"run_id": "r1", "message_id": "m1", "run_status": "running"}
+    rec = Recorder(httpx.Response(202, json=accepted))
+    with sync(rec) as c:
+        result = c.message_run("r1", "use metres", idempotency_key="k1")
+    assert rec.last.url.path == "/v1/agent/runs/r1/messages"
+    assert json.loads(rec.last.content) == {"message": "use metres"}
+    assert rec.last.headers["idempotency-key"] == "k1"
+    assert (result.message_id, result.run_status) == ("m1", "running")
+
+
+async def test_async_message_run_is_not_resent_after_a_5xx():
+    rec = Recorder(httpx.Response(502), httpx.Response(202, json={}))
+    async with aclient(rec) as c:
+        with pytest.raises(BaselithError):
+            await c.message_run("r1", "use metres")
+    assert len(rec.requests) == 1 and rec.last.headers["idempotency-key"]
+
+
+def test_the_read_event_is_typed():
+    event = typed_run_event({"type": "user_message", "data": {"message_id": "m1"}})
+    assert isinstance(event, UserMessageEvent) and event.message_id == "m1"
+    assert not event.is_terminal

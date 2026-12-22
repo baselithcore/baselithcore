@@ -31,6 +31,7 @@ from .models import (
     RunCancelResult,
     RunEvent,
     RunHistoryPage,
+    RunMessageResult,
     RunResumeResult,
     WebhookCreated,
     WebhookCreateRequest,
@@ -48,6 +49,7 @@ from .run_events import (
     ThoughtEvent,
     ToolCallEvent,
     ToolResultEvent,
+    UserMessageEvent,
 )
 from .version import __version__
 
@@ -74,8 +76,10 @@ __all__ = [
     "ThoughtEvent",
     "ToolCallEvent",
     "ToolResultEvent",
+    "UserMessageEvent",
     "Page",
     "RunHistoryPage",
+    "RunMessageResult",
     "PendingApproval",
     "ApprovalPage",
     "ApprovalDecisionRequest",

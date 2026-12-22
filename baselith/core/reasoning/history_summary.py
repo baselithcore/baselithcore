@@ -14,7 +14,9 @@ Invariants the summary path keeps:
   starts at an assistant turn, so every ``tool_use`` left in the history is
   still answered by the ``tool_result`` turn that follows it.
 * **The task stays** — index ``0`` (the user's task) is never summarised; the
-  system prompt is not part of the history at all.
+  system prompt is not part of the history at all. A message the user sent while
+  the run was working is part of the task: it moves there, word for word, when
+  the turn that carried it is dropped.
 * **Untrusted by construction** — the dropped span contains tool output, so
   the summary is injected as a *user* turn, wrapped in the untrusted-content
   envelope, under a label saying what it is. It never enters the system role.
@@ -180,6 +182,27 @@ def _drop_boundary(history: list[Message], start: int, keep_recent: int) -> int:
     return max(cut, start)
 
 
+def _with_user_messages(task: Message, dropped: list[Message]) -> Message:
+    """``task`` followed by what the user added in the ``dropped`` turns.
+
+    The summary is labelled untrusted data, which an instruction from the user
+    is not: summarised with the rest, it would stop being one.
+    """
+    from dataclasses import replace
+
+    from baselith.core.orchestration.run_inbox import is_framed
+    from baselith.core.services.llm.messages import TextBlock
+
+    added = [
+        block
+        for message in dropped
+        if message.role == "user"
+        for block in message.content
+        if isinstance(block, TextBlock) and is_framed(block.text)
+    ]
+    return replace(task, content=[*task.content, *added]) if added else task
+
+
 async def summarize_message_history(
     history: list[Message],
     llm: Any,
@@ -255,9 +278,8 @@ async def summarize_message_history(
     )
     # The kept tail's thinking blocks were signed over the turns just folded
     # into the summary; replaying them would fail the provider's history check.
-    return strip_thinking(
-        [history[0], _summary_message(summary), *history[cut:]], start=1
-    )
+    task = _with_user_messages(history[0], history[first:cut])
+    return strip_thinking([task, _summary_message(summary), *history[cut:]], start=1)
 
 
 async def compact_history_for_loop(

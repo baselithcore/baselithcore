@@ -157,7 +157,8 @@ honour `Last-Event-ID` (see
 Without one the stream is still a checkpointed run when a store is configured,
 under a generated `chat-…` id. No request can resume it by key, but the route
 returns the id (`X-Baselith-Run-Id`), so the user who started it can
-[stop it or follow it](../api/rest.md#stop-or-follow-your-own-run). It is a
+[stop it, follow it](../api/rest.md#stop-or-follow-your-own-run) or
+[correct it](../api/rest.md#correct-a-run-while-it-works). It is a
 `ChatStream` too (`mode="fresh"`, `run_id=None` without a store), so `sources` is
 available either way.
 

@@ -16,6 +16,7 @@ from baselith.core.orchestration.run_events import (
     reset_run_event_stream,
     stream_run_events,
 )
+from baselith.core.orchestration.run_inbox import RunInbox, new_entry
 
 pytestmark = [pytest.mark.contract]
 
@@ -45,6 +46,13 @@ class _Tool:
         return {"response": "done"}
 
 
+class _Told:
+    async def handle(self, query: str, context: dict[str, Any]) -> dict[str, Any]:
+        await context["checkpoint"].add_user_message(new_entry("m1", "x"))
+        RunInbox(context["checkpoint"]).take()
+        return {"response": "done"}
+
+
 class _Boom:
     async def handle(self, query: str, context: dict[str, Any]) -> dict[str, Any]:
         raise RuntimeError("boom")
@@ -69,7 +77,7 @@ async def _events(handler: Any) -> list[Any]:
 
 async def test_every_published_key_has_a_property_with_its_value(sdk) -> None:
     seen: set[str] = set()
-    for handler in (_Tool(), _Boom(), _Gated()):
+    for handler in (_Tool(), _Told(), _Boom(), _Gated()):
         for event in await _events(handler):
             wire = event.model_dump(mode="json")
             typed = sdk.typed_run_event(wire)
@@ -82,6 +90,7 @@ async def test_every_published_key_has_a_property_with_its_value(sdk) -> None:
         "run_started",
         "tool_call",
         "tool_result",
+        "user_message",
         "final",
         "error",
         "human",
