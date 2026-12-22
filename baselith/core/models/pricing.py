@@ -200,39 +200,35 @@ def qualified_model_id(provider: str | None, model: str) -> str:
 
 # Date of the most recent vendor price table DEFAULT_PRICING was checked
 # against. Consumers (e.g. dashboards) display this instead of hand-syncing a
-# copy. It is NOT a full re-verification of every row. The 2026-12-20 pass
-# covered only the Google rows (read from the Gemini Developer API pricing page
-# and its deprecations page, both listed beside the rows). The 2026-11-03 pass
-# covered only claude-opus-5-5, claude-fable-5-2, claude-mythos-5-2, the
-# claude-mythos-5-1 cache-read rate, claude-sonnet-5-5 and claude-haiku-5-5
-# (plus the 1.25x cache-write / 0.5x batch multipliers). The other Anthropic
-# rows were last verified on 2026-09-13; the other vendors' rows carry over
-# from the 2026-05-16 snapshot unless their row says otherwise.
-PRICING_AS_OF: Final[str] = "2026-12-20"
+# copy. It is NOT a full re-verification of every row. The 2026-12-22 pass
+# re-read the Google rows and the OpenAI Standard text list (pages named by the
+# rows). The 2026-11-03 pass covered only claude-opus-5-5, claude-fable-5-2,
+# claude-mythos-5-2, the claude-mythos-5-1 cache read, claude-sonnet-5-5 and
+# claude-haiku-5-5 (plus the cache-write / batch multipliers). The other
+# Anthropic rows date from 2026-09-13; no pass covers gpt-5.
+PRICING_AS_OF: Final[str] = "2026-12-22"
 
 # Google Gemini rate cards shared by several ids below. Standard tier, paid,
 # USD per 1M tokens, read from https://ai.google.dev/gemini-api/docs/pricing on
-# 2026-12-20; the page lists one card per model and its output rate already
-# includes thinking tokens. Only generateContent text models are listed. Notes
-# that apply to every Google row:
+# 2026-12-20 and 2026-12-22; the page lists one card per model and its output
+# rate already includes thinking tokens. Only generateContent text models are
+# listed. Notes that apply to every Google row:
 #
 # * Cache reads are named explicitly: Gemini 4 bills them at 0.05x input and
 #   the Gemini 3 / 2.5 text rows at 0.1x, so no row leans on a derivation.
-# * Cache writes keep the derived default and nothing reads it: the API's
-#   usage metadata has no cache-write bucket (explicit caching bills storage by
-#   the token-hour, which is not a token rate and is not modelled). Gemini 4
-#   starts billing cache writes at 1.25x input on 2027-01-12, which is that
-#   same default.
+# * Cache writes keep the derived default and nothing reads it: the API's usage
+#   metadata has no cache-write bucket (explicit caching bills storage by the
+#   token-hour, not modelled). Gemini 4 bills cache writes at 1.25x input from
+#   2027-01-12, which is that same default.
 # * Batch and Flex are half the Standard rates, which is the default
 #   ``batch_multiplier``. Priority is dearer and is not modelled.
 # * Rows with an audio input rate (gemini-3.1-flash-lite, gemini-3-flash-preview,
 #   gemini-2.5-flash-lite) carry the text / image / video rate; audio prompt
-#   tokens bill higher and are not reported apart, so an audio-heavy prompt is
-#   under-estimated.
+#   tokens are not reported apart, so an audio-heavy prompt is under-estimated.
 # * gemini-3.8-flash and gemini-3.6-flash are half price through 2026-12-31
-#   (0.75 / 3.75, cache read 0.075). The rows carry the standing rate from
-#   2027-01-01, which over-states the last eleven days of 2026: the safe side
-#   of a budget gate.
+#   (0.75 / 3.75, cache read 0.075); the rows carry the standing rate from
+#   2027-01-01, over-stating the last days of 2026: the safe side of a budget gate.
+_GEMINI_4_CARBON = ModelPrice(4.0, 20.0, cache_read_usd_per_million=0.20)
 _GEMINI_FLASH = ModelPrice(1.50, 7.50, cache_read_usd_per_million=0.15)
 _GEMINI_FLASH_LITE_3_5 = ModelPrice(0.30, 2.50, cache_read_usd_per_million=0.03)
 # Prompts over 200,000 tokens bill the whole request on the second card.
@@ -243,6 +239,40 @@ _GEMINI_PRO_3_1 = ModelPrice(
     long_prompt_threshold_tokens=200_000,
     long_prompt_price=ModelPrice(4.0, 18.0, cache_read_usd_per_million=0.40),
 )
+
+
+# OpenAI rate cards, Standard tier, USD per 1M tokens, read on 2026-12-22 from
+# https://developers.openai.com/api/docs/pricing by two independent readers who
+# agreed on every figure. A request over 272,000 input tokens (cached counted)
+# bills ALL its tokens on the Long card. Batch and Flex are half price (the
+# default ``batch_multiplier``); Fast, Ultrafast and regional processing (+10%)
+# are not modelled, so those calls are under-estimated. The pro models show a
+# dash for cached input and keep the derived default. Cyber, law, healthcare and
+# rosalind configs, ``chat-latest`` and fine-tunes (``ft:``) have no row.
+def _openai_card(
+    short: tuple[float, float | None, float],
+    long: tuple[float, float | None, float] | None = None,
+) -> ModelPrice:
+    """A Standard-tier card from ``(input, cached input, output)`` per card."""
+    if long is None:
+        return ModelPrice(short[0], short[2], cache_read_usd_per_million=short[1])
+    return ModelPrice(
+        short[0],
+        short[2],
+        cache_read_usd_per_million=short[1],
+        long_prompt_threshold_tokens=272_000,
+        long_prompt_price=_openai_card(long),
+    )
+
+
+_GPT_6_ASTRA = _openai_card((8.0, 0.40, 40.0), (16.0, 0.80, 60.0))
+_GPT_6_SOL = _openai_card((2.0, 0.10, 10.0), (4.0, 0.20, 15.0))
+_GPT_5_5 = _openai_card((5.0, 0.50, 30.0), (10.0, 1.00, 45.0))
+_GPT_PRO = _openai_card((30.0, None, 180.0), (60.0, None, 270.0))
+_GPT_4_1 = _openai_card((2.0, 0.50, 8.0))
+_GPT_4_1_MINI = _openai_card((0.40, 0.10, 1.60))
+_GPT_4O = _openai_card((2.5, 1.25, 10.0))
+_GPT_4O_MINI = _openai_card((0.15, 0.075, 0.60))
 
 DEFAULT_PRICING: Final[Mapping[str, ModelPrice]] = {
     # Anthropic ($/1M tokens, input/output), first-party list prices. Cache
@@ -287,17 +317,48 @@ DEFAULT_PRICING: Final[Mapping[str, ModelPrice]] = {
         long_prompt_price=ModelPrice(0.50, 2.50),
     ),
     "claude-haiku-4-5": ModelPrice(1.0, 5.0),
-    # OpenAI
+    # OpenAI: every row but gpt-5 was read on 2026-12-22. The cache read is not
+    # 0.1x everywhere: gpt-4o and 4o-mini bill half the input rate, gpt-4.1 a
+    # quarter (the derived default under-charged them 5x and 2.5x); gpt-6 / 5.x
+    # bill 0.05x-0.1x.
+    "gpt-6.3-astra": _GPT_6_ASTRA,
+    "gpt-6.2-astra": _GPT_6_ASTRA,
+    "gpt-6-astra": _openai_card((10.0, 1.00, 50.0), (20.0, 2.00, 75.0)),
+    "gpt-6.2-sol": _GPT_6_SOL,
+    "gpt-6.1-sol": _GPT_6_SOL,
+    "gpt-6-sol": _openai_card((2.0, 0.20, 10.0), (4.0, 0.40, 15.0)),
+    "gpt-6.1-terra": _openai_card((1.0, 0.05, 5.0), (2.0, 0.10, 7.5)),
+    "gpt-6-luna": _openai_card((0.10, 0.01, 0.50), (0.20, 0.02, 0.75)),
+    "gpt-5.6-sol": _GPT_5_5,
+    "gpt-5.6-terra": _openai_card((2.0, 0.20, 12.0), (4.0, 0.40, 18.0)),
+    "gpt-5.6-luna": _openai_card((0.20, 0.02, 1.20), (0.40, 0.04, 1.80)),
+    "gpt-5.5": _GPT_5_5,
+    "gpt-5.5-pro": _GPT_PRO,
+    "gpt-5.4": _openai_card((2.5, 0.25, 15.0), (5.0, 0.50, 22.5)),
+    "gpt-5.4-pro": _GPT_PRO,
+    "gpt-5.4-mini": _openai_card((0.75, 0.075, 4.5)),
+    "gpt-5.4-nano": _openai_card((0.20, 0.02, 1.25)),
+    "gpt-5.2": _openai_card((1.75, 0.175, 14.0)),
+    "gpt-5.2-pro": _openai_card((21.0, None, 168.0)),
+    "gpt-5.1": _openai_card((1.25, 0.125, 10.0)),
+    # gpt-5 is not on the current list: its 2026-05 figure stays, on the dear side.
     "gpt-5": ModelPrice(10.0, 30.0),
-    # gpt-6-luna: $0.10 in / $0.50 out, cached input $0.01 (= the derived 0.1x),
-    # confirmed by the operator against the OpenAI price list on 2026-10-14.
-    "gpt-6-luna": ModelPrice(0.10, 0.50),
-    "gpt-4o": ModelPrice(2.50, 10.0),
-    "gpt-4o-mini": ModelPrice(0.15, 0.60),
-    # Google: every row was read on 2026-12-20 from
+    "gpt-4.1": _GPT_4_1,
+    "gpt-4.1-mini": _GPT_4_1_MINI,
+    "gpt-4o": _GPT_4O,
+    "gpt-4o-mini": _GPT_4O_MINI,
+    # The four dated ids the page's fine-tuning list names bill at their alias's
+    # card. Exact rows, not a suffix rule: snapshots of one family have been
+    # priced apart (gpt-4o-2024-05-13 charged twice the input rate); others stay
+    # unpriced.
+    "gpt-4.1-2025-04-14": _GPT_4_1,
+    "gpt-4.1-mini-2025-04-14": _GPT_4_1_MINI,
+    "gpt-4o-2024-08-06": _GPT_4O,
+    "gpt-4o-mini-2024-07-18": _GPT_4O_MINI,
+    # Google: every row was read on 2026-12-20 and again on 2026-12-22 from
     # https://ai.google.dev/gemini-api/docs/pricing; the notes above the
     # shared cards apply to all of them.
-    "gemini-4-carbon": ModelPrice(4.0, 20.0, cache_read_usd_per_million=0.20),
+    "gemini-4-carbon": _GEMINI_4_CARBON,
     "gemini-4-neon": ModelPrice(3.0, 15.0, cache_read_usd_per_million=0.15),
     "gemini-4-hydrogen": ModelPrice(1.50, 7.50, cache_read_usd_per_million=0.075),
     "gemini-helium": ModelPrice(1.50, 7.50, cache_read_usd_per_million=0.075),
@@ -311,11 +372,14 @@ DEFAULT_PRICING: Final[Mapping[str, ModelPrice]] = {
     "gemini-3.1-pro-preview-customtools": _GEMINI_PRO_3_1,
     "gemini-3-flash-preview": ModelPrice(0.50, 3.0, cache_read_usd_per_million=0.05),
     "gemini-2.5-flash-lite": ModelPrice(0.10, 0.40, cache_read_usd_per_million=0.01),
-    # Shut down on 2026-12-01. The endpoints still answer, routed to the
-    # replacement "at Gemini 3.8 Flash rates" and "at Gemini 3.5 Flash-Lite
-    # rates" (https://ai.google.dev/gemini-api/docs/deprecations), so that is
-    # what these ids bill. They used to carry the 2.5 list prices. Retired ids
-    # without a stated routed rate (gemini-2.0-*, gemini-3.7-flash) have no row.
+    # Shut down on 2026-12-01 (gemini-4-argon on 2026-12-15). The endpoints
+    # still answer, routed to the replacement "at Gemini 3.8 Flash rates", "at
+    # Gemini 3.5 Flash-Lite rates" and "at Gemini Carbon rates"
+    # (https://ai.google.dev/gemini-api/docs/deprecations), so that is what
+    # these ids bill. The 2.5 pair used to carry the 2.5 list prices. Retired
+    # ids whose page states no routed rate (gemini-2.0-*, gemini-3.7-flash,
+    # gemini-3.5-flash) have no row.
+    "gemini-4-argon": _GEMINI_4_CARBON,
     "gemini-2.5-pro": _GEMINI_FLASH,
     "gemini-2.5-flash": _GEMINI_FLASH_LITE_3_5,
     # Local models need no rows: every ``<local-provider>/<model>`` id is

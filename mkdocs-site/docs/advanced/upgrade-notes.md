@@ -15,6 +15,40 @@ v0.4.0 module moves, see the [Migration Guide](migration-guide.md).
 
 ---
 
+## OpenAI rows are priced, and cost figures for some models change
+
+1. **The current OpenAI models have rows.** The table held four OpenAI rows, so
+   `gpt-5.5`, `gpt-5.4`, the `gpt-6.x` families and the rest billed at
+   `UNKNOWN_PRICE` (100 USD per million tokens), which under the default policy
+   closes a tenant or per-run budget at once. They now price at OpenAI's
+   Standard list; see [Models, Pricing](../core-modules/models.md#pricing) for
+   the rows.
+2. **`gpt-4o` and `gpt-4o-mini` cost more on a cached prompt.** Their cache read
+   is half the input rate, and the table derived a tenth, so the cached part of
+   a prompt was billed five-fold low. A turn of 200 fresh, 20,000 cached and 500
+   output tokens now reports about three times the cost it did on `gpt-4o`, which
+   is the real figure; a tenant cap on it is reached earlier. `gpt-4.1` was
+   affected the same way, at 2.5-fold on the cached part.
+3. **A prompt over 272,000 tokens bills the Long card** on the models that publish
+   one (`gpt-5.4` and later, `gpt-6.x`): input about twice the short rate and
+   output one and a half times. Short prompts are unchanged.
+4. **Four dated OpenAI ids have rows.** `gpt-4o-2024-08-06`,
+   `gpt-4o-mini-2024-07-18`, `gpt-4.1-2025-04-14` and `gpt-4.1-mini-2025-04-14`
+   price as their alias; they used to bill at `UNKNOWN_PRICE`. Any other dated
+   id (`gpt-4o-2024-11-20`, `gpt-5.5-2026-04-23`) still has no row, because
+   snapshots of one family have been priced apart, so configure the alias; your
+   own code can price a snapshot by passing `table=`. A fine-tuned `ft:` id has
+   none either: it bills on its own card.
+5. **`gemini-4-argon` carries the Carbon rates**, the rate Google bills its
+   requests at since the 2026-12-15 shutdown. The other Google rows were read
+   again and did not change. `PRICING_AS_OF` is now `2026-12-22`.
+6. **What this does not cover:** Fast, Ultrafast and regional processing on
+   OpenAI are dearer than the rows and are not modelled, so a call on them is
+   under-estimated. No call was made to either vendor; the rows come from
+   their published lists.
+
+---
+
 ## The Gemini SDK range reaches google-genai 3.x
 
 1. **`baselith-core[gemini]` accepts `google-genai>=1.16.0,<4.0`.** The upper

@@ -179,9 +179,59 @@ a mostly cached prompt is still a long one, and a prompt of exactly 100,000
 tokens still bills the cheap card. A reader that shows one flat rate, such as a
 price list, shows the cheap card; `estimate` and `estimate_cost` apply the tier.
 
+**OpenAI rows.** The table prices the OpenAI text models at their Standard-tier
+list rates (USD per 1M tokens), read from OpenAI's pricing page on 2026-12-22 by
+two independent readers that agreed on every row. A request over 272,000 input
+tokens (cached input counted) bills the whole request, output included, on the
+Long card; the families that publish none have a single card.
+
+| Row | Input / output | Cache read | Long card (over 272,000) |
+|---|---|---|---|
+| `gpt-6.3-astra`, `gpt-6.2-astra` | 8 / 40 | 0.40 | 16 / 60, cache 0.80 |
+| `gpt-6-astra` | 10 / 50 | 1.00 | 20 / 75, cache 2.00 |
+| `gpt-6.2-sol`, `gpt-6.1-sol` | 2 / 10 | 0.10 | 4 / 15, cache 0.20 |
+| `gpt-6-sol` | 2 / 10 | 0.20 | 4 / 15, cache 0.40 |
+| `gpt-6.1-terra` | 1 / 5 | 0.05 | 2 / 7.50, cache 0.10 |
+| `gpt-6-luna` | 0.10 / 0.50 | 0.01 | 0.20 / 0.75, cache 0.02 |
+| `gpt-5.6-sol`, `gpt-5.5` | 5 / 30 | 0.50 | 10 / 45, cache 1.00 |
+| `gpt-5.6-terra` | 2 / 12 | 0.20 | 4 / 18, cache 0.40 |
+| `gpt-5.6-luna` | 0.20 / 1.20 | 0.02 | 0.40 / 1.80, cache 0.04 |
+| `gpt-5.4` | 2.50 / 15 | 0.25 | 5 / 22.50, cache 0.50 |
+| `gpt-5.5-pro`, `gpt-5.4-pro` | 30 / 180 | derived | 60 / 270 |
+| `gpt-5.4-mini` | 0.75 / 4.50 | 0.075 | none |
+| `gpt-5.4-nano` | 0.20 / 1.25 | 0.02 | none |
+| `gpt-5.2` | 1.75 / 14 | 0.175 | none |
+| `gpt-5.2-pro` | 21 / 168 | derived | none |
+| `gpt-5.1` | 1.25 / 10 | 0.125 | none |
+| `gpt-4.1` | 2 / 8 | 0.50 | none |
+| `gpt-4.1-mini` | 0.40 / 1.60 | 0.10 | none |
+| `gpt-4o` | 2.50 / 10 | 1.25 | none |
+| `gpt-4o-mini` | 0.15 / 0.60 | 0.075 | none |
+
+The cache-read rate is not a tenth of input on every row, which is why each row
+names it: `gpt-4o` and `gpt-4o-mini` charge half the input rate and `gpt-4.1` a
+quarter, where the derived default under-charged the cached part of a prompt
+five- and 2.5-fold. The pro models show a dash for the cached-input rate on the
+vendor's page and keep the derived default. What is not modelled errs low: Fast
+and Ultrafast processing are dearer, and regional processing adds 10%; cache
+writes keep the derived `1.25 ×`, which no OpenAI provider path reports. Batch
+and Flex are half price on both cards, the default `0.5 ×` multiplier.
+`gpt-5` is not on the current list; its older row stays, on the dear side,
+until an operator shows the id is retired. The cyber, law, healthcare and
+rosalind configs, `chat-latest` and fine-tuned snapshots have no row, and an
+`ft:` id never prices from its base model. OpenAI's dated ids are exact rows,
+not a suffix rule: `gpt-4o-2024-08-06`, `gpt-4o-mini-2024-07-18`,
+`gpt-4.1-2025-04-14` and `gpt-4.1-mini-2025-04-14`, the four the vendor's
+fine-tuning list names, bill at their alias's card, and any other dated id
+(`gpt-4o-2024-11-20`, `gpt-5.5-2026-04-23`) stays unpriced until it has a row.
+Snapshots of one family have been priced apart (`gpt-4o-2024-05-13` charged
+twice the input rate of `gpt-4o-2024-08-06`), so pricing any dated id as its
+alias could under-estimate where a budget gate cannot see it.
+
 **Gemini rows.** The table prices the current Gemini text models at their
 Standard-tier list rates (USD per 1M tokens; the output rate already includes
-thinking tokens), read from Google's pricing page on 2026-12-20:
+thinking tokens), read from Google's pricing page on 2026-12-20 and read again
+on 2026-12-22, when every row agreed:
 
 | Row | Input / output | Cache read |
 |---|---|---|
@@ -213,8 +263,10 @@ rows, not hidden in them:
 - `gemini-2.5-pro` and `gemini-2.5-flash` were shut down on 2026-12-01. Google
   still answers them, routed to `gemini-3.8-flash` and `gemini-3.5-flash-lite`
   at those models' rates, so the two ids now carry those rates (they used to
-  carry the 2.5 list prices). Other retired ids (`gemini-2.0-*`,
-  `gemini-3.7-flash`, `gemini-4-argon`) have no row.
+  carry the 2.5 list prices). `gemini-4-argon` was shut down on 2026-12-15 and
+  is routed to `gemini-4-carbon` at its rates, so it carries them too. Retired
+  ids whose page states no routed rate (`gemini-2.0-*`, `gemini-3.7-flash`,
+  `gemini-3.5-flash`) have no row.
 
 An id with no row is not guessed from a neighbour: `gemini-2.0-flash`,
 `gemini-3.1-flash-lite-preview` and `gemini-3.8-flash-tts` are all unpriced, and
@@ -243,15 +295,14 @@ cache_write_tokens=0, batch=False) -> float`. A negative token count raises
   sites read it, and your own code can pass `table=` to `estimate_cost` or
   `get_price` to price with negotiated rates.
 - `PRICING_AS_OF` — the date of the most recent vendor price table that
-  `DEFAULT_PRICING` was checked against (ISO string, currently `2026-12-20`).
+  `DEFAULT_PRICING` was checked against (ISO string, currently `2026-12-22`).
   Display this in dashboards/reports instead of hand-syncing a copy. It is
-  **not** a re-verification of every row. The 2026-12-20 pass covered the
-  Google rows only. The 2026-11-03 pass covered
+  **not** a re-verification of every row. The 2026-12-22 pass re-read the
+  Google rows and the OpenAI Standard text list. The 2026-11-03 pass covered
   `claude-opus-5-5`, `claude-fable-5-2`, `claude-mythos-5-2`, the
   `claude-mythos-5-1` cache-read rate, `claude-sonnet-5-5` and
   `claude-haiku-5-5`. The other Anthropic rows were last verified on
-  2026-09-13, and the other vendors' rows carry over from the 2026-05-16
-  snapshot unless their row says otherwise. The comment beside the constant in
+  2026-09-13, and `gpt-5` is covered by no pass. The comment beside the constant in
   `pricing.py` lists the coverage of each pass.
 - `UNKNOWN_PRICE` — a deliberately high fallback so missing entries are visible.
 - `LOCAL_PROVIDERS` / `LOCAL_PRICE` / `qualified_model_id(provider, model)` —

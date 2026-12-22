@@ -151,6 +151,12 @@ class TestRetiredIdsBillAtTheirReplacement:
         assert get_price("gemini-2.5-flash-lite") != get_price("gemini-2.5-flash")
 
 
+def test_the_retired_argon_id_bills_at_the_rate_the_page_names() -> None:
+    """Routed to Carbon on 2026-12-15 "at Gemini Carbon rates" (deprecations)."""
+    assert get_price("gemini-4-argon") is DEFAULT_PRICING["gemini-4-carbon"]
+    assert is_priced("gemini-4-argon") is True
+
+
 @pytest.fixture
 def isolated_policy(monkeypatch):
     ce_mod._warned_unknown_model_ids.clear()
@@ -166,7 +172,6 @@ UNPRICED = [
     "gemini-2.0-flash",  # shut down 2026-06-01; no routed rate is published
     "gemini-2.0-flash-lite",
     "gemini-3.7-flash",  # routes to 3.8 Flash, rate not stated
-    "gemini-4-argon",  # routed to Carbon on 2026-12-15, retired
     "gemini-3.1-flash-lite-preview",  # a suffix is a different model
     "gemini-3.8-flash-8b",
     "gemini-3.1-pro-preview-customtools-2",

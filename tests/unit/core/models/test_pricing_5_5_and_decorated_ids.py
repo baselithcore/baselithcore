@@ -46,7 +46,7 @@ def test_published_rates(model, rates):
 
 
 def test_pricing_snapshot_date_is_the_source_table():
-    assert PRICING_AS_OF == "2026-12-20"
+    assert PRICING_AS_OF == "2026-12-22"
 
 
 @pytest.mark.parametrize(

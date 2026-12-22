@@ -12,8 +12,8 @@ overcharge.
 
 The numbers below are the reviewer's measurement: 200 fresh + 20 000 cached
 input tokens and 500 output tokens is $0.0454 as shipped versus $0.0094
-cache-aware on ``claude-sonnet-5`` (4.8x), $0.00333 versus $0.00063 on
-``gpt-4o-mini`` (5.3x).
+cache-aware on ``claude-sonnet-5`` (4.8x). On ``gpt-4o-mini``, whose cache read is half the
+input rate rather than a tenth, it is $0.00333 versus $0.00183 (1.8x).
 """
 
 from __future__ import annotations
@@ -131,7 +131,7 @@ class TestThePriceOfTheReviewersCall:
             "gpt-4o-mini", CACHED_TURN.prompt_tokens, CACHED_TURN.output_tokens
         )
 
-        assert conflated / cache_aware == pytest.approx(5.29, abs=0.01)
+        assert conflated / cache_aware == pytest.approx(1.82, abs=0.01)
 
 
 class TestTheResolverKeepsTheBucketsApart:

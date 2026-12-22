@@ -58,7 +58,7 @@ def test_a_cached_agent_turn_is_priced_at_the_published_rate() -> None:
 
 def test_models_without_a_published_rate_still_derive_it() -> None:
     """The 0.1x fallback must stay for rows that do not name a rate."""
-    unlisted = DEFAULT_PRICING["gpt-4o"]
+    unlisted = DEFAULT_PRICING["claude-opus-5"]
 
     assert unlisted.cache_read_usd_per_million is None
     assert unlisted.effective_cache_read_usd_per_million == pytest.approx(
