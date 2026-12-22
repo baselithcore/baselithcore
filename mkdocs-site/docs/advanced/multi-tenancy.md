@@ -398,7 +398,10 @@ Three limits, stated rather than hidden:
   but the database has no policy to fall back on, and none can read a payload key.
   The tenant purge removes them with `delete_by_filter(key="tenant_id")`, not with
   a policy. Use Qdrant with per-tenant collections, or a tenant column of your own,
-  where that is not enough.
+  where that is not enough. The same holds for the keyword table of a collection
+  (`lexical_v1_<collection>`, [hybrid search](../core-modules/services.md#hybrid-search)):
+  it holds hashes of words salted per tenant, no text, and its rows are deleted with
+  the chunks they describe.
 - **A check that could not run is not a check that passed.** In production, if the
   database was unreachable at boot, the process is *unverified*: the first working
   pool checkout re-probes, and `GET /health/ready` answers `503` until a probe finds

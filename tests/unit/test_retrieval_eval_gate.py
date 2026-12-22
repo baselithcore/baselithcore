@@ -18,8 +18,8 @@ import pytest
 
 import scripts.retrieval_eval_support as support
 import scripts.run_retrieval_evals as gate
-from baselith.core.memory import hybrid_search
 from baselith.core.orchestration.handlers.retrieval_policy import FloorOutcome
+from baselith.core.services.vectorstore import lexical
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RETRIEVAL_DIR = REPO_ROOT / "evals" / "retrieval"
@@ -73,14 +73,13 @@ class TestTheShippedCorpus:
         assert report["condensation_gain"]["followup.recall_at_5"] > 0
         assert report["condensation_gain"]["followup.mrr"] > 0
 
-    def test_the_two_legs_each_win_where_they_should(self) -> None:
+    def test_keywords_help_with_codes_and_do_not_hurt_paraphrases(self) -> None:
         corpus, queries, settings, _ = _inputs()
 
         report = support.evaluate(corpus, queries, settings, support.HashingEmbedder())
 
-        # keyword leg: identifiers; vector leg: paraphrases that share stems
         assert report["hybrid"]["lexical.mrr"] > report["dense"]["lexical.mrr"]
-        assert report["dense"]["semantic.mrr"] > report["hybrid"]["semantic.mrr"]
+        assert report["hybrid"]["semantic.mrr"] >= report["dense"]["semantic.mrr"]
 
 
 class TestDegradedLogicFailsTheGate:
@@ -93,7 +92,7 @@ class TestDegradedLogicFailsTheGate:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(
-            hybrid_search, "_tokenize", lambda t: re.findall(r"[a-z]+", t.lower())
+            lexical, "tokenize", lambda t: re.findall(r"[a-z]+", t.lower())
         )
 
         assert any("lexical" in v for v in _violations())
@@ -101,16 +100,14 @@ class TestDegradedLogicFailsTheGate:
     def test_a_keyword_leg_that_is_weighted_out_of_the_fusion(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        real = support.HybridSearcher
-        monkeypatch.setattr(support, "HybridSearcher", lambda: real(bm25_weight=0.0))
+        monkeypatch.setattr(support, "fuse", lambda dense, keywords: dense)
 
         assert any("hybrid.lexical" in v for v in _violations())
 
     def test_a_vector_leg_that_is_weighted_out_of_the_fusion(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        real = support.HybridSearcher
-        monkeypatch.setattr(support, "HybridSearcher", lambda: real(dense_weight=0.0))
+        monkeypatch.setattr(support, "fuse", lambda dense, keywords: keywords)
 
         assert any("hybrid.semantic" in v for v in _violations())
 

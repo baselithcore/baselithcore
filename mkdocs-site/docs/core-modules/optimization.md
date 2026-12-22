@@ -296,6 +296,10 @@ compiler, the evolution engine and the evaluation package along with it.
 `from baselith.core.optimization import compile_prompt` and every other
 package-level import keep working unchanged.
 
+The vector-backed semantic cache keeps its answers in a collection of its own, created
+with `lexical=False`: prompts are matched by meaning only, so the collection gets no
+keyword index when [hybrid search](services.md#hybrid-search) is on.
+
 ---
 
 ## Configuration

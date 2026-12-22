@@ -959,6 +959,9 @@ BM25 misses semantic neighbours. Fusing both catches both.
 | `HybridSearcher` | RRF fuser over independent ranked lists |
 | `ScoredHit` | Frozen dataclass: `doc_id` + `score` |
 
+This is the in-process index of agent memory. Documents have their own, kept in the
+vector database: see [Services › Hybrid Search](services.md#hybrid-search).
+
 Defaults: BM25 `k1=1.5`, `b=0.75`; RRF `k=60`; equal 0.5/0.5 weights.
 Tune per-domain (legal text favours BM25; general knowledge favours
 dense).

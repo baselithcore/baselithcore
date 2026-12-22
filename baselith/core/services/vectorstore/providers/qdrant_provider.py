@@ -26,6 +26,10 @@ from baselith.core.services.vectorstore._dimension import (
     assert_qdrant_dimension,
 )
 from baselith.core.services.vectorstore.exceptions import VectorStoreError
+from baselith.core.services.vectorstore.providers._qdrant_lexical import (
+    QdrantLexicalMixin,
+    lexical_collection_options,
+)
 from baselith.core.services.vectorstore.providers._qdrant_options import (
     apply_search_defaults,
     collection_options,
@@ -45,7 +49,7 @@ logger = get_logger(__name__)
 _INDEXED_PAYLOAD_FIELDS = ("tenant_id", "document_id")
 
 
-class QdrantProvider:
+class QdrantProvider(QdrantLexicalMixin):
     """Qdrant vector store provider."""
 
     def __init__(
@@ -76,6 +80,7 @@ class QdrantProvider:
                 stalls callers despite the retry/breaker wrappers (None keeps
                 the library default)
         """
+        super().__init__()
         self.host = host
         self.port = port
         self.grpc_port = grpc_port
@@ -140,13 +145,16 @@ class QdrantProvider:
 
             distance = kwargs.get("distance", Distance.COSINE)
             on_disk_payload = kwargs.get("on_disk_payload", True)
+            lexical = lexical_collection_options() if self.wants_lexical(kwargs) else {}
 
             await self.client.create_collection(
                 collection_name=collection_name,
                 vectors_config=VectorParams(size=vector_size, distance=distance),
                 on_disk_payload=on_disk_payload,
                 **collection_options(),  # opt-in scalar quantization
+                **lexical,
             )
+            self._remember_lexical(collection_name, bool(lexical))
             await self._ensure_payload_indexes(collection_name)
             logger.info(
                 f"Created collection '{collection_name}' with size {vector_size}"
@@ -199,6 +207,7 @@ class QdrantProvider:
         """
         try:
             wait = kwargs.get("wait", True)
+            points = await self.points_to_store(collection_name, points)
 
             # Convert to PointStruct
             qdrant_points = [
@@ -217,6 +226,7 @@ class QdrantProvider:
             )
             logger.debug(f"Upserted {len(points)} points to '{collection_name}'")
         except Exception as e:
+            self.forget_lexical(collection_name)
             logger.error(f"Failed to upsert points to '{collection_name}': {e}")
             raise VectorStoreError(f"Upsert failed: {e}") from e
 

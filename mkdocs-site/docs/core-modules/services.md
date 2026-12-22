@@ -1989,12 +1989,82 @@ results = await vs.search(
     query_vector=query_embedding,   # Sequence[float]
     k=5,
     collection_name="documents",
-    query_text="find similar documents",   # drives re-ranking; part of the cache key only when rerank=True
+    query_text="find similar documents",   # drives re-ranking and hybrid search
 )
 
 for result in results:           # Sequence[SearchResult]
     print(f"{result.document.id}: {result.score}")
 ```
+
+### Hybrid Search
+
+A vector finds text that *means* the same; it is weak on the token that means only
+itself: an error code, a setting name, a part number. With
+`VECTORSTORE_HYBRID_SEARCH=true` a search that knows its question (`query_text`) also
+looks for its **words**, and merges the two rankings. It is off by default. The
+default RAG chat, the [Knowledge API](knowledge-api.md), the workflow `RETRIEVE` node
+and the MCP `search_knowledge_base` tool all pass the question, so the setting is all
+they need. The raw `query_points()` / `query_points_groups()` calls, and the plugins
+built on them, stay vector-only.
+
+Measured on this documentation (123 pages, 7,086 chunks, `BAAI/bge-m3`), share of
+questions with the right page among the first five results:
+
+| Question | Vector | Hybrid |
+| --- | --- | --- |
+| A setting or function name | 68% | 98% |
+| A section heading | 85% | 98–99% |
+| A page's one-line description | 89% | 90–91% |
+
+Names and headings contain the very words of the page, which flatters the keyword
+side; the last row is the fair one for a question in the user's own words. Measure on
+your own documents before relying on the gain.
+
+**What is stored.** Each chunk gets a sparse vector of its words (title, file name
+and text), weighed as BM25 does. No model is involved. An identifier is indexed whole
+and in parts, so `ERR-4417` is found by the code and by `4417`; case and accents do
+not matter; words are not stemmed.
+
+| | Qdrant | pgvector |
+| --- | --- | --- |
+| Where | sparse vector `lexical_v1` beside the dense one | table `lexical_v1_<collection>`, one row per chunk, deleted with it |
+| New collection | any supported server | pgvector ≥ 0.7; on an older one the collection is created without, with a warning |
+| Existing collection | server and `qdrant-client` ≥ 1.18 | pgvector ≥ 0.7 |
+| How rare a word is, judged within | the tenant with `qdrant-client` ≥ 1.19, else the collection | the tenant |
+| Not searched | — | words found in more than 1,000 of the tenant's chunks |
+
+**Existing collections** are not changed at boot. Until one is upgraded it is searched
+by vector, and a warning says so. Upgrade it once every replica runs this release:
+
+```bash
+baselith vectorstore enable-hybrid --collection documents
+```
+
+The command reads the stored text, embeds nothing, and can be stopped and run again.
+See [CLI › `vectorstore enable-hybrid`](../api/cli.md#vectorstore-enable-hybrid-add-a-keyword-index).
+From then on every write keeps the index current, whatever the setting says, so
+hybrid search can be switched off and on again.
+
+**What a caller sees.** Results are ordered by the merged ranking, but `score` is
+still the cosine similarity to the question, as in a vector search. A relevance floor
+(`CHAT_MIN_RELEVANCE_SCORE`, `min_score`, `score_threshold`) therefore keeps its
+meaning, and with it one consequence: a chunk found by an exact code but far from the
+question by meaning can still fall below the floor. Scores are no longer in descending
+order. With re-ranking on, the cross-encoder picks from the merged candidates.
+
+**When the keyword side fails** or takes more than two seconds longer than the vector
+side, the search answers with the vector results, logs a warning, and does not cache
+them.
+
+**Cost.** The two searches run at the same time. On 100,000 chunks in PostgreSQL the
+keyword one took about 23 ms for a tenant holding 95% of them and 10 ms for one
+holding 5%; indexing existing chunks took 24 s, and the table took 1.6 kB per chunk of 110
+words, index included. A pgvector search holds two pool connections instead of one, so
+review `DB_POOL_MAX_SIZE` on a busy deployment.
+
+Pass `lexical=False` to `create_collection()` for a collection that is never searched
+by its words; agent memory and the semantic cache do. `lexical=True` indexes one
+collection regardless of the setting.
 
 ### Write Durability
 
@@ -2117,16 +2187,17 @@ ignores unknown keys, so setting either variable had no effect. See
 The key is built by `_search_cache_key()` and covers **every input that can
 change the rows**. Its shape is
 `<collection>:<tenant_id>:<retrieval_limit>:<fingerprint>:rr=<rerank>:g=<generation>`,
-where the fingerprint is the leading 32 hex digits of a sha256 over:
+(plus `:hy` for a [hybrid search](#hybrid-search)), where the fingerprint is the
+leading 32 hex digits of a sha256 over:
 
 1. the **full** query vector, packed as little-endian doubles;
 2. every provider kwarg — the injected `tenant_id`, a `query_filter`, a
    `document_id` restriction, anything else forwarded to the provider —
    canonically serialized (JSON with sorted keys; Pydantic models through
    `model_dump(mode="json")`, sets as sorted strings);
-3. `query_text`, but **only when `rerank=True`**. That is the one path where
-   the question reorders the rows; folding it in unconditionally would split
-   entries that are genuinely identical.
+3. `query_text`, but **only when `rerank=True` or the search is hybrid**. Those
+   are the paths where the question changes the rows; folding it in
+   unconditionally would split entries that are genuinely identical.
 
 Note `retrieval_limit`, not `k`: a re-ranked search deepens retrieval to
 `max(k * 3, 20)`, and the cached rows are what the provider was actually asked

@@ -43,6 +43,7 @@ baselith --format json <command>  # Global output formatting
 │   INFRASTRUCTURE            db              Manage database systems                          │
 │                             cache           Manage Redis cache                               │
 │                             queue           Manage task queues                               │
+│                             vectorstore     Manage vector store collections                  │
 │                             plugin-updater  Run and operate the one-click plugin updater     │
 │   QUALITY & TESTS           test            Run test suite                                   │
 │                             lint            Run code linters                                 │
@@ -1541,6 +1542,50 @@ queue, and **run RQ's scheduler**.
     <job function>`. The CLI detects the mismatch at start-up and re-execs
     itself with the checkout first on `PYTHONPATH`, printing one line to
     stderr. Set `BASELITH_CLI_NO_REEXEC=1` to keep the installed copy.
+
+---
+
+## Vector store
+
+### `vectorstore status` - Keyword Index of a Collection
+
+Show whether a collection can be searched by keyword
+([hybrid search](../core-modules/services.md#hybrid-search)).
+
+```bash
+baselith vectorstore status --collection documents
+baselith --format json vectorstore status
+```
+
+`--collection` defaults to `VECTORSTORE_COLLECTION_NAME`. With `--format json`:
+
+```json
+{
+  "collection": "documents",
+  "hybrid_search": true,
+  "keyword_index": true,
+  "points": 7086,
+  "indexed": 7086
+}
+```
+
+A collection that does not exist, or a store that cannot be reached, exits `1`.
+
+### `vectorstore enable-hybrid` - Add a Keyword Index
+
+Give an existing collection the keyword index hybrid search needs, and fill it from
+the stored text. Nothing is embedded again.
+
+```bash
+baselith vectorstore enable-hybrid --collection documents
+```
+
+- The first run waits 30 seconds between adding the index and filling it, the time the
+  running processes take to notice it: a chunk one of them rewrote unaware would keep
+  its old words. `--no-wait` skips this when nothing else is writing.
+- It can be stopped and run again at any time: only the chunks still missing are read.
+  Run it again if a replica on an older release wrote to the collection meanwhile.
+- It works on every tenant's chunks, and searches go on while it runs.
 
 ---
 

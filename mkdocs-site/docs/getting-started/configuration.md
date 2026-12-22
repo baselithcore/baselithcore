@@ -1109,6 +1109,7 @@ Declared in `baselith.core.config.vectorstore`.
 | `VECTORSTORE_HNSW_ITERATIVE_SCAN` | `Literal['off', 'strict_order', 'relaxed_order']` | `strict_order` | pgvector >= 0.8 'hnsw.iterative_scan' for filtered searches (tenant/payload filters, score threshold): keep walking the graph until LIMIT matching rows are found. 'strict_order' keeps exact distance order; 'relaxed_order' trades order for speed; 'off' restores post-filtering, which can return far fewer than LIMIT hits. Ignored on pgvector &lt; 0.8. |
 | `VECTORSTORE_HNSW_M` | `int` | `16` | HNSW graph connectivity (pgvector 'm'); build-time. |
 | `VECTORSTORE_HOST`<br>also accepts `VECTORSTORE_QDRANT_HOST` | `str` | `localhost` | Vector store server host |
+| `VECTORSTORE_HYBRID_SEARCH` | `bool` | `False` | Search by keyword as well as by vector whenever the question is known, and merge the two rankings, so error codes, names and other exact words are found. New collections get a keyword index (Qdrant sparse vector / pgvector >= 0.7 table); add one to an existing collection with 'baselith vectorstore enable-hybrid'. |
 | `VECTORSTORE_PORT` | `int` | `6333` | Vector store HTTP/REST port |
 | `VECTORSTORE_PROVIDER` | `Literal['qdrant', 'pgvector']` | `qdrant` | Vector store provider: 'qdrant' (dedicated vector DB) or 'pgvector' (PostgreSQL + vector extension, reuses the shared pool). |
 | `VECTORSTORE_QDRANT_HNSW_EF` | `int` | `0` | Qdrant query-time HNSW candidate list size ('hnsw_ef'), applied to every search. 0 leaves Qdrant's default. |
@@ -1199,4 +1200,4 @@ baselith config env        # unknown or misspelled variables in the environment
 baselith doctor            # connectivity and configuration diagnostics
 ```
 
-797 settings documented.
+798 settings documented.

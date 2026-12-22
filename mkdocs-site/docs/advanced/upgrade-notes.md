@@ -15,6 +15,30 @@ v0.4.0 module moves, see the [Migration Guide](migration-guide.md).
 
 ---
 
+## Document search can match words as well as meaning
+
+Off by default (`VECTORSTORE_HYBRID_SEARCH=false`): a deployment that does not set it
+searches as before. To turn it on:
+
+1. **Roll this release out to every replica first**, then set the variable. A replica
+   on the older release writes chunks without their keywords.
+2. **Run `baselith vectorstore enable-hybrid` once per existing collection.** Nothing
+   is embedded again. Until then the collection is searched by vector, with a warning
+   in the log. Qdrant needs server 1.18 for this step (the shipped compose files run
+   1.19), Postgres needs pgvector 0.7.
+3. **Results are no longer sorted by `score`**, which stays the cosine similarity. A
+   client of `POST /knowledge/search` that sorts or cuts by score itself undoes the
+   merge; keep the order received.
+4. **With pgvector a search uses two pool connections** and each collection gains a
+   table, `lexical_v1_<collection>`, of about 1.6 kB per chunk of 110 words. Dropping a
+   `vs_<collection>` table by hand now needs that one dropped first.
+
+One more read reaches the vector store even with the setting off: before a write, and
+at most every 30 seconds per collection, the process checks whether the collection has
+a keyword index, so that the index stays current whichever replica writes.
+
+---
+
 ## Users can send a message to a run while it works
 
 1. **A new route for end users**, `POST /agent/runs/{run_id}/messages`

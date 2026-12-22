@@ -1020,7 +1020,7 @@ metric falls below its floor.
 !!! warning "What a green run means"
     The dense leg is a **stand-in embedder** (hashed TF-IDF over canonical
     words and character trigrams). A passing run says the retrieval logic is
-    intact: the chunker, the BM25 tokenizer, the rank fusion, the relevance
+    intact: the chunker, the keyword encoding, the rank fusion, the relevance
     floor and query condensation. It says **nothing** about how well a real
     embedding model or re-ranker retrieves; a regression in either is invisible
     here because neither runs. The numbers are not comparable with a real
@@ -1031,17 +1031,17 @@ What it runs, and what is real versus stand-in:
 | Piece | In the gate |
 | --- | --- |
 | Chunking | the real `chunk_text` (200 characters, 40 overlap, so the longer passages split into several chunks) |
-| Keyword leg | the real `BM25Index` |
-| Fusion | the real `HybridSearcher` (reciprocal rank fusion) |
+| Keyword leg | the real encoding of [hybrid search](services.md#hybrid-search) (`vectorstore/lexical.py`); the sum a vector database computes from it is done in the script |
+| Fusion | the real `fuse` of hybrid search (reciprocal rank fusion) |
 | Relevance floor | the real `apply_relevance_floor`, on the vector similarity |
 | Query condensation | the real `condense_query` (`concat`), fed history in the format the chat service builds |
 | Per-document collapse | the real `build_rag_sources` |
 | Vector leg | **stand-in**: `HashingEmbedder` in `scripts/retrieval_eval_support.py` |
 
-The default document RAG path is a vector search with an optional re-ranker: it
-has no keyword leg. The `hybrid` pipelines below therefore grade the fusion
-building blocks (which `HierarchicalMemory.recall` does use), not a deployed
-document-retrieval path.
+The `dense` pipeline is document retrieval as it ships; the `hybrid` ones are what
+a deployment gets with `VECTORSTORE_HYBRID_SEARCH=true`. Memory recall has its own
+keyword index and fusion (`BM25Index`, `HybridSearcher`), covered by its unit tests
+and not by this gate.
 
 ### The corpus
 
@@ -1066,7 +1066,7 @@ document-retrieval path.
 | Pipeline | What it is |
 | --- | --- |
 | `dense` | vector ranking alone |
-| `hybrid` | BM25 and the vector ranking fused with reciprocal rank fusion |
+| `hybrid` | The keyword and the vector ranking fused with reciprocal rank fusion |
 | `hybrid_concat` | `hybrid` with `CHAT_QUERY_CONDENSATION=concat` |
 | `recommended` | `hybrid_concat` plus the relevance floor from `floors.yaml` |
 | `condensation_gain` | `hybrid_concat` minus `hybrid` on the follow-ups |
@@ -1098,8 +1098,9 @@ ones come back empty: the table to read when choosing
 A degraded tokenizer, a keyword or vector leg weighted out of the fusion, an
 ignored or inverted floor, a no-op condensation or a chunker that loses the
 tail of a document each fail the gate; `tests/unit/test_retrieval_eval_gate.py`
-asserts all of them. BM25's `k1` and `b` are not pinned: on a corpus this size
-they do not move a ranking.
+asserts all of them. The constants of the
+keyword encoding are not pinned here (on a corpus this size they do not move a
+ranking) but by a unit test, because stored collections depend on them.
 
 ---
 

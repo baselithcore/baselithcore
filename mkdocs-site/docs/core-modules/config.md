@@ -537,6 +537,7 @@ QDRANT_PREFER_GRPC=false             # Use gRPC (VECTORSTORE_GRPC_PORT) instead 
 VECTORSTORE_TIMEOUT_SECONDS=30.0     # Per-request deadline for vector store calls
 VECTORSTORE_SEARCH_CACHE_ENABLED=true  # Cache vector search results in Redis
 VECTORSTORE_SEARCH_CACHE_TTL=300     # Cached result lifetime in seconds (>= 1)
+VECTORSTORE_HYBRID_SEARCH=false      # Match the question's words too (see Services › Hybrid Search)
 
 CHAT_SPECULATIVE_RETRIEVAL=false     # Search while the intent is classified; cancelled if not retrieval
 CHAT_HISTORY_TRIM_STEP=1             # Turns dropped at once when CHAT_MEMORY_MAX_TURNS overflows (1 = slide)
@@ -555,6 +556,13 @@ CHAT_HISTORY_TRIM_STEP=1             # Turns dropped at once when CHAT_MEMORY_MA
     it back — see
     [Chat › Conversation history and the prompt cache](chat.md#conversation-history-and-the-prompt-cache).
     Both default to the behaviour before they existed.
+
+!!! note "Hybrid search"
+    `hybrid_search` (default `False`, env `VECTORSTORE_HYBRID_SEARCH`) adds a keyword
+    search to every vector search that knows its question. New collections get a
+    keyword index while it is on; an existing one needs
+    `baselith vectorstore enable-hybrid` once, and is searched by vector until then.
+    See [Services › Hybrid Search](services.md#hybrid-search).
 
 !!! note "Search result cache switches"
     `search_cache_enabled` (default `True`, env

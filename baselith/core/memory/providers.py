@@ -156,7 +156,8 @@ class VectorMemoryProvider(MemoryProvider):
             return
         try:
             await self.vector_service.create_collection(
-                collection_name=self.collection_name
+                collection_name=self.collection_name,
+                lexical=False,  # memories are recalled by vector only
             )
             self._collection_ready = True
         except EmbeddingDimensionMismatchError:

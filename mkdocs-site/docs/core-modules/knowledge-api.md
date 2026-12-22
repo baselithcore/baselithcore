@@ -135,6 +135,8 @@ curl -X POST http://localhost:8000/v1/knowledge/search \
 }
 ```
 
+- With [hybrid search](services.md#hybrid-search) on, results are in merged order while
+  `score` stays the similarity by meaning: keep the order received, do not sort by it.
 - `top_k` is 1 to 50 (default 5). `min_score` drops weaker hits. `rerank` re-scores
   the candidates with the cross-encoder, and then `score` is that model's score.
 - `count: 0` with an empty `hits` means **nothing relevant was found**. A store

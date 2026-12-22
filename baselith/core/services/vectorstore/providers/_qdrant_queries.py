@@ -166,7 +166,12 @@ def is_missing_collection(exc: Exception) -> bool:
     if getattr(exc, "status_code", None) == 404:
         return True
     text = str(exc).lower()
-    return "doesn't exist" in text or "not found: collection" in text
+    return (
+        "doesn't exist" in text
+        or "not found: collection" in text
+        # The in-process engine: ``Collection docs not found``.
+        or (text.startswith("collection ") and text.endswith(" not found"))
+    )
 
 
 __all__ = [

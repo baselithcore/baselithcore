@@ -2,7 +2,8 @@
 VectorStore Retrieval and Ranking Orchestrator.
 
 Handles the two-stage retrieval process:
-1. Vector similarity search across providers.
+1. Vector similarity search across providers, merged with a keyword search when
+   hybrid search is on.
 2. Semantic re-ranking using cross-encoders.
 """
 
@@ -59,6 +60,7 @@ def _search_cache_key(
     query_text: str | None,
     provider_kwargs: dict[str, Any],
     generation: str = "",
+    hybrid: bool = False,
 ) -> str | None:
     """Key the search cache on every input that can change the result rows.
 
@@ -66,9 +68,9 @@ def _search_cache_key(
     omitted the provider kwargs entirely, so two distinct embeddings sharing a
     head collided, and one vector searched with and without a ``document_id``
     restriction shared a single entry for the whole TTL. ``query_text`` matters
-    too, but only when ``rerank`` is on: that is the one path where it reorders
-    the rows, and folding it in unconditionally would split entries that are
-    genuinely identical.
+    too, but only when ``rerank`` or ``hybrid`` is on: those are the paths where
+    it changes the rows, and folding it in unconditionally would split entries
+    that are genuinely identical.
 
     Args:
         collection_name: Collection being searched.
@@ -82,6 +84,7 @@ def _search_cache_key(
         generation: The (tenant, collection) write generation (see
             :meth:`SearchOrchestrator.invalidate`). An index or delete moves
             it, so every entry cached before the write stops matching.
+        hybrid: Whether a keyword ranking is merged in.
 
     Returns:
         A stable cache key, or ``None`` when an argument has no faithful
@@ -97,7 +100,7 @@ def _search_cache_key(
                 provider_kwargs, sort_keys=True, default=_canonical, ensure_ascii=False
             ).encode("utf-8")
         )
-        if rerank and query_text is not None:
+        if (rerank or hybrid) and query_text is not None:
             digest.update(query_text.encode("utf-8"))
     except (TypeError, ValueError, struct.error) as exc:
         logger.debug(f"Search cache disabled for this call — unkeyable input: {exc}")
@@ -105,7 +108,7 @@ def _search_cache_key(
     fingerprint = digest.hexdigest()[:32]
     return (
         f"{collection_name}:{tenant_id}:{retrieval_limit}:{fingerprint}"
-        f":rr={rerank}:g={generation}"
+        f":rr={rerank}:g={generation}" + (":hy" if hybrid else "")
     )
 
 
@@ -233,6 +236,12 @@ class SearchOrchestrator:
         if rerank and query_text:
             retrieval_limit = max(k * 3, 20)
 
+        lexical = None
+        if query_text and getattr(self.config, "hybrid_search", False) is True:
+            from baselith.core.services.vectorstore._hybrid import hybrid_store
+
+            lexical = await hybrid_store(self.provider, collection_name)
+
         cache_key = None
         if use_cache and self.search_cache and self._search_cache_enabled:
             cache_key = _search_cache_key(
@@ -244,6 +253,7 @@ class SearchOrchestrator:
                 query_text=query_text,
                 provider_kwargs=kwargs,
                 generation=await self._generation(collection_name, tenant_id),
+                hybrid=lexical is not None,
             )
 
         if cache_key is not None and self.search_cache is not None:
@@ -258,13 +268,26 @@ class SearchOrchestrator:
                 ]
 
         try:
-            # 1. First stage: Vector retrieval.
-            results = await self.provider.search(
-                collection_name=collection_name,
-                query_vector=query_vector,
-                limit=retrieval_limit,
-                **kwargs,
-            )
+            # 1. First stage: retrieval, by vector and (hybrid) by keyword.
+            complete = True
+            if lexical is not None and query_text:
+                from baselith.core.services.vectorstore._hybrid import hybrid_search
+
+                results, complete = await hybrid_search(
+                    lexical,
+                    collection_name,
+                    query_vector,
+                    query_text,
+                    retrieval_limit,
+                    **kwargs,
+                )
+            else:
+                results = await self.provider.search(
+                    collection_name=collection_name,
+                    query_vector=query_vector,
+                    limit=retrieval_limit,
+                    **kwargs,
+                )
 
             # Map provider results to internal SearchResult domain model.
             search_results = []
@@ -302,6 +325,7 @@ class SearchOrchestrator:
                 and self._search_cache_enabled
                 and search_results
                 and cache_key
+                and complete  # not a search that lost its keyword half
             ):
                 await self._store_in_cache(cache_key, search_results)
 

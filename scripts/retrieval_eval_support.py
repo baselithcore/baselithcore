@@ -1,8 +1,8 @@
 """Building blocks of the retrieval eval gate (``scripts/run_retrieval_evals.py``).
 
 The gate grades the *logic* of retrieval over a small golden corpus, offline and
-deterministically: the real chunker, the real BM25 index and rank fusion, the
-real relevance floor, the real query condensation and the real per-document
+deterministically: the real chunker, the real keyword encoding and rank fusion of
+hybrid search (``VECTORSTORE_HYBRID_SEARCH``), the real relevance floor, the real query condensation and the real per-document
 citation collapse, with a stand-in embedder in place of a model. A green run
 says that logic is intact. It says nothing about how well a real embedding
 model or re-ranker retrieves; ``--embedder real`` runs the same corpus through
@@ -31,19 +31,22 @@ from baselith.core.evaluation.retrieval_metrics import (
     recall_at_k,
     reciprocal_rank,
 )
-from baselith.core.memory.hybrid_search import BM25Index, HybridSearcher, ScoredHit
 from baselith.core.orchestration.handlers.rag_prompt import build_rag_sources
 from baselith.core.orchestration.handlers.retrieval_policy import (
     apply_relevance_floor,
     condense_query,
 )
+from baselith.core.services.vectorstore._hybrid import LEG_DEPTH, fuse
 from baselith.core.services.vectorstore.chunking import chunk_text
+from baselith.core.services.vectorstore.lexical import (
+    WEAK_MATCH,
+    encode_document,
+    encode_query,
+)
 from baselith.core.utils.text_canon import canonicalize
 
 #: Chunks the prompt would carry (``CHAT_FINAL_TOP_K``) and the metric cut-off.
 TOP_K = 5
-#: Candidates each ranking contributes to the fusion.
-CANDIDATES = 20
 #: Width of the stand-in embedding.
 EMBED_DIM = 512
 KINDS = ("lexical", "semantic", "followup", "offtopic")
@@ -289,25 +292,61 @@ def build_chunks(
     ]
 
 
+@dataclass(frozen=True)
+class Hit:
+    """One ranked chunk: ``id`` is the chunk's, as the fusion expects."""
+
+    id: str
+    score: float
+
+
+class KeywordIndex:
+    """The stored keyword encoding, searched the way the vector stores do.
+
+    The encoding is the product's; the sum over the question's words, each
+    weighed by how rare it is, is what Qdrant and Postgres compute from it.
+    """
+
+    def __init__(self, chunks: Sequence[Chunk]) -> None:
+        self._documents = {
+            c.chunk_id: dict(zip(*encode_document(c.text), strict=True)) for c in chunks
+        }
+        self._holding = Counter(w for doc in self._documents.values() for w in doc)
+
+    def search(self, text: str) -> list[Hit]:
+        total = len(self._documents)
+        rarity = {
+            word: math.log(1 + (total - n + 0.5) / (n + 0.5))
+            for word in encode_query(text)
+            if (n := self._holding[word])
+        }
+        hits = [
+            Hit(chunk_id, sum(rarity[w] * doc[w] for w in rarity.keys() & doc.keys()))
+            for chunk_id, doc in self._documents.items()
+        ]
+        hits.sort(key=lambda h: -h.score)
+        best = hits[0].score if hits else 0.0
+        return [h for h in hits[:LEG_DEPTH] if h.score and h.score >= best * WEAK_MATCH]
+
+
 class Retriever:
-    """The indexed corpus and the three ways to search it."""
+    """The indexed corpus and the two ways to search it."""
 
     def __init__(self, chunks: Sequence[Chunk], embedder: Embedder) -> None:
         self._chunks = list(chunks)
         self._embedder = embedder
         embedder.fit([c.text for c in self._chunks])
         self._vectors = embedder.embed_documents([c.text for c in self._chunks])
-        self._bm25 = BM25Index()
-        self._bm25.index({c.chunk_id: c.text for c in self._chunks})
+        self._keywords = KeywordIndex(self._chunks)
 
-    def _dense(self, search_text: str) -> list[ScoredHit]:
+    def _dense(self, search_text: str) -> list[Hit]:
         query = self._embedder.embed_query(search_text)
         scored = [
-            ScoredHit(c.chunk_id, sum(a * b for a, b in zip(query, v, strict=True)))
+            Hit(c.chunk_id, sum(a * b for a, b in zip(query, v, strict=True)))
             for c, v in zip(self._chunks, self._vectors, strict=True)
         ]
         scored.sort(key=lambda h: -h.score)  # stable: ties keep corpus order
-        return scored[:CANDIDATES]
+        return scored
 
     def search(self, search_text: str, *, hybrid: bool) -> list[Any]:
         """The top :data:`TOP_K` chunks, shaped like vector-store hits.
@@ -316,24 +355,20 @@ class Retriever:
         modes, which is what a store hands the relevance floor.
         """
         dense = self._dense(search_text)
-        cosine = {h.doc_id: h.score for h in dense}
+        cosine = {h.id: h.score for h in dense}
+        ranked = dense[:TOP_K]
         if hybrid:
-            ranked = HybridSearcher().fuse(
-                bm25=self._bm25.search(search_text, top_k=CANDIDATES),
-                dense=dense,
-                top_k=TOP_K,
-            )
-        else:
-            ranked = dense[:TOP_K]
+            keywords = self._keywords.search(search_text)
+            ranked = fuse(dense[:LEG_DEPTH], keywords)[:TOP_K]
         by_id = {c.chunk_id: c for c in self._chunks}
         return [
             SimpleNamespace(
                 document=SimpleNamespace(
-                    id=h.doc_id,
-                    content=by_id[h.doc_id].text,
-                    metadata={"document_id": by_id[h.doc_id].doc_id},
+                    id=h.id,
+                    content=by_id[h.id].text,
+                    metadata={"document_id": by_id[h.id].doc_id},
                 ),
-                score=cosine.get(h.doc_id, 0.0),
+                score=cosine[h.id],
             )
             for h in ranked
         ]
