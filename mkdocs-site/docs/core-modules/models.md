@@ -163,7 +163,8 @@ Rows are keyed by the bare first-party id, and a decorated spelling of the
 same model prices as that row. `get_price` strips a vendor prefix the same way
 the capability table does (the two share `normalise_model_id`), so Bedrock's
 `us.anthropic.claude-opus-5-v1:0` and `anthropic.claude-sonnet-5-5-v1:0`
-resolve to their rows instead of `UNKNOWN_PRICE`. After the row id it accepts
+resolve to their rows instead of `UNKNOWN_PRICE`, and so does the Gemini API's
+resource spelling (`models/gemini-3.8-flash`). After the row id it accepts
 only a release date (`-20251001`, or Vertex's `@20251001`) and a Bedrock
 version (`-v1:0`). A further version segment is a different model:
 `claude-sonnet-5-7` does not price as `claude-sonnet-5` and stays unpriced

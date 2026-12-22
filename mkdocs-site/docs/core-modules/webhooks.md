@@ -118,6 +118,10 @@ async with get_async_cursor() as cur:
 - **Durable only with `WEBHOOK_STORE=postgres`.** The table comes from migration
   `016_webhook_outbox`. With the `memory` store the outbox queues in-process and
   survives nothing; `cur` is ignored.
+- **The backlog is a metric.** Each relay publishes
+  `baselith_webhook_outbox_rows{state="pending"|"dead"}`, counted at most every
+  30 s. Alert on a `pending` value that keeps growing and on any `dead` row.
+  With the `memory` store each process counts only its own queue.
 
 ## Enabling & registering
 

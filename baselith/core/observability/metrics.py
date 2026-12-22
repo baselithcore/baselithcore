@@ -308,6 +308,17 @@ UPDATE_ROLLBACK_FAILED = Gauge(
 )
 
 
+# === Webhook outbox ===
+# Published by the relay from a COUNT on the store, so it is not a scrape-time
+# read. Every relay sees the same table and writes the same value.
+WEBHOOK_OUTBOX_ROWS = Gauge(
+    "baselith_webhook_outbox_rows",
+    "Webhook outbox rows: pending delivery, or parked as dead.",
+    ["state"],
+    multiprocess_mode="mostrecent",
+)
+
+
 # === Live runtime state, read at scrape time ===
 # Database pool, circuit-breaker and routed-event-bridge numbers that those
 # subsystems already keep. Computed when Prometheus scrapes and not before: no
@@ -341,6 +352,7 @@ __all__ = [
     "UPDATE_ROLLBACK_FAILED",
     "UPDATE_RUN_INFLIGHT_AGE",
     "UPDATE_RUN_TOTAL",
+    "WEBHOOK_OUTBOX_ROWS",
     # Logging
     "LOG_RECORDS_TOTAL",
     # Chat

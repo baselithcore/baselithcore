@@ -210,3 +210,14 @@ class TestAnIdWithoutARowIsVisibleNotBorrowed:
         cost = llm_call_cost_usd("gemini-3.8-flash", 1_000, 500)
 
         assert cost == pytest.approx((1_000 * 1.5 + 500 * 7.5) / 1e6)
+
+
+@pytest.mark.parametrize("model", ["gemini-3.8-flash", "gemini-4-argon"])
+def test_the_api_resource_prefix_names_the_same_model(model) -> None:
+    """The Gemini API accepts ``models/<id>``; the price must not depend on it."""
+    assert is_priced(f"models/{model}") is True
+    assert get_price(f"models/{model}") == get_price(model)
+
+
+def test_the_resource_prefix_does_not_invent_a_row() -> None:
+    assert is_priced("models/gemini-2.0-flash") is False

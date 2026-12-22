@@ -7,11 +7,13 @@ backoff then parked, and a duplicate enqueue is ignored.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
+from prometheus_client import REGISTRY
 from pydantic import SecretStr
 
 from baselith.core.config.webhooks import WebhookConfig
@@ -204,3 +206,51 @@ class TestPostgresOutbox:
         assert "FOR UPDATE SKIP LOCKED" in sql
         assert "clock_timestamp()" in sql
         assert params == (5, 90.0)
+
+
+def _rows(state: str) -> float | None:
+    return REGISTRY.get_sample_value("baselith_webhook_outbox_rows", {"state": state})
+
+
+class TestDepthGauge:
+    """The backlog is visible to an alert, not only to someone querying the table."""
+
+    async def test_publishes_the_rows_in_each_state(self) -> None:
+        service, outbox = await _service(_ok)
+        await service.publish("agent.completed", {"x": 1})
+        await service.publish("agent.completed", {"x": 2})
+        buried = await service.publish("agent.completed", {"x": 3})
+        await outbox.bury(str(buried), "gave up")
+
+        await _relay(service, outbox).publish_depth()
+
+        assert _rows("pending") == 2
+        assert _rows("dead") == 1
+
+    async def test_counts_at_most_once_per_interval(self) -> None:
+        service, outbox = await _service(_ok)
+        relay = _relay(service, outbox, depth_interval_seconds=3600.0)
+        await relay.publish_depth()
+
+        await service.publish("agent.completed", {"x": 1})
+        await relay.publish_depth()
+
+        assert _rows("pending") == 0
+
+    async def test_a_store_that_cannot_count_is_logged_not_raised(self) -> None:
+        service, outbox = await _service(_ok)
+        outbox.count = AsyncMock(side_effect=RuntimeError("database down"))
+
+        await _relay(service, outbox).publish_depth()
+
+    async def test_the_running_relay_publishes_the_backlog(self) -> None:
+        service, outbox = await _service(_ok)
+        buried = await service.publish("agent.completed", {"x": 1})
+        await outbox.bury(str(buried), "gave up")
+        relay = _relay(service, outbox, poll_seconds=0.01, depth_interval_seconds=0.0)
+
+        await relay.start()
+        await asyncio.sleep(0.05)
+        await relay.stop()
+
+        assert _rows("dead") == 1

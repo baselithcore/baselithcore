@@ -391,7 +391,7 @@ DEFAULT_PRICING: Final[Mapping[str, ModelPrice]] = {
 
 
 def normalise_model_id(model: str) -> str:
-    """Lowercase *model* and strip any vendor prefix before ``claude-``.
+    """Lowercase *model*; drop Gemini's ``models/`` and any ``claude-`` prefix.
 
     Bedrock and Vertex expose the same models under decorated ids
     (``us.anthropic.claude-opus-5-v1:0``); matching on the bare family name
@@ -406,7 +406,7 @@ def normalise_model_id(model: str) -> str:
     Returns:
         str: The lowercased id, starting at ``claude-`` when it contains one.
     """
-    text = (model or "").strip().lower()
+    text = (model or "").strip().lower().removeprefix("models/")
     index = text.find("claude-")
     return text[index:] if index > 0 else text
 

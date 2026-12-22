@@ -15,6 +15,22 @@ v0.4.0 module moves, see the [Migration Guide](migration-guide.md).
 
 ---
 
+## Webhook backlog metric, `models/` ids, and empty Claude vision answers
+
+1. **A Gemini id with the API's `models/` prefix is priced as the bare id.**
+   `models/gemini-3.8-flash` found no row and was charged at the punitive
+   unknown-model rate (or refused under
+   `BASELITH_UNKNOWN_MODEL_COST_POLICY=reject`). Recorded costs and budget use
+   drop for a deployment that configures the prefixed form.
+2. **A Claude vision answer that carries no text is an error.** A complete
+   response made only of non-text blocks used to come back as `success=True`
+   with empty `content`; `analyze()` now reports `success=False` and names the
+   `stop_reason`.
+3. **New series `baselith_webhook_outbox_rows{state}`**, published by the outbox
+   relay when `WEBHOOK_OUTBOX_ENABLED` is on. Nothing else changes.
+
+---
+
 ## Online-evaluation lessons have an owner; credentials stay out of `repr`
 
 1. **A lesson learned from online evaluation is owned by the exchange it came

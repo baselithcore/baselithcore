@@ -11,10 +11,17 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 from typing import TYPE_CHECKING
 
 from baselith.core.observability.logging import get_logger
-from baselith.core.webhooks.outbox import OutboxEntry, OutboxStore, retry_delay
+from baselith.core.observability.metrics import WEBHOOK_OUTBOX_ROWS
+from baselith.core.webhooks.outbox import (
+    OutboxEntry,
+    OutboxState,
+    OutboxStore,
+    retry_delay,
+)
 from baselith.core.webhooks.types import WebhookEvent
 
 if TYPE_CHECKING:
@@ -38,6 +45,7 @@ class OutboxRelay:
         lease_seconds: float = 120.0,
         max_attempts: int = 8,
         backoff_seconds: float = 2.0,
+        depth_interval_seconds: float = 30.0,
     ) -> None:
         self._service = service
         self._store = store
@@ -46,6 +54,9 @@ class OutboxRelay:
         self._lease = lease_seconds
         self._max_attempts = max_attempts
         self._backoff = backoff_seconds
+        # A COUNT on every poll would cost more than the poll itself.
+        self._depth_interval = depth_interval_seconds
+        self._depth_due = 0.0
         self._task: asyncio.Task[None] | None = None
         self._stopping = asyncio.Event()
 
@@ -95,6 +106,27 @@ class OutboxRelay:
             return
         await self._store.complete(entry.id)
 
+    async def publish_depth(self) -> None:
+        """Set ``baselith_webhook_outbox_rows`` from the store, when due.
+
+        At most once per ``depth_interval_seconds``. A store that cannot count
+        is logged: a missing gauge must never stop the deliveries.
+        """
+        from baselith.core.db.session_setup import system_tenant_scope
+
+        now = time.monotonic()
+        if now < self._depth_due:
+            return
+        self._depth_due = now + self._depth_interval
+        try:
+            # The backlog of every tenant: with RLS on the relay must say so.
+            with system_tenant_scope():
+                for state in OutboxState:
+                    rows = await self._store.count(state)
+                    WEBHOOK_OUTBOX_ROWS.labels(state=state.value).set(rows)
+        except Exception as exc:
+            logger.warning("webhook_outbox_depth_failed: %s", exc)
+
     async def run(self) -> None:
         """Drain until :meth:`stop`; a failing poll is logged, never fatal."""
         while not self._stopping.is_set():
@@ -105,6 +137,7 @@ class OutboxRelay:
                 raise
             except Exception as exc:
                 logger.warning("webhook_outbox_poll_failed: %s", exc)
+            await self.publish_depth()
             if handled >= self._batch:
                 continue  # a full batch means more is probably waiting
             with contextlib.suppress(asyncio.TimeoutError):

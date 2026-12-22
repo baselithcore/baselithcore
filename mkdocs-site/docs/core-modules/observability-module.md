@@ -740,6 +740,12 @@ pool, breaker or bridge exports no series for it. Detail per subsystem:
 [Resilience](resilience.md#metrics-and-monitoring),
 [Events](events.md).
 
+The webhook outbox backlog is a plain gauge rather than a scrape-time read,
+because it takes a `COUNT` on the database: the relay publishes
+`baselith_webhook_outbox_rows{state}` (see
+[Webhooks](webhooks.md#transactional-outbox-webhook_outbox_enabled)), and it
+is served under `PROMETHEUS_MULTIPROC_DIR` too.
+
 !!! warning "Not served under `PROMETHEUS_MULTIPROC_DIR`"
     With several workers `/metrics` serves a registry rebuilt from the workers'
     files, which has no place for a collector that reads live in-process state
