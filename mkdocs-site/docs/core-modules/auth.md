@@ -709,6 +709,11 @@ Three properties carry the security weight:
   request *is* the actor, so there is exactly one source of truth for who is
   acting.
 
+`TokenExchangeRequest` holds the presented `subject_token`, which is a live
+credential until it expires, so the field is excluded from the dataclass
+`repr`: a logged or captured request prints its other fields and omits the
+token.
+
 The narrowing survives **enforcement**, not just issuance: an agent-delegated
 identity (`act` carrying a `client_id`) is adjudicated by its explicit scopes
 alone — `AuthUser.effective_scopes()` skips role expansion for it, and the

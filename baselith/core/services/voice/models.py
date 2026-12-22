@@ -296,7 +296,7 @@ class VoiceOverrides:
     """
 
     provider: str | None = None
-    elevenlabs_api_key: str | None = None
+    elevenlabs_api_key: str | None = field(default=None, repr=False)
     elevenlabs_voice_id: str | None = None
     elevenlabs_tts_model: str | None = None
 

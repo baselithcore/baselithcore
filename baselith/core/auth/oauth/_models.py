@@ -7,7 +7,7 @@ hashability are worth more here than parsing.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 
 
@@ -73,7 +73,7 @@ class AuthorizationRequest:
 class TokenExchangeRequest:
     """A parsed ``grant_type=token-exchange`` request (RFC 8693 §2.1)."""
 
-    subject_token: str
+    subject_token: str = field(repr=False)
     subject_token_type: str
     requested_token_type: str | None
     scope: frozenset[str]

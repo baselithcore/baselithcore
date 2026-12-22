@@ -870,7 +870,9 @@ result. `FLOW_COMPLETED` is emitted only **after** it
 stages the payload on the request context and `process()` completes it with
 the guarded `response` and the guard's `guardrails` verdicts, so subscribers
 (online evaluation above all) see what the user received; the payload also
-carries `tenant_id`, `cost_usd` and `tokens`. A guard that raises discards the
+carries `tenant_id`, `user_id` (the bound caller, when there is one — a
+subscriber that runs outside the request, online evaluation above all, cannot
+ask for it), `cost_usd` and `tokens`. A guard that raises discards the
 staged event. `process_stream` emits it once a stream completes
 (`streamed: true`); an abandoned stream emits nothing. The synchronous `guard_output` (PII redaction, harmful-content
 patterns) always applies first. The **groundedness rail** then applies when

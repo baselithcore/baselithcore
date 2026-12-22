@@ -164,8 +164,8 @@ await service.shutdown()    # unsubscribes and cancels the workers
    on first use), capped at the sample rate: judged runs are always a subset of
    sampled ones. A judged flow emits `EVALUATION_STARTED` and
    `EVALUATION_COMPLETED` (or `EVALUATION_FAILED`) exactly as before — with
-   `tenant_id` and `source: "judge"` added — so the optimization loop and the
-   learning subsystems keep consuming it.
+   `tenant_id`, `conversation_id` and `source: "judge"` added — so the
+   optimization loop and the learning subsystems keep consuming it.
 5. **Metrics.** Every verdict feeds the `mas_eval_online_*` metrics, labelled by
    intent and source (`checks` / `judge`). Intents are capped at
    `EVAL_ONLINE_MAX_INTENTS` (50) distinct label values; later ones report as
@@ -179,10 +179,25 @@ The orchestrator emits the success event **after** the output guard, so
 verdicts (redaction counts, moderation, groundedness). The payload also carries
 `run_id`, `tenant_id` (the sample's tenant — the worker binds it while the
 sample is processed, so subscribers that read the ambient tenant store under the
-tenant whose conversation produced the text, not `default`),
-`duration_ms`, `cost_usd` and `tokens`. Streamed answers emit the event too,
+tenant whose conversation produced the text, not `default`), `user_id` when an
+authenticated caller owns the flow (resolved as chat memory resolves it: the
+bound user, else the bound principal's user), `duration_ms`, `cost_usd` and
+`tokens`. Streamed answers emit the event too,
 with `streamed: true`, once the stream completes; an abandoned stream emits
 nothing.
+
+**Whose exchange was judged.** The worker runs outside any request, so a sample
+carries its `user_id` and `conversation_id` and the worker binds the user as
+well as the tenant while the sample is processed (`OnlineSample.bound`).
+`EVALUATION_COMPLETED` names the `conversation_id` too. A subscriber that stores
+what it learns therefore resolves an owner the way chat does: the learning
+service stamps a "lesson learned" or a "best practice" with `memory_scope`
+`user:<id>`, or `conversation:<id>` for an anonymous caller, and the memory layer
+keeps it out of every other owner's recall. A flow with neither stays shared
+tenant knowledge, as it always was. A `user:<id>` stamp also makes the item
+reachable by a subject erasure request (see [Privacy](privacy.md)), which an item
+with no owner never was; a `conversation:<id>` stamp names an id the client
+chose, so it stays out of a subject request's reach.
 
 ### Rolling quality monitor
 

@@ -747,7 +747,10 @@ stats = learner.train(iterations=10)
 
 `EvolutionService` is an event-driven service: it subscribes to evaluation-
 completed events and, when configured, drives automatic fine-tuning through
-`AutoFineTuningService`.
+`AutoFineTuningService`. What it learns from a judged exchange is stored under
+that exchange's owner (the user, or the conversation for an anonymous caller),
+so one user's lesson is not recalled for another; see
+[Evaluation](../core-modules/evaluation.md).
 
 ```python
 from baselith.core.learning import EvolutionService
@@ -911,7 +914,9 @@ thread or an executor if you are inside a hot async path.
 **Module**: `baselith/core/evaluation/`
 
 LLM-as-a-Judge quality evaluation: the event-driven `EvaluationService` judges
-completed flows, and the RAG metric evaluators score a single answer:
+completed flows (it judges outside the request, so the sample carries the
+caller's `user_id` and `conversation_id` and the worker binds them while it
+works), and the RAG metric evaluators score a single answer:
 
 | Metric             | Evaluator                  | Description                                          |
 | ------------------ | -------------------------- | ---------------------------------------------------- |

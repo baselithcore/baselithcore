@@ -23,7 +23,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import quote, urlsplit
 
@@ -76,7 +76,7 @@ _RETRY_AFTER_MAX = 2.0
 class ElevenLabsTarget:
     """One call's credential. The key is unwrapped only here, at the wire boundary."""
 
-    api_key: str
+    api_key: str = field(repr=False)
 
     def secrets(self) -> tuple[str, ...]:
         return (self.api_key,)

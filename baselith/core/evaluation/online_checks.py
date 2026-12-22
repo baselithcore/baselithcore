@@ -22,9 +22,17 @@ a slow or redacted answer is not necessarily a worse one.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
+from baselith.core.context import (
+    reset_tenant_context,
+    reset_user_context,
+    set_tenant_context,
+    set_user_context,
+)
 from baselith.core.evaluation.protocols import QualityLevel, quality_for_score
 
 #: Refusal openings, matched against the start of the answer only: a refusal
@@ -49,9 +57,27 @@ _FACTORS: dict[str, float] = {
 CHECK_FLAGS: tuple[str, ...] = tuple(_FACTORS)
 
 
+def _number(value: Any) -> float | None:
+    return (
+        float(value)
+        if isinstance(value, (int, float)) and not isinstance(value, bool)
+        else None
+    )
+
+
+def _text(value: Any) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
 @dataclass(frozen=True, slots=True)
 class OnlineSample:
-    """One sampled flow, as queued for evaluation."""
+    """One sampled flow, as queued for evaluation.
+
+    ``user_id`` and ``conversation_id`` name who the flow belonged to. A worker
+    runs outside any request, so they travel with the sample and are bound again
+    around its evaluation (:meth:`bound`); without them, what the evaluation
+    learns would be stored as shared by every caller of the tenant.
+    """
 
     intent: str
     query: str
@@ -64,6 +90,57 @@ class OnlineSample:
     duration_ms: float | None = None
     cost_usd: float | None = None
     tokens: int | None = None
+    user_id: str | None = None
+    conversation_id: str | None = None
+
+    @classmethod
+    def from_flow(
+        cls,
+        data: Mapping[str, Any],
+        *,
+        intent: str,
+        query: str,
+        response: str,
+        run_id: str | None,
+        judged: bool,
+    ) -> OnlineSample:
+        """Build a sample from a ``FLOW_COMPLETED`` payload whose text is checked."""
+        context, guardrails = data.get("context"), data.get("guardrails")
+        context = context if isinstance(context, dict) else {}
+        tokens = _number(data.get("tokens"))
+        return cls(
+            intent=intent,
+            query=query,
+            response=response,
+            run_id=run_id,
+            tenant_id=_text(data.get("tenant_id")),
+            judged=judged,
+            context=context,
+            guardrails=guardrails if isinstance(guardrails, dict) else {},
+            duration_ms=_number(data.get("duration_ms")),
+            cost_usd=_number(data.get("cost_usd")),
+            tokens=int(tokens) if tokens is not None else None,
+            user_id=_text(data.get("user_id")),
+            conversation_id=_text(context.get("conversation_id")),
+        )
+
+    @contextmanager
+    def bound(self) -> Iterator[None]:
+        """Bind this flow's tenant and user for the duration of the block.
+
+        Without the tenant the sample's text and the judge's feedback reach event
+        subscribers (memory, the skill/pattern store) under the ambient
+        ``default`` tenant; without the user they reach them with no owner.
+        """
+        tenant = set_tenant_context(self.tenant_id) if self.tenant_id else None
+        user = set_user_context(self.user_id) if self.user_id else None
+        try:
+            yield
+        finally:
+            if user is not None:
+                reset_user_context(user)
+            if tenant is not None:
+                reset_tenant_context(tenant)
 
 
 @dataclass(frozen=True, slots=True)

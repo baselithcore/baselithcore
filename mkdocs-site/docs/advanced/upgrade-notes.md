@@ -15,6 +15,31 @@ v0.4.0 module moves, see the [Migration Guide](migration-guide.md).
 
 ---
 
+## Online-evaluation lessons have an owner; credentials stay out of `repr`
+
+1. **A lesson learned from online evaluation is owned by the exchange it came
+   from.** The online-evaluation worker rebound the tenant but not the user, and
+   `EVALUATION_COMPLETED` named no conversation, so the learning service stored
+   its "lesson learned" and "best practice" items with no `memory_scope`. Each
+   quotes the user's query or the answer, and every caller of the tenant could
+   recall it. They are now stamped `user:<id>` (or `conversation:<id>` for an
+   anonymous caller), so they stay out of other owners' recall, and for an
+   authenticated caller a subject erasure request reaches them. Items stored
+   before the upgrade keep no owner; nothing rewrites them.
+2. **Two payloads gain a key.** `FLOW_COMPLETED` carries `user_id` when an
+   authenticated caller owns the flow, and `EVALUATION_COMPLETED` carries
+   `conversation_id`. A subscriber of either ignores a key it does not read.
+3. **Four credential holders no longer print their key.** `VoiceOverrides`,
+   the ElevenLabs and OpenAI-compatible voice call targets and
+   `TokenExchangeRequest` showed an API key or a subject token in `repr()`, and so
+   in a traceback, a log line or Sentry's captured variables. The field is hidden
+   from `repr` and nothing else changes: the attribute, the constructor and
+   equality are as before. A test now fails on any new credential-named `str`
+   field in a dataclass or model under `baselith/core` that is neither a
+   `SecretStr` nor hidden.
+
+---
+
 ## OpenAI rows are priced, and cost figures for some models change
 
 1. **The current OpenAI models have rows.** The table held four OpenAI rows, so

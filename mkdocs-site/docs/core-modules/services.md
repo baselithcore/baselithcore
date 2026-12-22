@@ -2692,7 +2692,9 @@ Safety properties: the egress policy allows exactly the base URL's host and no r
 followed (a 3xx is an error, so the key can never be steered elsewhere); the voice id is
 checked against `[A-Za-z0-9_-]{1,64}` before it enters the URL path; request and response
 bodies are capped by `VOICE_MAX_AUDIO_BYTES` / `VOICE_MAX_RESPONSE_BYTES` and one
-`VOICE_TIMEOUT_SECONDS` deadline covers the exchange, retries included. A provider error body is read
+`VOICE_TIMEOUT_SECONDS` deadline covers the exchange, retries included. The holders that carry a key
+to the wire (`ElevenLabsTarget`, `WireTarget`, and a per-call `VoiceOverrides.elevenlabs_api_key`)
+exclude it from `repr`, so a logged or captured call target never prints it. A provider error body is read
 only to choose a stable code and is never echoed or logged. The codes (all `VoiceUpstreamError`
 subclasses, so `except VoiceUpstreamError` still works): `key_invalid` (401/403),
 `permission_missing` (the key lacks a permission), `quota_exceeded`, `voice_not_found`,
