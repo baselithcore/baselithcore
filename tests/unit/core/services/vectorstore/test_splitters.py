@@ -49,6 +49,20 @@ class TestMarkdownHeaderSplitter:
             ["Title", "Other"],
         ]
 
+    @pytest.mark.parametrize(
+        ("text", "paths"),
+        [
+            ("## A\n\na\n\n## B\n\nb", [["A"], ["B"]]),
+            ("# T\n\n### A\n\na\n\n### B\n\nb\n\n## C\n\nc", None),
+            ("### A\n\na\n\n# T\n\nt", [["A"], ["T"]]),
+        ],
+    )
+    def test_skipped_levels_do_not_nest_siblings(self, text, paths):
+        chunks = MarkdownHeaderSplitter().split(text)
+        assert [c.metadata["headings"] for c in chunks] == (
+            paths or [["T", "A"], ["T", "B"], ["T", "C"]]
+        )
+
     def test_chunk_texts_carry_heading_and_body(self):
         splitter = MarkdownHeaderSplitter()
         chunks = splitter.split(MARKDOWN_DOC)

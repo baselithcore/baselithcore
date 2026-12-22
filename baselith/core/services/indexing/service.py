@@ -285,7 +285,7 @@ class IndexingService:
             if metadata:
                 item.metadata.update(metadata)
 
-            doc = build_document(item)
+            doc = build_document(item, self._config)
             if doc is not None:
                 # flush_index_batch records tracked state + bumps stats on success.
                 await self._flush_index_batch([(item, doc)], stats)
@@ -349,7 +349,7 @@ class IndexingService:
             # A malformed item must not abort the whole source (per-item
             # resilience preserved from the pre-batch implementation).
             try:
-                doc = build_document(item)
+                doc = build_document(item, self._config)
             except Exception as e:
                 logger.error(f"[indexing] Failed to build document {item.uid}: {e}")
                 continue

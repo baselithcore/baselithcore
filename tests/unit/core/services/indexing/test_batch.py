@@ -9,12 +9,20 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
 from baselith.core.services.indexing._batch import build_document, flush_index_batch
 from baselith.core.services.indexing.state import IndexedDocument, IndexingStats
+from baselith.core.services.vectorstore.providers.qdrant_provider import QdrantProvider
 from baselith.core.utils.concurrency import bounded_gather
+from tests.integration.passage_contract import (
+    DIM,
+    GUIDE,
+    WordEmbedder,
+    passage_service,
+)
 
 
 class _RecordingVectorstore:
@@ -214,3 +222,88 @@ async def test_bounded_gather_return_exceptions():
     assert results[0] == 1
     assert isinstance(results[1], ValueError)
     assert results[2] == 1
+
+
+class TestRewrittenDocuments:
+    """A source document that got shorter must not keep its old tail searchable."""
+
+    @staticmethod
+    async def _run(service: Any, *texts: dict[str, str], config: Any = None) -> Any:
+        indexed: dict[str, IndexedDocument] = {}
+        stats = IndexingStats()
+        for version in texts:
+            items = [
+                SimpleNamespace(
+                    uid=uid, content=text, fingerprint=text, metadata={"source": uid}
+                )
+                for uid, text in version.items()
+            ]
+            await flush_index_batch(
+                vectorstore=service,
+                embedder=WordEmbedder(),
+                collection_name="docs",
+                batch=[(item, build_document(item, config)) for item in items],
+                indexed_items=indexed,
+                stats=stats,
+            )
+        rows, _ = await service.scroll("docs")
+        return sorted(
+            (row.payload["document_id"], row.payload["chunk_index"]) for row in rows
+        )
+
+    @pytest.fixture
+    async def service(self) -> Any:
+        provider = QdrantProvider(mode="embedded")
+        await provider.create_collection("docs", DIM, lexical=False)
+        yield passage_service(provider, "docs")
+        await provider.client.close()
+
+    async def test_the_tail_of_the_old_version_is_deleted(self, service: Any) -> None:
+        long = "\n\n".join(f"Paragraph {n}. " + "word " * 100 for n in range(6))
+        before = await self._run(service, {"a": long, "b": long})
+        assert len(before) > 4
+        after = await self._run(service, {"a": "short", "b": long})
+        assert after == [("a", 0), *[row for row in before if row[0] == "b"]]
+
+    async def test_a_failed_write_keeps_the_old_version_whole(
+        self, service: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        long = "\n\n".join(f"Paragraph {n}. " + "word " * 100 for n in range(6))
+        before = await self._run(service, {"a": long})
+        monkeypatch.setattr(service, "index", AsyncMock(return_value=0))
+        assert await self._run(service, {"a": "short"}) == before
+
+    async def test_a_failed_cleanup_does_not_stop_the_run(
+        self, service: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        long = "\n\n".join(f"Paragraph {n}. " + "word " * 100 for n in range(6))
+        before = await self._run(service, {"a": long})
+        monkeypatch.setattr(
+            service.provider, "delete", AsyncMock(side_effect=OSError("down"))
+        )
+        assert await self._run(service, {"a": "short"}) == before
+
+
+def test_the_setting_cuts_source_documents_into_passages() -> None:
+    config = SimpleNamespace(hierarchical_chunks=True)
+    item = SimpleNamespace(
+        uid="u", content=GUIDE, fingerprint="f", metadata={"filename": "guide.md"}
+    )
+    document = build_document(item, config)
+    assert document is not None
+    chunks = document.metadata["ingestion_chunks"]
+    assert {tuple(c["headings"]) for c in chunks} == {
+        ("Billing",),
+        ("Storage",),
+        ("Access",),
+    }
+    # Chunks a reader made itself are left alone, and so is the item.
+    assert "ingestion_chunks" not in item.metadata
+    own = [{"text": "from the reader"}]
+    item.metadata["ingestion_chunks"] = own
+    kept = build_document(item, config)
+    assert kept is not None and kept.metadata["ingestion_chunks"] == own
+    del item.metadata["ingestion_chunks"]
+    for off in (None, SimpleNamespace(hierarchical_chunks=False)):
+        plain = build_document(item, off)
+        assert plain is not None and "ingestion_chunks" not in plain.metadata

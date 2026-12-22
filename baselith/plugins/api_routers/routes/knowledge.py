@@ -61,7 +61,7 @@ router = APIRouter(
     prefix="/knowledge", tags=["knowledge"], dependencies=[Depends(require_user)]
 )
 
-ChunkingMode = Literal["default", "auto", "qa"]
+ChunkingMode = Literal["default", "auto", "qa", "hierarchical"]
 
 #: Hits one search may ask for.
 MAX_TOP_K = 50
@@ -90,10 +90,13 @@ class KnowledgeDocumentRequest(BaseModel):
     chunking: ChunkingMode = Field(
         default="default",
         description="default: by size; auto: by structure (needs source_name); "
-        "qa: one chunk per question/answer pair",
+        "qa: one chunk per question/answer pair; hierarchical: small chunks are "
+        "searched, the whole passage around them is returned",
     )
     source_name: str | None = Field(
-        default=None, max_length=200, description="File name, for chunking=auto"
+        default=None,
+        max_length=200,
+        description="File name, for chunking=auto and hierarchical",
     )
 
 
@@ -275,7 +278,7 @@ async def upload_document(
 
     The type comes from the file *extension*; the name is kept only as a label
     (``filename`` in the metadata) and to pick the splitter for
-    ``chunking=auto``. Text is extracted from the bytes alone.
+    ``chunking=auto`` and ``hierarchical``. Text is extracted from the bytes alone.
     """
     _enforce(request, "knowledge:write")
     config = get_knowledge_config()

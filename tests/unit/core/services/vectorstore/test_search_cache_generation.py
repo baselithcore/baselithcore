@@ -17,7 +17,7 @@ import pytest
 from baselith.core.context import reset_tenant_context, set_tenant_context
 from baselith.core.models.domain import Document
 from baselith.core.services.vectorstore import orchestrator as orch_module
-from baselith.core.services.vectorstore.knowledge import _trim_stale_chunks
+from baselith.core.services.vectorstore._stale_chunks import delete_stale_tails
 from baselith.core.services.vectorstore.service import VectorStoreService
 
 
@@ -220,5 +220,5 @@ async def test_trimming_an_older_version_invalidates() -> None:
         config=SimpleNamespace(collection_name="kb"),
         invalidate_search_cache=invalidate,
     )
-    await _trim_stale_chunks(store, "doc", None, keep=1, previous=3)
+    await delete_stale_tails(store, None, {"doc": 3}, {"doc": 1})
     assert calls == ["kb"]

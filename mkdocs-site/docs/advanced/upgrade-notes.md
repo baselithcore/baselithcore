@@ -15,6 +15,36 @@ v0.4.0 module moves, see the [Migration Guide](migration-guide.md).
 
 ---
 
+## Documents can be searched in small pieces and answered from whole passages
+
+Off by default. `VECTORSTORE_HIERARCHICAL_CHUNKS=true`, or `chunking: "hierarchical"`
+for one document of the [knowledge API](../core-modules/knowledge-api.md). No migration
+is involved. Before you turn it on:
+
+1. **Finish the roll-out first.** A replica on the older release finds these chunks but
+   serves the small piece alone.
+2. **Lower `CHAT_FINAL_TOP_K`** (5 by default) to 2 or 3. A result is a passage of up to
+   2,000 characters instead of a chunk of up to 800, so five of them send about 2.5
+   times the text to the model.
+3. **Documents already indexed stay as they are** until indexed again: run a full
+   indexing, not an incremental one. Expect about twice the vectors.
+
+Measurements: [Hierarchical
+chunking](../core-modules/services.md#hierarchical-chunking-small-to-big-retrieval).
+
+Three things change with the setting off too:
+
+- **A source document that got shorter no longer keeps its old ending.** The indexing
+  service overwrote the first chunks and left the others searchable. The leftovers of
+  earlier runs go away when the document is indexed again after being removed from the
+  sources, or with a rebuild of the collection.
+- **Heading paths of `chunking=auto` are right when a document skips levels.** Two `##`
+  sections with no `#` above them were recorded one inside the other.
+- **Metadata may not use `parent_chunk_id`, `parent_chunk_first` or
+  `parent_chunk_text`**: the knowledge API refuses them, other callers have them dropped.
+
+---
+
 ## Agents can search for their tools instead of being shown them all
 
 Off by default: a run is shown every tool, as before. To turn it on for orchestrated

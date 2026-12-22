@@ -78,6 +78,11 @@ curl -X POST http://localhost:8000/v1/knowledge/documents \
   | `default` | Split by size (800 characters, 200 overlap) |
   | `auto` | Split by structure when `source_name` says what the text is: markdown headings (the heading path is kept as metadata) or python units; plain text falls back to `default` |
   | `qa` | One chunk per question/answer pair, embedding the question ([details](services.md#questionanswer-chunking)); refused with 422 when no pair is found |
+  | `hierarchical` | Search small chunks, return the whole passage around the match, up to 2000 characters ([details](services.md#hierarchical-chunking-small-to-big-retrieval)). `source_name` helps it follow the document's sections |
+
+  `default` means `hierarchical` when the deployment sets
+  `VECTORSTORE_HIERARCHICAL_CHUNKS`; the response says which one was used, and
+  `chunks` counts the small ones.
 
 - A document over `KNOWLEDGE_MAX_TEXT_CHARS` answers **413**.
 

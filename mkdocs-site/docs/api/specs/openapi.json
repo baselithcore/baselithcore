@@ -440,7 +440,8 @@
             "enum": [
               "default",
               "auto",
-              "qa"
+              "qa",
+              "hierarchical"
             ],
             "title": "Chunking",
             "type": "string"
@@ -495,7 +496,8 @@
             "enum": [
               "default",
               "auto",
-              "qa"
+              "qa",
+              "hierarchical"
             ],
             "title": "Chunking",
             "type": "string"
@@ -1306,11 +1308,12 @@
         "properties": {
           "chunking": {
             "default": "default",
-            "description": "default: by size; auto: by structure (needs source_name); qa: one chunk per question/answer pair",
+            "description": "default: by size; auto: by structure (needs source_name); qa: one chunk per question/answer pair; hierarchical: small chunks are searched, the whole passage around them is returned",
             "enum": [
               "default",
               "auto",
-              "qa"
+              "qa",
+              "hierarchical"
             ],
             "title": "Chunking",
             "type": "string"
@@ -1362,7 +1365,7 @@
                 "type": "null"
               }
             ],
-            "description": "File name, for chunking=auto",
+            "description": "File name, for chunking=auto and hierarchical",
             "title": "Source Name"
           }
         },
@@ -8496,7 +8499,7 @@
     "/knowledge/documents/upload": {
       "post": {
         "deprecated": true,
-        "description": "Ingest an uploaded file.\n\nThe type comes from the file *extension*; the name is kept only as a label\n(``filename`` in the metadata) and to pick the splitter for\n``chunking=auto``. Text is extracted from the bytes alone.",
+        "description": "Ingest an uploaded file.\n\nThe type comes from the file *extension*; the name is kept only as a label\n(``filename`` in the metadata) and to pick the splitter for\n``chunking=auto`` and ``hierarchical``. Text is extracted from the bytes alone.",
         "operationId": "upload_document_knowledge_documents_upload_post",
         "requestBody": {
           "content": {
@@ -13867,7 +13870,7 @@
     },
     "/v1/knowledge/documents/upload": {
       "post": {
-        "description": "Ingest an uploaded file.\n\nThe type comes from the file *extension*; the name is kept only as a label\n(``filename`` in the metadata) and to pick the splitter for\n``chunking=auto``. Text is extracted from the bytes alone.",
+        "description": "Ingest an uploaded file.\n\nThe type comes from the file *extension*; the name is kept only as a label\n(``filename`` in the metadata) and to pick the splitter for\n``chunking=auto`` and ``hierarchical``. Text is extracted from the bytes alone.",
         "operationId": "knowledge_upload_document",
         "requestBody": {
           "content": {

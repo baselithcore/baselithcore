@@ -143,7 +143,7 @@ class MarkdownHeaderSplitter:
             return []
 
         chunks: list[TextChunk] = []
-        headings: list[str] = []
+        path: list[tuple[int, str]] = []  # (level, title) of the open headings
         section_lines: list[str] = []
         has_heading = False  # current section starts with a heading line
         in_fence = False
@@ -153,7 +153,7 @@ class MarkdownHeaderSplitter:
             if not any(line.strip() for line in body_lines):
                 return
             section_text = "\n".join(section_lines).strip()
-            self._emit(section_text, headings, chunks)
+            self._emit(section_text, [title for _, title in path], chunks)
 
         for line in text.splitlines():
             if _FENCE_RE.match(line):
@@ -164,7 +164,10 @@ class MarkdownHeaderSplitter:
             if match and len(match.group(1)) <= self._max_heading_level:
                 flush()
                 level = len(match.group(1))
-                headings = headings[: level - 1] + [_heading_title(match.group(2))]
+                # By level, not by position: a document may skip levels, and two
+                # `##` with no `#` above them are siblings.
+                path = [entry for entry in path if entry[0] < level]
+                path.append((level, _heading_title(match.group(2))))
                 section_lines = [line]
                 has_heading = True
             else:

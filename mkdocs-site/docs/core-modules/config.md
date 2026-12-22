@@ -538,6 +538,7 @@ VECTORSTORE_TIMEOUT_SECONDS=30.0     # Per-request deadline for vector store cal
 VECTORSTORE_SEARCH_CACHE_ENABLED=true  # Cache vector search results in Redis
 VECTORSTORE_SEARCH_CACHE_TTL=300     # Cached result lifetime in seconds (>= 1)
 VECTORSTORE_HYBRID_SEARCH=false      # Match the question's words too (see Services › Hybrid Search)
+VECTORSTORE_HIERARCHICAL_CHUNKS=false  # Search small chunks, return the passage around them
 
 CHAT_SPECULATIVE_RETRIEVAL=false     # Search while the intent is classified; cancelled if not retrieval
 CHAT_HISTORY_TRIM_STEP=1             # Turns dropped at once when CHAT_MEMORY_MAX_TURNS overflows (1 = slide)
@@ -563,6 +564,12 @@ CHAT_HISTORY_TRIM_STEP=1             # Turns dropped at once when CHAT_MEMORY_MA
     keyword index while it is on; an existing one needs
     `baselith vectorstore enable-hybrid` once, and is searched by vector until then.
     See [Services › Hybrid Search](services.md#hybrid-search).
+
+!!! note "Hierarchical chunks"
+    `hierarchical_chunks` (default `False`, env `VECTORSTORE_HIERARCHICAL_CHUNKS`)
+    changes how documents are cut when they are **indexed**; a search recognises them
+    by itself. See [Services › Hierarchical
+    Chunking](services.md#hierarchical-chunking-small-to-big-retrieval).
 
 !!! note "Search result cache switches"
     `search_cache_enabled` (default `True`, env

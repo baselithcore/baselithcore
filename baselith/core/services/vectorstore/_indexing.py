@@ -15,6 +15,8 @@ from baselith.core.context import get_current_tenant_id
 from baselith.core.models.domain import Document
 from baselith.core.observability.logging import get_logger
 from baselith.core.services.vectorstore.chunking import (
+    PARENT_ID,
+    PARENT_PAYLOAD_KEYS,
     chunk_point_id,
     chunk_text,
     prepare_chunk_text,
@@ -42,6 +44,7 @@ RESERVED_PAYLOAD_KEYS = frozenset(
         "chunk_index",
         "chunk_count",
         "ingestion_chunks",
+        *PARENT_PAYLOAD_KEYS,
     }
 )
 
@@ -78,6 +81,12 @@ def _normalise_precomputed_chunks(
         embedding_text = str(raw.get("embedding_text") or payload_text).strip()
         payload_texts.append(payload_text)
         embedding_texts.append(prepare_chunk_text(embedding_text, metadata))
+        if PARENT_ID in raw:
+            # A small chunk of a stored passage: no further copies of its text.
+            chunk_payloads.append(
+                {k: raw[k] for k in ("headings", *PARENT_PAYLOAD_KEYS) if k in raw}
+            )
+            continue
         chunk_payloads.append(
             {
                 "chunk_body": str(

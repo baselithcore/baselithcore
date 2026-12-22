@@ -20,5 +20,5 @@ permissions:
   tools: []
   secrets: []
   filesystem: []
-integrity_sha256: 2f0a62c0d3b67d12b3928ef1e7126c19282d07378d4025d1a8e573e6bf51a966
+integrity_sha256: ccc8b5034f9c8e91886039ebb9f77efb4b3b1bacf309ae6a5d27c106797d34c3
 hash_surface_version: 5

@@ -110,6 +110,15 @@ class VectorStoreConfig(AliasedSettings):
         "collection with 'baselith vectorstore enable-hybrid'.",
     )
 
+    hierarchical_chunks: bool = Field(
+        default=False,
+        description="Index documents as small chunks that bring back the whole "
+        "passage around them (up to 2000 characters): matches are more precise and "
+        "answers get full context. About twice the vectors, and longer prompts for "
+        "the same number of results. Applies to documents indexed from then on; "
+        "both kinds can share a collection.",
+    )
+
     # Qdrant deployment mode: 'server' for cluster/docker, 'local' for in-memory/disk.
     qdrant_mode: str = Field(
         default="server",

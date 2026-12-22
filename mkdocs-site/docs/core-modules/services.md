@@ -1873,7 +1873,9 @@ baselith/core/services/vectorstore/
 ├── recursive_splitter.py     # The recursive character splitter (no LangChain)
 ├── splitters.py              # Document-aware splitters (markdown, python)
 ├── qa_splitter.py            # Question/answer chunking (one chunk per pair)
-├── chunking_hierarchical.py  # Parent/child chunking for small-to-big retrieval
+├── parent_chunks.py          # Hierarchical chunks: search small, serve the passage
+├── chunking_hierarchical.py  # The same idea as building blocks with a ParentStore
+├── _stale_chunks.py          # Deletes what a longer, older version left behind
 ├── knowledge.py              # Text-level ingest / search / delete helpers
 └── providers/
     ├── qdrant_provider.py    # Qdrant implementation (default)
@@ -2111,6 +2113,10 @@ clears stale documents the same way — one `delete_documents()` per 500 ids,
 `INDEX_MAX_CONCURRENCY` chunks at a time; a chunk that fails keeps its ids in
 the registry, so the next run retries them.
 
+A document indexed again overwrites its chunks in place. When the new version has
+fewer, the indexing service and `ingest_document` delete the rest after the write, so
+text removed from a source file stops being found.
+
 Both providers also expose `list_collections()` (a Qdrant server's collections;
 the `vs_*` tables for pgvector), which the GDPR tenant purge uses to delete a
 tenant's points from **every** collection with
@@ -2214,8 +2220,8 @@ for.
 **Writes invalidate.** `<generation>` is the write generation of the
 (tenant, collection) pair, and every write moves it: `index()` after its
 upsert lands, `delete_document()`, `delete_documents()`, `delete_collection()`,
-and the knowledge API's trim of an older, longer version's tail
-(`knowledge._trim_stale_chunks`, which writes past the service). A query
+and the trim of an older, longer version's tail
+(`_stale_chunks.delete_stale_tails`, which writes past the service). A query
 repeated after an ingest therefore sees the new rows at once, and a deleted
 document's chunk text is not served from the cache for the rest of the TTL.
 Code that writes through `service.provider` directly calls
@@ -2385,7 +2391,8 @@ implementation:
   answers.
 - `ingest_document(content, document_id=, metadata=, collection=, chunking=,
   source_name=, replace=True)` with `chunking` one of `default` (by size), `auto`
-  (by structure: markdown headings, python units) or `qa`. Ingesting an id again
+  (by structure: markdown headings, python units), `qa` or `hierarchical` ([small
+  chunks searched, passages returned](#hierarchical-chunking-small-to-big-retrieval)). Ingesting an id again
   replaces the document: chunk ids are deterministic per tenant, document and
   position, so the new chunks overwrite the old ones in place and only the tail of
   a longer old version is deleted, *after* the new version is written, so a
@@ -2397,17 +2404,72 @@ Notes](../advanced/upgrade-notes.md#vector-point-ids-are-tenant-scoped).
 
 ### Hierarchical Chunking (small-to-big retrieval)
 
-`baselith/core/services/vectorstore/chunking_hierarchical.py` splits a document into
-large **parent** chunks (`DEFAULT_PARENT_CHUNK_SIZE`, 2000 chars, overlap 0 so
-a child belongs to exactly one parent) and each parent into small **child**
-chunks (`DEFAULT_CHILD_CHUNK_SIZE`, 400 chars, overlap 50). Children are what
-gets embedded and indexed — each carries a deterministic `parent_id`
-(`parent_chunk_id(document_id, parent_index)`, a stable 32-char hash) in its
-metadata — while parent texts live in an injected `ParentStore`
-(`InMemoryParentStore` is provided for tests and single-process use; implement
-the two-method `put`/`get` Protocol for a durable backend). At query time
-`expand_to_parents` maps child hits back to their parent texts, so the LLM
-sees full context while retrieval stays precise.
+One chunk size has to serve two purposes: a small chunk matches a question precisely, a
+large one gives the model enough to answer. With hierarchical chunks each does its own
+job. A document is cut into **passages** of up to 2,000 characters, and each passage into
+**small chunks** of up to 400. Only the small ones are embedded; a match brings back the
+passage it belongs to.
+
+Off by default. Turn it on for everything indexed from then on, or per document:
+
+```bash
+VECTORSTORE_HIERARCHICAL_CHUNKS=true
+CHAT_FINAL_TOP_K=2                    # passages are larger, so fewer are needed
+```
+
+```python
+await ingest_document(text, document_id="guide", chunking="hierarchical",
+                      source_name="guide.md")
+```
+
+Measured through `ingest_document` and `search_by_text` on 65 pages of this
+documentation (`BAAI/bge-m3`, 260 questions written by a local model from passages of
+those pages): share of questions for which the retrieved text contained everything
+needed to answer.
+
+| Setup | Results | Text sent (average) | Answer in one paragraph | Answer in two paragraphs |
+| --- | --- | --- | --- | --- |
+| By size (default) | 5 | 3,190 characters | 77% | 51% |
+| By size (default) | 8 | 5,080 | 83% | 57% |
+| Hierarchical | 2 | 3,220 | 86% | 81% |
+| Hierarchical | 3 | 4,800 | 88% | 85% |
+| Hierarchical | 5 | 7,940 | 92% | 87% |
+
+Indexing passages of 2,000 characters directly, without small chunks, did worse than the
+default for the same text sent: the gain comes from the pairing. These are English
+Markdown pages, where passages follow the sections; on the same pages cut as plain text
+the gain on two-paragraph questions was about half. Measure on your own documents.
+
+**How a document is cut.** Markdown and Python (recognised by file name) are cut along
+their sections and units, and small neighbours share a passage; anything else by size. A
+passage's `headings` are the path all of its sections share. Documents whose reader
+already makes its own chunks (Docling) are left as they are.
+
+**Where the passage is stored.** In the payload of its first chunk, once; the others
+point at it. So it needs no table or migration, works on Qdrant and pgvector alike, and
+is deleted and isolated by tenant with the document. An index holds about twice the
+vectors of the default one.
+
+**What a caller sees.** One result per passage, with the rank, score and metadata of its
+best chunk; `metadata["text"]` is the piece that matched. This applies to every
+`VectorStoreService.search()`: the default RAG chat, the knowledge API, the workflow
+`RETRIEVE` node and the MCP tool. The setting is not needed to read: a collection may mix
+both kinds. The raw `query_points()` / `query_points_groups()` calls, and what is built
+on them (the opt-in `RagWorkflowHandler` among them), see the small chunks alone.
+
+**Reading.** A collection that holds passages is searched six chunks deep per result, so
+that several matches in one passage do not leave the answer short, and passages not
+already among the hits are read by id in one more request. With re-ranking on, the
+cross-encoder scores the small chunks and passages are merged afterwards, so fewer than
+the requested results can come back. If a passage cannot be read, or belongs to another
+version of the document, the small chunk is served as it is and the result is not cached.
+
+#### Composing it yourself
+
+`baselith/core/services/vectorstore/chunking_hierarchical.py` offers the same idea as
+building blocks for a pipeline of your own, with passages in an injected `ParentStore`
+(`InMemoryParentStore` for tests; implement the two-method `put`/`get` Protocol for a
+durable one). Nothing in the runtime uses it.
 
 ```python
 from baselith.core.services.vectorstore import (
@@ -2426,9 +2488,6 @@ for parent in parents:                 # ExpandedParent: parent_id, text, score,
     print(parent.score, parent.text[:80])
 ```
 
-- **Opt-in and composable** — the default indexing pipeline in `_indexing.py`
-  is untouched; compose this layer explicitly where small-to-big retrieval is
-  wanted.
 - `expand_to_parents(hits, store, dedupe=True)` accepts heterogeneous hits —
   mappings (top-level or nested under `payload`/`metadata`) or objects such
   as `SearchResult` (via `document.metadata`). With `dedupe=True` (default)

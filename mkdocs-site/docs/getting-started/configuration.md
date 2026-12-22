@@ -1106,6 +1106,7 @@ Declared in `baselith.core.config.vectorstore`.
 | `VECTORSTORE_EMBEDDING_MODEL` | `str` | `BAAI/bge-m3` | Embedding model name |
 | `VECTORSTORE_EMBEDDING_TOKEN_USAGE_ENABLED` | `bool` | `False` | Record gen_ai.usage.input_tokens on embedding spans. Costs an extra tokenizer pass per cache miss; off by default. |
 | `VECTORSTORE_GRPC_PORT` | `int` | `6334` | Vector store gRPC port |
+| `VECTORSTORE_HIERARCHICAL_CHUNKS` | `bool` | `False` | Index documents as small chunks that bring back the whole passage around them (up to 2000 characters): matches are more precise and answers get full context. About twice the vectors, and longer prompts for the same number of results. Applies to documents indexed from then on; both kinds can share a collection. |
 | `VECTORSTORE_HNSW_EF_CONSTRUCTION` | `int` | `64` | HNSW build-time candidate list size (pgvector 'ef_construction'); must be >= 2 * hnsw_m. |
 | `VECTORSTORE_HNSW_EF_SEARCH` | `int` | `40` | HNSW query-time candidate list size, applied as SET LOCAL hnsw.ef_search per search. 0 leaves the server default alone and skips the enclosing transaction. |
 | `VECTORSTORE_HNSW_ITERATIVE_SCAN` | `Literal['off', 'strict_order', 'relaxed_order']` | `strict_order` | pgvector >= 0.8 'hnsw.iterative_scan' for filtered searches (tenant/payload filters, score threshold): keep walking the graph until LIMIT matching rows are found. 'strict_order' keeps exact distance order; 'relaxed_order' trades order for speed; 'off' restores post-filtering, which can return far fewer than LIMIT hits. Ignored on pgvector &lt; 0.8. |
@@ -1202,4 +1203,4 @@ baselith config env        # unknown or misspelled variables in the environment
 baselith doctor            # connectivity and configuration diagnostics
 ```
 
-800 settings documented.
+801 settings documented.

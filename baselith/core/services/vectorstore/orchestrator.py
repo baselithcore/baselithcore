@@ -13,11 +13,12 @@ import json
 import struct
 import uuid
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Final
 
 from baselith.core.context import get_current_tenant_id
 from baselith.core.models.domain import Document, SearchResult
 from baselith.core.observability.logging import get_logger
+from baselith.core.services.vectorstore.chunking import PARENT_ID
 
 logger = get_logger(__name__)
 
@@ -124,6 +125,10 @@ def _generation_cache_key(collection_name: str, tenant_id: str | None) -> str:
 _GENERATION_TTL_FLOOR = 24 * 3600
 
 
+#: Chunks read per passage wanted: a full passage holds about six, and all of them
+#: may match the same question.
+CHUNKS_PER_PASSAGE: Final = 6
+
 #: Cache writes allowed in flight at once per orchestrator; beyond it a search
 #: awaits its own write rather than queueing another.
 _MAX_PENDING_CACHE_WRITES = 64
@@ -155,6 +160,8 @@ class SearchOrchestrator:
         # the shared cache is unreachable (the read-your-writes rows above
         # live in this process too).
         self._local_generations: dict[tuple[str | None, str], int] = {}
+        # Collections seen to hold hierarchical chunks: read deeper at once.
+        self._passage_collections: set[str] = set()
 
     async def _generation(self, collection_name: str, tenant_id: str | None) -> str:
         """The current write generation of (tenant, collection), for the key.
@@ -269,54 +276,68 @@ class SearchOrchestrator:
 
         try:
             # 1. First stage: retrieval, by vector and (hybrid) by keyword.
-            complete = True
-            if lexical is not None and query_text:
-                from baselith.core.services.vectorstore._hybrid import hybrid_search
-
-                results, complete = await hybrid_search(
-                    lexical,
-                    collection_name,
-                    query_vector,
-                    query_text,
-                    retrieval_limit,
-                    **kwargs,
-                )
-            else:
-                results = await self.provider.search(
-                    collection_name=collection_name,
-                    query_vector=query_vector,
-                    limit=retrieval_limit,
-                    **kwargs,
+            reranking = bool(rerank and query_text)
+            deep = k * CHUNKS_PER_PASSAGE
+            known = not reranking and collection_name in self._passage_collections
+            depth = deep if known else retrieval_limit
+            query = (collection_name, query_vector, query_text)
+            search_results, complete = await self._candidates(
+                lexical, *query, depth, **kwargs
+            )
+            passages = any(PARENT_ID in r.document.metadata for r in search_results)
+            if passages:
+                from baselith.core.services.vectorstore.parent_chunks import (
+                    distinct_passages,
+                    expand_results,
                 )
 
-            # Map provider results to internal SearchResult domain model.
-            search_results = []
-            for hit in results:
-                payload = getattr(hit, "payload", {}) or {}
-                doc = Document(
-                    id=payload.get("document_id", str(getattr(hit, "id", ""))),
-                    content=payload.get("text", payload.get("chunk_body", "")),
-                    metadata=payload,
-                    vector=getattr(hit, "vector", None),
-                )
-                search_results.append(
-                    SearchResult(document=doc, score=getattr(hit, "score", 0.0))
-                )
+                self._passage_collections.add(collection_name)
+                # Several small chunks of one passage make one result, so the
+                # rows asked for may not fill the answer.
+                if (
+                    not reranking
+                    and not known
+                    and len(search_results) >= depth
+                    and distinct_passages(search_results) < k
+                ):
+                    search_results, complete = await self._candidates(
+                        lexical, *query, deep, **kwargs
+                    )
+            elif known:
+                search_results = search_results[:retrieval_limit]
 
             # 2. Second stage: Cross-encoder re-ranking.
-            if rerank and query_text and search_results:
+            if reranking and query_text and search_results:
                 try:
                     from baselith.core.services.retrieval.reranker import get_reranker
 
                     reranker = get_reranker()
                     search_results = await reranker.rerank(
-                        query=query_text, results=search_results, top_k=k
+                        query=query_text,
+                        results=search_results,
+                        top_k=len(search_results) if passages else k,
                     )
                 except Exception as e:
                     logger.warning(
                         f"Re-ranking failed, falling back to original vector scores: {e}"
                     )
-                    search_results = search_results[:k]
+                    if not passages:
+                        search_results = search_results[:k]
+
+            # 3. Hierarchical chunks: the passage takes the place of its chunk.
+            if passages:
+
+                async def fetch(point_ids: list[int | str]) -> Any:
+                    return await self.provider.retrieve(
+                        collection_name=collection_name,
+                        point_ids=point_ids,
+                        tenant_id=tenant_id,
+                    )
+
+                search_results, readable = await expand_results(
+                    search_results, k, tenant_id=tenant_id, fetch=fetch
+                )
+                complete = complete and readable
 
             # Update cache with final results.
             if (
@@ -325,7 +346,7 @@ class SearchOrchestrator:
                 and self._search_cache_enabled
                 and search_results
                 and cache_key
-                and complete  # not a search that lost its keyword half
+                and complete  # not a search that lost its keywords or a passage
             ):
                 await self._store_in_cache(cache_key, search_results)
 
@@ -336,6 +357,42 @@ class SearchOrchestrator:
             from baselith.core.services.vectorstore.exceptions import VectorStoreError
 
             raise VectorStoreError(f"Search failed: {e}") from e
+
+    async def _candidates(
+        self,
+        lexical: Any | None,
+        collection_name: str,
+        query_vector: Sequence[float],
+        query_text: str | None,
+        limit: int,
+        **kwargs: Any,
+    ) -> tuple[list[SearchResult], bool]:
+        """Read ``limit`` rows; the flag is False when the keyword half is missing."""
+        complete = True
+        if lexical is not None and query_text:
+            from baselith.core.services.vectorstore._hybrid import hybrid_search
+
+            hits, complete = await hybrid_search(
+                lexical, collection_name, query_vector, query_text, limit, **kwargs
+            )
+        else:
+            hits = await self.provider.search(
+                collection_name=collection_name,
+                query_vector=query_vector,
+                limit=limit,
+                **kwargs,
+            )
+        results = []
+        for hit in hits:
+            payload = getattr(hit, "payload", {}) or {}
+            doc = Document(
+                id=payload.get("document_id", str(getattr(hit, "id", ""))),
+                content=payload.get("text", payload.get("chunk_body", "")),
+                metadata=payload,
+                vector=getattr(hit, "vector", None),
+            )
+            results.append(SearchResult(document=doc, score=getattr(hit, "score", 0.0)))
+        return results, complete
 
     async def _store_in_cache(
         self, cache_key: str, search_results: Sequence[SearchResult]

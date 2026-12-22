@@ -19,14 +19,28 @@ from .state import IndexedDocument, IndexingStats
 logger = get_logger(__name__)
 
 
-def build_document(item: Any) -> Document | None:
-    """Turn a raw source item into a domain :class:`Document` (None if empty)."""
+def build_document(item: Any, config: Any = None) -> Document | None:
+    """Turn a raw source item into a domain :class:`Document` (None if empty).
+
+    With ``config.hierarchical_chunks`` on, it is cut into small chunks that point
+    at the passage around them, unless its reader already made chunks.
+    """
     content = item.content
     if not content:
         return None
     doc = Document(id=item.uid, content=content, metadata=item.metadata or {})
     if "source" not in doc.metadata:
         doc.metadata["source"] = getattr(item, "clean_path", item.uid)
+    hierarchical = getattr(config, "hierarchical_chunks", False) is True
+    if hierarchical and not doc.metadata.get("ingestion_chunks"):
+        from baselith.core.services.vectorstore.parent_chunks import (
+            hierarchical_chunks,
+        )
+
+        name = doc.metadata.get("filename") or doc.metadata["source"]
+        doc.metadata["ingestion_chunks"] = hierarchical_chunks(
+            item.uid, content, str(name)
+        )
     return doc
 
 
@@ -74,6 +88,47 @@ async def flush_index_batch(
     indexed_items: dict[str, IndexedDocument],
     stats: IndexingStats,
 ) -> None:
+    """Index a batch and drop what longer, older versions of it left behind.
+
+    A document that got shorter overwrites only its first chunks; the rest of the
+    old text would stay searchable. See :func:`_write_batch` for the write itself.
+    """
+    if not batch:
+        return
+    from baselith.core.services.vectorstore._stale_chunks import (
+        delete_stale_tails,
+        stored_chunk_counts,
+    )
+
+    ids = [doc.id for _, doc in batch]
+    before = await stored_chunk_counts(vectorstore, ids, collection_name)
+    await _write_batch(
+        vectorstore=vectorstore,
+        embedder=embedder,
+        collection_name=collection_name,
+        batch=batch,
+        indexed_items=indexed_items,
+        stats=stats,
+    )
+    if not before:
+        return
+    # Read back, not computed: a document that failed to write keeps its chunks.
+    after = await stored_chunk_counts(vectorstore, list(before), collection_name)
+    try:
+        await delete_stale_tails(vectorstore, collection_name, before, after)
+    except Exception as exc:
+        logger.warning(f"[indexing] Old chunks of rewritten documents remain: {exc}")
+
+
+async def _write_batch(
+    *,
+    vectorstore: Any,
+    embedder: Any,
+    collection_name: str,
+    batch: list[tuple[Any, Document]],
+    indexed_items: dict[str, IndexedDocument],
+    stats: IndexingStats,
+) -> None:
     """Index a batch of ``(item, Document)`` pairs in one call.
 
     On success records each item as indexed and bumps ``stats.new_documents``.
@@ -93,8 +148,6 @@ async def flush_index_batch(
     ``baselith.core.services.vectorstore._indexing``) — a fire-and-forget write would
     acknowledge before the failure is known and defeat the fallback.
     """
-    if not batch:
-        return
     docs = [doc for _, doc in batch]
     reason: str | None = None
     try:
