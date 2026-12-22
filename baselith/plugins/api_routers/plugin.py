@@ -115,10 +115,14 @@ class ApiRoutersPlugin(Plugin):
             from baselith.plugins.api_routers.routes.approvals import (
                 router as approvals_router,
             )
+            from baselith.plugins.api_routers.routes.runs import (
+                owner_router as owner_runs_router,
+            )
             from baselith.plugins.api_routers.routes.runs import router as runs_router
 
             routers.append(approvals_router)
             routers.append(runs_router)
+            routers.append(owner_runs_router)
 
         from baselith.core.config.knowledge import get_knowledge_config
 

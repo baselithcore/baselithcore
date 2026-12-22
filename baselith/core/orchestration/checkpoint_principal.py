@@ -16,6 +16,9 @@ approver, an operator) is not the actor, so a stored principal replaces what the
 resuming caller had bound, for this attempt only. A record that cannot be read,
 or that names another tenant than the checkpoint's, is a delegation that holds
 nothing: a stored cap that has gone bad must not turn into full authority.
+
+The same record answers *whose run is it*: :func:`run_started_by` is the rule
+behind the routes that let an end user stop or re-attach to a run.
 """
 
 from __future__ import annotations
@@ -37,6 +40,9 @@ logger = get_logger(__name__)
 #: Key under which the principal rides in ``Checkpoint.inputs``. The leading
 #: underscore keeps it out of the generic capture and restore of request inputs.
 PRINCIPAL_KEY = "_principal"
+
+#: The tenant of an identity or a run that names none.
+_DEFAULT_TENANT = "default"
 
 
 def record_run_principal(inputs: dict[str, Any]) -> None:
@@ -95,6 +101,38 @@ def resumed_principal(
     )
 
 
+def run_started_by(checkpoint: Any, caller: AgentPrincipal | None) -> bool:
+    """Whether ``caller`` is the identity that started ``checkpoint``'s run.
+
+    Reads only the principal the server recorded when the run started, never
+    ``inputs.user_id``, which the caller's own context supplies. Both the user
+    and the tenant must match. A delegation (an agent acting for the user) owns
+    only the runs started through its own client, while the user it acts for
+    owns those too. Anything that cannot be proven (an anonymous caller, a run
+    that recorded nobody, an unreadable record) is not ownership.
+
+    Args:
+        checkpoint: The run's stored checkpoint.
+        caller: The principal of the authenticated request.
+    """
+    if caller is None or caller.user_id is None:
+        return False
+    record = (checkpoint.inputs or {}).get(PRINCIPAL_KEY)
+    if record is None:
+        return False
+    starter = AgentPrincipal.from_dict(record)
+    if starter.user_id != caller.user_id:
+        return False
+    tenant = caller.tenant_id or _DEFAULT_TENANT
+    if (starter.tenant_id or _DEFAULT_TENANT) != tenant:
+        return False
+    if checkpoint.tenant_id and checkpoint.tenant_id != tenant:
+        return False
+    if caller.delegated:
+        return caller.client_id is not None and starter.client_id == caller.client_id
+    return True
+
+
 class RunPrincipalScope:
     """Binds a resumed run's principal and releases exactly that, once.
 
@@ -126,5 +164,6 @@ __all__ = [
     "RunPrincipalScope",
     "record_run_principal",
     "resumed_principal",
+    "run_started_by",
     "stored_principal",
 ]

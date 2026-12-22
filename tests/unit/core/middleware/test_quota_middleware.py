@@ -330,3 +330,27 @@ async def test_retry_after_is_derived_from_the_window(monkeypatch, window, expec
     sent = await _run(qm.QuotaMiddleware(_FakeApp()))
     assert sent[0]["status"] == 429
     assert int(dict(sent[0]["headers"])[b"retry-after"]) == expected
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "metered"),
+    [
+        ("POST", "/agent/runs/chat-1/cancel", False),
+        ("POST", "/v1/agent/runs/chat-1/cancel", False),
+        ("GET", "/v1/agent/runs/chat-1/cancel", True),
+        ("GET", "/v1/agent/runs/chat-1/events", True),
+        ("POST", "/v1/agent/runs/chat-1/cancel/x", True),
+        ("POST", "/v1/agent/runs/a/b/cancel", True),
+        ("POST", "/v1/chat", True),
+    ],
+)
+async def test_an_exhausted_user_can_still_stop_their_run(
+    monkeypatch, method, path, metered
+):
+    app = _FakeApp()
+    quota = _FakeQuota(raise_on="identity")
+    _patch(monkeypatch, enabled=True, user=_USER, quota=quota)
+    scope = {**_scope(), "method": method, "path": path}
+    sent = await _run(qm.QuotaMiddleware(app), scope)
+    assert app.called is not metered
+    assert sent[0]["status"] == (429 if metered else 200)

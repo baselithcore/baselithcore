@@ -9,6 +9,18 @@ via the orchestrator or ``POST /approvals/{run_id}/resume``). Also the run's
 structured event feed (``GET /runs/{run_id}/events``, which a client may attach
 to at any time) and the operator's stop button (``POST /runs/{run_id}/cancel``).
 
+**The user's own runs.** :data:`owner_router` serves ``GET /agent/runs/{run_id}/events``
+and ``POST /agent/runs/{run_id}/cancel``: the same feed and the same cancel for
+the user who started the run, behind the credentials the chat surface takes. The
+rule is :func:`~baselith.core.orchestration.checkpoint_principal.run_started_by`,
+over the principal the server recorded when the run started. Every other case
+answers the **404** an unknown id does, so a run id cannot be probed: another
+user's run, another tenant's, a run nobody authenticated for, an anonymous
+caller, an agent acting for the user on a run it did not start, an administrator
+(who has ``/runs``). A credential several people share is one identity: its
+holders share its runs. A client learns the id from the ``X-Baselith-Run-Id``
+header of ``POST /chat/stream``.
+
 Mounted only when ``ORCHESTRATOR_CHECKPOINT_ENABLED`` is set (see
 ``ApiRoutersPlugin.get_routers``); snapshots are only recorded when
 ``ORCHESTRATOR_CHECKPOINT_HISTORY_ENABLED`` is also set. Protected by the same
@@ -25,24 +37,19 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from baselith.core.api.pagination import PageParams, page_params, paginated
+from baselith.core.auth.principal import AgentPrincipal, principal_from_user
+from baselith.core.auth.scopes import SCOPE_CHAT_READ, SCOPE_CHAT_WRITE
+from baselith.core.auth.types import AuthUser
+from baselith.core.middleware import require_scope
 from baselith.core.observability.logging import get_logger
-from baselith.core.orchestration.checkpoint_errors import CheckpointConflictError
 from baselith.core.orchestration.checkpoint_factory import get_default_checkpoint_store
 from baselith.core.orchestration.checkpoint_history import (
     fork_run,
     get_state,
     get_state_history,
 )
-from baselith.core.orchestration.run_events import (
-    TERMINAL_EVENT_TYPES,
-    get_run_event_stream,
-)
-from baselith.plugins.api_routers.routes._sse import (
-    HEARTBEAT,
-    KEEPALIVE_FRAME,
-    HeartbeatSource,
-    heartbeat_seconds,
-)
+from baselith.core.orchestration.run_events import get_run_event_stream
+from baselith.plugins.api_routers.routes._sse import heartbeat_seconds
 from baselith.plugins.api_routers.routes.admin import verify_credentials
 from baselith.plugins.api_routers.routes.chat import SSEResponse
 from baselith.plugins.api_routers.schemas import (
@@ -60,6 +67,10 @@ router = APIRouter(
     tags=["runs"],
     dependencies=[Depends(verify_credentials)],
 )
+
+#: For the user who started a run. No router-level credential: each route names
+#: its own scope.
+owner_router = APIRouter(prefix="/agent/runs", tags=["runs"])
 
 
 class ForkRequest(BaseModel):
@@ -79,7 +90,8 @@ class RunCancelRequest(BaseModel):
     )
 
 
-def _require_store() -> Any:
+def require_store() -> Any:
+    """The shared checkpoint store, or 503 when checkpointing is off."""
     store = get_default_checkpoint_store()
     if store is None:
         raise HTTPException(
@@ -103,7 +115,7 @@ async def state_history(
     Empty history for a known run means snapshots are not being recorded
     (``ORCHESTRATOR_CHECKPOINT_HISTORY_ENABLED`` is off).
     """
-    store = _require_store()
+    store = require_store()
     history = await get_state_history(store, run_id)
     if not history and await store.load(run_id) is None:
         raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
@@ -117,7 +129,7 @@ async def state_history(
 )
 async def state_at_version(run_id: str, version: int) -> dict[str, Any]:
     """The full checkpoint state exactly as recorded at ``version``."""
-    store = _require_store()
+    store = require_store()
     state = await get_state(store, run_id, version)
     if state is None:
         raise HTTPException(
@@ -126,12 +138,6 @@ async def state_at_version(run_id: str, version: int) -> dict[str, Any]:
         )
     # Answer/steps/budget are open values: keep the pre-model wire encoding.
     return jsonable_encoder(state.to_dict())
-
-
-def _event_frame(event: Any) -> str:
-    """One SSE frame for an ``AgentEvent``; its ``id`` becomes the SSE ``id:``."""
-    payload = event.model_dump_json()
-    return f"id: {event.id}\nevent: {event.type.value}\ndata: {payload}\n\n"
 
 
 @router.get(
@@ -166,57 +172,15 @@ async def run_events(run_id: str, request: Request) -> StreamingResponse:
     """
     # Imported here, not at module level: only an attaching client needs it, and
     # the app's startup import budget counts every module a router pulls in.
-    from baselith.plugins.api_routers.routes._run_snapshot import snapshot_event
+    from baselith.plugins.api_routers.routes._run_http import not_found, run_feed
 
-    store = _require_store()
+    store = require_store()
     checkpoint = await store.load(run_id)
     if checkpoint is None:
-        raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
-    stream = get_run_event_stream()
-    interval = heartbeat_seconds()
-    finished = await snapshot_event(checkpoint)
-
-    async def event_frames():
-        if finished is not None:
-            yield _event_frame(finished)
-            return
-        # Subscribe, THEN read the checkpoint again: a run that ends between
-        # the first read and the subscription would otherwise be waited on
-        # forever. A terminal event published after this point is queued.
-        async with stream.subscribe(run_id) as subscription:
-            latest = await store.load(run_id)
-            ended = await snapshot_event(latest) if latest is not None else None
-            if ended is not None:
-                yield _event_frame(ended)
-                return
-            reader = HeartbeatSource(subscription, interval)
-            try:
-                while not await request.is_disconnected():
-                    event = await reader.next()
-                    if event is HEARTBEAT:
-                        yield KEEPALIVE_FRAME
-                        continue
-                    yield _event_frame(event)
-                    if event.type in TERMINAL_EVENT_TYPES:
-                        break
-            finally:
-                await reader.aclose()
-
-    return StreamingResponse(
-        event_frames(),
-        media_type="text/event-stream",
-        # Same pair the chat stream sends: `no-cache` keeps intermediaries from
-        # storing a live feed, and `X-Accel-Buffering: no` makes nginx (and the
-        # app's own gzip middleware) pass frames through instead of buffering
-        # them until the stream ends — without it a run's events reached the
-        # subscriber in one burst at termination whenever a proxy sat between.
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        raise not_found(run_id)
+    return await run_feed(
+        request, store, checkpoint, get_run_event_stream(), heartbeat_seconds()
     )
-
-
-def _conflict(code: str, message: str) -> HTTPException:
-    """A 409 whose problem document carries a stable, distinguishable ``code``."""
-    return HTTPException(status_code=409, detail={"code": code, "message": message})
 
 
 @router.post(
@@ -259,57 +223,17 @@ async def cancel(
     Cancelling a run that was queued for a worker process is not covered: only
     runs executing in an API process (or paused / orphaned in the store) are.
     """
-    from baselith.core.lifecycle.drain import is_draining
-    from baselith.core.orchestration.run_cancel import (
-        RunExecutingElsewhereError,
-        RunNotFoundError,
-        cancel_run,
-    )
+    from baselith.plugins.api_routers.routes._run_http import cancel_over_http
 
-    if is_draining():
-        raise HTTPException(
-            status_code=503,
-            detail="The server is shutting down; its runs are being handed over, "
-            "not cancelled.",
-        )
-    store = _require_store()
-    try:
-        result = await cancel_run(
-            store,
-            run_id,
-            principal=principal,
-            reason=body.reason if body is not None else None,
-        )
-    except RunNotFoundError as exc:
-        raise HTTPException(
-            status_code=404, detail=f"Run '{run_id}' not found."
-        ) from exc
-    except RunExecutingElsewhereError as exc:
-        raise _conflict(
-            "run_executing_elsewhere",
-            f"Run '{run_id}' is executing on another replica and the "
-            "cross-replica control channel is off "
-            "(BASELITH_RUN_EVENTS_BRIDGE=redis).",
-        ) from exc
-    except CheckpointConflictError as exc:
-        raise _conflict(
-            "run_changed",
-            f"Run '{run_id}' changed while it was being cancelled; read it again.",
-        ) from exc
-    if result.status == "cancel_requested":
-        response.status_code = 202
-    logger.info(
-        "run_cancel run=%s status=%s delivered=%s principal=%s",
+    return await cancel_over_http(
+        require_store(),
         run_id,
-        result.status,
-        result.delivered,
-        principal,
+        response,
+        principal=principal,
+        reason=body.reason if body is not None else None,
+        unreachable_hint=" and the cross-replica control channel is off "
+        "(BASELITH_RUN_EVENTS_BRIDGE=redis)",
     )
-    return {
-        "run_id": result.run_id,
-        "status": result.status,
-        "delivered": result.delivered,
-    }
 
 
 @router.post(
@@ -324,7 +248,7 @@ async def fork(run_id: str, request: ForkRequest) -> dict[str, Any]:
     replays them without re-executing side effects and continues live from
     the fork point.
     """
-    store = _require_store()
+    store = require_store()
     forked = await fork_run(store, run_id, request.version, request.new_run_id)
     if forked is None:
         raise HTTPException(
@@ -344,3 +268,99 @@ async def fork(run_id: str, request: ForkRequest) -> dict[str, Any]:
         "status": forked.status,
         "steps": len(forked.steps),
     }
+
+
+def _caller(request: Request, run_id: str) -> AgentPrincipal:
+    """The authenticated identity of the request; 404 when there is none.
+
+    Read from what the auth gate attached to the request, as the chat routes do:
+    an auth-disabled deployment has no identity, so nobody owns a run there.
+    """
+    from baselith.plugins.api_routers.routes._run_http import not_found
+
+    user = getattr(request.state, "user", None)
+    if not isinstance(user, AuthUser) or not user.is_authenticated:
+        raise not_found(run_id)
+    return principal_from_user(user)
+
+
+@owner_router.get(
+    "/{run_id}/events",
+    dependencies=[Depends(require_scope(SCOPE_CHAT_READ))],
+    response_class=SSEResponse,
+    responses=problem_responses(401, 403, 404, 429, 503),
+)
+async def own_run_events(run_id: str, request: Request) -> StreamingResponse:
+    """Attach to a run you started, at any moment (Server-Sent Events).
+
+    The feed of ``GET /runs/{run_id}/events``: a run that already ended or paused
+    answers with its outcome as one frame (``final``, ``error`` or ``human``,
+    ``replayed_from_checkpoint: true``) and closes; a run that is executing is
+    tailed live until it ends. Nothing is stored to rewind, so earlier progress
+    is not replayed. ``error`` is a code here, never the text of an exception:
+    ``cancelled``, ``budget_exceeded``, ``interrupted_by_shutdown``,
+    ``checkpoint_conflict`` or ``failed``.
+
+    Leaving this feed does not stop the run. **404** for a run you did not start.
+    """
+    from baselith.core.orchestration.checkpoint_principal import run_started_by
+    from baselith.plugins.api_routers.routes._run_http import (
+        not_found,
+        public_event,
+        run_feed,
+    )
+
+    caller = _caller(request, run_id)
+    store = require_store()
+    checkpoint = await store.load(run_id)
+    if checkpoint is None or not run_started_by(checkpoint, caller):
+        raise not_found(run_id)
+    return await run_feed(
+        request,
+        store,
+        checkpoint,
+        get_run_event_stream(),
+        heartbeat_seconds(),
+        public_event,
+    )
+
+
+@owner_router.post(
+    "/{run_id}/cancel",
+    dependencies=[Depends(require_scope(SCOPE_CHAT_WRITE))],
+    response_model=RunCancelResult,
+    responses={
+        202: {
+            "model": RunCancelResult,
+            "description": "The executing task was told to stop "
+            "(``cancel_requested``); the run's event stream ends on "
+            "``error: cancelled``.",
+        },
+        **problem_responses(401, 403, 404, 409, 422, 429, 503),
+    },
+)
+async def cancel_own_run(
+    run_id: str,
+    request: Request,
+    response: Response,
+    body: RunCancelRequest | None = None,
+) -> dict[str, Any]:
+    """Stop a run you started. Idempotent and audited.
+
+    Answers as ``POST /runs/{run_id}/cancel`` does: **200** ``cancelled`` or
+    ``already_finished``, **202** ``cancel_requested``, **409**
+    ``run_executing_elsewhere`` or ``run_changed``, **503** while the server is
+    shutting down. **404** for a run you did not start.
+    """
+    from baselith.plugins.api_routers.routes._run_http import cancel_over_http
+
+    caller = _caller(request, run_id)
+    return await cancel_over_http(
+        require_store(),
+        run_id,
+        response,
+        principal=str(caller.user_id),
+        reason=body.reason if body is not None else None,
+        auth_method="api_key_or_bearer",
+        owner=caller,
+    )

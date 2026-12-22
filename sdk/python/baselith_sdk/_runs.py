@@ -1,0 +1,136 @@
+"""Run methods of both clients: live events, state history and cancellation.
+
+``/runs/...`` is the operator's surface (admin Basic credentials);
+``/agent/runs/...`` is the same feed and a cancel for the user who started the run,
+behind the credentials ``chat`` takes.
+"""
+
+from __future__ import annotations
+
+from typing import AsyncIterator, Callable, Iterator
+
+import httpx
+
+from ._base import _asse_body, _AsyncBase, _sse_body, _SyncBase
+from ._sse import _aiter_run_events, _iter_run_events
+from .models import RunCancelResult, RunEvent, RunHistoryPage
+
+
+def notify_run_id(
+    response: httpx.Response, on_run_id: Callable[[str], None] | None
+) -> None:
+    """Hand the run named by a chat response's header to the caller."""
+    run_id = response.headers.get("X-Baselith-Run-Id")
+    if on_run_id is not None and run_id:
+        on_run_id(run_id)
+
+
+class RunsMixin(_SyncBase):
+    """Run methods of :class:`~baselith_sdk.BaselithClient`."""
+
+    # --- Any run (operator) ---
+    def stream_run_events(
+        self, run_id: str, *, last_event_id: str | None = None
+    ) -> Iterator[RunEvent]:
+        """Stream a run's structured events (SSE) until its terminal event.
+
+        The run must exist (an unknown run id is a 404). A running run is
+        tailed from the moment of attachment: the feed is fan-out only, not
+        replayed (``last_event_id`` is sent but cannot rewind it). A finished
+        or paused run answers with its outcome as a single frame and ends.
+        """
+        events_url = self._url("/runs/{run_id}/events", path_params={"run_id": run_id})
+        kw = self._stream_kwargs(self._stream_headers(last_event_id))
+        with self._http.stream("GET", events_url, **kw) as r:
+            yield from _iter_run_events(_sse_body(r))
+
+    def get_run_history(
+        self, run_id: str, *, limit: int | None = None, cursor: str | None = None
+    ) -> RunHistoryPage:
+        """One page of a run's version-ascending snapshot summaries."""
+        resp = self._request(
+            "GET",
+            "/runs/{run_id}/history",
+            path_params={"run_id": run_id},
+            params={"limit": limit, "cursor": cursor},
+        )
+        return RunHistoryPage.model_validate(resp.json())
+
+    # --- Runs the calling user started ---
+    def attach_run(
+        self, run_id: str, *, last_event_id: str | None = None
+    ) -> Iterator[RunEvent]:
+        """Follow a run you started (SSE) until its terminal event.
+
+        The feed of :meth:`stream_run_events` behind the credentials ``chat``
+        takes. A run you did not start is a 404, as an unknown one is. Leaving
+        the loop does not stop the run; :meth:`cancel_run` does.
+        """
+        events_url = self._url(
+            "/agent/runs/{run_id}/events", path_params={"run_id": run_id}
+        )
+        kw = self._stream_kwargs(self._stream_headers(last_event_id))
+        with self._http.stream("GET", events_url, **kw) as r:
+            yield from _iter_run_events(_sse_body(r))
+
+    def cancel_run(self, run_id: str, *, reason: str | None = None) -> RunCancelResult:
+        """Stop a run you started. Idempotent, so it is retried like a read.
+
+        ``cancel_requested`` means the executing task was told to stop: the
+        run's feed then ends on ``error`` with ``cancelled``.
+        """
+        resp = self._request(
+            "POST",
+            "/agent/runs/{run_id}/cancel",
+            path_params={"run_id": run_id},
+            json={"reason": reason},
+        )
+        return RunCancelResult.model_validate(resp.json())
+
+
+class AsyncRunsMixin(_AsyncBase):
+    """Run methods of :class:`~baselith_sdk.AsyncBaselithClient`."""
+
+    # --- Any run (operator) ---
+    async def stream_run_events(
+        self, run_id: str, *, last_event_id: str | None = None
+    ) -> AsyncIterator[RunEvent]:
+        events_url = self._url("/runs/{run_id}/events", path_params={"run_id": run_id})
+        kw = self._stream_kwargs(self._stream_headers(last_event_id))
+        async with self._http.stream("GET", events_url, **kw) as r:
+            async for event in _aiter_run_events(await _asse_body(r)):
+                yield event
+
+    async def get_run_history(
+        self, run_id: str, *, limit: int | None = None, cursor: str | None = None
+    ) -> RunHistoryPage:
+        resp = await self._request(
+            "GET",
+            "/runs/{run_id}/history",
+            path_params={"run_id": run_id},
+            params={"limit": limit, "cursor": cursor},
+        )
+        return RunHistoryPage.model_validate(resp.json())
+
+    # --- Runs the calling user started ---
+    async def attach_run(
+        self, run_id: str, *, last_event_id: str | None = None
+    ) -> AsyncIterator[RunEvent]:
+        events_url = self._url(
+            "/agent/runs/{run_id}/events", path_params={"run_id": run_id}
+        )
+        kw = self._stream_kwargs(self._stream_headers(last_event_id))
+        async with self._http.stream("GET", events_url, **kw) as r:
+            async for event in _aiter_run_events(await _asse_body(r)):
+                yield event
+
+    async def cancel_run(
+        self, run_id: str, *, reason: str | None = None
+    ) -> RunCancelResult:
+        resp = await self._request(
+            "POST",
+            "/agent/runs/{run_id}/cancel",
+            path_params={"run_id": run_id},
+            json={"reason": reason},
+        )
+        return RunCancelResult.model_validate(resp.json())

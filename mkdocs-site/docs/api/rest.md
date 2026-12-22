@@ -144,7 +144,7 @@ credential that authenticates and that match a route are stored; `404`, `405`,
 `5xx` and retryable statuses never are. See
 [IdempotencyMiddleware](../core-modules/middleware.md#idempotencymiddleware).
 
-Ten response headers are **exposed** to the calling script, since a browser
+Eleven response headers are **exposed** to the calling script, since a browser
 cannot read any other: `X-Request-ID` (the correlation id to quote in a bug
 report), `traceresponse` (the W3C trace of the call, present when the request
 was traced — see
@@ -153,7 +153,8 @@ was traced — see
 MCP browser client learns its session id from the `initialize` response),
 `Deprecation` / `Link` (the [deprecated-path signal](#api-versioning)), and
 `RateLimit-Limit` / `RateLimit-Remaining` / `RateLimit-Reset` (the
-[429 field set](#rate-limiting)).
+[429 field set](#rate-limiting)), and `X-Baselith-Run-Id` (the run behind a
+streamed answer, see [below](#stop-or-follow-your-own-run)).
 
 A preflight answer stays cacheable in the browser for **7200 seconds**. The
 framework default is Starlette's 600s, at which a dashboard making
@@ -400,7 +401,8 @@ caller's role (`user`, `admin`, `job` — a `service` identity is treated as
 `job` — or `scoped` for least-privilege keys, which only `require_user`
 admits) — a `scoped` identity is then held to the route's capability: `chat:write`
 for `POST /chat`, `POST /chat/stream`, the chat WebSocket and
-`POST /agent/async`, `chat:read` for `GET /agent/status/{task_id}`,
+`POST /agent/async` and `POST /agent/runs/{run_id}/cancel`, `chat:read` for
+`GET /agent/status/{task_id}` and `GET /agent/runs/{run_id}/events`,
 `feedback:write` for `POST /feedback`; without it the answer is `403`
 `insufficient_scope` (close code `4403` on the WebSocket) — and applies per-role rate limits through the sliding-window
 [`RateLimiter`](../core-modules/middleware.md#ratelimiter) — the only limiter
@@ -769,6 +771,50 @@ id, `503` when the tracker is unreachable. The job itself emits terminal
 outbox when `WEBHOOK_OUTBOX_ENABLED`, so a crash does not lose them), so
 subscribers need not poll —
 see [Task Queue › Async Agent Runs](../core-modules/task-queue.md#async-agent-runs-agentasync).
+
+### Stop or follow your own run
+
+`GET /agent/runs/{run_id}/events` and `POST /agent/runs/{run_id}/cancel` let the
+user who started a run attach to it and stop it, with the credentials they chat
+with (`ORCHESTRATOR_CHECKPOINT_ENABLED=true`, the default). The admin `/runs`
+routes are unchanged.
+
+`POST /chat/stream` names its run in the `X-Baselith-Run-Id` response header:
+
+```bash
+curl -N -i -X POST http://localhost:8000/v1/chat/stream \
+  -H "X-API-Key: $KEY" -H "Content-Type: application/json" \
+  -d '{"query": "Write a long report"}'
+# X-Baselith-Run-Id: chat-5f0c…
+
+curl -X POST http://localhost:8000/v1/agent/runs/chat-5f0c…/cancel -H "X-API-Key: $KEY"
+# 202 {"run_id": "chat-5f0c…", "status": "cancel_requested", "delivered": "local"}
+
+curl -N http://localhost:8000/v1/agent/runs/chat-5f0c…/events -H "X-API-Key: $KEY"
+```
+
+**Only who started the run.** Ownership is the identity the server recorded when
+the run started (user *and* tenant), never something the request says. Anyone
+else gets the `404` of an unknown run: another user, another tenant, an
+administrator (who has `/runs`), an anonymous caller, and an agent acting for the
+user on a run it did not start itself. A run started without authentication
+belongs to nobody. Two people sharing one API key are one identity and share its
+runs.
+
+**Answers.** The feed and the cancel behave as their
+[operator counterparts](#feature-gated-routers) do, with two differences: an
+`error` event carries a code (`cancelled`, `budget_exceeded`,
+`interrupted_by_shutdown`, `checkpoint_conflict` or `failed`), never the text of an
+exception, and a cancel is not counted against the caller's
+[quota](../core-modules/quotas.md), so a user with no units left can still stop
+the run that used them. Each cancel, refused ones included, is audited as
+`run.cancel` with the user's id.
+
+**What it does not cover.** Closing the connection of `POST /chat/stream` still
+cancels its run, so attaching afterwards shows `error: cancelled`; re-send the
+request with its `Idempotency-Key` to resume it. A plain `POST /chat` learns no id
+until it has answered. A run executing in a queue worker (`POST /agent/async`) is
+not reached by a cancel.
 
 ---
 
@@ -1226,7 +1272,8 @@ for the exact routes.
 The framework's own `api_routers` plugin also mounts, at application startup,
 the [prompt-catalog admin API](#prompt-catalog-administration) (`/prompts`),
 the [WebSocket chat channel](#websocket-chat-ws-v1chatws) (`/v1/chat/ws`), the
-async agent runs (`POST /agent/async`, `GET /agent/status/{task_id}`) and the
+async agent runs (`POST /agent/async`, `GET /agent/status/{task_id}`), the
+[owner's run routes](#stop-or-follow-your-own-run) (`/agent/runs/{run_id}`) and the
 feature-gated routers below, each under `/v1` and, deprecated, unprefixed. They are
 registered at lifespan, so `baselith docs generate` misses them;
 `scripts/export_openapi.py` mounts them explicitly and the committed
@@ -1249,6 +1296,7 @@ omits it leaves these routers unmounted (the table rows marked "mounted by
 | `GET /privacy/providers`, `POST /privacy/export`, `POST /privacy/erase`, `POST /privacy/retention/sweep` (`202`) — [Privacy › Admin API](../core-modules/privacy.md#admin-api) | API key / Bearer (`require_user`) + `privacy:manage` scope | `PRIVACY_ENABLED=true` |
 | `/compliance/*` — systems, summary, pending registration, automated decisions, profile, audit — [Compliance › Admin API](../core-modules/compliance.md#admin-api) | API key / Bearer (`require_user`) + `compliance:manage` scope, on a credential of the platform tenant (`default`): the registers are deployment-wide, so one bound to another tenant gets `403` whatever its scopes | `COMPLIANCE_ENABLED=true` |
 | `GET /runs/{run_id}/history`, `GET /runs/{run_id}/history/{version}`, `GET /runs/{run_id}/events` (SSE), `POST /runs/{run_id}/fork`, `POST /runs/{run_id}/cancel` — [Orchestration › Durable checkpointing](../core-modules/orchestration.md#durable-checkpointing-resume) | HTTP Basic (`verify_credentials`) | `ORCHESTRATOR_CHECKPOINT_ENABLED=true` (default) |
+| `GET /agent/runs/{run_id}/events` (SSE), `POST /agent/runs/{run_id}/cancel` — [Stop or follow your own run](#stop-or-follow-your-own-run) | API key / Bearer (`require_user`), scope `chat:read` / `chat:write`, only for a run the caller started | `ORCHESTRATOR_CHECKPOINT_ENABLED=true` (default) |
 | `GET /approvals`, `POST /approvals/{run_id}/decision`, `POST /approvals/{run_id}/resume` — [Orchestration › Durable approvals](../core-modules/orchestration.md#durable-human-in-the-loop-approvals-pause-decide-resume) | HTTP Basic (`verify_credentials`) | `ORCHESTRATOR_CHECKPOINT_ENABLED=true` (default) |
 | `GET /workflows`, `POST /workflows/validate`, `POST /workflows/generate`, `GET`/`PUT`/`DELETE /workflows/{id}`, `POST /workflows/{id}/run`, `GET /workflows/runs`, `GET /workflows/runs/{run_id}`, `POST /workflows/runs/{run_id}/resume` — [Workflow Catalog & API](../core-modules/workflow-catalog.md#http-api) | HTTP Basic (`verify_credentials`) | `WORKFLOWS_ENABLED=true` |
 | `POST /workflows/{id}/trigger` — signed inbound webhook, `X-Baselith-Signature` with a per-workflow derived key — [Workflow Catalog & API › Inbound trigger](../core-modules/workflow-catalog.md#inbound-trigger) | HMAC signature (no Basic Auth); answers `503` without `WORKFLOWS_TRIGGER_SECRET` | `WORKFLOWS_ENABLED=true` |
@@ -1283,7 +1331,7 @@ server is draining. It is idempotent and audited as `run.cancel` — see
 | ----- | --------------------- | ----------------------------------- |
 | `200` | OK                    | Request completed successfully      |
 | `201` | Created               | Resource created (`POST /admin/tenants`, `POST /prompts/{name}/versions`, `POST /webhooks`) |
-| `202` | Accepted              | Work enqueued (`POST /agent/async`, `POST /privacy/retention/sweep`) or a stop signalled to a live run (`POST /runs/{run_id}/cancel`) |
+| `202` | Accepted              | Work enqueued (`POST /agent/async`, `POST /privacy/retention/sweep`) or a stop signalled to a live run (`POST /runs/{run_id}/cancel`, `POST /agent/runs/{run_id}/cancel`) |
 | `400` | Bad Request           | Invalid parameters                  |
 | `401` | Unauthorized          | Missing or invalid API Key          |
 | `403` | Forbidden             | Insufficient permissions            |

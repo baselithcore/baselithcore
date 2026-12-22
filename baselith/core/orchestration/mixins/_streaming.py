@@ -42,6 +42,7 @@ from collections.abc import AsyncGenerator
 from contextlib import AbstractContextManager, aclosing
 from typing import Any
 
+from baselith.core.api.events import EventType
 from baselith.core.auth.principal import AgentPrincipal, bound_stream
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.autonomy import ApprovalPendingError
@@ -83,6 +84,7 @@ from baselith.core.orchestration.mixins._speculative import (
     SpeculativeRetrieval,
     speculative_scope,
 )
+from baselith.core.orchestration.run_events import publish_run_event
 
 logger = get_logger(__name__)
 
@@ -345,6 +347,9 @@ async def stream_with_loop_controls(
                 run_principal = resumed_principal(
                     manager.checkpoint.inputs, manager.checkpoint.tenant_id
                 )
+        # The same lifecycle events ``process()`` publishes: a client attached to
+        # the run (another tab, a reconnect) is told how it ends.
+        publish_run_event(run_id, EventType.RUN_STARTED, {"intent": intent})
         if isinstance(recalled, BaseException):
             raise recalled
         inject_capabilities(orchestrator, context, query=query)
@@ -390,6 +395,11 @@ async def stream_with_loop_controls(
                 logger.warning("stream_pause_budget_not_saved error=%s", cp_err)
         context["awaiting_approval"] = True
         context["run_id"] = exc.run_id
+        publish_run_event(
+            exc.run_id,
+            EventType.HUMAN_REQUEST,
+            {"tool_name": exc.tool_name, "category": exc.category},
+        )
         yield str(exc)
     except Exception as exc:
         if manager is not None:
@@ -397,6 +407,7 @@ async def stream_with_loop_controls(
                 await asyncio.shield(manager.fail(str(exc)))
             except Exception as cp_err:
                 logger.warning("stream_failure_not_recorded error=%s", cp_err)
+        publish_run_event(run_id, EventType.ERROR, {"error": str(exc)})
         raise
     finally:
         for stage in reversed(pipeline):
@@ -418,6 +429,9 @@ async def stream_with_loop_controls(
     if not completed:
         return
     answer = "".join(chunks)
+    publish_run_event(
+        run_id, EventType.RESPONSE_FINAL, {"intent": intent, "response": answer}
+    )
     if getattr(orchestrator, "memory_manager", None):
         orchestrator._schedule_memory_write(query, answer, intent, context)
     # The streamed answer completes a flow like any other: without the event

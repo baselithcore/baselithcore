@@ -1,6 +1,7 @@
-"""Cancel a run on an operator's behalf, wherever it is.
+"""Cancel a run, wherever it is, for an operator or for the user who started it.
 
-``POST /runs/{run_id}/cancel`` is one decision over the run's checkpoint and
+``POST /runs/{run_id}/cancel`` (operator) and ``POST /agent/runs/{run_id}/cancel``
+(the user who started the run) are one decision over the run's checkpoint and
 this process's registry (:mod:`baselith.core.orchestration.run_control`):
 
 ========================================  ====================================
@@ -26,6 +27,11 @@ convention a disconnect already used — and its subscribers get the terminal
 ``error: cancelled`` event. There is deliberately no ``cancelled`` checkpoint
 status: it would touch every store, the recovery sweep and every SDK enum.
 
+With ``owner`` set, a run that identity did not start is refused as
+:class:`RunNotOwnedError`, a :class:`RunNotFoundError`: the caller learns nothing
+about it. The check is made on every read of the checkpoint, before anything
+else is looked at.
+
 Every request is audited (:attr:`AuditEventType.RUN_CANCEL`) with the
 authenticated principal; the audit trail never carries the run's query or
 answer.
@@ -34,11 +40,15 @@ answer.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.checkpoint_errors import CheckpointConflictError
+from baselith.core.orchestration.checkpoint_principal import run_started_by
 from baselith.core.orchestration.run_control import MAX_REASON_LENGTH, get_run_control
+
+if TYPE_CHECKING:
+    from baselith.core.auth.principal import AgentPrincipal
 
 logger = get_logger(__name__)
 
@@ -54,6 +64,10 @@ CancelDelivery = Literal["local", "broadcast"]
 
 class RunNotFoundError(LookupError):
     """No checkpoint exists for the run."""
+
+
+class RunNotOwnedError(RunNotFoundError):
+    """The run exists, but the caller is not who started it."""
 
 
 class RunExecutingElsewhereError(RuntimeError):
@@ -85,6 +99,7 @@ async def cancel_run(
     principal: str,
     reason: str | None = None,
     auth_method: str = "http_basic_admin",
+    owner: AgentPrincipal | None = None,
 ) -> CancelResult:
     """Cancel ``run_id`` (see the module table for what each state does).
 
@@ -96,9 +111,12 @@ async def cancel_run(
         reason: Optional free text (kept to :data:`MAX_REASON_LENGTH`
             characters; log and audit trail only).
         auth_method: How ``principal`` authenticated.
+        owner: Restrict the cancel to a run this identity started. ``None``
+            (an operator) may cancel any run.
 
     Raises:
-        RunNotFoundError: No checkpoint exists for ``run_id``.
+        RunNotFoundError: No checkpoint exists for ``run_id``, or ``owner`` did
+            not start it (:class:`RunNotOwnedError`).
         RunExecutingElsewhereError: The run is live on another replica and the
             cross-replica control channel is off.
         CheckpointConflictError: The checkpoint kept changing under the write.
@@ -107,6 +125,8 @@ async def cancel_run(
     details: dict[str, Any] = {"auth_method": auth_method}
     if reason:
         details["reason"] = reason
+    if owner is not None and owner.client_id:
+        details["client_id"] = owner.client_id
     tenant_id: str | None = None
     result: CancelResult | None = None
     try:
@@ -114,6 +134,10 @@ async def cancel_run(
             checkpoint = await store.load(run_id)
             if checkpoint is None:
                 raise RunNotFoundError(run_id)
+            # Before the tenant and the status are noted: a refused request is
+            # audited under the caller's tenant and says nothing about the run.
+            if owner is not None and not run_started_by(checkpoint, owner):
+                raise RunNotOwnedError(run_id)
             tenant_id = checkpoint.tenant_id
             details["previous_status"] = checkpoint.status
             try:
@@ -215,5 +239,6 @@ __all__ = [
     "CancelResult",
     "RunExecutingElsewhereError",
     "RunNotFoundError",
+    "RunNotOwnedError",
     "cancel_run",
 ]

@@ -155,8 +155,11 @@ replay, the answer is regenerated), a run still streaming elsewhere raises
 honour `Last-Event-ID` (see
 [durable streams](orchestration.md#durable-streams-process_stream-with-a-run-id)).
 Without one the stream is still a checkpointed run when a store is configured,
-under a generated id nobody can resume by request; it is a `ChatStream` too
-(`run_id=None`, `mode="fresh"`), so `sources` is available either way.
+under a generated `chat-…` id. No request can resume it by key, but the route
+returns the id (`X-Baselith-Run-Id`), so the user who started it can
+[stop it or follow it](../api/rest.md#stop-or-follow-your-own-run). It is a
+`ChatStream` too (`mode="fresh"`, `run_id=None` without a store), so `sources` is
+available either way.
 
 `handle_chat_stream` delegates to `handle_chat_stream_async` and drains it
 through `baselith.core.utils.concurrency.drain_async_iterator`, so the guardrails, the

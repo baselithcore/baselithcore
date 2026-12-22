@@ -136,6 +136,14 @@ export interface Page {
   has_more: boolean;
 }
 
+/** What `POST /agent/runs/{run_id}/cancel` did to the run. */
+export interface RunCancelResult {
+  run_id: string;
+  /** `cancelled`: over now. `cancel_requested`: told to stop, the feed ends the run. */
+  status: 'cancelled' | 'cancel_requested' | 'already_finished';
+  delivered?: 'local' | 'broadcast' | null;
+}
+
 /** Version-ascending snapshot summaries (`GET /runs/{run_id}/history`). */
 export interface RunHistoryPage extends Page {
   run_id: string;

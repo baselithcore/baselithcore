@@ -2535,6 +2535,8 @@ tool-step events come from `run_step`, i.e. with checkpointing on). Over HTTP,
 (`id: <AgentEvent.id>` / `event: <type>` / `data: <AgentEvent JSON>`) and
 closes after a terminal event or as soon as the client disconnects; a quiet
 run gets a `: keepalive` comment every `SSE_HEARTBEAT_SECONDS` (default 15).
+Streamed runs (`process_stream`) publish `run_started` and their terminal event
+too, so following a chat answer that is being streamed ends when the answer does.
 
 The [SDKs](../api/sdk.md#coverage) turn each frame into a typed event. A new key
 in a producer's `data` needs the matching property there;
@@ -2557,7 +2559,10 @@ is `synthetic:<run_id>:<status>` and its data carries
 output guard again, because a checkpoint written by an earlier release can hold
 the unguarded text. The route subscribes **before** it reads the checkpoint a
 second time, so a run that ends between the two reads is reported from the
-checkpoint instead of being waited on forever.
+checkpoint instead of being waited on forever. It reads it again on every quiet
+interval, so the end of a run executing on another replica is reported within
+`SSE_HEARTBEAT_SECONDS` even without the Redis bridge (its intermediate events are
+not).
 
 This is state-based reattach, not a replayable log: the event stream keeps no
 history, so what a client missed while it was away (earlier `tool_call` /
@@ -2667,6 +2672,20 @@ streamed response is suspended between two chunks reaches the consumer instead
 and ends the response like a disconnect; the run is recorded as cancelled
 either way. A cancel that arrives while the run is still resolving its intent
 (memory recall, classification) is recorded as well.
+
+**The user's own stop button.** `POST /agent/runs/{run_id}/cancel` is the same
+decision for the user who started the run, and `GET /agent/runs/{run_id}/events`
+the same feed, both with the credentials of the chat surface
+([REST › Stop or follow your own run](../api/rest.md#stop-or-follow-your-own-run)).
+`cancel_run(..., owner=principal)` applies the rule: on every read of the
+checkpoint `run_started_by(checkpoint, principal)`
+(`baselith/core/orchestration/checkpoint_principal.py`) compares the caller with
+the [identity the run recorded](#resumed-identity), and a mismatch raises
+`RunNotOwnedError`, a `RunNotFoundError`, before anything about the run is read
+into the audit record. The caller-supplied `inputs.user_id` is never consulted. A
+delegated agent owns the runs started through its own client; the user it acts for
+owns those as well. A run that recorded no identity has no owner and only an
+operator can stop it.
 
 **Across replicas.** With `BASELITH_RUN_EVENTS_BRIDGE=redis` the bridge also
 subscribes to `control:run:*`. The route publishes

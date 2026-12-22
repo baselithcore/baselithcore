@@ -645,6 +645,11 @@ stack. A complete no-op unless `QUOTAS_ENABLED`; unauthenticated requests are
 not quota-scoped and pass through. See [Usage Quotas](quotas.md) for the budget
 model and configuration.
 
+**A user's cancel is never metered.** `POST /agent/runs/{run_id}/cancel` passes
+through without a check or a unit: it ends spending, and refusing it to whoever has
+no units left would leave the run that used them up going. The rate limiter still
+applies.
+
 **Refund when no work was done.** The unit is taken *before* the route runs
 (the check must precede the work), then given back via
 `QuotaManager.refund_pair` when the response status shows nothing was done:

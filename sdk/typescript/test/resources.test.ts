@@ -183,6 +183,45 @@ function sse(chunks: string[]): Response {
   );
 }
 
+describe('runs the calling user started', () => {
+  it('names the run of a streamed answer without sending the callback', async () => {
+    const { client, calls } = recording([
+      () =>
+        new Response('data: hi\n\nevent: done\ndata: [DONE]\n\n', {
+          headers: { 'X-Baselith-Run-Id': 'chat-7' },
+        }),
+    ]);
+    const seen: string[] = [];
+    const out = [];
+    for await (const chunk of client.chatStream('q', { onRunId: (id) => seen.push(id) })) {
+      out.push(chunk);
+    }
+    expect(out).toEqual(['hi']);
+    expect(seen).toEqual(['chat-7']);
+    expect(calls[0]!.body).toEqual({ query: 'q' });
+  });
+
+  it('attaches to the owner feed', async () => {
+    const { client, calls } = recording([() => sse(EVENTS)]);
+    const events = [];
+    for await (const ev of client.attachRun('r/1', { lastEventId: 'e0' })) events.push(ev);
+    expect(calls[0]!.url).toBe(`${BASE}/v1/agent/runs/r%2F1/events`);
+    expect(calls[0]!.headers['Last-Event-ID']).toBe('e0');
+    expect(events.map((e) => e.type)).toEqual(['run_started', 'thought', 'final']);
+  });
+
+  it('cancels with a reason', async () => {
+    const { client, calls } = recording([
+      () => json({ run_id: 'r1', status: 'cancel_requested', delivered: 'local' }, 202),
+    ]);
+    const result = await client.cancelRun('r1', { reason: 'wrong question' });
+    expect(calls[0]!.url).toBe(`${BASE}/v1/agent/runs/r1/cancel`);
+    expect(calls[0]!.method).toBe('POST');
+    expect(calls[0]!.body).toEqual({ reason: 'wrong question' });
+    expect(result.status).toBe('cancel_requested');
+  });
+});
+
 describe('run events', () => {
   it('streams typed events with ids and stops at the terminal one', async () => {
     const { client, calls } = recording([() => sse(EVENTS)]);

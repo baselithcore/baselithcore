@@ -15,6 +15,30 @@ v0.4.0 module moves, see the [Migration Guide](migration-guide.md).
 
 ---
 
+## Users can stop and follow the runs they started
+
+1. **Two routes for end users**, mounted with the `/runs` routes when
+   `ORCHESTRATOR_CHECKPOINT_ENABLED` is on (the default):
+   `POST /agent/runs/{run_id}/cancel` (`chat:write`) and
+   `GET /agent/runs/{run_id}/events` (`chat:read`). They serve only the identity
+   that started the run; everyone else gets the `404` of an unknown run. The admin
+   `/runs` routes keep their credentials and answers. A deployment that shares one
+   API key between people shares its runs between them.
+2. **`POST /chat/stream` answers with `X-Baselith-Run-Id`** when checkpointing is
+   on, and the header is exposed to browsers. A request without an
+   `Idempotency-Key` is now checkpointed under a `chat-…` id chosen before it
+   starts, instead of one generated later.
+3. **Streamed runs publish `run_started` and their terminal event.** A client of
+   `GET /runs/{run_id}/events` that followed a streamed run saw its tool steps and
+   then keepalives for good.
+4. **A quiet event feed re-reads the checkpoint** once per
+   `SSE_HEARTBEAT_SECONDS`, one indexed read per open feed, so it ends when the run
+   does even if another replica executed it.
+5. **`ChatStream.run_id` and `StreamRun.run_id`** are set for a fresh run too, when
+   a checkpoint store keeps it. `None` used to mean "no `Idempotency-Key`".
+
+---
+
 ## SQL spans, webhook backlog, `models/` ids, and empty Claude vision answers
 
 1. **A Gemini id with the API's `models/` prefix is priced as the bare id.**

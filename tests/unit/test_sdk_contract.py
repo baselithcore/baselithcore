@@ -65,6 +65,31 @@ class TestPythonExtraction:
             ("POST", "/chat/stream"),
         }
 
+    def test_a_url_variable_belongs_to_its_own_function(self, tmp_path: Path) -> None:
+        """Two methods naming their URL alike used to report one route."""
+        source = tmp_path / "client.py"
+        source.write_text(
+            "class Client:\n"
+            "    def one(self):\n"
+            "        url = self._url('/one')\n"
+            "        return self._http.stream('GET', url)\n"
+            "    def two(self):\n"
+            "        url = self._url('/two')\n"
+            "        return self._http.stream('GET', url)\n",
+            encoding="utf-8",
+        )
+
+        assert python_client_calls(source) == {("GET", "/one"), ("GET", "/two")}
+
+    def test_every_module_of_a_package_is_read(self, tmp_path: Path) -> None:
+        for name, route in (("client", "/a"), ("_runs", "/b")):
+            (tmp_path / f"{name}.py").write_text(
+                f"def f(self):\n    self._request('GET', '{route}')\n",
+                encoding="utf-8",
+            )
+
+        assert python_client_calls(tmp_path) == {("GET", "/a"), ("GET", "/b")}
+
 
 class TestTypeScriptExtraction:
     def test_reads_the_verb_from_the_options_object(self, tmp_path: Path) -> None:

@@ -21,6 +21,7 @@ export type {
   Page,
   PendingApproval,
   ReadinessStatus,
+  RunCancelResult,
   RunEvent,
   RunEventData,
   RunHistoryPage,

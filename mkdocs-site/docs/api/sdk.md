@@ -10,8 +10,8 @@ any language can be generated. Neither package is published to PyPI or npm:
 install them from the repository checkout. The SDKs wrap the REST API
 documented in [REST API](rest.md) with retries, idempotency keys, streaming, and
 a typed error hierarchy. Both expose the same surface — chat, streaming chat,
-feedback and the probes, plus async agent runs, run event streams and history,
-human-in-the-loop approvals and webhooks; see [Coverage](#coverage) for the
+feedback and the probes, plus async agent runs, run event streams, history and
+cancellation, human-in-the-loop approvals and webhooks; see [Coverage](#coverage) for the
 full method-to-route map.
 
 ## Coverage
@@ -28,6 +28,8 @@ Python names are listed; the TypeScript client uses the camelCase spelling
 | Async run | `submit_agent_run`                     | `POST /v1/agent/async`                              | API key / bearer |
 | Async run | `get_agent_run`                        | `GET /v1/agent/status/{task_id}`                    | API key / bearer |
 | Async run | `wait_for_run` (polls `get_agent_run`) | —                                                   | API key / bearer |
+| Own runs  | `attach_run` (SSE → `RunEvent`)        | `GET /v1/agent/runs/{run_id}/events`                | API key / bearer |
+| Own runs  | `cancel_run`                           | `POST /v1/agent/runs/{run_id}/cancel`               | API key / bearer |
 | Runs      | `stream_run_events` (SSE → `RunEvent`) | `GET /v1/runs/{run_id}/events`                      | admin Basic      |
 | Runs      | `get_run_history` (paginated)          | `GET /v1/runs/{run_id}/history`                     | admin Basic      |
 | Approvals | `list_approvals` (paginated)           | `GET /v1/approvals`                                 | admin Basic      |
@@ -49,10 +51,11 @@ discriminated on `type`. An event type the SDK does not know stays a plain
 `RunEvent`, so a newer server does not break an older client. The frames on the
 wire are unchanged.
 
-The runs and approvals routers are mounted only with
+The runs (own runs included) and approvals routers are mounted only with
 `ORCHESTRATOR_CHECKPOINT_ENABLED`, webhooks only with `WEBHOOKS_ENABLED`; a
 deployment without them answers 404. Not covered (use the
-[OpenAPI schema](#openapi-schema)): run fork and state-at-version, the admin,
+[OpenAPI schema](#openapi-schema)): the operator's cancel, run fork and
+state-at-version, the admin,
 privacy, compliance and prompt routes, and the WebSocket chat. There is no
 runs *listing* route on the server, so the SDKs have none either.
 
@@ -113,8 +116,8 @@ Pass exactly one credential:
   self-issued tokens **and** [federated SSO / OIDC](../core-modules/auth.md#federated-sso-openid-connect)
   tokens.
 
-The runs and approvals routes sit behind the admin HTTP Basic credentials
-instead: pass `basic_auth=("admin", "<password>")` (sent as
+The operator's `/runs` and `/approvals` routes sit behind the admin HTTP Basic
+credentials instead: pass `basic_auth=("admin", "<password>")` (sent as
 `Authorization: Basic …`). `bearer_token` and `basic_auth` both set
 `Authorization`, so passing both raises `BaselithConfigError`.
 
@@ -238,6 +241,40 @@ try {
   else throw err;
 }
 ```
+
+### Stop an answer, or follow it from elsewhere
+
+`chat_stream` hands the id of the run behind the answer to `on_run_id` before
+the first chunk. The user who asked can then stop it, or attach to it from
+another connection:
+
+```python
+run: list[str] = []
+for chunk in client.chat_stream("Write a long report", on_run_id=run.append):
+    print(chunk, end="")
+
+# From another thread, tab or device, with the same user's credentials
+client.cancel_run(run[0], reason="wrong question")
+for event in client.attach_run(run[0]):
+    print(event.type, event.data)      # ends after final / error / human
+```
+
+```typescript
+let runId = "";
+for await (const chunk of client.chatStream("Write a long report", {
+  onRunId: (id) => (runId = id),
+})) process.stdout.write(chunk);
+
+await client.cancelRun(runId, { reason: "wrong question" });
+for await (const event of client.attachRun(runId)) console.log(event.type, event.data);
+```
+
+A run the calling credential did not start raises `NotFoundError`, exactly like
+an unknown one. The callback is not called when the server names no run
+(checkpointing off). Leaving `attach_run` does not stop the run; leaving
+`chat_stream` before it ends does. An `error` event from `attach_run` carries a code, never the
+text of an exception; see
+[REST › Stop or follow your own run](rest.md#stop-or-follow-your-own-run).
 
 ### Async runs, run events, approvals and webhooks
 

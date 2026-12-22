@@ -33,7 +33,8 @@ where that run is:
 * **still running elsewhere** — **409**, before any byte is streamed.
 
 Without a key, or from an anonymous caller, every request is a fresh run and
-a ``Last-Event-ID`` only earns the ``reset`` frame.
+a ``Last-Event-ID`` only earns the ``reset`` frame. ``X-Baselith-Run-Id`` names
+the run (on the 409 too): see :mod:`.runs` to stop it or attach to it.
 
 **Citations.** ``X-Baselith-Stream-Events: sources`` adds an ``event: sources``
 frame before ``event: done`` when documents were cited. Opt-in: a client from before
@@ -47,7 +48,7 @@ import uuid
 from collections.abc import Callable
 from typing import Any, AsyncIterator
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import StreamingResponse
 
 from baselith.core.auth.scopes import SCOPE_CHAT_WRITE
@@ -66,6 +67,8 @@ from baselith.plugins.api_routers.routes._sse import (
     KEEPALIVE_FRAME,
     HeartbeatSource,
     heartbeat_seconds,
+    run_id_header,
+    still_running,
 )
 from baselith.plugins.api_routers.schemas import problem_responses
 
@@ -244,10 +247,7 @@ async def chat(req: ChatRequest, request: Request, response: Response) -> ChatRe
     try:
         result = await chat_service.handle_chat_async(req, run_id=chat_run_id(request))
     except CheckpointLeaseHeldError as exc:
-        raise HTTPException(
-            status_code=409,
-            detail="This request is still being processed; retry later.",
-        ) from exc
+        raise still_running(exc.run_id) from exc
     for key, value in _apply_transparency(result, get_transparency_service()).items():
         response.headers[key] = value
     return result
@@ -457,15 +457,13 @@ async def chat_stream(req: ChatRequest, request: Request) -> SSEResponse:
             req, run_id=stable_chat_run_id(request)
         )
     except CheckpointLeaseHeldError as exc:
-        raise HTTPException(
-            status_code=409,
-            detail="This request is still being processed; retry later.",
-        ) from exc
+        raise still_running(exc.run_id) from exc
     resumed_from = last_event_id(request)
     replayed = getattr(stream, "mode", None) == "replayed"
     headers = {
         "Cache-Control": "no-cache",
         "X-Accel-Buffering": "no",  # Disable nginx buffering
+        **run_id_header(getattr(stream, "run_id", None)),
     }
     # Art 50(1): signal AI disclosure on the streaming surface. Provenance
     # (Art 50(2)) needs the full output hash and is omitted here to avoid

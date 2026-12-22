@@ -10,6 +10,7 @@ layer can honour ``Last-Event-ID`` (see ``baselith.plugins.api_routers.routes.ch
 from __future__ import annotations
 
 import time
+import uuid
 from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING, Any
 
@@ -43,7 +44,7 @@ class ChatStream:
     attributes tell a framer what the chunks are.
 
     Attributes:
-        run_id: The run, or ``None`` for an unnamed one.
+        run_id: The run, or ``None`` for one that no checkpoint store keeps.
         mode: ``fresh``, ``resumed``, ``replayed`` or ``paused`` (see
             :mod:`baselith.core.orchestration.stream_runs`). Only a
             ``replayed`` stream re-emits events a client may already hold.
@@ -136,10 +137,15 @@ async def open_chat_stream(
             )
 
         if run_id is None:
+            # Nobody can resume this run by a key, but whoever started it can
+            # stop it or attach to it, which takes an id known before it ends.
+            named: dict[str, Any] = {}
+            if getattr(service.agent, "checkpoint_store", None) is not None:
+                named["run_id"] = f"chat-{uuid.uuid4().hex}"
             return ChatStream(
                 on_stream_end(
                     recording_stream(
-                        service.agent.process_stream(req.query, context),
+                        service.agent.process_stream(req.query, context, **named),
                         service.history_manager,
                         history_key,
                         turns,
@@ -147,7 +153,7 @@ async def open_chat_stream(
                     ),
                     _latency,
                 ),
-                run_id=None,
+                run_id=named.get("run_id"),
                 mode=_FRESH,
                 context=context,
             )

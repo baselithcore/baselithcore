@@ -284,6 +284,9 @@ def create_app() -> FastAPI:
             "RateLimit-Limit",
             "RateLimit-Remaining",
             "RateLimit-Reset",
+            # The run behind a chat answer: a browser client needs it to stop
+            # the run or to attach to it.
+            "X-Baselith-Run-Id",
         ],
         # How long a browser may cache a preflight answer. Starlette's default
         # is 600s, so a dashboard doing credentialed JSON calls re-asks OPTIONS

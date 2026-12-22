@@ -189,6 +189,20 @@ class RunHistoryPage(Page):
         return list(self.history)
 
 
+class RunCancelResult(BaseModel):
+    """What `POST /agent/runs/{run_id}/cancel` did to the run.
+
+    ``status`` is ``cancelled`` (the run is over), ``cancel_requested`` (the
+    executing task was told to stop) or ``already_finished``.
+    """
+
+    run_id: str
+    status: str
+    delivered: str | None = None
+
+    model_config = ConfigDict(extra="allow")
+
+
 # --- Approvals (`/approvals`) ---
 
 

@@ -10,7 +10,9 @@ is documented in [Chat & RAG](chat.md), in particular
 [entry points](chat.md#entry-points) — `handle_chat_async` and
 `handle_chat_stream_async` take a stable `run_id` so a retried request resumes
 its durable run (a retried stream replays a completed answer, or resumes an
-interrupted run, through `services/chat/stream_session.py`).
+interrupted run, through `services/chat/stream_session.py`). A stream without one
+is named before it starts when a checkpoint store is configured, so the user who
+started it can [stop it or follow it](../api/rest.md#stop-or-follow-your-own-run).
 
 A conversation's history is keyed `<user>:<conversation_id>`
 (`services/chat/utils/conversation.py`). The user is the bound user context or,
