@@ -2370,6 +2370,8 @@ baselith/core/services/vision/
 ├── __init__.py
 ├── service.py          # VisionService (routing, prompts, shared HTTP client)
 ├── backends.py         # Image provider calls (OpenAI, Anthropic, Google, Ollama)
+├── _anthropic.py       # Anthropic output limits and answer text (thinking-aware)
+├── _keys.py            # provider keys held as SecretStr, revealed per request
 ├── media_service.py    # MediaAnalysisMixin: analyze_document / analyze_audio
 ├── media_backends.py   # Document/audio provider calls + support matrix
 ├── media_models.py     # DocumentContent/AudioContent/UnsupportedContentError
@@ -2400,6 +2402,13 @@ print(response.tokens_used)
 description = await vision.describe_image(image)
 ocr_text = await vision.extract_text(image)
 ```
+
+`VisionRequest.max_tokens` sizes the visible answer. The current Claude families
+think before they answer and count that thinking in the same cap, so for them the
+service adds head-room on top of it. For a short answer where latency matters, set
+`effort="low"`; models without an effort setting ignore it. A refused or cut-short
+answer raises a typed error (see *Reading the answer* below); a complete Anthropic
+answer that carries no text raises `ValueError` naming the `stop_reason`.
 
 ### Screenshot Analysis
 
@@ -2437,10 +2446,10 @@ notes = await vision.analyze_audio(
 Provider selection mirrors the image path exactly: explicit `provider=`
 argument, else the service default.
 
-**Reading the answer.** Image, document and audio backends read the reply by
-block type, never by position: Anthropic text blocks are selected by
-`type == "text"` and joined (a reply can open with `thinking` blocks), and
-every non-thought Gemini text part is joined. The stop reason is checked
+**Reading the answer.** Image, document and audio backends never read the reply
+by position: every Anthropic block that carries text is joined (a reply can open
+with `thinking` blocks, which carry none), and every non-thought Gemini text part
+is joined. The stop reason is checked
 before the text is returned. A refusal (Anthropic `refusal`, an OpenAI
 `refusal` field or `content_filter`, a Gemini safety-type finish reason or
 blocked prompt) raises `LLMRefusalError`. An answer cut short (Anthropic
@@ -2449,7 +2458,8 @@ blocked prompt) raises `LLMRefusalError`. An answer cut short (Anthropic
 `baselith/core/services/vision/backends.py`), which carries `stop_reason` and
 the `partial_content`. Image requests take their cap from
 `VisionRequest.max_tokens` (default `1024`); document and audio calls use a
-fixed 1024-token cap. The Gemini key is sent in the `x-goog-api-key` header, never as a `?key=`
+fixed 1024-token cap. For an Anthropic family that thinks, both are caps on the
+answer and the thinking head-room is added on top. The Gemini key is sent in the `x-goog-api-key` header, never as a `?key=`
 query parameter, so URL logging cannot record it.
 
 **Fail-closed content models.** `DocumentContent` takes exactly one of

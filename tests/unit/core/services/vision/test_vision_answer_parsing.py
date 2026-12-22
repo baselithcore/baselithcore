@@ -44,6 +44,12 @@ class TestAnthropic:
 
         assert anthropic_answer(data, model="m") == "A cat"
 
+    def test_a_complete_answer_without_text_is_not_returned_empty(self) -> None:
+        data = {"stop_reason": "end_turn", "content": [{"type": "thinking"}]}
+
+        with pytest.raises(ValueError, match="stop_reason=end_turn"):
+            anthropic_answer(data, model="m")
+
     def test_refusal_raises(self) -> None:
         data = {
             "stop_reason": "refusal",

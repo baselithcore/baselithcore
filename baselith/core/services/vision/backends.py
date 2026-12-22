@@ -35,6 +35,11 @@ from baselith.core.services.llm.stop_reasons import (
     TRUNCATION_STOP_REASONS,
     raise_for_refusal,
 )
+from baselith.core.services.vision._anthropic import (
+    answer_text,
+    joined_text,
+    output_limits,
+)
 from baselith.core.services.vision._keys import reveal_key
 from baselith.core.services.vision.models import (
     VisionProvider,
@@ -85,7 +90,8 @@ def anthropic_answer(data: dict[str, Any], *, model: str) -> str:
     """Text of a raw Messages API response, after the stop-reason checks.
 
     A response can open with ``thinking`` blocks, so the text blocks are
-    selected by type and joined, never taken from ``content[0]``.
+    joined (see :func:`~._anthropic.answer_text`), never taken from
+    ``content[0]``.
 
     Args:
         data: The decoded JSON response.
@@ -98,20 +104,16 @@ def anthropic_answer(data: dict[str, Any], *, model: str) -> str:
         LLMRefusalError: ``stop_reason`` is ``refusal``.
         VisionTruncatedError: ``max_tokens`` or
             ``model_context_window_exceeded``.
+        ValueError: A complete response that carries no text.
     """
     stop_reason = data.get("stop_reason")
     details = data.get("stop_details")
     raise_for_refusal(
         stop_reason, details if isinstance(details, dict) else None, model=model
     )
-    text = "".join(
-        block.get("text", "")
-        for block in data.get("content") or []
-        if isinstance(block, dict) and block.get("type") == "text"
-    )
     if stop_reason in _TRUNCATED:
-        raise VisionTruncatedError("anthropic", str(stop_reason), text)
-    return text
+        raise VisionTruncatedError("anthropic", str(stop_reason), joined_text(data))
+    return answer_text(data)
 
 
 def openai_answer(response: Any, *, model: str) -> str:
@@ -271,7 +273,7 @@ async def analyze_anthropic(
         },
         json={
             "model": model,
-            "max_tokens": request.max_tokens,
+            **output_limits(model, request.max_tokens, request.effort),
             "messages": [{"role": "user", "content": content}],
         },
         timeout=60.0,

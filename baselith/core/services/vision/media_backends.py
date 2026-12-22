@@ -27,6 +27,7 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 from baselith.core.observability.logging import get_logger
+from baselith.core.services.vision._anthropic import output_limits
 from baselith.core.services.vision._keys import reveal_key
 from baselith.core.services.vision.backends import (
     GEMINI_URL,
@@ -73,7 +74,7 @@ async def analyze_document_anthropic(
         },
         json={
             "model": model,
-            "max_tokens": _MAX_TOKENS,
+            **output_limits(model, _MAX_TOKENS),
             "messages": [{"role": "user", "content": content}],
         },
         timeout=120.0,
