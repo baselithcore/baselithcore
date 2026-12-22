@@ -89,9 +89,9 @@ for await (const page of ops.iterPages((o) => ops.listApprovals(o))) {
 ```
 
 Attach to the event stream of a run that exists (an unknown run id is a 404).
-A running run is tailed from the moment you attach — the feed is not replayed
-(`lastEventId` is sent as `Last-Event-ID` but cannot rewind it) — and a finished
-or paused run answers with its outcome as one frame and ends.
+The feed first sends the progress that follows `lastEventId` (all that is kept when you
+pass none) if the server runs the Redis run-events bridge, and starts at the moment
+you attach if it does not. A finished or paused run ends it with its outcome.
 
 ### Webhooks
 

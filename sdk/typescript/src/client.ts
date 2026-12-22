@@ -191,10 +191,12 @@ export class BaselithClient extends Transport {
   /**
    * Stream a run's structured events (SSE) until its terminal event.
    *
-   * The run must exist (an unknown run id is a 404). A running run is tailed
-   * from the moment of attachment: the feed is fan-out only, not replayed
-   * (`lastEventId` is sent but cannot rewind it). A finished or paused run
-   * answers with its outcome as a single frame and ends.
+   * The run must exist (an unknown run id is a 404). After a dropped
+   * connection pass the `id` of the last event you hold as `lastEventId`: a
+   * server with the Redis run-events bridge first sends what followed it (or
+   * all it keeps, without one), possibly repeating an event under the same
+   * `id`; any other server starts at the moment of attachment. A finished or
+   * paused run ends the feed with its outcome.
    */
   async *streamRunEvents(
     runId: string,

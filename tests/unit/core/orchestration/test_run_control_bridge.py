@@ -25,6 +25,7 @@ from baselith.core.orchestration.run_events_bridge import (
     RedisRunEventsBridge,
     get_active_bridge,
 )
+from tests.unit.core.orchestration._fake_run_redis import FakePipeline
 
 pytestmark = [pytest.mark.unit]
 
@@ -74,6 +75,9 @@ class _FakeRedis:
         self.published.append((channel, payload))
         await self.queue.put({"type": "pmessage", "channel": channel, "data": payload})
         return self._receivers
+
+    def pipeline(self, transaction: bool = True) -> FakePipeline:
+        return FakePipeline(self)
 
     def pubsub(self) -> _FakePubSub:
         pubsub = _FakePubSub(self.queue)

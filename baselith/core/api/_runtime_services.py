@@ -9,7 +9,8 @@ Current services:
 
 * **Run-events bridge** (``BASELITH_RUN_EVENTS_BRIDGE=redis``) — cross-replica
   fan-out of run events over Redis pub/sub, so any replica can serve any
-  run's SSE feed.
+  run's SSE feed, plus a log of recent progress (24 h,
+  ``BASELITH_RUN_EVENTS_LOG_TTL_SECONDS``) a reconnecting feed catches up from.
 * **Prompt sync** (``BASELITH_PROMPT_SYNC=postgres``) — durable prompt
   catalog: write-through Postgres backend + per-replica refresh loop, so
   runtime label promotion reaches every replica.
@@ -46,6 +47,28 @@ logger = get_logger(__name__)
 _BOOT_REPORT_BUDGET = 30.0
 
 
+async def _start_run_events_bridge(app: Any) -> None:
+    """Start the cross-replica run-events bridge when it is configured."""
+    if os.environ.get("BASELITH_RUN_EVENTS_BRIDGE", "").strip().lower() != "redis":
+        return
+    try:
+        from baselith.core.config.orchestration import get_orchestration_config
+        from baselith.core.orchestration.run_event_log import configured_log_ttl
+        from baselith.core.orchestration.run_events_bridge import (
+            RedisRunEventsBridge,
+        )
+
+        # The feeds read a run's checkpoint first: without a store nobody
+        # could read the log.
+        checkpointed = get_orchestration_config().checkpoint_enabled
+        app.state.run_events_bridge = RedisRunEventsBridge(
+            log_ttl_seconds=configured_log_ttl() if checkpointed else 0
+        )
+        await app.state.run_events_bridge.start()
+    except Exception as exc:
+        logger.warning("run_events_bridge_start_failed: %s", exc)
+
+
 async def start_runtime_services(app: Any) -> None:
     """Start the opt-in runtime services; failures degrade, never abort."""
     from pathlib import Path
@@ -62,16 +85,7 @@ async def start_runtime_services(app: Any) -> None:
             "the bundled tree before the overlay registered: %s",
             ", ".join(shadows),
         )
-    if os.environ.get("BASELITH_RUN_EVENTS_BRIDGE", "").strip().lower() == "redis":
-        try:
-            from baselith.core.orchestration.run_events_bridge import (
-                RedisRunEventsBridge,
-            )
-
-            app.state.run_events_bridge = RedisRunEventsBridge()
-            await app.state.run_events_bridge.start()
-        except Exception as exc:
-            logger.warning("run_events_bridge_start_failed: %s", exc)
+    await _start_run_events_bridge(app)
 
     try:
         from baselith.core.prompts.sync import start_prompt_sync_from_env

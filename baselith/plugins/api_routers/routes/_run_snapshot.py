@@ -1,8 +1,8 @@
 """The outcome of a run that is no longer executing, as one run event.
 
-``GET /runs/{run_id}/events`` is fan-out only: it keeps no history, so a client
-that attaches after the run reached its end (or paused for a reviewer) has
-nothing left to wait for. The checkpoint still knows how the run ended, so
+A client that attaches to ``GET /runs/{run_id}/events`` after the run reached its
+end (or paused for a reviewer) has nothing left to wait for, and the log of recent
+progress keeps no outcome on purpose. The checkpoint still knows how the run ended, so
 this module rebuilds that outcome as the event the live stream would have
 ended on, in the stream's own vocabulary:
 
@@ -18,7 +18,8 @@ Checkpoint status         Event
 
 The rebuilt event carries ``replayed_from_checkpoint: true`` and a
 deterministic id (``synthetic:<run_id>:<status>``) so a client can tell it from
-a live frame and de-duplicate it.
+a live frame and de-duplicate it. The feed replaces that id with the live event's
+own when the log still knows it.
 """
 
 from __future__ import annotations

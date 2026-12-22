@@ -7,7 +7,11 @@ replica executing the run. This bridge closes that gap:
 
 * **Publish**: installed as the stream's broadcaster, every
   ``publish_run_event`` is serialized and published to the Redis channel
-  ``events:run:<run_id>`` (fire-and-forget task off the running loop).
+  ``events:run:<run_id>`` by one background task, in the order they were
+  published.
+* **Log**: with ``log_ttl_seconds`` set, each event is appended to the run's
+  expiring log just before it is published, so a feed that was away can catch up
+  (:mod:`baselith.core.orchestration.run_event_log`).
 * **Listen**: one pattern subscription per process re-injects every received
   event into the local stream — including on the publishing replica itself
   (one Redis round trip of latency buys symmetry with no dedup machinery).
@@ -30,10 +34,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+from collections import deque
 from typing import Any
 
 from baselith.core.api.events import AgentEvent
 from baselith.core.observability.logging import get_logger
+from baselith.core.orchestration.run_event_log import RunEventLog
 from baselith.core.realtime.subscriptions import close_pubsub, iter_messages
 
 logger = get_logger(__name__)
@@ -51,8 +57,16 @@ def get_active_bridge() -> RedisRunEventsBridge | None:
     return _active_bridge
 
 
+def get_run_event_log() -> RunEventLog | None:
+    """The run-event log of this process's bridge, ``None`` when none is kept."""
+    return _active_bridge.log if _active_bridge is not None else None
+
+
 #: Backoff between listener reconnect attempts.
 _RECONNECT_DELAY_SECONDS = 2.0
+
+#: Events sent to Redis in one round trip.
+_PUBLISH_BATCH = 64
 
 
 class RedisRunEventsBridge:
@@ -63,6 +77,7 @@ class RedisRunEventsBridge:
         publisher: Any | None = None,
         subscriber: Any | None = None,
         redis_url: str | None = None,
+        log_ttl_seconds: int = 0,
     ) -> None:
         """
         Args:
@@ -72,13 +87,19 @@ class RedisRunEventsBridge:
                 so it must be distinct from short-lived pooled clients.
             redis_url: Connection URL used to build missing clients lazily;
                 defaults to the configured cache Redis.
+            log_ttl_seconds: Seconds each run's event log outlives its last
+                event; ``0`` keeps no log.
         """
         self._publisher = publisher
         self._subscriber = subscriber
         self._redis_url = redis_url
         self._listener_task: asyncio.Task[None] | None = None
-        # Fire-and-forget publish tasks need a strong reference until done.
-        self._publish_tasks: set[asyncio.Task[None]] = set()
+        self._log_ttl_seconds = log_ttl_seconds
+        self.log: RunEventLog | None = None
+        # One task empties the outbox: a task per event let two events of a run
+        # overtake each other on different connections.
+        self._outbox: deque[tuple[str, AgentEvent]] = deque()
+        self._sender: asyncio.Task[None] | None = None
 
     def _build_client(self) -> Any:
         from baselith.core.cache.redis_cache import create_redis_client
@@ -95,6 +116,8 @@ class RedisRunEventsBridge:
             self._publisher = self._build_client()
         if self._subscriber is None:
             self._subscriber = self._build_client()
+        if self._log_ttl_seconds > 0:
+            self.log = RunEventLog(self._publisher, self._log_ttl_seconds)
         self._listener_task = asyncio.get_running_loop().create_task(
             self._listen(), name="run-events-bridge-listener"
         )
@@ -116,44 +139,85 @@ class RedisRunEventsBridge:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
-        for pending in list(self._publish_tasks):
-            pending.cancel()
-        self._publish_tasks.clear()
+        sender, self._sender = self._sender, None
+        if sender is not None:
+            sender.cancel()
+        self._outbox.clear()
         logger.info("run_events_bridge_stopped")
 
     # -- publish side ------------------------------------------------------
 
     def broadcast(self, run_id: str, event: AgentEvent) -> None:
-        """Broadcaster hook: schedule the Redis publish off the running loop.
+        """Broadcaster hook: queue the event for the background sender.
 
         Synchronous by contract (``publish_run_event`` is sync); raises when
         no loop is running, which the caller treats as a fallback to local
         fan-out.
         """
         loop = asyncio.get_running_loop()
-        task = loop.create_task(self._publish(run_id, event))
-        self._publish_tasks.add(task)
-        task.add_done_callback(self._publish_tasks.discard)
+        self._outbox.append((run_id, event))
+        if self._sender is None or self._sender.done():
+            self._sender = loop.create_task(
+                self._send_outbox(), name="run-events-bridge-sender"
+            )
 
-    async def _publish(self, run_id: str, event: AgentEvent) -> None:
+    async def _send_outbox(self) -> None:
+        """Send everything queued, oldest first, in batches."""
+        while self._outbox:
+            size = min(len(self._outbox), _PUBLISH_BATCH)
+            batch = [self._outbox.popleft() for _ in range(size)]
+            for run_id, event, error in await self._send(batch):
+                # The event was not delivered locally either (broadcast owns
+                # delivery) — re-inject locally so this replica's subscribers
+                # still see it.
+                logger.warning(
+                    "run_events_bridge_publish_failed_local_reinject",
+                    extra={"run_id": run_id, "error": str(error)},
+                )
+                from baselith.core.orchestration.run_events import get_run_event_stream
+
+                get_run_event_stream().publish(run_id, event)
+
+    async def _send(
+        self, batch: list[tuple[str, AgentEvent]]
+    ) -> list[tuple[str, AgentEvent, Exception]]:
+        """Log and publish ``batch`` in one round trip; returns what was refused.
+
+        Not a transaction on purpose: a Redis that refuses the log write (out of
+        memory, no permission on the key) must still deliver the event.
+        """
         publisher = self._publisher
         if publisher is None:  # stopped between schedule and execution
-            return
+            return []
+        published_at: list[int] = []
         try:
-            await publisher.publish(
-                f"{RUN_EVENTS_CHANNEL_PREFIX}{run_id}", event.model_dump_json()
-            )
-        except Exception as exc:
-            # The event was not delivered locally either (broadcast owns
-            # delivery) — re-inject locally so this replica's subscribers
-            # still see it.
-            logger.warning(
-                "run_events_bridge_publish_failed_local_reinject",
-                extra={"run_id": run_id, "error": str(exc)},
-            )
-            from baselith.core.orchestration.run_events import get_run_event_stream
-
-            get_run_event_stream().publish(run_id, event)
+            async with publisher.pipeline(transaction=False) as pipe:
+                for run_id, event in batch:
+                    if self.log is not None:
+                        self.log.append(pipe, run_id, event)
+                    published_at.append(len(pipe))
+                    pipe.publish(
+                        f"{RUN_EVENTS_CHANNEL_PREFIX}{run_id}", event.model_dump_json()
+                    )
+                results = await pipe.execute(raise_on_error=False)
+        except Exception as exc:  # silent-ok: the caller logs each failure
+            return [(run_id, event, exc) for run_id, event in batch]
+        publishes = set(published_at)
+        refused = next(
+            (
+                result
+                for n, result in enumerate(results)
+                if n not in publishes and isinstance(result, Exception)
+            ),
+            None,
+        )
+        if refused is not None:
+            logger.warning("run_event_log_write_failed", extra={"error": str(refused)})
+        return [
+            (run_id, event, results[n])
+            for n, (run_id, event) in zip(published_at, batch, strict=True)
+            if isinstance(results[n], Exception)
+        ]
 
     async def publish_cancel(self, run_id: str, reason: str | None = None) -> bool:
         """Ask the replica executing ``run_id`` to cancel it.
@@ -263,4 +327,5 @@ __all__ = [
     "RUN_EVENTS_CHANNEL_PREFIX",
     "RedisRunEventsBridge",
     "get_active_bridge",
+    "get_run_event_log",
 ]

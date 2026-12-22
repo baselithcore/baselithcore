@@ -336,9 +336,12 @@ ordinary terminal event rather than raising, and stops after the terminal
 `final` / `error` / `human` event. Attaching to a run that already ended or
 paused yields its outcome as one frame (`id` `synthetic:<run_id>:<status>`,
 `replayed_from_checkpoint: true`) and ends, and an unknown run is a `404`, so
-start the run before attaching. The feed is fan-out only: the
-`last_event_id` argument is sent as `Last-Event-ID` but cannot rewind it, so
-catch up from `get_run_history` after a reconnect. Pages expose `items`,
+start the run before attaching. After a dropped connection pass the `id` of the
+last event you hold as `last_event_id` (`lastEventId`): a server that runs the
+Redis run-events bridge sends what followed it first
+([Catching up](../core-modules/orchestration.md#structured-run-event-streaming-astream-events-equivalent)),
+possibly repeating an event under the same `id`. Without the bridge the argument
+has no effect, so catch up from `get_run_history`. Pages expose `items`,
 `next_cursor` and `has_more`; `iter_pages(fetch, *args, **kwargs)` (also a
 module-level function, with `aiter_pages` for the async client) passes the
 cursor back until `has_more` is false. Path parameters are percent-encoded, so

@@ -15,6 +15,29 @@ v0.4.0 module moves, see the [Migration Guide](migration-guide.md).
 
 ---
 
+## A run's event feed catches up after a disconnect
+
+Only a deployment with `BASELITH_RUN_EVENTS_BRIDGE=redis` is affected.
+
+1. **Run progress is kept in Redis for 24 hours.** Each run gets one stream,
+   `run:events:<run_id>`, of at most about 1000 small entries (tool names, step
+   numbers and ids; never arguments, results, answers or error texts).
+   `BASELITH_RUN_EVENTS_LOG_TTL_SECONDS` changes how long, and `0` restores the
+   previous behaviour, with nothing stored.
+2. **`GET /runs/{run_id}/events` and `GET /agent/runs/{run_id}/events` open with
+   the progress frames that follow `Last-Event-ID`**, or with all those kept when
+   it is absent. A client that attached late used to receive only what came next,
+   and a finished run used to answer with a single frame. A consumer that counts
+   frames, or assumes the first one is the outcome, must read until the terminal
+   event.
+3. **The outcome of a finished or paused run keeps the id of its live event** when
+   the log still knows it, instead of `synthetic:<run_id>:<status>`.
+   `replayed_from_checkpoint: true` marks it in both cases.
+4. **Events reach Redis in the order they were published.** Two events of a run
+   published back to back could arrive swapped.
+
+---
+
 ## Users can stop and follow the runs they started
 
 1. **Two routes for end users**, mounted with the `/runs` routes when

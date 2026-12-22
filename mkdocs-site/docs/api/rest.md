@@ -810,6 +810,21 @@ exception, and a cancel is not counted against the caller's
 the run that used them. Each cancel, refused ones included, is audited as
 `run.cancel` with the user's id.
 
+**After a dropped connection**, send the `id` of the last frame you hold and the
+feed resumes after it:
+
+```bash
+curl -N http://localhost:8000/v1/agent/runs/chat-5f0c…/events \
+  -H "X-API-Key: $KEY" -H "Last-Event-ID: 1b9e…"
+```
+
+This needs the Redis run-events bridge (`BASELITH_RUN_EVENTS_BRIDGE=redis`), which
+keeps a run's progress for 24 hours after its last event. Without the header the
+feed opens with everything kept; without the bridge it starts at the moment you
+attach. The frames are the run's steps and its outcome, not the words of the answer
+as they were streamed: the complete answer is in the `final` frame. An event may
+arrive twice under the same `id`.
+
 **What it does not cover.** Closing the connection of `POST /chat/stream` still
 cancels its run, so attaching afterwards shows `error: cancelled`; re-send the
 request with its `Idempotency-Key` to resume it. A plain `POST /chat` learns no id
@@ -1315,7 +1330,12 @@ time: an unknown run answers `404`; a run that already completed, failed
 (a cancelled one reads `error: cancelled`) or paused for approval answers with
 its outcome as one frame (`final`, `error` or `human`, id
 `synthetic:<run_id>:<status>`, `replayed_from_checkpoint: true`) and the stream
-ends; a running one is tailed live. `Last-Event-ID` is accepted and ignored.
+ends; a running one is tailed live. With the bridge on, the feed opens with the
+progress frames that follow `Last-Event-ID`, or with all those kept (24 hours
+after the run's last event, `BASELITH_RUN_EVENTS_LOG_TTL_SECONDS`) when the header
+is absent or names an unknown event; without it the header is accepted and
+ignored. See
+[Catching up](../core-modules/orchestration.md#structured-run-event-streaming-astream-events-equivalent).
 `POST /runs/{run_id}/cancel` takes an optional `{"reason": "…"}` and answers
 `200` `{"run_id", "status": "cancelled" | "already_finished", "delivered": null}`,
 `202` `{"status": "cancel_requested", "delivered": "local" | "broadcast"}`,

@@ -5450,7 +5450,7 @@
     "/agent/runs/{run_id}/events": {
       "get": {
         "deprecated": true,
-        "description": "Attach to a run you started, at any moment (Server-Sent Events).\n\nThe feed of ``GET /runs/{run_id}/events``: a run that already ended or paused\nanswers with its outcome as one frame (``final``, ``error`` or ``human``,\n``replayed_from_checkpoint: true``) and closes; a run that is executing is\ntailed live until it ends. Nothing is stored to rewind, so earlier progress\nis not replayed. ``error`` is a code here, never the text of an exception:\n``cancelled``, ``budget_exceeded``, ``interrupted_by_shutdown``,\n``checkpoint_conflict`` or ``failed``.\n\nLeaving this feed does not stop the run. **404** for a run you did not start.",
+        "description": "Attach to a run you started, at any moment (Server-Sent Events).\n\nThe feed of ``GET /runs/{run_id}/events``: a run that already ended or paused\nanswers with its outcome as one frame (``final``, ``error`` or ``human``,\n``replayed_from_checkpoint: true``) and closes; a run that is executing is\ntailed live until it ends. Where the server keeps recent progress, the feed\nopens with the frames that follow ``Last-Event-ID``, or with all it has when\nthe header is absent. ``error`` is a code here, never the text of an exception:\n``cancelled``, ``budget_exceeded``, ``interrupted_by_shutdown``,\n``checkpoint_conflict`` or ``failed``.\n\nLeaving this feed does not stop the run. **404** for a run you did not start.",
         "operationId": "own_run_events_agent_runs__run_id__events_get",
         "parameters": [
           {
@@ -5460,6 +5460,24 @@
             "schema": {
               "title": "Run Id",
               "type": "string"
+            }
+          },
+          {
+            "description": "The `id` of the last frame the client holds; the feed resumes after it.",
+            "in": "header",
+            "name": "Last-Event-ID",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The `id` of the last frame the client holds; the feed resumes after it.",
+              "title": "Last-Event-Id"
             }
           }
         ],
@@ -10024,7 +10042,7 @@
     "/runs/{run_id}/events": {
       "get": {
         "deprecated": true,
-        "description": "Stream a run's structured events as Server-Sent Events, from any moment.\n\nFrames are ``id: <AgentEvent.id>`` + ``event: <type>`` + ``data:\n<AgentEvent JSON>``; the stream closes after a terminal event (final\nanswer, error, or durable approval pause) or as soon as the client\ndisconnects. A quiet run gets a ``: keepalive`` comment every\n``SSE_HEARTBEAT_SECONDS``.\n\n**Attach at any time.** The run's checkpoint is read first. An unknown\nrun answers **404**. A run that already ended or paused answers with its\noutcome as one frame and closes: ``final`` for a completed run, ``error``\nfor a failed one (``error: cancelled`` after ``POST /runs/{run_id}/cancel``),\n``human`` for a run waiting on a reviewer. That frame is rebuilt from the\ncheckpoint: its ``id`` is ``synthetic:<run_id>:<status>`` and its data\ncarries ``replayed_from_checkpoint: true``. A run that is executing is\ntailed live.\n\nEvents are fan-out only \u2014 nothing is stored to rewind \u2014 so the progress a\nclient missed while it was away (earlier ``tool_call`` / ``tool_result``\nframes) stays available from ``GET /runs/{run_id}/history``, and a\n``Last-Event-ID`` sent on reconnect is accepted but cannot rewind the feed.",
+        "description": "Stream a run's structured events as Server-Sent Events, from any moment.\n\nFrames are ``id: <AgentEvent.id>`` + ``event: <type>`` + ``data:\n<AgentEvent JSON>``; the stream closes after a terminal event (final\nanswer, error, or durable approval pause) or as soon as the client\ndisconnects. A quiet run gets a ``: keepalive`` comment every\n``SSE_HEARTBEAT_SECONDS``.\n\n**Attach at any time.** The run's checkpoint is read first. An unknown\nrun answers **404**. A run that already ended or paused answers with its\noutcome as one frame and closes: ``final`` for a completed run, ``error``\nfor a failed one (``error: cancelled`` after ``POST /runs/{run_id}/cancel``),\n``human`` for a run waiting on a reviewer. That frame is rebuilt from the\ncheckpoint: its ``id`` is ``synthetic:<run_id>:<status>`` and its data\ncarries ``replayed_from_checkpoint: true``. A run that is executing is\ntailed live.\n\n**Catch up.** With the Redis run-events bridge on, a run's progress frames\nare kept for 24 hours after its last event\n(``BASELITH_RUN_EVENTS_LOG_TTL_SECONDS``): the feed opens with the ones that\nfollow ``Last-Event-ID``, or with all of them when the header is absent or\nnames an event no longer kept, and goes on live. Their ids are the original\nones, and so is the outcome's when it is known. Without the bridge the feed\nstarts at the moment of attachment.",
         "operationId": "run_events_runs__run_id__events_get",
         "parameters": [
           {
@@ -10034,6 +10052,24 @@
             "schema": {
               "title": "Run Id",
               "type": "string"
+            }
+          },
+          {
+            "description": "The `id` of the last frame the client holds; the feed resumes after it.",
+            "in": "header",
+            "name": "Last-Event-ID",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The `id` of the last frame the client holds; the feed resumes after it.",
+              "title": "Last-Event-Id"
             }
           }
         ],
@@ -10982,7 +11018,7 @@
     },
     "/v1/agent/runs/{run_id}/events": {
       "get": {
-        "description": "Attach to a run you started, at any moment (Server-Sent Events).\n\nThe feed of ``GET /runs/{run_id}/events``: a run that already ended or paused\nanswers with its outcome as one frame (``final``, ``error`` or ``human``,\n``replayed_from_checkpoint: true``) and closes; a run that is executing is\ntailed live until it ends. Nothing is stored to rewind, so earlier progress\nis not replayed. ``error`` is a code here, never the text of an exception:\n``cancelled``, ``budget_exceeded``, ``interrupted_by_shutdown``,\n``checkpoint_conflict`` or ``failed``.\n\nLeaving this feed does not stop the run. **404** for a run you did not start.",
+        "description": "Attach to a run you started, at any moment (Server-Sent Events).\n\nThe feed of ``GET /runs/{run_id}/events``: a run that already ended or paused\nanswers with its outcome as one frame (``final``, ``error`` or ``human``,\n``replayed_from_checkpoint: true``) and closes; a run that is executing is\ntailed live until it ends. Where the server keeps recent progress, the feed\nopens with the frames that follow ``Last-Event-ID``, or with all it has when\nthe header is absent. ``error`` is a code here, never the text of an exception:\n``cancelled``, ``budget_exceeded``, ``interrupted_by_shutdown``,\n``checkpoint_conflict`` or ``failed``.\n\nLeaving this feed does not stop the run. **404** for a run you did not start.",
         "operationId": "runs_own_run_events",
         "parameters": [
           {
@@ -10992,6 +11028,24 @@
             "schema": {
               "title": "Run Id",
               "type": "string"
+            }
+          },
+          {
+            "description": "The `id` of the last frame the client holds; the feed resumes after it.",
+            "in": "header",
+            "name": "Last-Event-ID",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The `id` of the last frame the client holds; the feed resumes after it.",
+              "title": "Last-Event-Id"
             }
           }
         ],
@@ -15193,7 +15247,7 @@
     },
     "/v1/runs/{run_id}/events": {
       "get": {
-        "description": "Stream a run's structured events as Server-Sent Events, from any moment.\n\nFrames are ``id: <AgentEvent.id>`` + ``event: <type>`` + ``data:\n<AgentEvent JSON>``; the stream closes after a terminal event (final\nanswer, error, or durable approval pause) or as soon as the client\ndisconnects. A quiet run gets a ``: keepalive`` comment every\n``SSE_HEARTBEAT_SECONDS``.\n\n**Attach at any time.** The run's checkpoint is read first. An unknown\nrun answers **404**. A run that already ended or paused answers with its\noutcome as one frame and closes: ``final`` for a completed run, ``error``\nfor a failed one (``error: cancelled`` after ``POST /runs/{run_id}/cancel``),\n``human`` for a run waiting on a reviewer. That frame is rebuilt from the\ncheckpoint: its ``id`` is ``synthetic:<run_id>:<status>`` and its data\ncarries ``replayed_from_checkpoint: true``. A run that is executing is\ntailed live.\n\nEvents are fan-out only \u2014 nothing is stored to rewind \u2014 so the progress a\nclient missed while it was away (earlier ``tool_call`` / ``tool_result``\nframes) stays available from ``GET /runs/{run_id}/history``, and a\n``Last-Event-ID`` sent on reconnect is accepted but cannot rewind the feed.",
+        "description": "Stream a run's structured events as Server-Sent Events, from any moment.\n\nFrames are ``id: <AgentEvent.id>`` + ``event: <type>`` + ``data:\n<AgentEvent JSON>``; the stream closes after a terminal event (final\nanswer, error, or durable approval pause) or as soon as the client\ndisconnects. A quiet run gets a ``: keepalive`` comment every\n``SSE_HEARTBEAT_SECONDS``.\n\n**Attach at any time.** The run's checkpoint is read first. An unknown\nrun answers **404**. A run that already ended or paused answers with its\noutcome as one frame and closes: ``final`` for a completed run, ``error``\nfor a failed one (``error: cancelled`` after ``POST /runs/{run_id}/cancel``),\n``human`` for a run waiting on a reviewer. That frame is rebuilt from the\ncheckpoint: its ``id`` is ``synthetic:<run_id>:<status>`` and its data\ncarries ``replayed_from_checkpoint: true``. A run that is executing is\ntailed live.\n\n**Catch up.** With the Redis run-events bridge on, a run's progress frames\nare kept for 24 hours after its last event\n(``BASELITH_RUN_EVENTS_LOG_TTL_SECONDS``): the feed opens with the ones that\nfollow ``Last-Event-ID``, or with all of them when the header is absent or\nnames an event no longer kept, and goes on live. Their ids are the original\nones, and so is the outcome's when it is known. Without the bridge the feed\nstarts at the moment of attachment.",
         "operationId": "runs_run_events",
         "parameters": [
           {
@@ -15203,6 +15257,24 @@
             "schema": {
               "title": "Run Id",
               "type": "string"
+            }
+          },
+          {
+            "description": "The `id` of the last frame the client holds; the feed resumes after it.",
+            "in": "header",
+            "name": "Last-Event-ID",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The `id` of the last frame the client holds; the feed resumes after it.",
+              "title": "Last-Event-Id"
             }
           }
         ],

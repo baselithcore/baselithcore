@@ -22,7 +22,9 @@ delivery, an optional **broadcaster** can take ownership of publishing
 (:func:`set_run_event_broadcaster`): events then route through it — the
 Redis bridge in :mod:`baselith.core.orchestration.run_events_bridge` — and come back
 into every replica's local stream via its listener, so any replica can serve
-any run's SSE feed. Broadcaster failures fall back to local fan-out.
+any run's SSE feed. Broadcaster failures fall back to local fan-out. The bridge
+also keeps an expiring log of each run's progress, from which a feed that was away
+catches up (:mod:`baselith.core.orchestration.run_event_log`).
 """
 
 from __future__ import annotations

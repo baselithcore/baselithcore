@@ -29,9 +29,9 @@ admin Basic Auth as the admin router.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
@@ -71,6 +71,16 @@ router = APIRouter(
 #: For the user who started a run. No router-level credential: each route names
 #: its own scope.
 owner_router = APIRouter(prefix="/agent/runs", tags=["runs"])
+
+
+LastEventId = Annotated[
+    str | None,
+    Header(
+        alias="Last-Event-ID",
+        description="The `id` of the last frame the client holds; the feed resumes "
+        "after it.",
+    ),
+]
 
 
 class ForkRequest(BaseModel):
@@ -147,7 +157,9 @@ async def state_at_version(run_id: str, version: int) -> dict[str, Any]:
     response_class=SSEResponse,
     responses=problem_responses(401, 404, 503),
 )
-async def run_events(run_id: str, request: Request) -> StreamingResponse:
+async def run_events(
+    run_id: str, request: Request, last_event_id: LastEventId = None
+) -> StreamingResponse:
     """Stream a run's structured events as Server-Sent Events, from any moment.
 
     Frames are ``id: <AgentEvent.id>`` + ``event: <type>`` + ``data:
@@ -165,10 +177,13 @@ async def run_events(run_id: str, request: Request) -> StreamingResponse:
     carries ``replayed_from_checkpoint: true``. A run that is executing is
     tailed live.
 
-    Events are fan-out only — nothing is stored to rewind — so the progress a
-    client missed while it was away (earlier ``tool_call`` / ``tool_result``
-    frames) stays available from ``GET /runs/{run_id}/history``, and a
-    ``Last-Event-ID`` sent on reconnect is accepted but cannot rewind the feed.
+    **Catch up.** With the Redis run-events bridge on, a run's progress frames
+    are kept for 24 hours after its last event
+    (``BASELITH_RUN_EVENTS_LOG_TTL_SECONDS``): the feed opens with the ones that
+    follow ``Last-Event-ID``, or with all of them when the header is absent or
+    names an event no longer kept, and goes on live. Their ids are the original
+    ones, and so is the outcome's when it is known. Without the bridge the feed
+    starts at the moment of attachment.
     """
     # Imported here, not at module level: only an attaching client needs it, and
     # the app's startup import budget counts every module a router pulls in.
@@ -179,7 +194,12 @@ async def run_events(run_id: str, request: Request) -> StreamingResponse:
     if checkpoint is None:
         raise not_found(run_id)
     return await run_feed(
-        request, store, checkpoint, get_run_event_stream(), heartbeat_seconds()
+        request,
+        store,
+        checkpoint,
+        get_run_event_stream(),
+        heartbeat_seconds(),
+        last_event_id=last_event_id,
     )
 
 
@@ -290,14 +310,17 @@ def _caller(request: Request, run_id: str) -> AgentPrincipal:
     response_class=SSEResponse,
     responses=problem_responses(401, 403, 404, 429, 503),
 )
-async def own_run_events(run_id: str, request: Request) -> StreamingResponse:
+async def own_run_events(
+    run_id: str, request: Request, last_event_id: LastEventId = None
+) -> StreamingResponse:
     """Attach to a run you started, at any moment (Server-Sent Events).
 
     The feed of ``GET /runs/{run_id}/events``: a run that already ended or paused
     answers with its outcome as one frame (``final``, ``error`` or ``human``,
     ``replayed_from_checkpoint: true``) and closes; a run that is executing is
-    tailed live until it ends. Nothing is stored to rewind, so earlier progress
-    is not replayed. ``error`` is a code here, never the text of an exception:
+    tailed live until it ends. Where the server keeps recent progress, the feed
+    opens with the frames that follow ``Last-Event-ID``, or with all it has when
+    the header is absent. ``error`` is a code here, never the text of an exception:
     ``cancelled``, ``budget_exceeded``, ``interrupted_by_shutdown``,
     ``checkpoint_conflict`` or ``failed``.
 
@@ -322,6 +345,7 @@ async def own_run_events(run_id: str, request: Request) -> StreamingResponse:
         get_run_event_stream(),
         heartbeat_seconds(),
         public_event,
+        last_event_id,
     )
 
 

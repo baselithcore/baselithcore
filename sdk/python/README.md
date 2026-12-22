@@ -101,9 +101,9 @@ with BaselithClient("https://api.example.com", basic_auth=("admin", "pw")) as op
 ```
 
 Attach to the event stream of a run that exists (an unknown run id is a 404).
-A running run is tailed from the moment you attach — the feed is not replayed
-(`last_event_id=` is sent but cannot rewind it) — and a finished or paused run
-answers with its outcome as one frame and ends.
+The feed first sends the progress that follows `last_event_id=` (all that is kept when you
+pass none) if the server runs the Redis run-events bridge, and starts at the moment
+you attach if it does not. A finished or paused run ends it with its outcome.
 
 ### Webhooks
 

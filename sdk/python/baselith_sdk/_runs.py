@@ -34,10 +34,12 @@ class RunsMixin(_SyncBase):
     ) -> Iterator[RunEvent]:
         """Stream a run's structured events (SSE) until its terminal event.
 
-        The run must exist (an unknown run id is a 404). A running run is
-        tailed from the moment of attachment: the feed is fan-out only, not
-        replayed (``last_event_id`` is sent but cannot rewind it). A finished
-        or paused run answers with its outcome as a single frame and ends.
+        The run must exist (an unknown run id is a 404). After a dropped
+        connection pass the ``id`` of the last event you hold as
+        ``last_event_id``: a server with the Redis run-events bridge first sends
+        what followed it (or all it keeps, without one), possibly repeating an
+        event under the same ``id``; any other server starts at the moment of
+        attachment. A finished or paused run ends the feed with its outcome.
         """
         events_url = self._url("/runs/{run_id}/events", path_params={"run_id": run_id})
         kw = self._stream_kwargs(self._stream_headers(last_event_id))

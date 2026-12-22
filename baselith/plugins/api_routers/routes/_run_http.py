@@ -16,7 +16,9 @@ from fastapi.responses import StreamingResponse
 from baselith.core.api.events import AgentEvent, EventType
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.checkpoint_errors import CheckpointConflictError
+from baselith.core.orchestration.run_event_log import RunReplay
 from baselith.core.orchestration.run_events import TERMINAL_EVENT_TYPES
+from baselith.core.orchestration.run_events_bridge import get_run_event_log
 from baselith.plugins.api_routers.routes._run_snapshot import snapshot_event
 from baselith.plugins.api_routers.routes._sse import (
     HEARTBEAT,
@@ -70,31 +72,54 @@ async def _frames(
     stream: Any,
     interval: float,
     project: Callable[[AgentEvent], AgentEvent],
+    replay: RunReplay,
 ) -> AsyncIterator[str]:
-    """The feed's SSE frames: the recorded outcome, or the live tail."""
+    """The feed's SSE frames: missed progress, then the outcome or the live tail."""
+
+    async def catch_up() -> list[str]:
+        """Frames of the logged progress not sent yet."""
+        return [event_frame(project(event)) for event in await replay.missed()]
+
+    async def conclude(rebuilt: AgentEvent) -> list[str]:
+        """The last frames of a run whose end was read from the checkpoint."""
+        frames = await catch_up()
+        return [*frames, event_frame(project(replay.identified(rebuilt)))]
+
     if finished is not None:
-        yield event_frame(project(finished))
+        for frame in await conclude(finished):
+            yield frame
         return
-    # Subscribe, THEN read the checkpoint again: a run that ends between the
-    # first read and the subscription would otherwise be waited on forever. A
-    # terminal event published after this point is queued.
+    # Subscribe, THEN read the log and the checkpoint again: what happens between
+    # the first read and the subscription would otherwise be lost, and a run that
+    # ended there waited on forever. Anything published after this point is queued.
     async with stream.subscribe(run_id) as subscription:
         _, ended = await _outcome(store, run_id)
+        for frame in await (catch_up() if ended is None else conclude(ended)):
+            yield frame
         if ended is not None:
-            yield event_frame(project(ended))
             return
         reader = HeartbeatSource(subscription, interval)
         try:
             while not await request.is_disconnected():
                 event = await reader.next()
                 if event is not HEARTBEAT:
-                    yield event_frame(project(event))
-                    if event.type in TERMINAL_EVENT_TYPES:
+                    if replay.sent(event):
+                        continue
+                    # What the log holds up to this event goes first. The live
+                    # channel can have lost some of it, and a client that left
+                    # holding this event would never ask for them.
+                    for frame in await catch_up():
+                        yield frame
+                    ends = event.type in TERMINAL_EVENT_TYPES
+                    if ends or replay.fresh(event):
+                        yield event_frame(project(event))
+                    if ends:
                         return
                     continue
                 # A quiet interval. The end of a run executing on another
                 # replica never arrives here without the Redis bridge, so ask
-                # the store before waiting again.
+                # the store before waiting again; and events the bridge lost
+                # while it was reconnecting are in the log.
                 try:
                     exists, ended = await _outcome(store, run_id)
                 except Exception as exc:
@@ -102,12 +127,13 @@ async def _frames(
                         "run_feed_recheck_failed run=%s error=%s", run_id, exc
                     )
                     exists, ended = True, None
-                if ended is not None:
-                    yield event_frame(project(ended))
+                missed = await (catch_up() if ended is None else conclude(ended))
+                for frame in missed:
+                    yield frame
+                if ended is not None or not exists:
                     return
-                if not exists:
-                    return
-                yield KEEPALIVE_FRAME
+                if not missed:
+                    yield KEEPALIVE_FRAME
         finally:
             await reader.aclose()
 
@@ -119,6 +145,7 @@ async def run_feed(
     stream: Any,
     interval: float,
     project: Callable[[AgentEvent], AgentEvent] = lambda event: event,
+    last_event_id: str | None = None,
 ) -> StreamingResponse:
     """The SSE response that attaches to ``checkpoint``'s run.
 
@@ -129,12 +156,15 @@ async def run_feed(
         stream: The process-wide run-event stream.
         interval: Seconds of silence before a keepalive.
         project: What each event looks like to this audience.
+        last_event_id: The last event the client holds (``Last-Event-ID``).
     """
     # Before the response starts: a snapshot that fails is a 500, not a 200 that
     # breaks off.
     finished = await snapshot_event(checkpoint)
+    run_id = checkpoint.run_id
+    replay = RunReplay(get_run_event_log(), run_id, last_event_id)
     return StreamingResponse(
-        _frames(request, store, checkpoint.run_id, finished, stream, interval, project),
+        _frames(request, store, run_id, finished, stream, interval, project, replay),
         media_type="text/event-stream",
         # Same pair the chat stream sends: `no-cache` keeps intermediaries from
         # storing a live feed, and `X-Accel-Buffering: no` makes nginx (and the

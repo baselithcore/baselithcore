@@ -62,6 +62,7 @@ baselith/core/orchestration/
 ├── recovery.py              # Crash recovery: re-enter interrupted runs via process(resume=True)
 ├── run_events.py            # Structured per-run_id AgentEvent stream (stream_run_events)
 ├── run_events_bridge.py     # Redis bridge fanning run events (and cancel requests) out across replicas
+├── run_event_log.py         # Expiring Redis log of a run's progress + the catch-up of a reconnecting feed
 ├── run_control.py           # Registry of the runs executing in this process + the operator cancel signal
 ├── run_cancel.py            # POST /runs/{run_id}/cancel: the decision over checkpoint and registry
 ├── guard_pipeline.py        # Guardrails pipeline: input validation in, output filtering out
@@ -2564,13 +2565,28 @@ interval, so the end of a run executing on another replica is reported within
 `SSE_HEARTBEAT_SECONDS` even without the Redis bridge (its intermediate events are
 not).
 
-This is state-based reattach, not a replayable log: the event stream keeps no
-history, so what a client missed while it was away (earlier `tool_call` /
-`tool_result` frames) is not replayed, and a `Last-Event-ID` sent on reconnect
-is accepted but cannot rewind the feed. The progress is in
-`GET /runs/{run_id}/history` (cursor-paginated), the durable record. A client
-that opens the feed *before* the run exists now gets `404`: start the run, then
-attach.
+A client that opens the feed *before* the run exists gets `404`: start the run,
+then attach.
+
+**Catching up.** With the [Redis bridge](#cross-replica-delivery-the-redis-bridge)
+on, the feed first sends the progress the client missed (`run_started`,
+`tool_call`, `tool_result`, `thought`) and then goes on as above:
+
+| The client sends | It receives first |
+| --- | --- |
+| `Last-Event-ID: <id of a frame it holds>` | the kept frames that follow it |
+| no `Last-Event-ID` | every kept frame of the run |
+| an id the log does not know (expired, trimmed, `synthetic:…`) | every kept frame: one may arrive twice, so drop the ids already held |
+
+Replayed frames are the original ones, same `id` and `timestamp`. An earlier pause
+or failure of a run that went on is not replayed, because a client stops reading
+at such a frame; its id is still a valid place to resume from, and the outcome
+rebuilt from the checkpoint carries it instead of the `synthetic:` one. The feed
+reads the log again whenever an event arrives and on every quiet interval, so what
+the live channel dropped is recovered in order.
+Without the bridge there is no log: the feed starts at the moment of attachment,
+and `GET /runs/{run_id}/history` (cursor-paginated) is the record of what came
+before.
 
 The consumer's lifetime bounds the run. If the iterator stops **before** a
 terminal event — the SSE client disconnected, or the generator was
@@ -2594,7 +2610,19 @@ app lifespan at startup) starts `RedisRunEventsBridge`
 - **Publish** — the bridge installs itself as the stream's broadcaster
   (`set_run_event_broadcaster` in `baselith.core.orchestration.run_events`); every
   `publish_run_event` is serialized and published to the Redis channel
-  `events:run:<run_id>` as a fire-and-forget task off the running loop.
+  `events:run:<run_id>` by one background task per process, in the order they were
+  published and up to 64 per round trip.
+- **Log** — just before it is published, the event is appended to the Redis stream
+  `run:events:<run_id>` (`baselith/core/orchestration/run_event_log.py`), which is
+  what a feed [catches up](#structured-run-event-streaming-astream-events-equivalent)
+  from. It holds about the last 1000 events of a run and expires
+  `BASELITH_RUN_EVENTS_LOG_TTL_SECONDS` after the last one (default `86400`, 24
+  hours; `0` keeps no log). It keeps progress only: the answer, the text of an
+  error and streamed chunks are never written, and an event that ends or pauses a
+  run leaves its id and type. Nothing is logged while checkpointing is off. A
+  Redis that refuses the write still delivers the event; one that evicts keys may
+  drop a log early, and the feed then replays what is left. Erasing a run removes
+  its checkpoint, after which no route serves its log; the key itself expires.
 - **Listen** — one pattern subscription per process re-injects every received
   event into the local stream, **including on the publishing replica**: one
   Redis round trip of latency buys symmetry with no dedup machinery, and any
@@ -2608,7 +2636,7 @@ app lifespan at startup) starts `RedisRunEventsBridge`
   fan-out; a failed Redis publish re-injects the event locally so this
   replica's subscribers still see it; the listener reconnects with a 2 s
   backoff; and a bridge that fails to start degrades the deployment to
-  per-process fan-out with a warning. Events remain transient either way —
+  per-process fan-out with a warning. The log is a convenience with an expiry;
   the checkpoint trajectory is the durable record.
 
 Without the flag (the default), fan-out stays per-process — correct for a
