@@ -2536,6 +2536,10 @@ tool-step events come from `run_step`, i.e. with checkpointing on). Over HTTP,
 closes after a terminal event or as soon as the client disconnects; a quiet
 run gets a `: keepalive` comment every `SSE_HEARTBEAT_SECONDS` (default 15).
 
+The [SDKs](../api/sdk.md#coverage) turn each frame into a typed event. A new key
+in a producer's `data` needs the matching property there;
+`test_run_event_sdk_contract.py` fails until it has one.
+
 **A client can attach at any moment.** The route reads the run's checkpoint
 before it streams anything:
 

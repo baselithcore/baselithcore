@@ -60,7 +60,7 @@ baselith/core/config/
 ├── platform_tenant.py    # PlatformConfig (PLATFORM_TENANT_ID: whose credentials hold platform power)
 ├── token_lifecycle.py    # TokenLifecycleConfig (JWT_REFRESH_ABSOLUTE_LIFETIME_DAYS, JWT_ACCEPT_LEGACY_SECRET_KEY, OIDC_JWKS_MAX_AGE_SECONDS, AUTH_REVOCATION_CACHE_SECONDS)
 ├── _collections.py       # csv_list — the parser every NoDecode collection field uses
-├── observability.py      # ObservabilityConfig (metric cardinality, trace exemplars)
+├── observability.py      # ObservabilityConfig (metric cardinality, trace exemplars, DB spans)
 ├── orchestration.py      # OrchestrationConfig, RouterConfig
 ├── processing.py         # ProcessingConfig (documents, web crawling, OCR, NLP)
 ├── plugins.py            # PluginConfig
@@ -425,6 +425,7 @@ TELEMETRY_ENABLED=false
 TELEMETRY_OTEL_ENDPOINT=http://localhost:4317
 TELEMETRY_OTEL_PROTOCOL=grpc        # or http/protobuf (endpoint port becomes 4318)
 TELEMETRY_LOGS_ENABLED=false        # OTLP log-record export, alongside stdout
+TELEMETRY_DB_SPANS_ENABLED=false    # a span per SQL statement, never its text
 # Head sampling ratio. Unset: 1.0 outside production, 0.1 when APP_ENV /
 # ENVIRONMENT resolves to production (unknown names count as production).
 # TELEMETRY_TRACES_SAMPLE_RATE=

@@ -40,6 +40,15 @@ Python names are listed; the TypeScript client uses the camelCase spelling
 | Webhooks  | `replay_webhook_delivery`              | `POST /v1/webhooks/deliveries/{delivery_id}/replay` | `webhooks:write` |
 | Paging    | `iter_pages` (follows `next_cursor`)   | any paginated method above                          | —                |
 
+Run events are typed. In Python each frame is a subclass of `RunEvent`
+(`RunStartedEvent`, `ThoughtEvent`, `ToolCallEvent`, `ToolResultEvent`,
+`ApprovalRequestedEvent`, `RunFinalEvent`, `RunErrorEvent`) with named
+properties, so `match event: case ToolCallEvent(tool_name=name)` works. In
+TypeScript `isKnownRunEvent(event)` narrows to `KnownRunEvent`, a union
+discriminated on `type`. An event type the SDK does not know stays a plain
+`RunEvent`, so a newer server does not break an older client. The frames on the
+wire are unchanged.
+
 The runs and approvals routers are mounted only with
 `ORCHESTRATOR_CHECKPOINT_ENABLED`, webhooks only with `WEBHOOKS_ENABLED`; a
 deployment without them answers 404. Not covered (use the

@@ -64,7 +64,10 @@ const ops = new BaselithClient({
 
 // Structured agent events over SSE; ends after a final/error/human event.
 for await (const event of ops.streamRunEvents("run-123")) {
-  console.log(event.id, event.type, event.content);
+  // Narrows `event.data` by `event.type`; false for a type a newer server added.
+  if (!isKnownRunEvent(event)) continue;
+  if (event.type === "tool_call") console.log("calling", event.data.tool_name);
+  if (event.type === "final") console.log(event.data.response);
 }
 
 const history = await ops.getRunHistory("run-123", { limit: 20 });

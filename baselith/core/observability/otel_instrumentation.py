@@ -73,13 +73,18 @@ def instrument_libraries(
             "Redis",
         )
     # Database instrumentation is opportunistic — only active when the
-    # corresponding instrumentation extra is installed.
-    _try_instrument(
-        "opentelemetry.instrumentation.psycopg",
-        "PsycopgInstrumentor",
-        "psycopg",
-        quiet=True,
-    )
+    # corresponding instrumentation extra is installed. It steps aside for the
+    # framework's own DB spans: both would describe every statement twice, and
+    # the contributed one exports the statement text.
+    from baselith.core.config.observability import get_observability_config
+
+    if not get_observability_config().db_spans_enabled:
+        _try_instrument(
+            "opentelemetry.instrumentation.psycopg",
+            "PsycopgInstrumentor",
+            "psycopg",
+            quiet=True,
+        )
 
 
 #: Liveness/readiness probes and the Prometheus scrape hit every pod every

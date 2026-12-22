@@ -16,6 +16,7 @@ from typing import AsyncIterator, Iterator
 
 from .errors import BaselithError
 from .models import RunEvent
+from .run_events import typed_run_event
 
 
 class ChatStreamError(BaselithError):
@@ -233,7 +234,7 @@ def _to_run_event(event: _SSEEvent) -> RunEvent:
     payload.setdefault("type", event.event or "message")
     if event.id is not None:
         payload["id"] = event.id
-    return RunEvent.model_validate(payload)
+    return typed_run_event(payload)
 
 
 def _iter_run_events(raw_chunks: Iterator[str]) -> Iterator[RunEvent]:

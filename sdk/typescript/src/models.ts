@@ -81,7 +81,12 @@ export interface AgentRunStatus {
 // --- Runs (`/runs/{run_id}/...`) ---
 
 /** One structured agent event from `GET /runs/{run_id}/events`. */
-export interface RunEvent {
+export interface RunEvent extends RunEventFields {
+  [key: string]: unknown;
+}
+
+/** The declared fields of a {@link RunEvent}. */
+export interface RunEventFields {
   /** `run_started`, `thought`, `tool_call`, `tool_result`, `memory`, `human`, `chunk`, `final`, `error`. */
   type: string;
   /** The SSE `id:` (the `AgentEvent` id). */
@@ -90,8 +95,39 @@ export interface RunEvent {
   data: Record<string, unknown>;
   agent_id?: string;
   timestamp?: string;
-  [key: string]: unknown;
 }
+
+/**
+ * Payload of each event the server emits, by `type`. The values are optional:
+ * a field an older server does not send reads `undefined`.
+ */
+export type RunEventData = {
+  run_started: { intent?: string | null };
+  thought: { loop_attempt?: number };
+  tool_call: { tool_name?: string; category?: string | null; cursor?: number };
+  tool_result: {
+    tool_name?: string;
+    category?: string | null;
+    cursor?: number;
+    /** The result came from the checkpoint instead of a new call. */
+    replayed?: boolean;
+  };
+  human: { tool_name?: string | null; category?: string | null };
+  final: { intent?: string | null; response?: string };
+  /** `error` is `cancelled` for a run an operator stopped. */
+  error: { error?: string };
+};
+
+/**
+ * A {@link RunEvent} whose `type` this SDK knows, discriminated on `type`:
+ * after `isKnownRunEvent(event)`, `event.type === 'tool_call'` narrows `data`.
+ */
+export type KnownRunEvent = {
+  [K in keyof RunEventData]: Omit<RunEventFields, 'type' | 'data'> & {
+    type: K;
+    data: RunEventData[K] & { run_id?: string; replayed_from_checkpoint?: boolean };
+  };
+}[keyof RunEventData];
 
 /** Common shape of every cursor-paginated list response. */
 export interface Page {

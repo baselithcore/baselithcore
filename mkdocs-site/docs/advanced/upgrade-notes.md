@@ -15,7 +15,7 @@ v0.4.0 module moves, see the [Migration Guide](migration-guide.md).
 
 ---
 
-## Webhook backlog metric, `models/` ids, and empty Claude vision answers
+## SQL spans, webhook backlog, `models/` ids, and empty Claude vision answers
 
 1. **A Gemini id with the API's `models/` prefix is priced as the bare id.**
    `models/gemini-3.8-flash` found no row and was charged at the punitive
@@ -26,7 +26,13 @@ v0.4.0 module moves, see the [Migration Guide](migration-guide.md).
    response made only of non-text blocks used to come back as `success=True`
    with empty `content`; `analyze()` now reports `success=False` and names the
    `stop_reason`.
-3. **New series `baselith_webhook_outbox_rows{state}`**, published by the outbox
+3. **SQL statements can be traced.** `TELEMETRY_DB_SPANS_ENABLED=true` adds a span
+   per statement to a sampled trace. It is off by default, and while it is on an
+   installed `opentelemetry-instrumentation-psycopg` is not activated.
+4. **The SDKs type run events.** Python yields subclasses of `RunEvent`, so a
+   check on the exact class (`type(event) is RunEvent`) no longer matches; use
+   `isinstance`. The frames on the wire are unchanged.
+5. **New series `baselith_webhook_outbox_rows{state}`**, published by the outbox
    relay when `WEBHOOK_OUTBOX_ENABLED` is on. Nothing else changes.
 
 ---

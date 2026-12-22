@@ -1,17 +1,20 @@
 """Cost-tracking psycopg cursors.
 
 Every executed statement is reported to the request-scoped cost controller, so
-a runaway agent loop hits its SQL budget instead of the database. Split out of
+a runaway agent loop hits its SQL budget instead of the database, and traced when
+``TELEMETRY_DB_SPANS_ENABLED`` is on (:mod:`baselith.core.db._spans`). Split out of
 ``baselith.core.db.connection`` to keep that module under the file-size cap; the names
 are re-exported there, which is where callers still import them from.
 """
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager, nullcontext
 from typing import Any
 
 from psycopg import AsyncCursor, Cursor
 
+from baselith.core.config.observability import get_observability_config
 from baselith.core.middleware.cost_control import (
     BudgetExceededError,
     _cost_context,
@@ -48,6 +51,18 @@ def _track_db_query(query: Any) -> None:
         logger.debug("sql_query_tracking_failed", exc_info=True)
 
 
+_NO_SPAN: AbstractContextManager[None] = nullcontext()
+
+
+def _statement_span(query: Any) -> AbstractContextManager[None]:
+    """The span to run *query* in; nothing is even imported with DB spans off."""
+    if not get_observability_config().db_spans_enabled:
+        return _NO_SPAN
+    from baselith.core.db._spans import db_span
+
+    return db_span(query)
+
+
 class TrackingCursor(Cursor):
     """Sync psycopg cursor that reports executed queries to the cost controller."""
 
@@ -60,13 +75,15 @@ class TrackingCursor(Cursor):
         binary: bool | None = None,
     ) -> Any:
         _track_db_query(query)
-        return super().execute(query, params, prepare=prepare, binary=binary)
+        with _statement_span(query):
+            return super().execute(query, params, prepare=prepare, binary=binary)
 
     def executemany(  # type: ignore[override]
         self, query: Any, params_seq: Any, *, returning: bool = False
     ) -> Any:
         _track_db_query(query)
-        return super().executemany(query, params_seq, returning=returning)
+        with _statement_span(query):
+            return super().executemany(query, params_seq, returning=returning)
 
 
 class TrackingAsyncCursor(AsyncCursor):
@@ -81,10 +98,12 @@ class TrackingAsyncCursor(AsyncCursor):
         binary: bool | None = None,
     ) -> Any:
         _track_db_query(query)
-        return await super().execute(query, params, prepare=prepare, binary=binary)
+        with _statement_span(query):
+            return await super().execute(query, params, prepare=prepare, binary=binary)
 
     async def executemany(  # type: ignore[override]
         self, query: Any, params_seq: Any, *, returning: bool = False
     ) -> Any:
         _track_db_query(query)
-        return await super().executemany(query, params_seq, returning=returning)
+        with _statement_span(query):
+            return await super().executemany(query, params_seq, returning=returning)

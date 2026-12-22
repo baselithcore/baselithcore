@@ -174,9 +174,11 @@ that made it.
 - An optional **`LoggerProvider`** (`TELEMETRY_LOGS_ENABLED=true`, see
   "Log export over OTLP" below) shipping log records as the third signal, on
   the same `Resource` as traces and metrics.
-- **Auto-instrumentation** for FastAPI, HTTPX, Redis and (opportunistically)
-  psycopg, which is active only when you install
-  `opentelemetry-instrumentation-psycopg` yourself (no extra pulls it in) — the
+- **Auto-instrumentation** for FastAPI, HTTPX and Redis. SQL statements get
+  spans from the framework's own cursors with `TELEMETRY_DB_SPANS_ENABLED=true`
+  (see [Database](db.md#sql-spans-telemetry_db_spans_enabled)); with it off,
+  `opentelemetry-instrumentation-psycopg` is used if you install it yourself (no
+  extra pulls it in) — the
   *what* and *how* of it living in `otel_instrumentation.py`, so
   `otel.py` keeps to provider configuration. The FastAPI instrumentor skips `/health`, `/health/ready` and
   `/metrics` (anchored regexes, so a route merely *containing* "health" is

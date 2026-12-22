@@ -9,7 +9,11 @@ from baselith_sdk import (
     AsyncBaselithClient,
     BaselithClient,
     NotFoundError,
+    RunEvent,
+    RunFinalEvent,
     RunTimeoutError,
+    ToolCallEvent,
+    ToolResultEvent,
     iter_pages,
 )
 from baselith_sdk._sse import _iter_run_events
@@ -186,6 +190,29 @@ def test_run_error_event_is_yielded_not_raised():
     assert len(events) == 1
     assert events[0].type == "error" and events[0].content == "boom"
     assert events[0].is_terminal
+
+
+def test_run_events_are_typed_by_their_name():
+    raw = [
+        'data: {"type": "tool_call", "data": {"tool_name": "search", "cursor": 2}}\n\n',
+        'data: {"type": "tool_result", "data": {"replayed": true}}\n\n',
+        'data: {"type": "final", "data": {"response": "done", "intent": "qa"}}\n\n',
+    ]
+    call, result, final = _iter_run_events(iter(raw))
+    assert isinstance(call, ToolCallEvent)
+    assert (call.tool_name, call.cursor, call.category) == ("search", 2, None)
+    assert isinstance(result, ToolResultEvent) and result.replayed is True
+    match final:
+        case RunFinalEvent(response=answer):
+            assert answer == "done"
+        case _:
+            pytest.fail("a final event must match its class")
+
+
+def test_an_unknown_run_event_stays_a_plain_event():
+    [event] = _iter_run_events(iter(['event: brand_new\ndata: {"data": {"x": 1}}\n\n']))
+    assert type(event) is RunEvent
+    assert event.type == "brand_new" and event.data == {"x": 1}
 
 
 def test_stream_run_events_http_error():

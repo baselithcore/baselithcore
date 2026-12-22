@@ -181,9 +181,9 @@ SERVICE_VERSION=                    # service.version (defaults to package versi
     a rich `Resource` (`service.name/version/namespace/instance.id`,
     `deployment.environment`), a `ParentBased(TraceIdRatio)` sampler, OTLP
     span + metric + log export, FastAPI/HTTPX/Redis auto-instrumentation
-    (psycopg only if you install `opentelemetry-instrumentation-psycopg`
-    yourself; it is not a dependency of any extra), and W3C
-    TraceContext+Baggage propagation — installed
+    (SQL statements with `TELEMETRY_DB_SPANS_ENABLED=true`, see
+    [Database › SQL spans](../core-modules/db.md#sql-spans-telemetry_db_spans_enabled)),
+    and W3C TraceContext+Baggage propagation — installed
     idempotently on startup and flushed on shutdown. The homegrown `Tracer`
     spans bridge into this provider, so custom spans reach the collector too.
     All three signals share one `Resource`, so a backend can join a log line to

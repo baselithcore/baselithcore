@@ -104,6 +104,28 @@ ends in `TooManyRequests` at `DB_POOL_MAX_WAITING` (next section). Under
 `PROMETHEUS_MULTIPROC_DIR` (several workers) these series are not served — see
 [Observability](observability-module.md#runtime-state-gauges).
 
+### SQL spans (`TELEMETRY_DB_SPANS_ENABLED`)
+
+Off by default. With `TELEMETRY_ENABLED=true` and this flag on, every statement
+the pools' cursors execute becomes a `CLIENT` span under the span that is open
+(`baselith/core/db/_spans.py`), so a slow request shows which query it waited
+for. A span is opened only when the current one is recorded: a request the
+sampler dropped, a background poll and a process without the OTel SDK add none.
+
+| Attribute | Example |
+| --- | --- |
+| span name, `db.query.summary` | `SELECT documents` |
+| `db.system.name` | `postgresql` |
+| `db.operation.name` | `SELECT` |
+| `db.collection.name` | `documents` (absent when the statement names no table plainly, such as a `WITH`) |
+| `error.type`, `db.response.status_code` | `UniqueViolation`, `23505` (failures only) |
+
+The statement text, its parameters and PostgreSQL's error message are never
+exported: a plugin may inline a value, and an error message quotes the row that
+failed. The contributed `opentelemetry-instrumentation-psycopg` follows its own
+rules on statement text, so it is not installed while this flag is on. `COPY`
+and server-side cursors are not covered.
+
 ### Saturation and the liveness probe
 
 `DB_POOL_MAX_WAITING` bounds the queue of requests waiting for a pooled

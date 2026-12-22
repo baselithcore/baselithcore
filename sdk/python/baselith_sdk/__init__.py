@@ -39,6 +39,15 @@ from .models import (
     WebhookPage,
     WebhookReplay,
 )
+from .run_events import (
+    ApprovalRequestedEvent,
+    RunErrorEvent,
+    RunFinalEvent,
+    RunStartedEvent,
+    ThoughtEvent,
+    ToolCallEvent,
+    ToolResultEvent,
+)
 from .version import __version__
 
 __all__ = [
@@ -56,6 +65,13 @@ __all__ = [
     "AgentRunSubmission",
     "AgentRunStatus",
     "RunEvent",
+    "ApprovalRequestedEvent",
+    "RunErrorEvent",
+    "RunFinalEvent",
+    "RunStartedEvent",
+    "ThoughtEvent",
+    "ToolCallEvent",
+    "ToolResultEvent",
     "Page",
     "RunHistoryPage",
     "PendingApproval",

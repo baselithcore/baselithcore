@@ -526,7 +526,7 @@ Declared in `baselith.core.config.multimodal`.
 | `VOICE_TTS_MODEL` | `str` | `tts-1` | TTS model name sent to the server. |
 | `VOICE_TTS_VOICE` | `str` | `alloy` | Default TTS voice for compatible servers. |
 
-## Observability configuration (metric cardinality and trace exemplars)
+## Observability configuration (metric cardinality, exemplars, DB spans)
 
 Declared in `baselith.core.config.observability`.
 
@@ -534,6 +534,7 @@ Declared in `baselith.core.config.observability`.
 | --- | --- | --- | --- |
 | `METRICS_EXEMPLARS_ENABLED` | `bool` | `True` | Attach the current trace_id to histogram observations as an OpenMetrics exemplar, linking a latency bucket to its trace. |
 | `METRICS_TENANT_LABEL_ALLOWLIST` | `Annotated[set[str], NoDecode]` | *computed* | Comma-separated tenant ids broken out individually on tenant-labelled metrics. Every other tenant collapses to 'other'. Empty (default) collapses all of them, keeping cardinality at one extra series. |
+| `TELEMETRY_DB_SPANS_ENABLED` | `bool` | `False` | Record a client span per SQL statement of a sampled request: the operation, the table and the SQLSTATE, never the statement text, its parameters or the error message. |
 
 ## Orchestration and routing configuration (`ORCHESTRATOR_`, `ROUTER_`)
 
@@ -1198,4 +1199,4 @@ baselith config env        # unknown or misspelled variables in the environment
 baselith doctor            # connectivity and configuration diagnostics
 ```
 
-796 settings documented.
+797 settings documented.

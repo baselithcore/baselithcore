@@ -4,6 +4,7 @@ import {
   BaselithConfigError,
   NotFoundError,
   RunTimeoutError,
+  isKnownRunEvent,
   iterPages,
 } from '../src/index.js';
 
@@ -194,6 +195,36 @@ describe('run events', () => {
     expect(events.map((e) => e.id)).toEqual(['e1', 'e2', 'e3']);
     expect(events.map((e) => e.type)).toEqual(['run_started', 'thought', 'final']);
     expect(events[1]!.content).toBe('hmm');
+  });
+
+  it('narrows a known event by its type and leaves an unknown one readable', async () => {
+    const { client } = recording([
+      () =>
+        sse([
+          'event: tool_call\ndata: {"type":"tool_call","data":{"tool_name":"search","cursor":0}}\n\n',
+          'event: brand_new\ndata: {"type":"brand_new","data":{"x":1}}\n\n',
+          'event: constructor\ndata: {"type":"constructor"}\n\n',
+          'event: final\ndata: {"type":"final","data":{"response":"done"}}\n\n',
+        ]),
+    ]);
+    const seen: string[] = [];
+    for await (const ev of client.streamRunEvents('r1')) {
+      if (!isKnownRunEvent(ev)) {
+        seen.push(`unknown ${ev.type}`);
+      } else if (ev.type === 'tool_call') {
+        const tool: string | undefined = ev.data.tool_name;
+        seen.push(`tool ${tool}`);
+      } else if (ev.type === 'final') {
+        const answer: string | undefined = ev.data.response;
+        seen.push(`answer ${answer}`);
+      }
+    }
+    expect(seen).toEqual([
+      'tool search',
+      'unknown brand_new',
+      'unknown constructor',
+      'answer done',
+    ]);
   });
 
   it('yields event: error as a terminal run event', async () => {
