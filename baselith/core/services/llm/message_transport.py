@@ -19,6 +19,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any, cast
 
+from baselith.core.services.llm.deferred_tools import offered_tools
 from baselith.core.services.llm.messages import (
     Message,
     render_for_completion,
@@ -128,7 +129,7 @@ async def generate_over_messages(
         await service.generate(
             transcript,
             model=model,
-            tools=specs,
+            tools=offered_tools(specs, history),
             response_format=response_format,
             system_prompt=system,
             task_category=task_category,

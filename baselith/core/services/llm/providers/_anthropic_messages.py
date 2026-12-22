@@ -36,6 +36,7 @@ from baselith.core.services.llm.providers._anthropic_mapping import (
     _build_system_param,
     _to_anthropic_tool_choice,
     _to_anthropic_tools,
+    shown_tool_chars,
 )
 from baselith.core.services.llm.providers._anthropic_request import (
     build_request_kwargs,
@@ -124,17 +125,20 @@ def _build_create_kwargs(
     """Shape the ``messages.create`` request for one message-API turn."""
     system_param = _build_system_param(system or kwargs.get("system") or "")
     tool_entries = (
-        _apply_tool_cache_control(_to_anthropic_tools(tools)) if tools else None
+        _apply_tool_cache_control(_to_anthropic_tools(tools, defer=True))
+        if tools
+        else None
     )
+    deferred = frozenset(spec.name for spec in tools or () if spec.deferred)
     # Everything that renders ahead of the messages counts toward the cacheable
     # minimum; see ``apply_history_cache_control``.
     prefix_chars = len(str(system_param)) + (
-        sum(len(str(entry)) for entry in tool_entries) if tool_entries else 0
+        shown_tool_chars(tool_entries) if tool_entries else 0
     )
     create_kwargs: dict[str, Any] = {
         "model": model,
         "messages": apply_history_cache_control(
-            to_anthropic(messages), prefix_chars=prefix_chars
+            to_anthropic(messages, deferred=deferred), prefix_chars=prefix_chars
         ),
         "system": system_param,
         **build_request_kwargs(model, kwargs),

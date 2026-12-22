@@ -573,6 +573,8 @@ Declared in `baselith.core.config.orchestration`.
 | `ORCHESTRATOR_TOOL_RATE_LIMIT_ENABLED` | `bool` | `False` | Enforce a sliding-window burst limit on side-effecting tool invocations (categories destructive/external_side_effect), keyed (tenant, tool). In-process; off by default. |
 | `ORCHESTRATOR_TOOL_RATE_LIMIT_MAX_CALLS` | `int` | `30` | Invocations allowed per (tenant, tool) inside one window. |
 | `ORCHESTRATOR_TOOL_RATE_LIMIT_WINDOW_SECONDS` | `float` | `60.0` | Sliding-window length in seconds for the tool rate limit. |
+| `ORCHESTRATOR_TOOL_SEARCH_ABOVE` | `int` | `0` | With more tools than this, a 'react' run shows the model a 'search_tools' tool in their place and loads the ones it finds, so their definitions are not sent with every call. Needs a provider with native tool calling. 0 (default) always shows every tool; 10 to 20 is a reasonable value with several MCP servers mounted. Turn on ORCHESTRATOR_TOOL_SEARCH_SEMANTIC too when people write in another language than the tool descriptions. |
+| `ORCHESTRATOR_TOOL_SEARCH_SEMANTIC` | `bool` | `False` | Rank the searched tools by meaning, with the embedding model of the vector store, instead of by keyword. Needed when people write in another language than the tool descriptions. The model loads on the first such run; when it cannot, the ranking is by keyword. |
 | `ORCHESTRATOR_TOOL_THREADS` | `int \| None` | *empty* | Worker threads of each dedicated pool a blocking tool call (a synchronous tool of the agent or ReAct loop, a workflow TOOL node) and a blocking sandbox run execute on. Unset sizes both like the interpreter's default pool (cpu_count + 4, at most 32). They never use that default pool: a burst of one-second tools there delays every short infrastructure call in the process (DNS, audit appends) by the length of the queue. |
 | `ROUTER_MAX_CANDIDATES` | `int` | `5` | Maximum number of agents to return |
 | `ROUTER_RETRIEVAL_LIMIT` | `int` | `50` | Number of entities to retrieve from vector store (N >> K) |
@@ -1200,4 +1202,4 @@ baselith config env        # unknown or misspelled variables in the environment
 baselith doctor            # connectivity and configuration diagnostics
 ```
 
-798 settings documented.
+800 settings documented.

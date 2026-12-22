@@ -140,7 +140,10 @@ chokepoint helpers in `baselith/core/orchestration/enforcement.py`:
   control, fail-closed, in this order:
 
     1. **Contract** — `ContractValidator.check_tool_call` refuses a tool
-       outside the agent's `allowed_tools` / `must_not` capabilities.
+       outside the agent's `allowed_tools` / `must_not` capabilities. An agent
+       that [searches for its tools](agent.md#tools-found-by-searching) needs
+       `search_tools` among them: a `react` run whose contract leaves it out
+       shows the model every tool, whatever `ORCHESTRATOR_TOOL_SEARCH_ABOVE` says.
     2. **Plugin capability** — `check_tool_permitted` refuses a tool outside
        the bound plugin's declared `permissions.tools`
        (under `BASELITH_PLUGIN_PERMISSIONS=enforce`).

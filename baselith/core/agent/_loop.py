@@ -35,6 +35,8 @@ from baselith.core.agent.events import (
     ToolCallStarted,
 )
 from baselith.core.orchestration.call_keys import CallOccurrences
+from baselith.core.reasoning.react_types import loaded_tools, suggested_tools
+from baselith.core.services.llm.deferred_tools import mark_suggested
 from baselith.core.services.llm.messages import (
     Message,
     ToolResultBlock,
@@ -250,6 +252,7 @@ async def drive(
     retries_left = agent.max_retries
     last_error: Exception | None = None
     plain_text = agent.output_type is None
+    suggested = await suggested_tools(agent._tools, prompt)
     # What the run's user adds while it works, read between turns.
     inbox = TurnMessages(checkpoint)
 
@@ -259,7 +262,7 @@ async def drive(
         # A replayed turn ticks it too: the resumed pass walks the same loop.
         enforce_iteration(context)
         # Per round trip: a tool may reveal deferred tools for the next call.
-        specs = agent._tool_specs()
+        specs = mark_suggested(agent._tool_specs(), suggested)
         identity = partial(
             turn_identity,
             model=agent.model,
@@ -349,6 +352,7 @@ async def drive(
                         tool_use_id=call.id,
                         content=observation,
                         is_error=is_error,
+                        loaded_tools=loaded_tools(agent._tools, call, observation),
                     )
                 )
                 yield ToolCallFinished(

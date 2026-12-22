@@ -83,6 +83,25 @@ class OrchestrationConfig(BaseSettings):
         "effectful call.",
     )
 
+    tool_search_above: int = Field(
+        default=0,
+        ge=0,
+        description="With more tools than this, a 'react' run shows the model a "
+        "'search_tools' tool in their place and loads the ones it finds, so their "
+        "definitions are not sent with every call. Needs a provider with native "
+        "tool calling. 0 (default) always shows every tool; 10 to 20 is a "
+        "reasonable value with several MCP servers mounted. Turn on "
+        "ORCHESTRATOR_TOOL_SEARCH_SEMANTIC too when people write in another language "
+        "than the tool descriptions.",
+    )
+    tool_search_semantic: bool = Field(
+        default=False,
+        description="Rank the searched tools by meaning, with the embedding model of "
+        "the vector store, instead of by keyword. Needed when people write in "
+        "another language than the tool descriptions. The model loads on the first "
+        "such run; when it cannot, the ranking is by keyword.",
+    )
+
     recovery_sweep_interval_seconds: float = Field(
         default=300.0,
         gt=0,

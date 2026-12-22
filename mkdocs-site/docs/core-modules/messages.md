@@ -51,7 +51,7 @@ message carry thinking, text and several tool calls at once.
 | `TextBlock` | `text` | Plain text from either side. |
 | `ImageBlock` | `data`, `media_type` (`"image/png"`), `url` | Exactly one of `data` (base64, no data-URI prefix) or `url` carries the image; `data` wins when both are set. |
 | `ToolUseBlock` | `id`, `name`, `input` | A call the model asked for. `input` is parsed JSON, never a raw string. |
-| `ToolResultBlock` | `tool_use_id`, `content`, `is_error` | What a tool returned, addressed back to the `ToolUseBlock.id` it answers. |
+| `ToolResultBlock` | `tool_use_id`, `content`, `is_error`, `loaded_tools` | What a tool returned, addressed back to the `ToolUseBlock.id` it answers. `loaded_tools` names the deferred tools it made available; Claude receives them as `tool_reference` blocks in place of the text. |
 | `ThinkingBlock` | `payload` | An extended-thinking block, **opaque**. |
 
 `ContentBlock` is the union of the five.

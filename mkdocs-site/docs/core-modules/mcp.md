@@ -1121,6 +1121,10 @@ the pool. Use the native tool-calling loop for tools that take parameters (the
 default whenever the provider supports it): the text-parsing loop passes
 positional arguments, which an MCP tool, called by keyword, cannot take.
 
+With many mounted tools, `ORCHESTRATOR_TOOL_SEARCH_ABOVE` keeps their definitions out of
+the prompt and lets the model search for them
+([Reasoning](reasoning.md#react-reasoning-acting)).
+
 #### Wire names
 
 `make_mcp_tool_fns` names a definition `<server>.<tool>`, which is what a person

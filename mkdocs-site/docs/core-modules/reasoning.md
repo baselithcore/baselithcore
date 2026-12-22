@@ -403,6 +403,16 @@ is still an error observation. This is a behaviour change for a tool that used
 to swallow one of these three into an observation; such a tool can catch it
 itself and return its own failure message.
 
+**Many tools.** The native loop leaves tools marked `searchable` out of the prompt and
+gives the model `search_tools` to find them, as the typed agent does
+([Tools found by searching](agent.md#tools-found-by-searching)). On the orchestrated
+path one setting does it: with `ORCHESTRATOR_TOOL_SEARCH_ABOVE=15`, a `"react"` run with
+more than 15 tools, the mounted MCP ones included, puts them all behind the search. Set
+`ORCHESTRATOR_TOOL_SEARCH_SEMANTIC=true` to rank them by meaning. The tools stay visible,
+with a `react_tool_search_off` warning, when the run's contract does not allow
+`search_tools` or a tool already has that name. The text-parsing loop always lists every
+tool.
+
 The orchestrated path (`ReasoningHandler`, strategy `"react"`) wires all of
 these automatically from the request context (`autonomy_policy`,
 `human_intervention`, `contract_validator`, `loop_budget`, `checkpoint`), so

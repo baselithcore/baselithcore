@@ -68,6 +68,7 @@ baselith/core/services/llm/
 ├── service.py          # Main LLMService (generate_response + generate)
 ├── interfaces.py       # Provider protocol
 ├── tool_calling.py     # Neutral tool/structured-output types
+├── deferred_tools.py   # Which tools a turn is sent when some load on demand
 ├── structured.py       # Native-vs-fallback orchestration for generate()
 ├── thinking.py         # Anthropic thinking-budget helpers
 ├── _telemetry.py       # Shared gen_ai.* span + cost-controller helpers
@@ -178,6 +179,12 @@ the settings of the shorter family id.
 Structured JSON output uses `response_format=ResponseFormat(schema={...})`. Tool
 specs are provider-agnostic; an MCP tool converts directly via
 `tool_spec_from_mcp(mcp_tool)` (the MCP `input_schema` maps to `parameters`).
+
+A spec with `deferred=True` is not shown to the model until the conversation loads it.
+Pass the same list on every turn: `tools_for_turn` (`deferred_tools.py`) sends it whole to
+a provider whose `supports_deferred_tools(model)` is `True` (Claude 4.5 and later, through
+`defer_loading`) and works out the shorter list for any other. The agent loops set it; see
+[Tools found by searching](agent.md#tools-found-by-searching).
 
 **Pydantic bridge (`generate_typed`).** Instead of hand-writing a JSON Schema
 and parsing text, pass a Pydantic model and get a validated instance back —

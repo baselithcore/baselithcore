@@ -244,6 +244,7 @@ class ReasoningHandler(BaseFlowHandler):
         from baselith.core.reasoning.react import ReActAgent
 
         tools = list(context["react_tools"] if react_tools is None else react_tools)
+        tools = self._behind_search(tools, context.get("contract_validator"))
         prompt_extra = context.get("system_prompt_extra", "")
         skill_service = context.get("skill_service")
         if skill_service is not None:
@@ -298,6 +299,47 @@ class ReasoningHandler(BaseFlowHandler):
             response["error"] = True
             response["metadata"]["error"] = result.error
         return response
+
+    def _behind_search(self, tools: list[Any], contract: Any | None) -> list[Any]:
+        """``tools``, made searchable when they are more than a model should see.
+
+        Off unless ``ORCHESTRATOR_TOOL_SEARCH_ABOVE`` is set. Every tool stays
+        shown when the search tool could not be called: a contract does not allow
+        it, or another tool has its name.
+        """
+        from baselith.core.config.orchestration import get_orchestration_config
+
+        config = get_orchestration_config()
+        if not config.tool_search_above or len(tools) <= config.tool_search_above:
+            return tools
+        from baselith.core.reasoning.tool_search import (
+            SEARCH_TOOL_NAME,
+            search_tool,
+            searchable,
+        )
+
+        hidden = searchable(tools)
+        refusal = ""
+        if any(tool.name == SEARCH_TOOL_NAME for tool in hidden):
+            refusal = "name_taken"
+        elif contract is not None:
+            from baselith.core.orchestration.contract import ContractViolationError
+
+            try:
+                contract.check_tool_call(SEARCH_TOOL_NAME)
+            except ContractViolationError:
+                refusal = "not_in_contract"
+        if refusal:
+            logger.warning(
+                "react_tool_search_off reason=%s tool=%s", refusal, SEARCH_TOOL_NAME
+            )
+            return tools
+        embedder = None
+        if config.tool_search_semantic:
+            from baselith.core.nlp import LazyEmbedder, get_embedder
+
+            embedder = LazyEmbedder(get_embedder, None)
+        return [*hidden, search_tool(hidden, embedder)]
 
     def _build_skill_tool(self, tools: list[Any], context: dict[str, Any]) -> Any:
         """Build the ``activate_skill`` ToolDefinition for the ReAct loop.

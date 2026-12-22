@@ -15,6 +15,26 @@ v0.4.0 module moves, see the [Migration Guide](migration-guide.md).
 
 ---
 
+## Agents can search for their tools instead of being shown them all
+
+Off by default: a run is shown every tool, as before. To turn it on for orchestrated
+`react` runs, set `ORCHESTRATOR_TOOL_SEARCH_ABOVE` (10 to 20 is reasonable with several
+MCP servers mounted); an agent built in code uses `searchable(...)`. Before you do:
+
+1. **Set `ORCHESTRATOR_TOOL_SEARCH_SEMANTIC=true` when people write in another language
+   than the tool descriptions.** The keyword ranking finds little for them. The first
+   such run in each process loads the vector store's embedding model.
+2. **Add `search_tools` to the `allowed_tools` of your contracts.** Without it a run
+   under such a contract keeps showing every tool, and says so in the log.
+3. **A search spends one iteration and one tool call** of the run's budget.
+4. **Finish the roll-out first.** A replica on the older release that resumes a run which
+   has loaded tools does not find its recorded turns and asks the model again.
+
+Details and measurements: [Tools found by
+searching](../core-modules/agent.md#tools-found-by-searching).
+
+---
+
 ## Document search can match words as well as meaning
 
 Off by default (`VECTORSTORE_HYBRID_SEARCH=false`): a deployment that does not set it

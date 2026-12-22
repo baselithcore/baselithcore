@@ -378,7 +378,12 @@ class ReActAgent(ToolExecutionMixin):
         from baselith.core.prompts.catalog import resolve_catalog_prompt
 
         tool_descriptions = (
-            "\n".join(f"- {t.name}: {t.description}" for t in self._tools.values())
+            # This loop lists every tool, so one that finds the others is left out.
+            "\n".join(
+                f"- {t.name}: {t.description}"
+                for t in self._tools.values()
+                if t.finder is None
+            )
             or "No tools available."
         )
 

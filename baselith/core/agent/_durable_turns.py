@@ -93,6 +93,10 @@ def _encode_block(block: ContentBlock) -> dict[str, Any]:
             "tool_use_id": block.tool_use_id,
             "content": block.content,
             "is_error": block.is_error,
+            # Only when set: the digest of every other turn stays what it was.
+            **(
+                {"loaded_tools": list(block.loaded_tools)} if block.loaded_tools else {}
+            ),
         }
     if isinstance(block, ThinkingBlock):
         return {"type": "thinking", "payload": dict(block.payload)}
@@ -119,6 +123,7 @@ def _decode_block(data: dict[str, Any]) -> ContentBlock:
             tool_use_id=str(data.get("tool_use_id", "")),
             content=str(data.get("content", "")),
             is_error=bool(data.get("is_error", False)),
+            loaded_tools=tuple(data.get("loaded_tools") or ()),
         )
     if kind == "thinking":
         return ThinkingBlock(payload=dict(data.get("payload") or {}))

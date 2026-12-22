@@ -19,6 +19,7 @@ from baselith.core.services.llm.cost_control import estimate_tokens
 from baselith.core.services.llm.errors import LLMRefusalError, map_provider_exception
 from baselith.core.services.llm.exceptions import LLMProviderError, describe_exception
 from baselith.core.services.llm.messages import Message
+from baselith.core.services.llm.model_capabilities import capabilities_for
 from baselith.core.services.llm.providers._anthropic_mapping import (
     _build_system_param,
     _build_user_content,
@@ -60,6 +61,10 @@ class AnthropicProvider:
     # Streamed message turns (``generate_messages_stream``): text deltas as they
     # arrive, tool calls delivered whole on the final result.
     supports_streaming_tools: bool = True
+
+    def supports_deferred_tools(self, model: str) -> bool:
+        """Whether ``model`` loads deferred tools itself (``tool_reference``)."""
+        return capabilities_for(model).supports_deferred_tools
 
     #: Serving backends. ``api`` (default) needs an Anthropic key; ``bedrock``
     #: and ``vertex`` use the Anthropic SDK's native cloud clients, which

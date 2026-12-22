@@ -132,6 +132,10 @@ class ModelCapabilities:
             explicit off request is rendered as the lowest effort tier
             instead (see :meth:`ThinkingPlan.to_kwargs
             <baselith.core.services.llm.thinking.ThinkingPlan.to_kwargs>`).
+        supports_deferred_tools: Whether a tool may be sent with
+            ``defer_loading`` and loaded by a ``tool_reference`` (Claude 4.5 and
+            later). False for an unlisted id: it is then shown the loaded tools
+            as ordinary ones, which every model accepts.
     """
 
     thinking_mode: ThinkingMode = ThinkingMode.BUDGET
@@ -142,6 +146,7 @@ class ModelCapabilities:
     default_stream_max_tokens: int = _DEFAULT_STREAM_MAX_TOKENS
     max_output_tokens: int = _MAX_OUTPUT_TOKENS
     thinking_on_by_default: bool = False
+    supports_deferred_tools: bool = False
 
 
 #: Families that speak adaptive thinking and refuse sampling params.
@@ -149,6 +154,7 @@ _MODERN = ModelCapabilities(
     thinking_mode=ThinkingMode.ADAPTIVE,
     supports_sampling_params=False,
     supports_effort_levels=_EXTENDED_EFFORTS,
+    supports_deferred_tools=True,
 )
 #: Same, plus the forced-tool_choice restriction of the ``.1`` releases.
 _MODERN_NO_FORCED_TOOLS = ModelCapabilities(
@@ -156,6 +162,7 @@ _MODERN_NO_FORCED_TOOLS = ModelCapabilities(
     supports_sampling_params=False,
     supports_effort_levels=_EXTENDED_EFFORTS,
     rejects_forced_tool_choice=True,
+    supports_deferred_tools=True,
 )
 #: The 5.x families: omitting ``thinking`` runs adaptive thinking.
 _MODERN_5 = replace(_MODERN, thinking_on_by_default=True)
@@ -167,6 +174,7 @@ _GEN_4_6 = ModelCapabilities(
     thinking_mode=ThinkingMode.ADAPTIVE,
     supports_sampling_params=True,
     supports_effort_levels=_BASE_EFFORTS,
+    supports_deferred_tools=True,
 )
 #: Haiku 4.5: a current model on the older *request* contract — budget
 #: thinking, sampling allowed — but with this generation's output caps. It has
@@ -178,6 +186,7 @@ _HAIKU_4_5 = ModelCapabilities(
     supports_sampling_params=True,
     supports_effort_levels=frozenset(),
     max_output_tokens=_HAIKU_MAX_OUTPUT_TOKENS,
+    supports_deferred_tools=True,
 )
 #: The 3.5 generation: budget thinking, sampling allowed, 8192 output. Listed
 #: rather than inferred because only a row makes the ceiling enforceable —

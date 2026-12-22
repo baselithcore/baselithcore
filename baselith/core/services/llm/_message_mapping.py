@@ -94,7 +94,9 @@ def render_for_completion(messages: list[Message]) -> str:
     return transcript
 
 
-def _anthropic_block(block: ContentBlock) -> dict[str, Any] | None:
+def _anthropic_block(
+    block: ContentBlock, deferred: frozenset[str] = frozenset()
+) -> dict[str, Any] | None:
     """One neutral block as an Anthropic content block (None to drop it)."""
     if isinstance(block, TextBlock):
         return {"type": "text", "text": block.text}
@@ -116,6 +118,12 @@ def _anthropic_block(block: ContentBlock) -> dict[str, Any] | None:
         # prefix for nothing.
         if block.is_error:
             wire["is_error"] = True
+        # The API answers a reference to a tool it was not sent with a 400.
+        loaded = [name for name in block.loaded_tools if name in deferred]
+        if loaded:
+            wire["content"] = [
+                {"type": "tool_reference", "tool_name": name} for name in loaded
+            ]
         return wire
     if isinstance(block, ImageBlock):
         if block.data:
@@ -140,11 +148,15 @@ def _anthropic_block(block: ContentBlock) -> dict[str, Any] | None:
     return None
 
 
-def to_anthropic(messages: list[Message]) -> list[dict[str, Any]]:
+def to_anthropic(
+    messages: list[Message], *, deferred: frozenset[str] = frozenset()
+) -> list[dict[str, Any]]:
     """Render a neutral history as Anthropic ``messages``.
 
     Args:
         messages: Conversation so far, oldest first.
+        deferred: Names of the tools the request sends with ``defer_loading``. A
+            result that loaded some of them is sent as references to them.
 
     Returns:
         list[dict]: The ``messages`` array for ``client.messages.create``.
@@ -153,7 +165,9 @@ def to_anthropic(messages: list[Message]) -> list[dict[str, Any]]:
     """
     wire: list[dict[str, Any]] = []
     for message in messages:
-        blocks = [b for b in (_anthropic_block(x) for x in message.content) if b]
+        blocks = [
+            b for b in (_anthropic_block(x, deferred) for x in message.content) if b
+        ]
         if blocks:
             wire.append({"role": message.role, "content": blocks})
     return wire

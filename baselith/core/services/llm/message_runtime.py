@@ -41,6 +41,7 @@ from baselith.core.services.llm._telemetry import (
     report_tokens_to_middleware,
 )
 from baselith.core.services.llm.cost_control import estimate_tokens_async
+from baselith.core.services.llm.deferred_tools import offered_tools, tools_for_turn
 from baselith.core.services.llm.errors import (
     RETRYABLE_ERRORS,
     LLMRefusalError,
@@ -155,6 +156,7 @@ async def _messages_with_retry(
     # Popped, never forwarded: it is the caller's callback, not a provider
     # parameter. Streaming is decided per stage (fallback clones included).
     on_text = kwargs.pop("on_text", None)
+    kwargs["tools"] = tools_for_turn(provider, model, kwargs.get("tools"), messages)
     try:
         if on_text is not None and can_stream_turn(service, kwargs):
             return await stream_attempt(service, messages, model, on_text, **kwargs)
@@ -209,6 +211,7 @@ async def _degrade_to_prompt(
         "llm_messages_degraded_to_prompt",
         extra={"model": model, "provider": service.config.provider},
     )
+    tools = offered_tools(tools, messages)
     transcript = render_for_completion(messages)
     return await generate_structured(
         service,

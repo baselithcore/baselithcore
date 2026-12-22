@@ -183,6 +183,7 @@ the semantic router, the MCP knowledge-base tool) call
 `baselith.core.nlp.roles.aencode_query(embedder, text)`, which uses `encode_query`
 when the embedder's class defines it and `encode` otherwise (custom embedders,
 test doubles), awaiting an async method and offloading a sync one.
+`aencode(embedder, texts)` does the same for the indexed side.
 
 The model id is in the key because the Redis prefix only carries the embedding
 **dimension**. Keying on the text alone made two models of the same width share

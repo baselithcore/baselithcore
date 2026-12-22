@@ -732,6 +732,12 @@ ORCHESTRATOR_DURABLE_PARALLEL=false
 # interpreter's default executor had, which neither pool shares any more.
 # ORCHESTRATOR_TOOL_THREADS=
 
+# With more tools than this, a 'react' run shows the model a search tool in their
+# place and loads what it finds. 0 (default) always shows every tool.
+ORCHESTRATOR_TOOL_SEARCH_ABOVE=0
+# Find them by meaning (the vector store's embedding model) and not by keyword.
+ORCHESTRATOR_TOOL_SEARCH_SEMANTIC=false
+
 # Burst limit on side-effecting tool invocations — opt-in, in-process,
 # keyed (tenant, tool); categories destructive / external_side_effect only.
 ORCHESTRATOR_TOOL_RATE_LIMIT_ENABLED=false

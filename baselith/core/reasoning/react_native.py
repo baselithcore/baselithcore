@@ -236,20 +236,14 @@ def build_tool_specs(tools: Iterable[ToolDefinition]) -> list[LLMToolSpec]:
             name=tool.name,
             description=tool.description,
             parameters=infer_tool_parameters(tool),
+            deferred=tool.searchable,
         )
         for tool in tools
     ]
 
 
 def _carries_tool_calls(llm: Any) -> bool:
-    """Whether a service can carry structured tool calls, on either transport.
-
-    Args:
-        llm: The LLM service.
-
-    Returns:
-        True when the native loop has a transport to run on.
-    """
+    """Whether a service can carry structured tool calls, on either transport."""
     from baselith.core.services.llm.message_transport import service_supports_messages
 
     return service_supports_messages(llm) or callable(getattr(llm, "generate", None))
@@ -352,6 +346,9 @@ async def run_native_loop(agent: ReActAgent, query: str) -> ReActResult:
         TraceStep,
     )
     from baselith.core.reasoning.react_tools import observation_is_error
+    from baselith.core.reasoning.react_types import loaded_tools, suggested_tools
+    from baselith.core.reasoning.tool_search import with_tool_search
+    from baselith.core.services.llm.deferred_tools import mark_suggested
     from baselith.core.services.llm.message_transport import generate_over_messages
     from baselith.core.services.llm.messages import (
         Message,
@@ -370,15 +367,15 @@ async def run_native_loop(agent: ReActAgent, query: str) -> ReActResult:
             error="llm_unavailable",
         )
 
-    specs = build_tool_specs(agent._tools.values())
+    agent._tools = with_tool_search(agent._tools)
+    specs = mark_suggested(
+        build_tool_specs(agent._tools.values()),
+        await suggested_tools(agent._tools, query),
+    )
     system_prompt = _build_system_prompt(agent)
-    # A real message history, not a transcript rebuilt each turn. The loop
-    # only ever appends to it: the assistant turn goes back verbatim (thinking
-    # blocks included, which the API requires replayed unchanged), and every
-    # tool result of a turn returns in one message as a ``tool_result`` block
-    # carrying the ``tool_use_id`` it answers and an ``is_error`` flag. The old
-    # flattened prompt lost all three, and changed the prefix on every
-    # iteration so nothing could ever be served from the provider's cache.
+    # A real message history the loop only appends to: the assistant turn goes
+    # back verbatim (thinking blocks included, which the API requires), and every
+    # tool result of a turn returns in one message, tied to the call it answers.
     history: list[Message] = [Message.user(query)]
     inbox = RunInbox(resolve_checkpoint(agent._checkpoint))
 
@@ -461,6 +458,7 @@ async def run_native_loop(agent: ReActAgent, query: str) -> ReActResult:
                     tool_use_id=call.id,
                     content=observation,
                     is_error=observation_is_error(observation),
+                    loaded_tools=loaded_tools(agent._tools, call, observation),
                 )
             )
 

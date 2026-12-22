@@ -97,12 +97,16 @@ def _build_user_content(prompt: str, *, prefix_chars: int = 0) -> Any:
     return blocks
 
 
-def _to_anthropic_tools(tools: list[LLMToolSpec]) -> list[dict[str, Any]]:
+def _to_anthropic_tools(
+    tools: list[LLMToolSpec], *, defer: bool = False
+) -> list[dict[str, Any]]:
     """Map neutral tool specs to Anthropic ``tools`` entries.
 
     Anthropic's ``input_schema`` is a JSON-Schema object, matching
     :attr:`LLMToolSpec.parameters` directly. ``strict`` is a top-level field on
-    the tool definition (not on ``tool_choice``).
+    the tool definition (not on ``tool_choice``). With ``defer`` a deferred tool
+    is sent with ``defer_loading``: the model sees it once a ``tool_reference`` in
+    the conversation names it.
     """
     result: list[dict[str, Any]] = []
     for spec in tools:
@@ -113,12 +117,14 @@ def _to_anthropic_tools(tools: list[LLMToolSpec]) -> list[dict[str, Any]]:
         }
         if spec.strict:
             entry["strict"] = True
+        if defer and spec.deferred:
+            entry["defer_loading"] = True
         result.append(entry)
     return result
 
 
 def _apply_tool_cache_control(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Mark the last tool definition with an ephemeral cache breakpoint.
+    """Mark the last tool the model is shown with an ephemeral cache breakpoint.
 
     Tools render *ahead of* ``system`` in Anthropic's prompt, so a breakpoint on
     the final tool caches the whole tool block independently of how long the
@@ -130,15 +136,23 @@ def _apply_tool_cache_control(entries: list[dict[str, Any]]) -> list[dict[str, A
     enough to cache; Anthropic silently ignores a breakpoint on a shorter prefix
     (no error, no charge), but skipping it keeps one of the four available
     breakpoints free for a caller that can use it.
+
+    A deferred tool is not part of the prefix, and the API refuses a breakpoint
+    on one, so neither the size nor the mark counts them.
     """
-    if not entries or not _PROMPT_CACHE_ENABLED:
+    shown = [i for i, entry in enumerate(entries) if not entry.get("defer_loading")]
+    if not shown or not _PROMPT_CACHE_ENABLED:
         return entries
-    serialized = sum(len(str(entry)) for entry in entries)
-    if serialized < _PROMPT_CACHE_MIN_CHARS:
+    if shown_tool_chars(entries) < _PROMPT_CACHE_MIN_CHARS:
         return entries
     marked = list(entries)
-    marked[-1] = {**marked[-1], "cache_control": {"type": "ephemeral"}}
+    marked[shown[-1]] = {**marked[shown[-1]], "cache_control": {"type": "ephemeral"}}
     return marked
+
+
+def shown_tool_chars(entries: list[dict[str, Any]]) -> int:
+    """Serialized size of the tools that open the prompt (deferred ones do not)."""
+    return sum(len(str(e)) for e in entries if not e.get("defer_loading"))
 
 
 def _to_anthropic_tool_choice(choice: ToolChoice) -> dict[str, Any]:
@@ -157,4 +171,5 @@ __all__ = [
     "_build_user_content",
     "_to_anthropic_tool_choice",
     "_to_anthropic_tools",
+    "shown_tool_chars",
 ]
