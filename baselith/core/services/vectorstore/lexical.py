@@ -45,6 +45,9 @@ MAX_DOCUMENT_TERMS: Final = 16_000
 #: Distinct words of a question that are searched, first come first kept.
 MAX_QUERY_TERMS: Final = 64
 
+#: Characters of a question that are read, the longest the chat API accepts.
+MAX_QUERY_CHARS: Final = 8_000
+
 #: Share of the best match's strength below which a match is dropped. Merging
 #: looks at ranks alone, so a chunk that shares only a question's common words
 #: would otherwise count as much as the runner-up of a real match.
@@ -52,7 +55,9 @@ WEAK_MATCH: Final = 0.5
 
 _WORD = re.compile(r"[^\W_]+")
 #: Words glued by the characters identifiers use: ``ERR-4417``, ``max_idle_conn``.
-_COMPOUND = re.compile(r"[^\W_]+(?:[-_./:][^\W_]+)+")
+#: Starts only where a word starts and never gives letters back (``++``): anything
+#: else makes one endless word, a pasted key or hash, cost its length squared.
+_COMPOUND = re.compile(r"(?<![^\W_])[^\W_]++(?:[-_./:][^\W_]++)+")
 #: Scripts written without spaces, where a run of letters is not one word.
 _UNSPACED = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]{2,}")
 
@@ -100,7 +105,7 @@ def encode_document(text: str) -> SparseText:
 
 def encode_query(text: str) -> list[int]:
     """The distinct word indices of a question, ascending."""
-    words = dict.fromkeys(tokenize(text))
+    words = dict.fromkeys(tokenize(text[:MAX_QUERY_CHARS]))
     return sorted({_index(word) for word in list(words)[:MAX_QUERY_TERMS]})
 
 
@@ -114,6 +119,7 @@ __all__ = [
     "DIMENSIONS",
     "LEXICAL_VECTOR",
     "MAX_DOCUMENT_TERMS",
+    "MAX_QUERY_CHARS",
     "MAX_QUERY_TERMS",
     "WEAK_MATCH",
     "SparseText",

@@ -2023,7 +2023,8 @@ your own documents before relying on the gain.
 **What is stored.** Each chunk gets a sparse vector of its words (title, file name
 and text), weighed as BM25 does. No model is involved. An identifier is indexed whole
 and in parts, so `ERR-4417` is found by the code and by `4417`; case and accents do
-not matter; words are not stemmed.
+not matter; words are not stemmed. Of a question, the first 64 distinct words within its
+first 8,000 characters are searched.
 
 | | Qdrant | pgvector |
 | --- | --- | --- |

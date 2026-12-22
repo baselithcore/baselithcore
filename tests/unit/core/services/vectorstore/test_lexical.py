@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from baselith.core.services.vectorstore.lexical import (
     DIMENSIONS,
     MAX_DOCUMENT_TERMS,
+    MAX_QUERY_CHARS,
     MAX_QUERY_TERMS,
     encode_document,
     encode_query,
@@ -69,6 +72,20 @@ def test_sizes_are_bounded() -> None:
     assert encode_query(" ".join(words)) == encode_query(
         " ".join(words[:MAX_QUERY_TERMS])
     )
+
+
+def test_one_endless_word_costs_no_more_than_a_text() -> None:
+    # Restarting the identifier pattern inside a word made this quadratic: seconds.
+    word = "a" * 20_000
+    started = time.perf_counter()
+    assert encode_document(word).indices == encode_document(word.upper()).indices
+    assert time.perf_counter() - started < 1
+
+
+def test_a_question_is_read_up_to_a_length() -> None:
+    padding = "word " * (MAX_QUERY_CHARS // 5)
+    assert encode_query(padding + "ERR-4417") == encode_query("word")
+    assert set(encode_query("ERR-4417")) < set(encode_query("ERR-4417 " + padding))
 
 
 def test_nothing_to_encode() -> None:
