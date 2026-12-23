@@ -16,9 +16,8 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI
-from fastapi.staticfiles import StaticFiles
 
-from baselith.core.api.spa import SPAStaticFiles
+from baselith.core.api.spa import HashedAssetStaticFiles, SPAStaticFiles
 from baselith.core.observability.logging import get_logger
 from baselith.core.plugins import PluginState, apply_late_app_hook
 from baselith.core.plugins._activation_backoff import ActivationBackoff
@@ -93,7 +92,7 @@ class PluginRuntimeHooks:
         mount_path = f"/plugins/{plugin_name}/static"
         self._app.mount(
             mount_path,
-            StaticFiles(directory=str(static_path)),
+            HashedAssetStaticFiles(directory=str(static_path)),
             name=f"{plugin_name}-static",
         )
 

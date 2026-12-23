@@ -1338,7 +1338,9 @@ provides a streaming chat client (`/chat/stream` with `/chat` fallback), a live
 
 Each plugin can register its own routers. Custom plugins typically expose their
 endpoints under a plugin-specific prefix; consult each plugin's documentation
-for the exact routes.
+for the exact routes. Files a plugin serves with a content digest in their name are
+cached by the browser for a year, see
+[Browser caching](../plugins/frontend-integration.md#browser-caching).
 
 The framework's own `api_routers` plugin also mounts, at application startup,
 the [prompt-catalog admin API](#prompt-catalog-administration) (`/prompts`),
