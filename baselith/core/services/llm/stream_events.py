@@ -34,6 +34,7 @@ from baselith.core.services.llm._accounting import (
     record_usage_cost,
 )
 from baselith.core.services.llm._deadline import stream_within_deadline
+from baselith.core.services.llm._provider_call import stream_in_provider_slot
 from baselith.core.services.llm._telemetry import (
     gen_ai_provider_for,
     record_genai_metrics,
@@ -183,9 +184,13 @@ async def generate_stream_events(
     # refusal must raise *instead of* delivering a result.
     final_event: StreamEnd | None = None
     final: LLMResult | None = None
-    async for event in stream_within_deadline(
-        provider_stream(prompt, model, tools=tools, tool_choice=tool_choice, **extra)
-    ):
+    events = stream_in_provider_slot(
+        service,
+        lambda: provider_stream(
+            prompt, model, tools=tools, tool_choice=tool_choice, **extra
+        ),
+    )
+    async for event in stream_within_deadline(events):
         if isinstance(event, StreamEnd):
             final_event = event
             final = event.result

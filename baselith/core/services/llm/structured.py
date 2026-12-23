@@ -42,6 +42,7 @@ from baselith.core.services.llm._coercion import (  # noqa: F401
     parse_fallback as _parse_fallback,
 )
 from baselith.core.services.llm._deadline import await_within_deadline
+from baselith.core.services.llm._provider_call import in_provider_slot
 from baselith.core.services.llm._telemetry import (
     gen_ai_provider_for,
     report_tokens_to_middleware,
@@ -112,13 +113,16 @@ async def _native_with_retry(
         # Bounded by the ambient LoopBudget's remaining wall-clock time
         # (plain await outside an orchestrated request).
         return await await_within_deadline(
-            service.provider.generate_structured(
-                prompt,
-                model,
-                tools=tools,
-                tool_choice=tool_choice,
-                response_format=response_format,
-                **kwargs,
+            in_provider_slot(
+                service,
+                lambda: service.provider.generate_structured(
+                    prompt,
+                    model,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    response_format=response_format,
+                    **kwargs,
+                ),
             )
         )
     except _RETRYABLE as e:

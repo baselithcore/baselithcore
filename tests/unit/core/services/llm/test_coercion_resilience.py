@@ -11,6 +11,7 @@ rejected and re-asked; see ``test_coercion_fail_closed``).
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
@@ -296,7 +297,9 @@ class TestMessageChainStageSkip:
         monkeypatch.setattr(
             fallback_runtime,
             "_clone_service",
-            lambda _svc, provider, _model: Mock(provider=stages[provider]),
+            lambda _svc, provider, _model: Mock(
+                provider=stages[provider], _concurrency_guard=nullcontext
+            ),
         )
 
         result = await service.generate_messages(
@@ -315,7 +318,7 @@ class TestMessageChainStageSkip:
         monkeypatch.setattr(
             fallback_runtime,
             "_clone_service",
-            lambda *_a, **_k: Mock(provider=parserless),
+            lambda *_a, **_k: Mock(provider=parserless, _concurrency_guard=nullcontext),
         )
         history = [
             Message.user("population of Rome?"),

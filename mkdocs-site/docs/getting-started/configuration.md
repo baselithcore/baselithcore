@@ -955,7 +955,7 @@ Declared in `baselith.core.config.services`.
 | `LLM_HUGGINGFACE_DTYPE` | `str` | `auto` | Torch dtype for local models (auto, float16, bfloat16, float32) |
 | `LLM_HUGGINGFACE_LOCAL` | `bool` | `False` | Use local transformers instead of HuggingFace Inference API |
 | `LLM_HUGGINGFACE_TRUST_REMOTE_CODE` | `bool` | `False` | Trust remote code when loading HuggingFace models |
-| `LLM_MAX_CONCURRENT_REQUESTS` | `int` | `0` | Max concurrent LLM provider calls per process (0 = unlimited). Env: LLM_MAX_CONCURRENT_REQUESTS via the LLM_ prefix. |
+| `LLM_MAX_CONCURRENT_REQUESTS` | `int` | `0` | Max concurrent LLM provider calls per process, agent turns and open streams included (0 = unlimited). Env: LLM_MAX_CONCURRENT_REQUESTS via the LLM_ prefix. |
 | `LLM_MAX_TOKENS` | `int \| None` | *empty* | Maximum tokens to generate |
 | `LLM_MODEL` | `str` | `llama3.2` | Model name to use |
 | `LLM_OLLAMA_API_BASE` | `str \| None` | *empty* | Dedicated Ollama endpoint. Set it when Ollama is NOT the default provider but a per-plugin LLM policy pins some plugin to it: LLM_API_BASE belongs to the default provider, and handing it to Ollama would aim those calls at the wrong server. Falls back to LLM_API_BASE (only when LLM_PROVIDER=ollama), then OLLAMA_HOST, then `http://localhost:11434`. |

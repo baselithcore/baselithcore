@@ -10,6 +10,7 @@ same way (explicit wins, else derived from ``task_category`` when
 kwarg; providers without a thinking API keep ignoring it.
 """
 
+from contextlib import nullcontext
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -147,7 +148,9 @@ class TestMessagePath:
         with patch(
             "baselith.core.services.llm.fallback_runtime._clone_service"
         ) as clone_service:
-            clone_service.return_value = Mock(provider=clone, config=service.config)
+            clone_service.return_value = Mock(
+                provider=clone, config=service.config, _concurrency_guard=nullcontext
+            )
             await service.generate_messages(HISTORY, effort="low")
 
         assert clone.generate_messages.await_args.kwargs["effort"] == "low"

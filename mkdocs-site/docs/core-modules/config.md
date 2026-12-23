@@ -601,8 +601,9 @@ CHAT_HISTORY_TRIM_STEP=1             # Turns dropped at once when CHAT_MEMORY_MA
 !!! note "Bounding LLM concurrency"
     `max_concurrent_requests` (default `0` = unlimited, env
     `LLM_MAX_CONCURRENT_REQUESTS`) caps simultaneously in-flight
-    (non-streaming) provider calls **per process** with a semaphore around the
-    provider round-trip. Token budgets and rate limits bound spend per
+    provider calls **per process** with a semaphore around the provider
+    round-trip: plain generation, tool and structured calls, agent turns, and
+    streams for as long as they are open. Token budgets and rate limits bound spend per
     request/minute, but nothing bounded concurrency: a burst of requests
     opened that many provider calls at once. The slot is held only for the
     provider call itself, not across retry backoff — see

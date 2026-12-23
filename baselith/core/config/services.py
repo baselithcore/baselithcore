@@ -273,9 +273,9 @@ class LLMConfig(LLMExtensionSettings):
     max_concurrent_requests: int = Field(
         default=0,
         ge=0,
-        description="Max concurrent LLM provider calls per process "
-        "(0 = unlimited). Env: LLM_MAX_CONCURRENT_REQUESTS via the LLM_ "
-        "prefix.",
+        description="Max concurrent LLM provider calls per process, agent turns "
+        "and open streams included (0 = unlimited). Env: "
+        "LLM_MAX_CONCURRENT_REQUESTS via the LLM_ prefix.",
     )
 
     # == Cross-provider fallback chain ==

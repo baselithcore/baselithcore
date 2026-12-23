@@ -25,6 +25,7 @@ from baselith.core.services.llm._accounting import (
     record_usage_cost,
     set_usage_span_attributes,
 )
+from baselith.core.services.llm._provider_call import provider_slot
 from baselith.core.services.llm._stream_fallback import open_stream
 from baselith.core.services.llm._telemetry import (
     gen_ai_provider_for,
@@ -127,7 +128,7 @@ async def stream_response(
             # The concurrency guard (LLM_MAX_CONCURRENT_REQUESTS) is held for
             # the WHOLE stream: an open stream occupies the provider exactly
             # like a non-streaming call in flight.
-            async with service._concurrency_guard():
+            async with provider_slot(service):
                 chunks, _serving, serving_provider, serving_model = await open_stream(
                     service, prompt, model, stream_kwargs
                 )

@@ -36,6 +36,7 @@ from baselith.core.resilience import retry
 from baselith.core.services.llm._accounting import account_turn, record_usage_cost
 from baselith.core.services.llm._deadline import await_within_deadline
 from baselith.core.services.llm._message_stream import can_stream_turn, stream_attempt
+from baselith.core.services.llm._provider_call import in_provider_slot
 from baselith.core.services.llm._telemetry import (
     gen_ai_provider_for,
     report_tokens_to_middleware,
@@ -162,7 +163,9 @@ async def _messages_with_retry(
             return await stream_attempt(service, messages, model, on_text, **kwargs)
         # Bounded by the ambient LoopBudget's remaining wall-clock time.
         return await await_within_deadline(
-            provider.generate_messages(messages, model, **kwargs)
+            in_provider_slot(
+                service, lambda: provider.generate_messages(messages, model, **kwargs)
+            )
         )
     except StreamInterruptedError:
         # Text already reached the caller: never retried, never re-sent.

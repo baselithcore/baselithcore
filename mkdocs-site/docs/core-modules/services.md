@@ -1782,8 +1782,9 @@ it because a stream failure can carry request bodies.
 
 `LLMConfig.max_concurrent_requests` (default `0` = unlimited, env
 `LLM_MAX_CONCURRENT_REQUESTS`) puts a per-process `asyncio.Semaphore` around
-the provider round-trip in `_generate_with_retry` — the path behind
-`generate()` / `generate_response()`. Token budgets and rate limits bound
+the provider round-trip of every text path: `generate_response()`, `generate()`,
+`generate_messages()` (the agent turns) and the three streaming flavours. (Image
+generation is not counted.) Token budgets and rate limits bound
 spend per request/minute, but nothing bounded *concurrency*: a burst of
 requests opened that many provider calls at once. Two deliberate properties:
 
@@ -1793,9 +1794,15 @@ requests opened that many provider calls at once. Two deliberate properties:
 - The semaphore is created lazily on first use, so it binds to the running
   event loop.
 
-The streaming path (`generate_response_stream`) holds a slot for the **whole
-stream** — from open to exhaustion — because an open stream occupies the
-provider exactly like a non-streaming call in flight.
+The streaming paths hold a slot for the **whole stream** — from open to
+close — because an open stream occupies the provider exactly like a non-streaming
+call in flight. So a consumer must not start another call *between two chunks* of
+a stream it is still reading: with the cap at 1 that call would wait for itself.
+
+Waiting for a slot counts against the ambient budget's `max_seconds`: a request
+that cannot get one in time ends with `BudgetExceededError`. A provider in
+`LLM_FALLBACK_CHAIN` has its own cap of the same size, so a slow primary does not
+take the fallback's slots.
 
 ### Call Rate Limit (opt-in)
 
