@@ -8,6 +8,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from qdrant_client import models
 
 from baselith.core.services.vectorstore import _lexical_store
 from baselith.core.services.vectorstore.exceptions import VectorStoreError
@@ -169,7 +170,8 @@ async def test_a_failed_write_forgets_what_it_knew(store: QdrantProvider) -> Non
     await store.create_collection("docs", 3, lexical=True)
     await store.client.delete_collection("docs")
     await store.client.create_collection(
-        "docs", vectors_config={"size": 3, "distance": "Cosine"}
+        "docs",
+        vectors_config=models.VectorParams(size=3, distance=models.Distance.COSINE),
     )
     await store.upsert("docs", POINTS)  # the provider's own retry gets through
     assert len(await store.search("docs", VECTOR, tenant_id="t1")) == 5
