@@ -72,6 +72,7 @@ from baselith.core.orchestration.mixins._context_assembly import (
     inject_capabilities,
     inject_memory_context,
     rag_only_intent,
+    recall_user_memories,
     skip_memory_recall,
 )
 from baselith.core.orchestration.mixins._failure_paths import (
@@ -329,9 +330,10 @@ async def stream_with_loop_controls(
             inject_memory_context(orchestrator, query, context, budget)
             if consumes_memory_context(handler)
             else skip_memory_recall(),
+            recall_user_memories(context),
             return_exceptions=True,
         )
-        opened, recalled = outcomes
+        opened, recalled, _ = outcomes
         if isinstance(opened, BaseException):
             raise opened
         manager = opened

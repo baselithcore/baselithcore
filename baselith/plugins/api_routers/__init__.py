@@ -25,6 +25,7 @@ register_module_aliases(
         "runs": "routes.runs",
         "status": "routes.status",
         "tenant": "routes.tenant",
+        "user_memories": "routes.user_memories",
         "webhooks": "routes.webhooks",
     },
     packages=(__name__,),

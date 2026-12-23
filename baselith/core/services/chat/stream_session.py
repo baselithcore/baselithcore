@@ -18,6 +18,7 @@ from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.checkpoint_errors import CheckpointLeaseHeldError
 from baselith.core.services.chat.utils.conversation import (
     HISTORY_TEXT_KEY,
+    learner,
     load_history,
     recording_stream,
 )
@@ -118,6 +119,7 @@ async def open_chat_stream(
                 context={"sources": response.sources},
             )
 
+        learn = learner(req.query, req.conversation_id)
         history_key = service._history_key(req)
         turns, history_text = await load_history(service.history_manager, history_key)
         context: dict[str, Any] = {
@@ -150,6 +152,7 @@ async def open_chat_stream(
                         history_key,
                         turns,
                         req.query,
+                        on_complete=learn,
                     ),
                     _latency,
                 ),
@@ -160,6 +163,7 @@ async def open_chat_stream(
 
         from baselith.core.orchestration.stream_runs import (
             MODE_PAUSED,
+            MODE_REPLAYED,
             open_stream_run,
         )
 
@@ -168,7 +172,13 @@ async def open_chat_stream(
         if opened.mode != MODE_PAUSED:
             # A paused run's notice is not an answer worth remembering.
             source = recording_stream(
-                source, service.history_manager, history_key, turns, req.query
+                source,
+                service.history_manager,
+                history_key,
+                turns,
+                req.query,
+                # A replayed answer is a message that was already read.
+                on_complete=None if opened.mode == MODE_REPLAYED else learn,
             )
         return ChatStream(
             on_stream_end(source, _latency),

@@ -54,7 +54,8 @@ UNRESOLVED_TOOLS_KEY = "resume_unresolved_tools"
 #: Live objects the orchestrator rebuilds on every attempt; never captured.
 #: ``tenant_id`` is on the checkpoint itself and is never restored from
 #: inputs: the resume caller binds the tenant, and the isolation guard has
-#: already run by the time inputs are restored.
+#: already run by the time inputs are restored. ``user_memories`` is read again
+#: on every attempt, so a run keeps no copy of what its user deletes.
 _RUNTIME_KEYS = frozenset(
     {
         "autonomy_policy",
@@ -70,6 +71,7 @@ _RUNTIME_KEYS = frozenset(
         "tenant_id",
         "tool_hooks",
         "tool_rate_limiter",
+        "user_memories",
         UNRESOLVED_TOOLS_KEY,
     }
 )

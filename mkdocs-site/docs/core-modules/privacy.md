@@ -156,6 +156,14 @@ configured, Qdrant or pgvector.
   and an unreachable vector store appears as a failed provider. That is the
   corrected outcome of a provider that was missing, not a new failure.
 
+### `UserMemoryDataProvider` (name `user_memories`)
+
+Registered with `PRIVACY_ENABLED` when [user memories](user-memories.md) are on, or
+Postgres is (rows outlive the feature's switch). It exports, erases, restricts and applies
+retention. A restriction is kept apart from the user's own pause, so neither lifts the
+other. An erasure removes both, and leaves the moment it happened for two days, so that a
+message still being read is not stored after it.
+
 ## Erasure coverage
 
 What `erase_subject` and the tenant purge actually reach, so a clean report is
@@ -169,6 +177,7 @@ not read as more than it is.
 | `tool_invocations` | yes, through the runs found | yes | the ledger has a `run_id`, no user |
 | SQLite checkpoint file | yes, runs that recorded a user | **no** (reported) | the purge reads Postgres tables |
 | In-memory checkpoint store | this process only | **no** (reported) | one store per worker |
+| `user_memories`, `user_memory_settings` | yes (`user_id`) | yes | `user_memories` provider; the tenant's own switch goes with the tenant purge |
 | `chat_feedback` | no (conversation-keyed) | yes | retention sweeps it |
 | Chat-history cache | **no** | Redis keyspace yes; local cache **no** (reported) | see below |
 | Data-subject request register | no | **no** (reported) | kept as accountability evidence (Art. 12(3)) |
@@ -240,12 +249,13 @@ the deployment actually runs on Postgres that nothing trims.
 | `RETENTION_WEBHOOK_DELIVERY_DAYS` | `success` / `failed` delivery records older than N days | `pending` deliveries |
 | `RETENTION_A2A_TASK_DAYS` | `completed` / `canceled` / `failed` / `rejected` tasks not updated for N days | `submitted`, `working`, `input-required`, `auth-required`, `unknown` |
 | `RETENTION_WEBHOOK_OUTBOX_DAYS` | `dead` outbox entries older than N days | `pending` (delivered ones are removed on delivery) |
+| `USER_MEMORY_RETENTION_DAYS` | [user memories](user-memories.md) not said again for N days (default 180, never 0; only while `USER_MEMORY_ENABLED`) | those of a person under a destruction hold |
 | `RETENTION_DELETE_BATCH_ROWS` | rows per `DELETE` statement of **every** sweep above and the privacy and tenant-purge ones (default 5,000) | |
 
 Terminal states are named positively in each statement, so a state added later
 is kept until someone decides it is finished. The same `RetentionScheduler`
 (`baselith.core.privacy.scheduler`) runs both sweeps once a day: it starts when
-either the privacy horizon *or* any `RETENTION_*_DAYS` is set, runs the privacy
+the privacy horizon *or* any `RETENTION_*_DAYS` is set, or `USER_MEMORY_ENABLED` is, runs the privacy
 sweep only when its horizon is on, and the runtime sweep
 (`baselith.core.privacy.runtime_retention.sweep_runtime_retention`) as the `system`
 maintenance identity. One failing table is recorded and does not stop the others; a

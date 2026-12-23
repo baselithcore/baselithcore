@@ -74,6 +74,7 @@ baselith/core/config/
 ├── sandbox.py            # SandboxConfig (SANDBOX_* incl. cost_per_compute_second, max_* ceilings)
 ├── webhooks.py           # WebhookConfig (WEBHOOKS_ENABLED, WEBHOOK_STORE, WEBHOOK_*)
 ├── workflows.py         # WorkflowsConfig (WORKFLOWS_* : catalog, signed trigger, scheduler, limits)
+├── user_memory.py        # UserMemoryConfig (USER_MEMORY_* : switch, expiry, limits, model, backend)
 ├── knowledge.py          # KnowledgeApiConfig (KNOWLEDGE_* : API switch, exposed collections, size caps)
 ├── compliance.py        # ComplianceConfig (COMPLIANCE_* : inventory switch, registry store, Art. 5 blocking; the settings of the governance artefacts removed in 1.7 bind nothing)
 └── ...                   # cache, swarm, reasoning, world_model, etc.
@@ -675,6 +676,14 @@ Two opt-in surfaces have their own settings classes, both read through a
 
 Every field of both is in the [generated
 reference](../getting-started/configuration.md).
+
+### User Memory Config
+
+`UserMemoryConfig` (`baselith/core/config/memory.py`, `USER_MEMORY_` prefix) holds the
+deployment's switch, the expiry (180 days unless set, always finite), how many facts are
+kept and told to the model, the model and time limit of the reading, and the backend.
+Tenants are switched on over the API, not here. See [User
+Memories](user-memories.md#turning-it-on).
 
 ---
 

@@ -464,6 +464,11 @@ CHAT_RAG_PRECHECK_MAXSIZE=256 # in-process backend only
 
 ## Conversation History
 
+!!! info "Across conversations"
+    History belongs to one `conversation_id`. What a person says about themselves can be
+    kept for the next one: see [User Memories](user-memories.md) (off by default). The
+    message is read after a complete answer; a failed, abandoned or replayed one is not.
+
 `POST /chat` and `POST /chat/stream` are stateful per `conversation_id`.
 `handle_chat_async` and `handle_chat_stream_async` load the conversation's prior
 turns **before** orchestration and pass them to the flow handler in the context

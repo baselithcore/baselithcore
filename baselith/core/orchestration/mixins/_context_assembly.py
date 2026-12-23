@@ -148,6 +148,22 @@ async def skip_memory_recall() -> None:
     """Stand-in for :func:`inject_memory_context` when the handler opted out."""
 
 
+async def recall_user_memories(context: dict[str, Any]) -> None:
+    """Put the facts the user stated about themselves on *context*.
+
+    Independent of the memory manager: the block lands under ``user_memories``
+    (see :mod:`baselith.core.services.user_memory.prompt`) for the handlers that
+    read it. Nothing is loaded or queried while the feature is off.
+    """
+    from baselith.core.config.memory import get_user_memory_config
+
+    if not get_user_memory_config().enabled:
+        return
+    from baselith.core.services.user_memory.prompt import inject_user_memories
+
+    await inject_user_memories(context)
+
+
 async def inject_memory_context(
     orchestrator: Any, query: str, context: dict[str, Any], budget: LoopBudget
 ) -> None:
@@ -393,12 +409,16 @@ async def resolve_intent_with_recall(
     """
     intent = intent or rag_only_intent(orchestrator, context)
     if not intent:
-        _, intent = await asyncio.gather(
+        _, _, intent = await asyncio.gather(
             inject_memory_context(orchestrator, query, context, budget),
+            recall_user_memories(context),
             orchestrator.classify_intent_async(query),
         )
     else:
-        await inject_memory_context(orchestrator, query, context, budget)
+        await asyncio.gather(
+            inject_memory_context(orchestrator, query, context, budget),
+            recall_user_memories(context),
+        )
     # Resolved by here (provided, restored, pinned or classified); the assert
     # restores the concrete type after gather's Any unpacking.
     assert intent is not None
@@ -412,6 +432,7 @@ __all__ = [
     "inject_capabilities",
     "inject_memory_context",
     "rag_only_intent",
+    "recall_user_memories",
     "resolve_intent_with_recall",
     "resolve_memory_scope",
     "skip_memory_recall",

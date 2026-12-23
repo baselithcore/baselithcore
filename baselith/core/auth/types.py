@@ -5,7 +5,12 @@ Authentication types and exceptions.
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-from typing import Any
+from typing import Any, Final
+
+#: Claims equal to ``sub`` only when the subject is the client itself: the names
+#: providers give the client, and Entra ID's ``oid`` (a person's ``sub`` there is
+#: another value, different for each application).
+_CLIENT_CLAIMS: Final = ("client_id", "azp", "appid", "cid", "oid")
 
 
 class AuthRole(str, Enum):
@@ -22,6 +27,28 @@ class AuthRole(str, Enum):
     # role, so a scoped key can only reach routes whose required capability its
     # scopes cover. Used for least-privilege scoped API keys.
     SCOPED = "scoped"
+
+
+_MACHINE_ROLES: Final = frozenset({AuthRole.SERVICE, AuthRole.JOB, AuthRole.SCOPED})
+
+
+def _issued_to_a_client(claims: dict[str, Any]) -> bool:
+    """Whether verified claims are those of an application acting as itself.
+
+    That is what an OAuth client-credentials grant issues. RFC 9068 makes ``sub``
+    the client then; the rest is how common providers mark it.
+    """
+    subject = claims.get("sub")
+    if isinstance(subject, str) and subject:
+        if subject.endswith("@clients") or any(
+            claims.get(name) == subject for name in _CLIENT_CLAIMS
+        ):
+            return True
+    return (
+        claims.get("gty") == "client-credentials"
+        or claims.get("idtyp") == "app"
+        or str(claims.get("preferred_username", "")).startswith("service-account-")
+    )
 
 
 @dataclass
@@ -65,6 +92,24 @@ class AuthUser:
         """
         act = self.metadata.get("act")
         return isinstance(act, dict) and bool(act.get("client_id"))
+
+    @property
+    def is_person(self) -> bool:
+        """Whether this identity is one human being, acting in person.
+
+        For what belongs to somebody personally and must not be shared by
+        everybody behind a credential. ``False`` for an anonymous caller, an API
+        key (whatever id and roles it was registered with), a machine role, a
+        client-credentials token, and anyone acting *for* the user: any ``act``
+        claim, so an impersonating administrator as well as a delegated agent.
+        """
+        return (
+            self.is_authenticated
+            and not (self.roles & _MACHINE_ROLES)
+            and self.metadata.get("auth_method") != "api_key"
+            and self.metadata.get("act") is None
+            and not _issued_to_a_client(self.metadata)
+        )
 
     def effective_scopes(self) -> frozenset[str]:
         """All capabilities this identity holds.

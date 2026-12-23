@@ -158,7 +158,7 @@ fallback_template=None, label="production", subject=None)` works as follows:
 - **Provenance** — registry renders emit the `prompt.render` span, so LLM
   spans are attributable to the exact prompt name/version/checksum.
 
-Five framework prompts are catalog-served today:
+Six framework prompts are catalog-served today:
 
 | Prompt name | Call site |
 |-------------|-----------|
@@ -167,6 +167,7 @@ Five framework prompts are catalog-served today:
 | `intent_classification` | `baselith/core/orchestration/intent_classifier.py` (`build_classification_prompt`) |
 | `swarm_decomposition` | `baselith/core/orchestration/handlers/swarm_agents.py` (`build_decomposition_prompt`) |
 | `loop_goal_hardening` | `baselith/core/loops/goal.py` (`harden_goal`, pre-flight goal questionnaire) |
+| `user_memory_extraction` | `baselith/core/services/user_memory/extraction.py` ([User Memories](user-memories.md)) |
 
 `react_system` and `react_native_system` both close with the same
 untrusted-tool-output handling sentence as

@@ -15,6 +15,23 @@ v0.4.0 module moves, see the [Migration Guide](migration-guide.md).
 
 ---
 
+## The assistant can remember what users say about themselves
+
+Off by default, and off for every tenant until an administrator turns it on. Migration
+`020_user_memories` creates two empty tables; it locks nothing. Before you turn it on:
+
+1. **Tell the users of the tenant.** Personal data is kept for `USER_MEMORY_RETENTION_DAYS`
+   (180) after it was last said. See [User Memories](../core-modules/user-memories.md).
+2. **Expect one more model call per message**, after the answer. `USER_MEMORY_MODEL` picks
+   a cheaper model for it.
+3. **Finish the roll-out first**, and run the migration before it.
+4. **With an identity provider, check how it marks machine tokens**, so that a client's
+   messages are not taken for [a person's](../core-modules/user-memories.md#what-the-user-can-do).
+
+Turning it on also starts the daily retention scheduler, if nothing else had.
+
+---
+
 ## Documents can be searched in small pieces and answered from whole passages
 
 Off by default. `VECTORSTORE_HIERARCHICAL_CHUNKS=true`, or `chunking: "hierarchical"`
@@ -657,7 +674,7 @@ them to a trace. See
    (`ix_agent_checkpoints_live`, `ix_a2a_tasks_live`) over the runs and tasks that are
    still live, and `019_checkpoint_data_lz4` sets `lz4` compression on the checkpoint
    `data` columns where PostgreSQL 14+ built with lz4 allows it (a no-op elsewhere; new
-   values only, nothing rewritten). The head is now `019_checkpoint_data_lz4`. To make
+   values only, nothing rewritten). The head was then `019_checkpoint_data_lz4`. To make
    this possible `migrations/env.py` ends the transaction its timeout `SET`s start, so
    Alembic owns the transaction; the migrations run in one transaction otherwise. If a
    `CREATE INDEX CONCURRENTLY` fails (for instance on `BASELITH_MIGRATION_LOCK_TIMEOUT`

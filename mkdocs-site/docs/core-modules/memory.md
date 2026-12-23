@@ -5,6 +5,10 @@ description: Multi-tier memory management with compression and persistence
 
 ## Overview
 
+!!! info "Remembering facts about a person"
+    To have the assistant remember what users say about themselves across
+    conversations, see [User Memories](user-memories.md): a separate, opt-in feature.
+
 The `baselith/core/memory` module is the **cognitive backbone** of BaselithCore, implementing an intelligent three-tier memory architecture that balances performance, semantic richness, and long-term knowledge retention.
 
 **Key Benefits**:

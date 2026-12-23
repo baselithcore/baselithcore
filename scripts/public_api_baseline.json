@@ -433,6 +433,7 @@
       "TaskQueueConfig",
       "TeamConfig",
       "UpdateApplyConfig",
+      "UserMemoryConfig",
       "VectorStoreConfig",
       "VisionConfig",
       "VoiceConfig",
@@ -467,6 +468,7 @@
       "get_supermemory_config",
       "get_swarm_config",
       "get_update_apply_config",
+      "get_user_memory_config",
       "get_vectorstore_config",
       "get_vision_config",
       "get_voice_config",
@@ -1562,6 +1564,7 @@
       "purge_tenant_stores",
       "tenant_scoped_tables"
     ],
+    "baselith.core.services.user_memory": [],
     "baselith.core.services.vectorstore": [
       "ChildChunk",
       "ExpandedParent",

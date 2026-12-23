@@ -25,9 +25,10 @@ from typing import Any
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.handlers.rag import (
     RAG_NOT_FOUND_MESSAGE,
-    RAG_SYSTEM_PROMPT,
     StandardRagHandler,
     build_rag_user_prompt_async,
+    rag_system_prompt,
+    user_memories_of,
 )
 from baselith.core.orchestration.mixins._speculative import claim_prefetch
 
@@ -141,11 +142,12 @@ class StandardRagStreamHandler:
         # document (dicts: a ``set`` round trip would raise).
         context["sources"] = sources
 
+        about_user = user_memories_of(context)
         async for chunk in self._rag.llm_service.generate_response_stream(
             prompt=await build_rag_user_prompt_async(
-                context_text, query, context.get("history_text", "")
+                context_text, query, context.get("history_text", ""), about_user
             ),
-            system_prompt=RAG_SYSTEM_PROMPT,
+            system_prompt=rag_system_prompt(about_user),
         ):
             yield chunk
 

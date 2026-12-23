@@ -21,7 +21,8 @@ def start_retention_scheduler(app: Any) -> None:
     Opt-in on either of two independent switches: the personal-data horizon
     (``PRIVACY_ENABLED`` and ``PRIVACY_RETENTION_DAYS > 0``) and the runtime-state
     horizons (any ``RETENTION_*_DAYS > 0``, see
-    :mod:`baselith.core.config.retention`). One scheduler serves both.
+    :mod:`baselith.core.config.retention`), or on ``USER_MEMORY_ENABLED``, whose
+    memories always expire. One scheduler serves them all.
     Stores the scheduler on ``app.state.retention_scheduler`` (``None`` when not
     started) so :func:`stop_retention_scheduler` can tear it down. Always logs a
     WARNING that names the runtime tables nothing trims while their horizon is
@@ -29,6 +30,7 @@ def start_retention_scheduler(app: Any) -> None:
     """
     app.state.retention_scheduler = None
     try:
+        from baselith.core.config.memory import get_user_memory_config
         from baselith.core.config.privacy import get_privacy_config
         from baselith.core.config.retention import get_retention_config
         from baselith.core.privacy.runtime_retention import warn_unbounded_growth
@@ -37,21 +39,24 @@ def start_retention_scheduler(app: Any) -> None:
         runtime = get_retention_config()
         warn_unbounded_growth(runtime)
         privacy_on = privacy.enabled and privacy.retention_days > 0
-        if not (privacy_on or runtime.enabled):
+        # A memory learned from a conversation always expires, so the sweep runs
+        # wherever the feature does.
+        runtime_on = runtime.enabled or get_user_memory_config().enabled
+        if not (privacy_on or runtime_on):
             return
 
         from baselith.core.privacy.scheduler import RetentionScheduler
 
         scheduler = RetentionScheduler(
             privacy.retention_days * 86400 if privacy_on else 0,
-            runtime=runtime.enabled,
+            runtime=runtime_on,
         )
         scheduler.start()
         app.state.retention_scheduler = scheduler
         logger.info(
             "🗓️ Retention scheduler started (privacy horizon=%dd, runtime=%s).",
             privacy.retention_days if privacy_on else 0,
-            runtime.enabled,
+            runtime_on,
         )
     except Exception as exc:
         logger.warning("Retention scheduler setup failed: %s", exc)
@@ -152,14 +157,42 @@ def register_memory_provider() -> None:
         logger.warning("Memory DSR provider registration failed: %s", exc)
 
 
+def register_user_memory_provider() -> None:
+    """Attach the facts users stated about themselves to the data-subject registry.
+
+    Opt-in with the rest of the privacy subsystem (``PRIVACY_ENABLED``), and
+    wherever there can be rows: while the feature is on, or on Postgres, where
+    they outlive it. Best-effort -- a failure here must never block startup.
+    """
+    try:
+        from baselith.core.config.memory import get_user_memory_config
+        from baselith.core.config.privacy import get_privacy_config
+        from baselith.core.config.storage import get_storage_config
+
+        if not get_privacy_config().enabled:
+            return
+        if not (
+            get_user_memory_config().enabled or get_storage_config().postgres_enabled
+        ):
+            return
+
+        from baselith.core.privacy import register_data_provider
+        from baselith.core.services.user_memory.provider import UserMemoryDataProvider
+
+        register_data_provider(UserMemoryDataProvider())
+        logger.info("🔏 User memories registered as a DSR provider (GDPR Art. 15/17).")
+    except Exception as exc:
+        logger.warning("User memory DSR provider registration failed: %s", exc)
+
+
 def start_regulatory_subsystems(app: Any) -> None:
     """Bring up the regulatory subsystems, in the order they depend on.
 
     1. the durable audit trail — first, so every later startup step is already
        covered by it (AI Act Art. 12/19, NIS2 Art. 21(2)(b), GDPR Art. 5(2));
     2. the compliance-profile check, which may fail startup in strict mode;
-    3. the consent log and the long-term chat memory, attached to the DSR
-       registry so Art. 15/17 requests actually reach them.
+    3. the consent log, the long-term chat memory and the user memories, attached
+       to the DSR registry so Art. 15/17 requests actually reach them.
 
     Each step is individually opt-in and no-ops when its flag is unset.
     """
@@ -169,6 +202,7 @@ def start_regulatory_subsystems(app: Any) -> None:
     check_compliance_profile(app)
     register_consent_provider()
     register_memory_provider()
+    register_user_memory_provider()
 
 
 async def stop_regulatory_subsystems(app: Any) -> None:
@@ -182,6 +216,7 @@ __all__ = [
     "check_compliance_profile",
     "register_consent_provider",
     "register_memory_provider",
+    "register_user_memory_provider",
     "start_regulatory_subsystems",
     "start_retention_scheduler",
     "stop_regulatory_subsystems",

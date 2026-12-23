@@ -21,6 +21,10 @@ where there is none, the user of the bound
 so two users who send the same `conversation_id` never share a history, in a
 queued run any more than in a request.
 
+What people say about themselves can be remembered across conversations by
+`baselith/core/services/user_memory/`: off by default, described in [User
+Memories](user-memories.md).
+
 ## Overview
 
 ```mermaid

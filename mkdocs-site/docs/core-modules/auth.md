@@ -774,6 +774,17 @@ whose enqueuer was itself under one), never from a header a client chose.
 | `scopes` | The concrete scopes a delegation was granted. `None` means *not a delegation, not narrowed*; an empty set is a delegation that holds nothing. |
 | `agent_id` | The in-process agent doing the work, when the code that builds the principal knows it. Never read from a token. |
 | `credential_id` | The token's `jti`, so an audit row can be tied to it. |
+| `person` | Whether the credential was one human being's, used in person (`AuthUser.is_person`). `False` when unknown. |
+
+A `user_id` is not always a person: that of an API key stands for everybody who uses the
+key. Code that keeps something about one human being checks `AuthUser.is_person`, or
+`person` on the principal where there is no request. It is `False` for an anonymous
+caller, an API key (the validator marks its identities with `auth_method: api_key`), the
+`service`, `job` and `scoped` roles, a client-credentials token, and anybody acting for
+the user: a delegated agent or an impersonating administrator. A client-credentials token
+is recognised by `sub` equal to `client_id`, `azp`, `appid`, `cid` or `oid`, or by the
+provider's own mark (`gty`, `idtyp: app`, a `service-account-` user name). Give the `service` role to
+the machine clients of a provider that does neither.
 
 ```python
 from baselith.core.auth import current_principal, principal_from_user
@@ -788,7 +799,8 @@ principal.to_dict()                # JSON-safe, sorted scopes; AgentPrincipal.fr
 delegation (no `scopes`, or `None`) is read as one that is not narrowed. A record that is
 not a mapping, or whose `scopes` are not a list, is a delegation that was granted nothing,
 so a stored cap that has gone unreadable never turns into full authority. An identifier of
-the wrong type is dropped, never guessed, and every field is bounded.
+the wrong type is dropped, never guessed, and every field is bounded. A record written
+before `person` existed is read as not a person.
 An admin impersonation also carries an `act`, without a `client_id`, and is not a
 delegation: the administrator sees what the target sees.
 

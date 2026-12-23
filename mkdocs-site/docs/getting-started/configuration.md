@@ -480,6 +480,13 @@ Declared in `baselith.core.config.memory`.
 | `SUPERMEMORY_MIN_SCORE` | `float` | `0.0` | Minimum relevance score threshold for search results |
 | `SUPERMEMORY_SEARCH_LIMIT` | `int` | `5` | Default number of results returned per memory search query |
 | `SUPERMEMORY_TIMEOUT_SECONDS` | `float` | `10.0` | Per-request timeout (seconds) for Supermemory API calls. Without it an unresponsive endpoint would stall memory operations indefinitely. |
+| `USER_MEMORY_BACKEND` | `Literal['auto', 'postgres', 'memory']` | `auto` | Where memories are kept: auto uses Postgres when it is enabled, else the process (lost on restart, for development). |
+| `USER_MEMORY_ENABLED` | `bool` | `False` | Make the feature available: mounts its routes and lets a tenant switch it on. Nothing is learned for a tenant that has not. To retire the feature, switch the tenants off and leave this on until the stored memories have expired: the sweep that deletes them runs with it. |
+| `USER_MEMORY_MAX_PER_USER` | `int` | `100` | Memories kept per user. A new one past the limit replaces the one stated longest ago. |
+| `USER_MEMORY_MODEL` | `str` | *empty* | Model that reads the messages. Empty uses the deployment's default. One call per message, so a small model saves most. |
+| `USER_MEMORY_RECALL_LIMIT` | `int` | `30` | Memories given to the model with each request, the most recently stated first. |
+| `USER_MEMORY_RETENTION_DAYS` | `int` | `180` | Delete a memory this many days after the user last stated it. A shorter value applies to the memories already stored. There is no value that keeps them forever. |
+| `USER_MEMORY_TIMEOUT_SECONDS` | `float` | `60.0` | How long reading one message may take. It runs after the answer, so it delays nobody; past it the message is not learned from. |
 
 ## Schemas for the multimodal and adaptation services
 
@@ -1203,4 +1210,4 @@ baselith config env        # unknown or misspelled variables in the environment
 baselith doctor            # connectivity and configuration diagnostics
 ```
 
-801 settings documented.
+808 settings documented.

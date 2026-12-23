@@ -322,14 +322,14 @@ and creates a `tenant_isolation` policy on every tenant-scoped table;
 `010_system_tenant_rls_exemption.py` widens the predicate across all seven.
 `011_webhooks.py` creates `webhook_endpoints` and `webhook_deliveries` with the
 widened policy (system-tenant escape included) from the start, as do
-`013_online_eval_results.py`, `015_mcp_tasks.py` and `016_webhook_outbox.py` for
-their tables, and `017_checkpoint_history_tenant.py` gives
+`013_online_eval_results.py`, `015_mcp_tasks.py`, `016_webhook_outbox.py` and
+`020_user_memories.py` for their tables, and `017_checkpoint_history_tenant.py` gives
 `agent_checkpoint_history` (a full copy of the run state per version) the tenant
 column and policy it never had. The
 current list — `interactions`, `feedback`, `chat_feedback`, `agent_patterns`,
 `a2a_tasks`, `agent_checkpoints`, `agent_checkpoint_history`, `mcp_tasks`,
-`online_eval_results`, `tool_invocations`, `webhook_deliveries`,
-`webhook_endpoints`, `webhook_outbox` — lives in
+`online_eval_results`, `tool_invocations`, `user_memories`, `user_memory_settings`,
+`webhook_deliveries`, `webhook_endpoints`, `webhook_outbox` — lives in
 `baselith.core.db.ddl.RLS_PROTECTED_TABLES`.
 
 The policy is symmetric: for an ordinary tenant a row is visible, **and may be

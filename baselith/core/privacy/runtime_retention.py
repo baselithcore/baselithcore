@@ -18,6 +18,9 @@ positively, so a run ``running`` or ``awaiting_approval``, an A2A task a worker
 or a client is waiting on, a pending webhook delivery or outbox entry, and an
 ``in_flight`` or ``failed`` ledger row can never match, however old.
 
+**Memories learned from conversations** are swept here too, on their own setting
+(``USER_MEMORY_RETENTION_DAYS``), which has no "keep forever".
+
 **One failure does not stop the sweep.** A store that raises is recorded under
 :attr:`RuntimeRetentionReport.failed`, and the others still run; a backend that
 cannot purge (the in-memory and SQLite checkpoint stores, the in-memory webhook
@@ -128,6 +131,23 @@ def _a2a_store() -> Any:
     return PostgresTaskStore()
 
 
+def _user_memory_service() -> Any:
+    from baselith.core.services.user_memory.service import get_user_memory_service
+
+    return get_user_memory_service()
+
+
+def _user_memory_days() -> int:
+    """The horizon of the facts users stated, ``0`` while the feature is off.
+
+    Not opt-in like the others: where memories are learned, they expire.
+    """
+    from baselith.core.config.memory import get_user_memory_config
+
+    config = get_user_memory_config()
+    return config.retention_days if config.enabled else 0
+
+
 async def _purge(store: Any, method: str, *args: Any, **kwargs: Any) -> int | None:
     """Call ``store.<method>``; ``None`` when the store has no such operation."""
     operation: Callable[..., Awaitable[int]] | None = getattr(store, method, None)
@@ -176,14 +196,19 @@ async def sweep_runtime_retention(
     async def _outbox_dead(days: int) -> int | None:
         return await _purge(_outbox(), "purge_dead", days * _DAY)
 
+    async def _user_memories(days: int) -> int | None:
+        return await _purge(_user_memory_service(), "purge_expired", days * _DAY)
+
     steps: dict[str, Callable[[int], Awaitable[int | None]]] = {
         "checkpoints": _checkpoints,
         "tool_ledger": _ledger,
         "webhook_deliveries": _deliveries,
         "a2a_tasks": _tasks,
         "webhook_outbox": _outbox_dead,
+        "user_memories": _user_memories,
     }
-    for name, days in cfg.horizons.items():
+    horizons = {**cfg.horizons, "user_memories": _user_memory_days()}
+    for name, days in horizons.items():
         if days <= 0:
             continue
         try:

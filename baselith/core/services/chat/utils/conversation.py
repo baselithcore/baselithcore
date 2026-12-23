@@ -21,7 +21,8 @@ keeps its data), so keying on the user context alone filed every queued run unde
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+import time
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 from baselith.core.auth.principal import current_principal
@@ -102,8 +103,11 @@ async def recording_stream(
     key: str | None,
     turns: HistoryTurns,
     query: str,
+    on_complete: Callable[[], None] | None = None,
 ) -> AsyncIterator[str]:
     """Pass a response stream through, recording the turn once it completes.
+
+    ``on_complete`` is called after that, and only then.
 
     A stream the client abandons (or that raises) is not recorded: a partial
     answer stored as the assistant's turn would be replayed to the model as
@@ -121,6 +125,30 @@ async def recording_stream(
         # Closing this wrapper closes the source as well (see on_stream_end).
         await aclose_quietly(source)
     await record_turn(manager, key, turns, query, "".join(chunks))
+    if on_complete is not None:
+        on_complete()
+
+
+def learner(query: str, conversation_id: str | None) -> Callable[[], None]:
+    """What to call once ``query`` is answered, to remember what it says of its author.
+
+    Built when the request arrives, so the message carries the time it was sent:
+    a "delete all" that lands while the answer is being written wins over it.
+    Calling it starts a background task, or nothing while the feature is off
+    (see :mod:`baselith.core.services.user_memory.background`).
+    """
+    said_at = time.time()
+
+    def _learn() -> None:
+        from baselith.core.config.memory import get_user_memory_config
+
+        if not get_user_memory_config().enabled:
+            return
+        from baselith.core.services.user_memory.background import schedule_learning
+
+        schedule_learning(query, conversation_id, said_at=said_at)
+
+    return _learn
 
 
 def build_chat_memory() -> Any | None:
@@ -182,6 +210,7 @@ __all__ = [
     "build_chat_memory",
     "conversation_key",
     "is_recordable",
+    "learner",
     "load_history",
     "record_turn",
     "recording_stream",

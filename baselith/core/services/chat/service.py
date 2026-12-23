@@ -24,6 +24,7 @@ from baselith.core.services.chat.utils.conversation import (
     build_chat_memory,
     conversation_key,
     is_recordable,
+    learner,
     load_history,
     record_turn,
 )
@@ -403,6 +404,7 @@ class ChatService:
             # Validate input using Guardrails
             validate_input(req.query)
 
+            learn = learner(req.query, req.conversation_id)
             history_key = self._history_key(req)
             turns, history_text = await load_history(self.history_manager, history_key)
             context = {
@@ -432,6 +434,7 @@ class ChatService:
                     req.query,
                     result["response"],
                 )
+                learn()
 
             from baselith.core.services.chat.utils.pause import pause_fields
 

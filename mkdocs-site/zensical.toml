@@ -63,6 +63,7 @@ nav = [
       { "Orchestration"        = "core-modules/orchestration.md" },
       { "Memory System"        = "core-modules/memory.md" },
       { "Hierarchical Memory"  = "core-modules/hierarchical-memory.md" },
+      { "User Memories"        = "core-modules/user-memories.md" },
       { "Supermemory"          = "core-modules/supermemory.md" },
       { "Resilience"           = "core-modules/resilience.md" },
       { "Authentication & Authorization" = "core-modules/auth.md" },

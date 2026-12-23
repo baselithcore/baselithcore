@@ -271,7 +271,8 @@ system-tenant escape already in the predicate, `online_eval_results`
 (online evaluation verdicts, migration `013_online_eval_results`) and
 `mcp_tasks` (durable MCP task handles, migration `015_mcp_tasks`) and
 `webhook_outbox` (the webhook transactional outbox, migration
-`016_webhook_outbox`), born the same way. `agent_checkpoint_history` joins them
+`016_webhook_outbox`), born the same way, as are `user_memories` and
+`user_memory_settings` ([User Memories](user-memories.md), migration `020_user_memories`). `agent_checkpoint_history` joins them
 through migration `017_checkpoint_history_tenant`: it keeps a full copy of the run
 state per version and had **no `tenant_id` column**, so no policy could cover it
 and the tenant purge never found it. The migration adds the column (existing
@@ -870,6 +871,8 @@ Checked with `EXPLAIN (ANALYZE, BUFFERS)` against a seeded
 | Webhook retention sweep (`created_at < ?`, all tenants) | `ix_webhook_deliveries_created_at` (migration 012; before it the sweep read the whole composite index) |
 | Online-evaluation retention sweep (`created_at < ?`, all tenants) | `ix_online_eval_results_created_at` (migration 013) |
 | MCP task-handle prune (`tenant_id = ? AND expires_at <= ?`) | `ix_mcp_tasks_tenant_expires` (migration 015) |
+| User memories of a person, latest first / one row per fact | `ux_user_memories_owner_content` (unique, migration 020) |
+| User-memory retention sweep (`updated_at < ?`, all tenants) | `ix_user_memories_updated_at` (migration 020) |
 | Tool-ledger retention sweep | `ix_tool_invocations_created_at`, via a redundant `created_at` bound (see below) |
 | Checkpoint run listing (`tenant_id = ?`) | `idx_agent_checkpoints_resumable` |
 

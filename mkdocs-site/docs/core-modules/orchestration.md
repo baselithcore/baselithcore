@@ -367,7 +367,10 @@ Both handlers build the user prompt with
 the request's `conversation_id` (see
 [Chat › Conversation History](chat.md#conversation-history)). With history the
 prompt reads `Conversation so far:`, then `Context:`, `Question:` and `Answer:`;
-without it the first block is omitted. The retrieved context stays the only
+without it the first block is omitted. When the caller has [user
+memories](user-memories.md), an `About the user` section comes before everything else and
+`RAG_USER_MEMORY_RULE` is added to the system prompt (`rag_system_prompt`); without them
+both prompts are unchanged. The retrieved context stays the only
 source of facts. Retrieval searches with the question as typed unless
 [query condensation](#retrieval-policy-relevance-floor-and-query-condensation)
 is switched on.
@@ -1223,8 +1226,9 @@ and quietly ran Tree-of-Thoughts.
 - **Never kept:** keys naming a credential (`token`, `secret`, `password`,
   `api_key`, `authorization`, `cookie`, … at any nesting depth), raw
   attachment bytes (`attachment_data`, `image_data`), the runtime objects the
-  orchestrator rebuilds on every attempt, and `tenant_id` (the checkpoint
-  carries it; the resume caller binds it). What was skipped, and why, is
+  orchestrator rebuilds on every attempt, the caller's `user_memories` (read again on
+  each attempt, so a run keeps no copy of what its user deletes), and `tenant_id` (the
+  checkpoint carries it; the resume caller binds it). What was skipped, and why, is
   listed under `inputs["_dropped"]`.
 - **Tools** are callables and cannot be persisted: `react_tools` and
   `tool_registry` are stored as names and rebuilt through the resolver you

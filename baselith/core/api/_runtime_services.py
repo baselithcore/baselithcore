@@ -303,6 +303,15 @@ async def drain_orchestrator() -> None:
             await aclose()
     except Exception as exc:
         logger.warning("orchestrator_drain_failed: %s", exc)
+    try:
+        from baselith.core.config.memory import get_user_memory_config
+
+        if get_user_memory_config().enabled:
+            from baselith.core.services.user_memory.background import drain_learning
+
+            await drain_learning(timeout=5.0)
+    except Exception as exc:
+        logger.warning("user_memory_drain_failed: %s", exc)
 
 
 async def close_shared_clients() -> None:

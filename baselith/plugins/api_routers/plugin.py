@@ -133,6 +133,19 @@ class ApiRoutersPlugin(Plugin):
 
             routers.append(knowledge_router)
 
+        from baselith.core.config.memory import get_user_memory_config
+
+        if get_user_memory_config().enabled:
+            from baselith.plugins.api_routers.routes.user_memories import (
+                admin_router as user_memory_admin_router,
+            )
+            from baselith.plugins.api_routers.routes.user_memories import (
+                router as user_memories_router,
+            )
+
+            routers.append(user_memories_router)
+            routers.append(user_memory_admin_router)
+
         from baselith.core.config.workflows import get_workflows_config
 
         if get_workflows_config().enabled:

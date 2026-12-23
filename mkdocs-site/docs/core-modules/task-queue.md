@@ -350,6 +350,10 @@ key reads the principal's user when no user context is bound
 post the same `conversation_id` therefore get two separate conversations, and a
 user's queued turns continue the same conversation as their `POST /chat` turns.
 
+With [user memories](user-memories.md) on, the user's message is read for them before the
+job's event loop closes: after the result is published, for at most
+`USER_MEMORY_TIMEOUT_SECONDS`. A failure there is logged and does not fail the job.
+
 A queued run is **not** under the per-request cost ceilings
 (`AGENT_MAX_TOKENS`, the graph query and hop limits): `CostControlMiddleware`
 opens that context for HTTP requests (and the chat WebSocket does so per turn),

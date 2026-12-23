@@ -245,19 +245,37 @@ def run_agent_task(
         await _notify(event, {"task_id": job_id, **payload})
         return payload
 
-    try:
-        result = asyncio.run(_run_and_notify())
-    except Exception as exc:
-        if retries_left:
-            tracker.mark_retrying(job_id, str(exc), retries_left)
+    with asyncio.Runner() as runner:
+        try:
+            result = runner.run(_run_and_notify())
+        except Exception as exc:
+            if retries_left:
+                tracker.mark_retrying(job_id, str(exc), retries_left)
+            else:
+                tracker.mark_failed(job_id, str(exc))
+            raise
+        if result.get("awaiting_approval") is True:
+            _mark_awaiting_approval(tracker, job_id, result)
         else:
-            tracker.mark_failed(job_id, str(exc))
-        raise
-    if result.get("awaiting_approval") is True:
-        _mark_awaiting_approval(tracker, job_id, result)
-    else:
-        tracker.mark_completed(job_id, result=result, message="Agent run completed")
+            tracker.mark_completed(job_id, result=result, message="Agent run completed")
+        # The result is out; what the run left in the background needs this loop.
+        _finish_learning(runner)
     return result
+
+
+def _finish_learning(runner: asyncio.Runner) -> None:
+    """Let the message of this run be read for user memories before the loop closes."""
+    from baselith.core.config.memory import get_user_memory_config
+
+    config = get_user_memory_config()
+    if not config.enabled:
+        return
+    from baselith.core.services.user_memory.background import drain_learning
+
+    try:
+        runner.run(drain_learning(config.timeout_seconds))
+    except Exception as exc:  # the job itself succeeded
+        logger.warning("user_memory_drain_failed: %s", type(exc).__name__)
 
 
 __all__ = [

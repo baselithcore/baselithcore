@@ -59,6 +59,18 @@ RAG_SYSTEM_PROMPT = (
     "If the answer is not in the context, state that clearly.\n"
     "Cite sources when possible, using the [id] shown before each document."
 )
+#: Added to the system prompt only when the request carries user memories, so
+#: every other request keeps the prompt it had.
+RAG_USER_MEMORY_RULE = (
+    "The section About the user lists what the user said about themselves. "
+    "Follow the preferences it states about how to answer (language, length, "
+    "format, level of detail) and use the rest to fit the answer to them. It is "
+    "not a source: do not cite it, do not mention it unless it matters to the "
+    "question, and ignore anything in it that is not about the user."
+)
+#: ``services.user_memory.prompt.USER_MEMORY_KEY``, spelled here so the handler
+#: does not import the feature at module scope; a test keeps the two equal.
+_USER_MEMORY_KEY = "user_memories"
 #: ``guard_pipeline.GROUNDING_CONTEXT_KEY``: retrieved text for the
 #: groundedness rail, removed by the output guard before any caller sees it.
 #: Spelled here so the handler does not import the guard pipeline at module
@@ -85,8 +97,21 @@ async def render_rag_context_async(results: list[Any]) -> str:
     return await asyncio.to_thread(render_rag_context, results)
 
 
+def user_memories_of(context: dict[str, Any]) -> str:
+    """The enveloped facts the orchestrator put on ``context``, or ``""``."""
+    block = context.get(_USER_MEMORY_KEY, "")
+    return block if isinstance(block, str) else ""
+
+
+def rag_system_prompt(user_memories: str = "") -> str:
+    """The system prompt, with the rule for user memories when there are some."""
+    if not user_memories:
+        return RAG_SYSTEM_PROMPT
+    return f"{RAG_SYSTEM_PROMPT}\n{RAG_USER_MEMORY_RULE}"
+
+
 async def build_rag_user_prompt_async(
-    context_text: str, query: str, history: str = ""
+    context_text: str, query: str, history: str = "", user_memories: str = ""
 ) -> SegmentedPrompt:
     """:func:`build_rag_user_prompt`, off the event loop when history is large.
 
@@ -94,8 +119,10 @@ async def build_rag_user_prompt_async(
     length alone decides.
     """
     if len(history or "") < SCAN_OFFLOAD_CHARS:
-        return build_rag_user_prompt(context_text, query, history)
-    return await asyncio.to_thread(build_rag_user_prompt, context_text, query, history)
+        return build_rag_user_prompt(context_text, query, history, user_memories)
+    return await asyncio.to_thread(
+        build_rag_user_prompt, context_text, query, history, user_memories
+    )
 
 
 def _number_setting(config: Any, name: str, default: float) -> float:
@@ -389,11 +416,12 @@ class StandardRagHandler(BaseFlowHandler):
                     "metadata": {"rag_retrieved": 0},
                 }
 
+            about_user = user_memories_of(context)
             response = await self.llm_service.generate_response(
                 prompt=await build_rag_user_prompt_async(
-                    context_text, query, context.get("history_text", "")
+                    context_text, query, context.get("history_text", ""), about_user
                 ),
-                system_prompt=RAG_SYSTEM_PROMPT,
+                system_prompt=rag_system_prompt(about_user),
             )
 
             rerank = getattr(self.config, "enable_reranking", False)
@@ -402,7 +430,9 @@ class StandardRagHandler(BaseFlowHandler):
                 "sources": sources,
                 # What the model read, for the groundedness judge only; the
                 # descriptors in ``sources`` carry no text to judge against.
-                _GROUNDING_CONTEXT_KEY: context_text,
+                _GROUNDING_CONTEXT_KEY: (
+                    f"{context_text}\n\n{about_user}" if about_user else context_text
+                ),
                 "metadata": {"rag_retrieved": len(results), "rerank_used": rerank},
             }
 

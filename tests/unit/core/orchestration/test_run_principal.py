@@ -93,6 +93,7 @@ class TestRecordedWithTheRun:
             "client_id",
             "scopes",
             "credential_id",
+            "person",
         }
 
     async def test_a_run_nobody_authenticated_for_records_nothing(self):

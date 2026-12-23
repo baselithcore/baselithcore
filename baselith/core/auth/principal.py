@@ -63,6 +63,9 @@ class AgentPrincipal:
             a delegation that holds nothing.
         credential_id: Identifier of the credential (a token's ``jti``), so an
             audit row can be tied to it. Never the credential itself.
+        person: Whether the credential was one human being's, used in person
+            (:attr:`~baselith.core.auth.types.AuthUser.is_person`). ``False``
+            when unknown, as in a record written before the field existed.
     """
 
     user_id: str | None = None
@@ -71,6 +74,7 @@ class AgentPrincipal:
     client_id: str | None = None
     scopes: frozenset[str] | None = None
     credential_id: str | None = None
+    person: bool = False
 
     @property
     def delegated(self) -> bool:
@@ -90,6 +94,7 @@ class AgentPrincipal:
             "client_id": self.client_id,
             "scopes": None if self.scopes is None else sorted(self.scopes),
             "credential_id": self.credential_id,
+            "person": self.person,
         }
 
     @classmethod
@@ -118,6 +123,7 @@ class AgentPrincipal:
             client_id=_text(data.get("client_id")),
             scopes=scopes,
             credential_id=_text(data.get("credential_id")),
+            person=data.get("person") is True,
         )
 
 
@@ -160,6 +166,7 @@ def principal_from_user(
         client_id=client_id,
         scopes=scopes,
         credential_id=_text(getattr(user, "token_id", None)),
+        person=getattr(user, "is_person", False) is True,
     )
 
 

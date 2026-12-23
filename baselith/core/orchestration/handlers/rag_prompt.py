@@ -128,6 +128,10 @@ def build_rag_sources(results: list[Any]) -> list[dict[str, Any]]:
     return list(entries.values())
 
 
+#: Opens the section with what the user said about themselves.
+_USER_MEMORY_LABEL = (
+    "About the user (what they said about themselves in earlier conversations):\n"
+)
 #: Opens the history section of the user prompt.
 _HISTORY_LABEL = "Conversation so far:\n"
 #: Where one turn ends and the next begins in the formatted history
@@ -166,7 +170,7 @@ def _history_cache_boundaries(rendered: str) -> list[int]:
 
 
 def build_rag_user_prompt(
-    context_text: str, query: str, history: str = ""
+    context_text: str, query: str, history: str = "", user_memories: str = ""
 ) -> SegmentedPrompt:
     """Compose the user prompt from the context block, prior turns and the query.
 
@@ -186,13 +190,19 @@ def build_rag_user_prompt(
             are scanned and sealed in one untrusted envelope by
             :func:`~baselith.core.orchestration.history_context.render_history_context`
             — pass the raw turns, never an already-enveloped block.
+        user_memories: What the user stated about themselves, already enveloped
+            by :func:`~baselith.core.services.user_memory.prompt.render_user_memories`.
+            It opens the prompt: it changes less often than the history, so the
+            cacheable prefix keeps growing behind it.
     """
     from baselith.core.orchestration.history_context import render_history_context
 
     rendered = render_history_context(history)
     history_block = f"{_HISTORY_LABEL}{rendered}\n\n" if rendered else ""
-    boundaries = [len(_HISTORY_LABEL) + m for m in _history_cache_boundaries(rendered)]
+    about = f"{_USER_MEMORY_LABEL}{user_memories}\n\n" if user_memories else ""
+    offset = len(about) + len(_HISTORY_LABEL)
+    boundaries = [offset + m for m in _history_cache_boundaries(rendered)]
     return SegmentedPrompt(
-        f"{history_block}Context:\n{context_text}\n\nQuestion: {query}\n\nAnswer:",
+        f"{about}{history_block}Context:\n{context_text}\n\nQuestion: {query}\n\nAnswer:",
         boundaries,
     )
