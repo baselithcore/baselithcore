@@ -40,7 +40,8 @@ class WorkflowsConfig(AliasedSettings):
     )
 
     # Run catalog workflows that carry a cron ``schedule`` inside this process.
-    # Leave it off on all but one replica, or each replica fires the schedule.
+    # With CACHE_BACKEND=redis it may be on everywhere: one replica runs each
+    # fire. Without it, turn it on in one process only.
     scheduler_enabled: bool = Field(default=False, alias="WORKFLOWS_SCHEDULER_ENABLED")
     scheduler_interval_seconds: float = Field(
         default=30.0, alias="WORKFLOWS_SCHEDULER_INTERVAL_SECONDS", ge=1

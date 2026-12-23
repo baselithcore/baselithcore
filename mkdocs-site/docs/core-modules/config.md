@@ -666,7 +666,8 @@ Two opt-in surfaces have their own settings classes, both read through a
 
 - `WorkflowsConfig` (`baselith/core/config/workflows.py`, `WORKFLOWS_` prefix) holds the
   catalog directory, the master secret of the inbound trigger (a `SecretStr`),
-  the scheduler switch and interval, the per-run timeout and concurrency cap, the
+  the scheduler switch (one replica runs each fire with `CACHE_BACKEND=redis`)
+  and interval, the per-run timeout and concurrency cap, the
   run-history size, the HTTP-node credentials (a `SecretStr` holding JSON, each
   credential bound to the hosts it may be sent to),
   the outbound-HTTP SSRF override, the `CODE`-node switch and

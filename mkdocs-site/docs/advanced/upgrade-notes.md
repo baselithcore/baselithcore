@@ -15,6 +15,22 @@ v0.4.0 module moves, see the [Migration Guide](migration-guide.md).
 
 ---
 
+## Scheduled workflows run on one replica
+
+Only with `WORKFLOWS_SCHEDULER_ENABLED=true` and `CACHE_BACKEND=redis`. Each process with
+the scheduler on ran every schedule, so it had to be on in one only. The processes now
+agree through Redis and one of them runs each fire.
+
+- You may turn the scheduler on in every replica. Do it after the roll-out: a process on
+  the older release does not ask and still runs everything.
+- While Redis cannot be reached, **no scheduled run starts**, also with a single replica.
+  The workflow stays due and runs once when Redis is back.
+- With `CACHE_BACKEND=local` nothing changes: keep it on in one process.
+
+See [Scheduling](../core-modules/workflow-catalog.md#scheduling).
+
+---
+
 ## Feedback on a long question is stored
 
 Migration `021_drop_feedback_query_idx` drops two indexes on `chat_feedback` that refused

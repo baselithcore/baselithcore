@@ -103,8 +103,18 @@ class WorkflowService:
                 webhooks = get_webhook_service()
         except Exception as exc:
             logger.warning("workflow_scheduler_webhooks_unavailable: %s", exc)
+        from .schedule_guard import build_fire_guard  # not loaded at boot
+
+        fire_guard = build_fire_guard()
+        if fire_guard is None:
+            logger.info(
+                "workflow_scheduler_uncoordinated: no shared Redis "
+                "(CACHE_BACKEND=redis), enable the scheduler in one process only"
+            )
         self.scheduler = WorkflowScheduler(
-            _SchedulerExecutor(self.runtime), webhook_service=webhooks
+            _SchedulerExecutor(self.runtime),
+            webhook_service=webhooks,
+            fire_guard=fire_guard,
         )
         for workflow in self.catalog.list():
             self._sync_schedule(workflow.id)

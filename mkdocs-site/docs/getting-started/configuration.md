@@ -1167,7 +1167,7 @@ Declared in `baselith.core.config.workflows`.
 | `WORKFLOWS_MAX_CONCURRENT_RUNS` | `int` | `8` | Runs in flight at once in this process; further starts answer 429. |
 | `WORKFLOWS_RUN_HISTORY_SIZE` | `int` | `500` | Finished runs kept for GET /workflows/runs/{id} (process-local, oldest evicted first). |
 | `WORKFLOWS_RUN_TIMEOUT_SECONDS` | `float` | `300.0` | Wall-clock limit of one run started through the API, a trigger or MCP. |
-| `WORKFLOWS_SCHEDULER_ENABLED` | `bool` | `False` | Run catalog workflows that carry a cron `schedule` inside this process. Leave it off on all but one replica, or each replica fires the schedule. |
+| `WORKFLOWS_SCHEDULER_ENABLED` | `bool` | `False` | Run catalog workflows that carry a cron `schedule` inside this process. With CACHE_BACKEND=redis it may be on everywhere: one replica runs each fire. Without it, turn it on in one process only. |
 | `WORKFLOWS_SCHEDULER_INTERVAL_SECONDS` | `float` | `30.0` |  |
 | `WORKFLOWS_TRIGGER_SECRET` :material-key: | `SecretStr \| None` | *empty* | Shared secret of the inbound trigger (POST /workflows/{id}/trigger). Unset means the trigger answers 503: an unsigned trigger is never served. |
 | `WORKFLOWS_TRIGGER_TOLERANCE_SECONDS` | `int` | `300` | Oldest X-Baselith-Signature timestamp a trigger accepts, in seconds (replay window). A repeated signature inside the window is refused too. |

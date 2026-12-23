@@ -23,7 +23,7 @@ in `baselith/plugins/api_routers/routes/workflows.py`.
 WORKFLOWS_ENABLED=true
 WORKFLOWS_DIR=./workflows                 # definitions load from, and save to, here
 WORKFLOWS_TRIGGER_SECRET=<long random>    # only if you use the inbound trigger
-WORKFLOWS_SCHEDULER_ENABLED=true          # only on ONE replica, if you use cron schedules
+WORKFLOWS_SCHEDULER_ENABLED=true          # if you use cron schedules (see Scheduling for replicas)
 ```
 
 Every variable, its default and its type is in the
@@ -257,8 +257,22 @@ pass**, not recorded as a failure, and no `on_failure` event is emitted for it;
 a workflow whose previous scheduled run is still going is not started again
 (see [Workflows › Scheduled workflows](workflows.md#scheduled-workflows-workflowscheduler)).
 
-Enable the scheduler on **one** replica. Each process that has it enabled fires
-every schedule; there is no leader election.
+With `CACHE_BACKEND=redis` the scheduler may be on in **every** replica and
+worker process: each fire runs on one of them, and a workflow still running on
+one is not started on another. What to know:
+
+- **At most once.** A fire whose replica dies in the middle of the run is not
+  repeated elsewhere; the next fire time is served as usual.
+- **Redis down means late, not twice.** While Redis cannot be reached no
+  scheduled run starts (`scheduled_fire_unclaimable` in the log). The workflow
+  stays due and runs once when Redis is back.
+- **A shared `CACHE_REDIS_PREFIX`.** The replicas of one deployment have to use
+  the same prefix, and two deployments on one Redis different ones.
+
+Without a shared Redis (`CACHE_BACKEND=local`) nothing coordinates the
+processes: each one that has the scheduler on fires every schedule, so turn it
+on in **one process only**. The start-up log says so
+(`workflow_scheduler_uncoordinated`).
 
 ## MCP tools
 

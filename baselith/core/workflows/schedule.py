@@ -14,6 +14,10 @@ ends, once however many fire times passed, as the serial pass did). When the
 runtime has no free slot (:class:`~baselith.core.workflows.runtime.RuntimeBusyError`)
 the run is not a failure: it is deferred to the next pass, and no ``on_failure``
 event is emitted for it.
+
+Several processes may schedule the same workflows when they share a
+:class:`~baselith.core.workflows.schedule_guard.FireGuard`: each fire then runs
+on one of them. Without one, every process runs every fire.
 """
 
 from __future__ import annotations
@@ -22,7 +26,7 @@ import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from baselith.core.observability.logging import get_logger
 from baselith.core.task_queue.cron import CronExpression
@@ -30,6 +34,9 @@ from baselith.core.task_queue.cron import CronExpression
 from .builder import WorkflowDefinition
 from .executor import ExecutionStatus, WorkflowResult
 from .runtime import RuntimeBusyError
+
+if TYPE_CHECKING:
+    from .schedule_guard import FireGuard
 
 logger = get_logger(__name__)
 
@@ -98,6 +105,7 @@ class WorkflowScheduler:
         *,
         clock: Clock | None = None,
         webhook_service: WebhookEmitter | None = None,
+        fire_guard: FireGuard | None = None,
     ) -> None:
         """Initialize the scheduler.
 
@@ -109,10 +117,13 @@ class WorkflowScheduler:
                 when computing the first fire time at registration.
             webhook_service: Optional webhook service used to emit a
                 workflow's ``on_failure`` event when a scheduled run fails.
+            fire_guard: Optional claim shared with the other processes that
+                schedule the same workflows, so one of them runs each fire.
         """
         self._executor = executor
         self._clock: Clock = clock or _utc_now
         self._webhooks = webhook_service
+        self._fire_guard = fire_guard
         self._entries: dict[str, _Entry] = {}
         self._tasks: set[asyncio.Task[WorkflowResult | None]] = set()
 
@@ -183,8 +194,9 @@ class WorkflowScheduler:
 
         Each started workflow is rescheduled first, strictly after ``now``. One
         whose previous run is still going is left due and not started again.
-        A task's result is ``None`` when the runtime had no free slot: the
-        workflow is then due again, for the next pass.
+        A task's result is ``None`` when nothing ran: the runtime had no free
+        slot or the fire could not be claimed (the workflow is then due again,
+        for the next pass), or another replica served it.
 
         Args:
             now: Reference instant (naive treated as UTC); defaults to the
@@ -203,7 +215,7 @@ class WorkflowScheduler:
                 continue
             fire_time = entry.next_run_at
             entry.next_run_at = entry.cron.next_after(moment)
-            task = asyncio.ensure_future(self._run_one(entry, fire_time))
+            task = asyncio.ensure_future(self._fire(entry, fire_time, moment))
             entry.running = task
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
@@ -217,7 +229,8 @@ class WorkflowScheduler:
         failed :class:`WorkflowResult`); a failed run emits the workflow's
         ``on_failure`` webhook event best-effort (emit errors are logged,
         never raised). A workflow the runtime had no free slot for is deferred
-        to the next pass and is not in the result.
+        to the next pass and is not in the result, nor is one that another
+        replica runs.
 
         Args:
             now: Reference instant (naive treated as UTC); defaults to the
@@ -228,6 +241,33 @@ class WorkflowScheduler:
         """
         outcomes = await asyncio.gather(*self.start_due(now))
         return [result for result in outcomes if result is not None]
+
+    async def _fire(
+        self, entry: _Entry, fire_time: datetime, moment: datetime
+    ) -> WorkflowResult | None:
+        """Run one due workflow, if this process is the one to do it."""
+        if self._fire_guard is None:
+            return await self._run_one(entry, fire_time)
+        from .schedule_guard import AlreadyServed  # not loaded at boot
+
+        workflow_id = entry.workflow.id
+        claim = await self._fire_guard.claim(workflow_id, fire_time, moment)
+        if claim is None:
+            entry.next_run_at = min(entry.next_run_at, fire_time)
+            logger.debug("scheduled_workflow_unclaimed", workflow_id=workflow_id)
+            return None
+        if isinstance(claim, AlreadyServed):
+            # Counted from what was served, not from now: a fire time that came
+            # due while the other replica was running is still to be served.
+            entry.next_run_at = entry.cron.next_after(claim.through)
+            return None
+        try:
+            result = await self._run_one(entry, fire_time)
+            if result is None:
+                await claim.undo()
+            return result
+        finally:
+            await claim.release()
 
     async def _run_one(
         self, entry: _Entry, fire_time: datetime

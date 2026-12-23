@@ -32,6 +32,7 @@ baselith/core/workflows/
 ├── mcp_tools.py      # Catalog workflows as MCP tools
 ├── adapters.py       # CrewNodeAdapter / ColonyNodeAdapter — multi-agent primitives behind the AGENT-node contract
 ├── schedule.py       # WorkflowScheduler — in-process cron scheduling
+├── schedule_guard.py # RedisFireGuard — one replica runs each scheduled fire
 ├── versioning.py     # Pins a definition to a durable run
 ├── durable.py        # Durable node visits: one step per visit + the visit's child scope
 ├── parallel.py       # PARALLEL fan-out: overlapped, cancel-on-failure, or sequential in a durable run
@@ -1002,6 +1003,15 @@ Design points, all verified behavior:
   slot (`RuntimeBusyError`, `WORKFLOWS_MAX_CONCURRENT_RUNS`) the run is not a
   failure: no `on_failure` event is emitted and the workflow is due again at
   the next pass.
+- **One replica per fire, when they share a guard** — pass
+  `fire_guard=RedisFireGuard(client, prefix=...)`
+  (`baselith/core/workflows/schedule_guard.py`; the client has to decode its
+  replies) to every scheduler of the same workflows. The one that takes the
+  workflow's lock runs the fire and records the instant it served up to; the
+  others move on, or wait if the run is still going. Without a guard, the
+  default, every scheduler runs every fire. The workflow catalog builds one
+  when `CACHE_BACKEND=redis`; its guarantees are in
+  [Workflow Catalog › Scheduling](workflow-catalog.md#scheduling).
 - **Reschedules before executing** — each entry's next fire time is computed
   *before* its run starts, so a long or crashing run cannot stall or
   double-fire the schedule.
