@@ -94,3 +94,37 @@ async def test_a_code_among_its_neighbours(store: tuple[Any, str]) -> None:
         name, [point(n, f"error ERR-{4000 + n} in the gateway") for n in range(1, 200)]
     )
     assert await found(provider, name, "what is error ERR-4007") == ["d7"]
+
+
+async def test_another_tenants_rows_do_not_count_for_this_one(
+    store: tuple[Any, str],
+) -> None:
+    """Two tenants write into one space of terms, so one can land on the other's.
+
+    Rows of ``t2`` are put on the very term of a word of ``t1``, more of them
+    than a "common" word has: counted together they dropped the word from
+    ``t1``'s search. pgvector only: Qdrant keeps each tenant's vectors apart
+    in the query filter.
+    """
+    provider, name = store
+    if hasattr(provider, "client"):
+        pytest.skip("the shared term space is the pgvector side table's")
+    from baselith.core.db.connection import get_async_cursor
+    from baselith.core.services.vectorstore.lexical import encode_query
+    from baselith.core.services.vectorstore.providers import _pgvector_lexical as lx
+
+    await provider.create_collection(name, 3, lexical=True)
+    await provider.upsert(
+        name, [point(n, f"error ERR-{4000 + n} in the gateway") for n in range(1, 30)]
+    )
+    await provider.upsert(
+        name, [point(1000 + n, "filler", tenant="t2") for n in range(1200)]
+    )
+    landed = lx._salted("t1", [0, *encode_query("ERR-4007")])
+    async with get_async_cursor() as cur:
+        await cur.execute(
+            f"UPDATE lexical_v1_{name} SET terms = %s::int[] WHERE tenant_id = 't2'",
+            (landed,),
+        )
+    assert await found(provider, name, "what is error ERR-4007") == ["d7"]
+    assert await found(provider, name, "ERR-4007", tenant="t2") == []

@@ -2117,7 +2117,7 @@ first 8,000 characters are searched.
 
 | | Qdrant | pgvector |
 | --- | --- | --- |
-| Where | sparse vector `lexical_v1` beside the dense one | table `lexical_v1_<collection>`, one row per chunk, deleted with it |
+| Where | sparse vector `lexical_v1` beside the dense one | table `lexical_v1_<collection>`, one row per chunk with its `tenant_id`, deleted with it |
 | New collection | any supported server | pgvector ≥ 0.7; on an older one the collection is created without, with a warning |
 | Existing collection | server and `qdrant-client` ≥ 1.18 | pgvector ≥ 0.7 |
 | How rare a word is, judged within | the tenant with `qdrant-client` ≥ 1.19, else the collection | the tenant |
@@ -2134,6 +2134,18 @@ The command reads the stored text, embeds nothing, and can be stopped and run ag
 See [CLI › `vectorstore enable-hybrid`](../api/cli.md#vectorstore-enable-hybrid-add-a-keyword-index).
 From then on every write keeps the index current, whatever the setting says, so
 hybrid search can be switched off and on again.
+
+**Tenants in the pgvector keyword table.** Each row carries the `tenant_id` of its
+chunk, and both the ranking query and the count of how many chunks hold a word
+filter on it. The terms are also salted per tenant, but the salt only spreads the
+tenants' words over one shared space so that a lookup reads mostly the tenant's own
+rows: it separates no one, and the column is what keeps another tenant's rows out
+of a search and out of a word's count. A keyword table that has no `tenant_id`
+column (one created by an earlier release) counts as no keyword index: the
+collection is searched by vector, `vectorstore status` reports `keyword_index:
+false`, and writes do not update the table. Run `baselith vectorstore
+enable-hybrid` on the collection again: it adds the column, fills it from each
+chunk's stored payload, and indexes the chunks written meanwhile.
 
 **What a caller sees.** Results are ordered by the merged ranking, but `score` is
 still the cosine similarity to the question, as in a vector search. A relevance floor
@@ -2243,13 +2255,23 @@ This isolation is executed **server-side** by the underlying provider (e.g., Qdr
 
 ### Reserved payload keys
 
-The indexing pipeline owns six payload keys, and caller metadata may not
+The indexing pipeline owns these payload keys, and caller metadata may not
 shadow them:
 
 ```python
 # baselith/core/services/vectorstore/_indexing.py
 RESERVED_PAYLOAD_KEYS = frozenset(
-    {"text", "source", "document_id", "tenant_id", "chunk_index", "chunk_count"}
+    {
+        "text",
+        "chunk_body",
+        "source",
+        "document_id",
+        "tenant_id",
+        "chunk_index",
+        "chunk_count",
+        "ingestion_chunks",
+        *PARENT_PAYLOAD_KEYS,  # parent_chunk_id, parent_chunk_first, parent_chunk_text
+    }
 )
 ```
 
@@ -2260,8 +2282,8 @@ sorted key names). The merge used to run the other way — `payload.update(metad
 *after* the literal — so a document whose metadata carried `tenant_id` named
 whatever tenant it liked, and since every isolation check downstream reads
 back this same payload (the pgvector `payload @>` predicate, the Qdrant field
-condition), one poisoned write was readable by the tenant it named. The other
-five are read back just as literally — a hit's content comes from `text` and
+condition), one poisoned write was readable by the tenant it named. The others
+are read back just as literally — a hit's content comes from `text` and
 its document id from `document_id` — so shadowing any of them corrupts
 retrieval in its own way. Keep your own metadata on distinct keys; a prefix
 such as `app_source` is enough.
@@ -2422,7 +2444,7 @@ metadata:
 | Splitter | Handles | Chunk metadata |
 | -------- | ------- | -------------- |
 | `MarkdownHeaderSplitter` | ATX heading hierarchy (`#`–`###` by default, `max_heading_level=3`) | `{"headings": [...]}` — the full heading path of the section |
-| `PythonCodeSplitter` | Top-level function/class units via stdlib `ast`, decorators and docstrings included; module-level code as its own chunks (chunk size `DEFAULT_CODE_CHUNK_SIZE`, 2000) | `{"kind": "function"\|"class"\|"module", "name": ...}`; unparsable source falls back entirely to recursive splitting with `{"kind": "fallback"}` |
+| `PythonCodeSplitter` | Top-level function/class units via stdlib `ast`, decorators and docstrings included; module-level code as its own chunks (chunk size `DEFAULT_CODE_CHUNK_SIZE`, 2000) | `{"kind": "function"\|"class"\|"module", "name": ...}`; unparsable source falls back entirely to recursive splitting with `{"kind": "fallback"}`. That covers a syntax error and source the parser gives up on (a chain nested too deep to parse, a file too large): the text is an uploaded file, and one the parser cannot read is still text that can be indexed |
 | `RecursiveTextSplitter` | Everything else — an adapter over `chunk_text`, behavior identical to the existing pipeline | none |
 
 The markdown splitter is **code-fence aware** (headings inside ` ``` ` blocks
@@ -2534,6 +2556,22 @@ the gain on two-paragraph questions was about half. Measure on your own document
 their sections and units, and small neighbours share a passage; anything else by size. A
 passage's `headings` are the path all of its sections share. Documents whose reader
 already makes its own chunks (Docling) are left as they are.
+
+**Passage fields of precomputed chunks are checked.** A caller that hands the pipeline
+ready-made chunks (`metadata["ingestion_chunks"]`) may give each one the passage keys
+itself. Retrieval uses the passage id as a lookup key and serves the passage text in
+place of the chunk, so each value must have the shape the chunker would produce:
+
+| Key | Accepted | Otherwise |
+| --- | --- | --- |
+| `parent_chunk_id` | a non-empty string of at most 128 characters (`MAX_PARENT_ID_CHARS`) | all three keys are dropped and the chunk is stored as a plain chunk |
+| `parent_chunk_first` | an integer of 0 or more | the key is dropped |
+| `parent_chunk_text` | a string of at most 2,000 characters (`MAX_PARENT_TEXT_CHARS`, the parent chunk size) | the key is dropped |
+
+Nothing is refused: the document is still indexed, and one
+`indexing_parent_chunk_fields_dropped` warning per document names the `document_id` and
+the keys left out. A chunk stored earlier with a passage id that is not a string is
+served as the plain chunk it is.
 
 **Where the passage is stored.** In the payload of its first chunk, once; the others
 point at it. So it needs no table or migration, works on Qdrant and pgvector alike, and

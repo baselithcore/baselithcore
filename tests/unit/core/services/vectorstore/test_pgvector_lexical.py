@@ -84,6 +84,10 @@ async def test_a_write_carries_its_keywords_in_the_same_statement(
     [(sql, rows)] = db.many
     assert "INSERT INTO vs_docs" in sql and "INSERT INTO lexical_v1_docs" in sql
     assert [row["id"] for row in rows] == [p["id"] for p in POINTS]
+    assert "(id, tenant_id, terms, weights)" in sql and "%(tenant)s" in sql
+    assert [row["tenant"] for row in rows] == [
+        p["payload"]["tenant_id"] for p in POINTS
+    ]
     assert rows[1]["weights"].endswith("/1000000000")
     assert len(rows[5]["terms"]) == 1 and rows[5]["weights"] == "{}/1000000000"
 
@@ -107,11 +111,48 @@ async def test_a_failed_write_forgets_what_it_knew(
     assert len(db.sql("to_regclass")) == 2
 
 
-def test_tenants_do_not_share_terms() -> None:
+def test_the_salt_moves_terms_but_separates_no_one() -> None:
     words = encode_query("one two three")
     first, second = (lexical._salted(t, words) for t in ("t1", "t2"))
     assert not set(first) & set(second)
     assert all(0 <= term < 2**31 for term in [*first, *second])
+    # Both tenants write into one space: for any term of the first there is a
+    # term the second can write that lands on it. Only ``tenant_id`` tells the
+    # rows apart, which is why every statement that reads them names it.
+    [mine] = lexical._salted("t1", [words[0]])
+    [offset] = lexical._salted("t2", [0])
+    assert lexical._salted("t2", [mine ^ offset]) == [mine]
+
+
+async def test_a_count_reads_only_the_tenants_own_rows(
+    db: _Database, store: pg.PgVectorProvider
+) -> None:
+    """Counted across tenants, a word another tenant planted on the same term
+    said whether this tenant's documents hold it, and could make it "common"
+    here, which drops it from the search."""
+    db.rules["unnest"] = []
+    await store.lexical_search("docs", VECTOR, "gateway", 5, tenant_id="t1")
+    [(sql, params)] = db.ran
+    assert "l.tenant_id = %(tenant)s" in sql
+    assert params["tenant"] == "t1"
+
+
+async def test_a_table_without_the_tenant_column_is_no_index(
+    db: _Database, store: pg.PgVectorProvider
+) -> None:
+    """Its rows cannot be told apart by tenant, so nothing reads or writes it
+    until ``enable_lexical`` has added the column and filled it."""
+    db.rules["to_regclass"] = [(True, False)]
+    assert await store.lexical_ready("docs") is False
+    [(sql, params)] = db.ran
+    assert "attname = 'tenant_id'" in sql
+    assert params == {"table": "vs_docs", "lexical": "lexical_v1_docs"}
+
+    db.rules["extversion"] = [("0.8.1",)]
+    await store.enable_lexical("docs")
+    upgrade = db.ran[-1][0]
+    assert "ADD COLUMN IF NOT EXISTS tenant_id" in upgrade
+    assert "WHERE p.id = l.id AND l.tenant_id IS NULL" in upgrade
 
 
 def test_common_words_are_not_searched() -> None:
@@ -145,6 +186,7 @@ async def test_a_search_asks_twice_and_drops_weak_matches(
     assert [(h.id, h.score) for h in hits] == [("a", 0.4), ("b", 0.4)]
     sql, params = db.ran[-1]
     assert "payload @>" in sql and '{"tenant_id":"t1"}' in params.values()
+    assert "l.tenant_id = " in sql and "t1" in params.values()
     assert [term] in params.values() and {7, 0.2} <= {
         v for v in params.values() if isinstance(v, (int, float))
     }

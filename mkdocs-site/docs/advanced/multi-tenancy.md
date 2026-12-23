@@ -400,8 +400,10 @@ Three limits, stated rather than hidden:
   a policy. Use Qdrant with per-tenant collections, or a tenant column of your own,
   where that is not enough. The same holds for the keyword table of a collection
   (`lexical_v1_<collection>`, [hybrid search](../core-modules/services.md#hybrid-search)):
-  it holds hashes of words salted per tenant, no text, and its rows are deleted with
-  the chunks they describe.
+  it holds hashes of words and the `tenant_id` of each chunk, no text, and its rows
+  are deleted with the chunks they describe. Every keyword query filters on that
+  column; the per-tenant salt on the hashes only spreads the words and separates no
+  one.
 - **A check that could not run is not a check that passed.** In production, if the
   database was unreachable at boot, the process is *unverified*: the first working
   pool checkout re-probes, and `GET /health/ready` answers `503` until a probe finds

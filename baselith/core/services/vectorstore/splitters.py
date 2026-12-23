@@ -225,7 +225,11 @@ class PythonCodeSplitter:
             return []
         try:
             tree = ast.parse(text)
-        except SyntaxError:
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            # The text is an uploaded file, not code anyone vouched for. One
+            # long enough chain (``a.b.b.b…``, ``----1``) exhausts the parser
+            # with RecursionError or MemoryError instead of SyntaxError, and a
+            # file the parser cannot read is still text that can be indexed.
             logger.debug("PythonCodeSplitter: unparsable source, recursive fallback")
             return [
                 TextChunk(text=part, metadata={"kind": "fallback"})

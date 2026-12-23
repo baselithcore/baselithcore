@@ -1586,6 +1586,10 @@ baselith vectorstore enable-hybrid --collection documents
 - It can be stopped and run again at any time: only the chunks still missing are read.
   Run it again if a replica on an older release wrote to the collection meanwhile.
 - It works on every tenant's chunks, and searches go on while it runs.
+- On pgvector, a keyword table without a `tenant_id` column (one created by an
+  earlier release) is not used: `vectorstore status` shows `keyword_index: false` and
+  the collection is searched by vector. Running the command again adds the column and
+  fills it from each chunk's stored payload, then indexes the chunks still missing.
 
 ---
 

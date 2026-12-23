@@ -205,6 +205,34 @@ class TestPythonCodeSplitter:
         assert all(c.metadata["kind"] == "fallback" for c in chunks)
         assert all(len(c.text) <= 100 for c in chunks)
 
+    @pytest.mark.parametrize(
+        "source",
+        [
+            pytest.param("(" * 5000 + ")" * 5000, id="nested-parentheses"),
+            pytest.param("x = " + "[" * 5000 + "]" * 5000, id="nested-list"),
+            pytest.param("x = a" + ".b" * 100_000, id="attribute-chain"),
+            pytest.param("x = 1" + " + 1" * 100_000, id="operator-chain"),
+            pytest.param("f" + "()" * 50_000, id="call-chain"),
+            pytest.param("x = " + "-" * 200_000 + "1", id="unary-chain"),
+            pytest.param("x = 1\x00\n", id="nul-byte"),
+        ],
+    )
+    def test_source_the_parser_gives_up_on_is_split_as_text(self, source):
+        """Not only SyntaxError: the chains exhaust the parser's own stack."""
+        splitter = PythonCodeSplitter()
+        chunks = splitter.split(source)
+
+        assert chunks
+        assert all(c.metadata == {"kind": "fallback"} for c in chunks)
+        assert splitter.split_text(source) == [c.text for c in chunks]
+
+    def test_the_parser_still_works_after_giving_up(self):
+        splitter = PythonCodeSplitter()
+        splitter.split("x = a" + ".b" * 100_000)
+
+        kinds = {c.metadata["kind"] for c in splitter.split(PYTHON_SOURCE)}
+        assert {"function", "class"} <= kinds
+
     def test_split_text_conforms_to_interface(self):
         splitter = PythonCodeSplitter()
         texts = splitter.split_text(PYTHON_SOURCE)

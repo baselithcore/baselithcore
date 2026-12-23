@@ -13,7 +13,7 @@ the chunks, on any vector store, with no table of its own.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any
 
 from baselith.core.models.domain import Document, SearchResult
@@ -102,12 +102,24 @@ def distinct_passages(results: Sequence[SearchResult]) -> int:
     return len(_best_per_passage(results))
 
 
+def _passage_id(meta: Mapping[str, Any]) -> str | None:
+    """The passage a stored chunk names, or ``None`` when it names none.
+
+    The id is a set and dictionary key below. Indexing only stores text there
+    now, but a point written before it checked can hold anything a caller sent
+    (a list raises ``TypeError`` as a key); such a hit is served as the plain
+    chunk it is instead of failing every search that finds it.
+    """
+    parent = meta.get(PARENT_ID)
+    return parent if isinstance(parent, str) else None
+
+
 def _best_per_passage(results: Sequence[SearchResult]) -> list[SearchResult]:
     """Keep the best-ranked chunk of each passage; other results all stay."""
     seen: set[str] = set()
     kept: list[SearchResult] = []
     for result in results:
-        parent = (result.document.metadata or {}).get(PARENT_ID)
+        parent = _passage_id(result.document.metadata or {})
         if parent is not None:
             if parent in seen:
                 continue
@@ -147,11 +159,10 @@ async def expand_results(
     wanted: dict[int | str, None] = {}
     for result in kept:
         meta = result.document.metadata or {}
-        first = meta.get(PARENT_FIRST)
-        if meta.get(PARENT_ID, "") in texts or not isinstance(first, int):
+        parent, first = _passage_id(meta), meta.get(PARENT_FIRST)
+        if parent is None or parent in texts or not isinstance(first, int):
             continue
-        if PARENT_ID in meta:
-            wanted[chunk_point_id(result.document.id, first, tenant_id)] = None
+        wanted[chunk_point_id(result.document.id, first, tenant_id)] = None
     if wanted:
         try:
             for point in await fetch(list(wanted)):
@@ -166,8 +177,10 @@ async def expand_results(
         if PARENT_ID not in meta:
             expanded.append(result)
             continue
-        text = texts.get(meta[PARENT_ID])
-        complete = complete and text is not None
+        parent = _passage_id(meta)
+        text = None if parent is None else texts.get(parent)
+        # A chunk that names no usable passage has nothing left to read.
+        complete = complete and (text is not None or parent is None)
         expanded.append(
             SearchResult(
                 document=Document(

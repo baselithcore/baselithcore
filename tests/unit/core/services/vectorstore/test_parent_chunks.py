@@ -331,3 +331,121 @@ async def test_caller_metadata_cannot_forge_a_passage(provider: QdrantProvider) 
     await ingest(service, "plain words", chunking="default", metadata=forged)
     (hit,) = await ask(service, "plain words")
     assert hit.content == "plain words"
+
+
+# --- values a caller chose
+
+
+def _hit(score: float, **meta: Any) -> Any:
+    from baselith.core.models.domain import SearchResult
+
+    return SearchResult(
+        document=Document(id="d", content="chunk words", metadata=dict(meta)),
+        score=score,
+    )
+
+
+@pytest.mark.parametrize("stored", [["a"], {"a": 1}, 7, None, b"p"])
+async def test_a_stored_passage_id_that_is_not_text_never_breaks_a_search(
+    stored: Any,
+) -> None:
+    """A point written before indexing checked the id can hold anything."""
+    from baselith.core.services.vectorstore.parent_chunks import (
+        distinct_passages,
+        expand_results,
+    )
+
+    passage = {PARENT_ID: "p1", PARENT_FIRST: 0}
+    hits = [
+        _hit(0.9, **{PARENT_ID: stored, PARENT_FIRST: 0, PARENT_TEXT: "x" * 9000}),
+        _hit(0.8, **{PARENT_ID: stored, PARENT_FIRST: 0}),
+        _hit(0.7, **passage, **{PARENT_TEXT: "the whole passage"}),
+        _hit(0.6, **passage),
+    ]
+    fetch = AsyncMock(return_value=[])
+
+    assert distinct_passages(hits) == 3
+    expanded, complete = await expand_results(hits, 10, tenant_id="t1", fetch=fetch)
+
+    assert [r.document.content for r in expanded] == [
+        "chunk words",
+        "chunk words",
+        "the whole passage",
+    ]
+    assert [r.score for r in expanded] == [0.9, 0.8, 0.7]
+    # Nothing to fetch for a chunk that names no passage, nothing left unread,
+    # and the text a caller planted is not handed back as metadata.
+    assert complete and not fetch.called
+    assert not any(PARENT_TEXT in r.document.metadata for r in expanded)
+
+
+async def test_a_point_already_stored_with_a_list_id_is_served_as_its_chunk(
+    provider: QdrantProvider,
+) -> None:
+    service = passage_service(provider, "docs")
+    await ingest(service, GUIDE)
+    vector = await WordEmbedder().encode("poisoned words")
+    await provider.upsert(
+        collection_name="docs",
+        points=[
+            {
+                "id": chunk_point_id("old", 0, "t1"),
+                "vector": vector,
+                "payload": {
+                    "text": "poisoned words",
+                    "document_id": "old",
+                    "tenant_id": "t1",
+                    "chunk_index": 0,
+                    "chunk_count": 1,
+                    PARENT_ID: ["not", "text"],
+                    PARENT_FIRST: 0,
+                    PARENT_TEXT: "planted",
+                },
+            }
+        ],
+    )
+
+    first, *rest = await ask(service, "poisoned words", top_k=3)
+
+    assert first.content == "poisoned words"
+    assert rest and all("planted" not in hit.content for hit in rest)
+    (theirs,) = await ask(service, "when do snapshots expire")
+    assert "Backups run hourly." in theirs.content
+
+
+async def test_precomputed_chunks_cannot_plant_a_passage_that_breaks_search(
+    provider: QdrantProvider,
+) -> None:
+    service = passage_service(provider, "docs")
+    planted = [
+        {
+            "text": "plain words",
+            PARENT_ID: ["not", "text"],
+            PARENT_FIRST: 0,
+            PARENT_TEXT: "x" * 1_000_000,
+        },
+        {
+            "text": "other words",
+            PARENT_ID: "p",
+            PARENT_FIRST: 1,
+            PARENT_TEXT: "y" * 1_000_000,
+        },
+    ]
+    await ingest(
+        service, "the text", chunking="default", metadata={"ingestion_chunks": planted}
+    )
+
+    rows, _ = await provider.scroll(collection_name="docs", limit=10)
+    assert sorted(len(str(row.payload)) for row in rows)[-1] < 2000
+    assert [PARENT_ID in row.payload for row in sorted(rows, key=_index)] == [
+        False,
+        True,
+    ]
+    (hit,) = await ask(service, "plain words")
+    assert hit.content == "plain words"
+    (other,) = await ask(service, "other words")
+    assert other.content == "other words"
+
+
+def _index(row: Any) -> int:
+    return int(row.payload["chunk_index"])

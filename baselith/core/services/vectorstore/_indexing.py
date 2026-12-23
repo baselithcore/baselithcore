@@ -15,11 +15,16 @@ from baselith.core.context import get_current_tenant_id
 from baselith.core.models.domain import Document
 from baselith.core.observability.logging import get_logger
 from baselith.core.services.vectorstore.chunking import (
+    PARENT_FIRST,
     PARENT_ID,
     PARENT_PAYLOAD_KEYS,
+    PARENT_TEXT,
     chunk_point_id,
     chunk_text,
     prepare_chunk_text,
+)
+from baselith.core.services.vectorstore.chunking_hierarchical import (
+    DEFAULT_PARENT_CHUNK_SIZE,
 )
 from baselith.core.services.vectorstore.embedding_cache import (
     EmbedderProtocol,
@@ -48,6 +53,47 @@ RESERVED_PAYLOAD_KEYS = frozenset(
     }
 )
 
+#: Longest passage id stored; the chunker's own ids are 32 characters.
+MAX_PARENT_ID_CHARS = 128
+#: Longest passage text stored: the size the hierarchical chunker cuts passages
+#: to, so a precomputed chunk cannot carry more than a real passage would.
+MAX_PARENT_TEXT_CHARS = DEFAULT_PARENT_CHUNK_SIZE
+
+
+def _parent_fields(raw: dict[str, Any], dropped: set[str]) -> dict[str, Any]:
+    """The passage keys of one precomputed chunk that are fit to store.
+
+    Precomputed chunks come from the caller. Retrieval uses the passage id as a
+    dictionary key and serves the passage text in place of the chunk, so a list
+    for an id would make every search that hits the chunk raise, and an
+    unbounded text would be stored and served whole. A value of the wrong shape
+    is left out, never refused: the document is still indexed, as plain chunks
+    where the id is the bad value.
+
+    Args:
+        raw: One entry of ``metadata["ingestion_chunks"]``.
+        dropped: Collects the keys left out, for one warning per document.
+
+    Returns:
+        The keys to store; empty when the chunk belongs to no passage.
+    """
+    parent = raw.get(PARENT_ID)
+    if not isinstance(parent, str) or not 0 < len(parent) <= MAX_PARENT_ID_CHARS:
+        dropped.update(PARENT_PAYLOAD_KEYS.intersection(raw))
+        return {}
+    fields: dict[str, Any] = {PARENT_ID: parent}
+    first = raw.get(PARENT_FIRST)
+    if isinstance(first, int) and not isinstance(first, bool) and first >= 0:
+        fields[PARENT_FIRST] = first
+    elif PARENT_FIRST in raw:
+        dropped.add(PARENT_FIRST)
+    text = raw.get(PARENT_TEXT)
+    if isinstance(text, str) and len(text) <= MAX_PARENT_TEXT_CHARS:
+        fields[PARENT_TEXT] = text
+    elif PARENT_TEXT in raw:
+        dropped.add(PARENT_TEXT)
+    return fields
+
 
 def _normalise_precomputed_chunks(
     doc: Document, metadata: dict[str, Any]
@@ -70,6 +116,7 @@ def _normalise_precomputed_chunks(
     payload_texts: list[str] = []
     embedding_texts: list[str] = []
     chunk_payloads: list[dict[str, Any]] = []
+    dropped: set[str] = set()
     for index, raw in enumerate(raw_chunks):
         if not isinstance(raw, dict):
             continue
@@ -81,11 +128,12 @@ def _normalise_precomputed_chunks(
         embedding_text = str(raw.get("embedding_text") or payload_text).strip()
         payload_texts.append(payload_text)
         embedding_texts.append(prepare_chunk_text(embedding_text, metadata))
-        if PARENT_ID in raw:
+        parent_fields = _parent_fields(raw, dropped)
+        if parent_fields:
             # A small chunk of a stored passage: no further copies of its text.
-            chunk_payloads.append(
-                {k: raw[k] for k in ("headings", *PARENT_PAYLOAD_KEYS) if k in raw}
-            )
+            if "headings" in raw:
+                parent_fields["headings"] = raw["headings"]
+            chunk_payloads.append(parent_fields)
             continue
         chunk_payloads.append(
             {
@@ -103,6 +151,12 @@ def _normalise_precomputed_chunks(
             }
         )
 
+    if dropped:
+        logger.warning(
+            "indexing_parent_chunk_fields_dropped",
+            document_id=doc.id,
+            keys=sorted(dropped),
+        )
     if not payload_texts:
         chunks = chunk_text(doc.content)
         return (

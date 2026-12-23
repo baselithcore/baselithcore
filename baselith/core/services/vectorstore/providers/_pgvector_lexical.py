@@ -7,10 +7,17 @@ row and with it the HNSW index. Rows go with their point (``ON DELETE CASCADE``)
 so whatever erases a document erases its keywords.
 
 Postgres keeps no document frequencies, so a query counts them for its own
-words. Terms are salted with the tenant: each tenant has its own posting lists,
-one count is one index lookup, and a word is judged rare among the tenant's own
-documents. A word in more than ``_COMMON_WORD`` chunks says little about any of
-them and is not searched, which is what bounds the cost of a query.
+words, among the rows of its own tenant (``tenant_id``): a word is judged rare
+among the tenant's own documents. A word in more than ``_COMMON_WORD`` chunks
+says little about any of them and is not searched, which is what bounds the cost
+of a query.
+
+Terms are also salted with the tenant, so that one index lookup reads mostly the
+tenant's own rows. The salt separates nothing by itself: it moves every tenant's
+words around one shared space of 2^30 terms, where another tenant can write a
+word that lands on any given term. Counted without ``tenant_id``, such rows told
+that tenant whether, and how often, a word occurs in someone else's documents,
+and enough of them made the word "common" there, dropping it from their search.
 """
 
 from __future__ import annotations
@@ -73,8 +80,16 @@ _USE_INDEX: Final = [
 
 _COUNT_SQL = (
     "SELECT q.term, (SELECT count(*) FROM (SELECT 1 FROM {lexical} l "
-    "WHERE l.terms @> ARRAY[q.term] LIMIT q.cap) s) "
+    "WHERE l.terms @> ARRAY[q.term] AND l.tenant_id = %(tenant)s LIMIT q.cap) s) "
     "FROM unnest(%(terms)s::int[], %(caps)s::int[]) AS q(term, cap)"
+)
+
+#: A keyword table and whether it has the tenant column. One made before that
+#: column existed counts as no index: its rows cannot be told apart by tenant.
+_PROBE_SQL = (
+    "SELECT to_regclass(%(table)s) IS NOT NULL, EXISTS (SELECT 1 FROM pg_attribute "
+    "WHERE attrelid = to_regclass(%(lexical)s) AND attname = 'tenant_id' "
+    "AND NOT attisdropped)"
 )
 
 
@@ -89,7 +104,11 @@ def _lexical_table(table: str) -> str:
 
 
 def _salted(tenant_id: str, terms: list[int]) -> list[int]:
-    """``terms`` as the tenant's own (still positive ``int4`` values)."""
+    """``terms`` moved by the tenant's offset (still positive ``int4`` values).
+
+    Keeps a lookup mostly among the tenant's rows; the ``tenant_id`` column is
+    what keeps another tenant's rows out.
+    """
     salt = zlib.crc32(tenant_id.encode()) & 0x3FFFFFFF
     return [term ^ salt for term in terms]
 
@@ -99,7 +118,7 @@ def _weights(pairs: Sequence[tuple[int, float]]) -> str:
 
 
 def _encode_rows(points: list[tuple[str, dict[str, Any]]]) -> list[dict[str, Any]]:
-    """``id`` / ``terms`` / ``weights`` of each ``(id, payload)``."""
+    """``id`` / ``tenant`` / ``terms`` / ``weights`` of each ``(id, payload)``."""
     rows = []
     for point_id, payload in points:
         words = encode_document(lexical_text(payload))
@@ -107,6 +126,7 @@ def _encode_rows(points: list[tuple[str, dict[str, Any]]]) -> list[dict[str, Any
         rows.append(
             {
                 "id": point_id,
+                "tenant": tenant,
                 "terms": _salted(tenant, [_ANY, *words.indices]),
                 "weights": _weights(list(zip(*words, strict=True))),
             }
@@ -144,8 +164,7 @@ class PgVectorLexicalMixin(LexicalStore):
         table = pg._table(collection_name)
         async with pg.get_async_cursor() as cur:
             await cur.execute(
-                "SELECT to_regclass(%s) IS NOT NULL, to_regclass(%s) IS NOT NULL",
-                (table, _lexical_table(table)),
+                _PROBE_SQL, {"table": table, "lexical": _lexical_table(table)}
             )
             row = await cur.fetchone()
         if not row or row[0] is not True:
@@ -170,9 +189,16 @@ class PgVectorLexicalMixin(LexicalStore):
                         "run ALTER EXTENSION vector UPDATE."
                     )
                 await cur.execute(
-                    f"CREATE TABLE IF NOT EXISTS {lexical} ("
+                    f"CREATE TABLE IF NOT EXISTS {lexical} ("  # noqa: S608  # nosec B608
                     f"id TEXT PRIMARY KEY REFERENCES {table} (id) ON DELETE CASCADE, "
+                    "tenant_id TEXT, "
                     f"terms INT[] NOT NULL, weights sparsevec({DIMENSIONS}) NOT NULL); "
+                    # A table from before the column: its rows take the tenant
+                    # of their point. Until then they have none and match no one.
+                    f"ALTER TABLE {lexical} ADD COLUMN IF NOT EXISTS tenant_id TEXT; "
+                    f"UPDATE {lexical} l SET tenant_id = "
+                    f"coalesce(p.payload->>'tenant_id', '') FROM {table} p "
+                    "WHERE p.id = l.id AND l.tenant_id IS NULL; "
                     f"CREATE INDEX IF NOT EXISTS idx_{lexical} "
                     f"ON {lexical} USING gin (terms)"
                 )
@@ -211,10 +237,10 @@ class PgVectorLexicalMixin(LexicalStore):
             "VALUES (%(id)s, %(vector)s::vector, %(payload)s::jsonb) "
             "ON CONFLICT (id) DO UPDATE SET embedding = EXCLUDED.embedding, "
             "payload = EXCLUDED.payload RETURNING id) "
-            f"INSERT INTO {_lexical_table(table)} (id, terms, weights) "
-            "SELECT id, %(terms)s::int[], %(weights)s::sparsevec FROM point "
-            "ON CONFLICT (id) DO UPDATE SET terms = EXCLUDED.terms, "
-            "weights = EXCLUDED.weights"
+            f"INSERT INTO {_lexical_table(table)} (id, tenant_id, terms, weights) "
+            "SELECT id, %(tenant)s, %(terms)s::int[], %(weights)s::sparsevec "
+            "FROM point ON CONFLICT (id) DO UPDATE SET tenant_id = EXCLUDED.tenant_id, "
+            "terms = EXCLUDED.terms, weights = EXCLUDED.weights"
         )
         try:
             async with pg.get_async_cursor() as cur:
@@ -250,8 +276,8 @@ class PgVectorLexicalMixin(LexicalStore):
                 await cur.executemany(
                     # The point may be gone, or written again with its keywords,
                     # since it was read.
-                    f"INSERT INTO {lexical} (id, terms, weights) "  # noqa: S608  # nosec B608
-                    "SELECT id, %(terms)s::int[], %(weights)s::sparsevec "
+                    f"INSERT INTO {lexical} (id, tenant_id, terms, weights) "  # noqa: S608  # nosec B608
+                    "SELECT id, %(tenant)s, %(terms)s::int[], %(weights)s::sparsevec "
                     f"FROM {table} WHERE id = %(id)s FOR KEY SHARE "
                     "ON CONFLICT (id) DO NOTHING",
                     rows,
@@ -284,7 +310,7 @@ class PgVectorLexicalMixin(LexicalStore):
     ) -> list[Any]:
         """See :meth:`LexicalStore.lexical_search`.
 
-        Without a tenant there is no posting list to read, so nothing is found.
+        Without a tenant there are no rows to read, so nothing is found.
         """
         from baselith.core.services.vectorstore.providers import pgvector_provider as pg
 
@@ -303,7 +329,7 @@ class PgVectorLexicalMixin(LexicalStore):
                 cur,
                 _USE_INDEX,
                 _COUNT_SQL.format(lexical=lexical),
-                {"terms": asked, "caps": caps},
+                {"terms": asked, "caps": caps, "tenant": tenant},
             )
         weights = _searched(dict(counts), terms)
         if not weights:
@@ -314,6 +340,7 @@ class PgVectorLexicalMixin(LexicalStore):
             encoded,
             _weights(sorted(weights.items())),
             _salted(tenant, list(weights)),
+            tenant,
         ]
         where = pg._filter_where(
             kwargs.get("query_filter", kwargs.get("filter")), tenant, params
@@ -329,7 +356,8 @@ class PgVectorLexicalMixin(LexicalStore):
             "best.distance FROM ("
             "SELECT l.id, l.weights <#> %s::sparsevec AS distance "
             f"FROM {lexical} l JOIN {table} USING (id) "
-            f"WHERE l.terms && %s::int[] AND {' AND '.join(where)} "
+            f"WHERE l.terms && %s::int[] AND l.tenant_id = %s "
+            f"AND {' AND '.join(where)} "
             f"ORDER BY distance, l.id LIMIT %s) best JOIN {table} p USING (id) "
             f"{floor}ORDER BY best.distance, best.id"
         )
