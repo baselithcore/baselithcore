@@ -19,7 +19,10 @@ from baselith.core.services.llm.cost_control import estimate_tokens
 from baselith.core.services.llm.errors import LLMRefusalError, map_provider_exception
 from baselith.core.services.llm.exceptions import LLMProviderError, describe_exception
 from baselith.core.services.llm.messages import Message
-from baselith.core.services.llm.model_capabilities import capabilities_for
+from baselith.core.services.llm.model_capabilities import (
+    capabilities_for,
+    prompt_cache_min_chars,
+)
 from baselith.core.services.llm.providers._anthropic_mapping import (
     _build_system_param,
     _build_user_content,
@@ -283,17 +286,20 @@ class AnthropicProvider:
             if json_mode and "json" not in system_prompt.lower():
                 system_prompt += "\nOutput MUST be a valid JSON object."
 
+            min_chars = prompt_cache_min_chars(model)
             create_kwargs: dict[str, Any] = {
                 "model": model,
                 "messages": [
                     {
                         "role": "user",
                         "content": _build_user_content(
-                            prompt, prefix_chars=len(system_prompt)
+                            prompt,
+                            prefix_chars=len(system_prompt),
+                            min_chars=min_chars,
                         ),
                     }
                 ],
-                "system": _build_system_param(system_prompt),
+                "system": _build_system_param(system_prompt, min_chars=min_chars),
                 **build_request_kwargs(model, kwargs),
                 **forwardable_kwargs(kwargs),
             }

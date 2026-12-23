@@ -668,12 +668,34 @@ returns a plain `str`, which turns the hint off instead of misplacing it.
 ephemeral `cache_control` on each block that ends a prefix. The characters on the
 wire are exactly the prompt. A boundary is spent only when the **cumulative**
 prefix (system prompt plus the text up to the boundary) reaches the cacheable
-minimum (`_PROMPT_CACHE_MIN_CHARS`, 4096 characters; the model capability table
-carries no per-model minimum, so it stays one static floor), at most three are
-used per request (the API allows four, the system prompt can take one), and a
-prompt with none eligible is sent as the plain string it always was.
-`BASELITH_LLM_PROMPT_CACHE=false` turns the splitting off. Other providers ignore
-the offsets.
+minimum of the target model, at most three are used per request (the API allows
+four, the system prompt can take one), and a prompt with none eligible is sent as
+the plain string it always was. `BASELITH_LLM_PROMPT_CACHE=false` turns the
+splitting off. Other providers ignore the offsets.
+
+The minimum is read from the model capability table
+(`prompt_cache_min_chars(model)`), at about four characters per token:
+
+| Family | Shortest cacheable prefix | Floor used |
+| --- | --- | --- |
+| Fable 5.x, Mythos 5.x, Opus 5 and 5.5, Sonnet 5.5, Haiku 5.5, and an unlisted `claude-*` 5.x id | 512 tokens | 2048 characters |
+| Every other model, Sonnet 5 included | 1024 tokens or more | 4096 characters |
+
+Opus 4.7 (2048 tokens), Opus 4.6 and Haiku 4.5 (4096 tokens) need more than the
+general floor and are deliberately not given a higher one. The API ignores a
+breakpoint on a prefix it finds too short, without an error or a charge, so a
+floor that is too low costs nothing, while one that is too high gives up a cache
+read.
+
+The same rule holds for the part of a request that comes before the messages,
+on every Anthropic path that sends tools (the message API, the structured call
+and its streaming twin). Tools render ahead of `system`, so the tool block gets a
+breakpoint when it reaches the minimum by itself, and the system prompt gets one
+when **tools plus system** reach it. A small tool set and a short system prompt,
+each under the minimum and together over it, used to be sent unmarked: every new
+run, whose first message differs, then paid for both in full. The moving
+breakpoint at the end of the conversation is measured over tools, system and
+messages together, as before, so a message-API request spends at most three.
 
 The RAG prompt (`build_rag_user_prompt`) marks two boundaries inside the history
 section: where the **newest turn starts** (what the previous request cached) and
@@ -692,6 +714,42 @@ conversation that has filled its window never reads anything back. Set
 today) to drop several turns at once when the window overflows, which keeps the
 start fixed until the next drop. See
 [Chat › Conversation history](chat.md#conversation-history-and-the-prompt-cache).
+
+### Plain-text streams read as dictionaries (OpenAI, vLLM)
+
+`generate_stream` on the OpenAI and vLLM providers reads each streamed chunk as
+the dictionary the server sent, not as the SDK's typed object
+(`stream_chat_chunks` in `providers/_openai_request.py`: the SDK's
+`with_streaming_response.create(...)` and `parse(to=AsyncStream[object])`). A
+typed chunk is a tree of validated models built for every token and read for one
+string; building it cost more than everything else the stream did.
+
+Measured through the real `generate_stream` against the in-process stub server
+(`benchmarks/fake_llm.py`), CPU per 1,050-token stream, before and after
+interleaved in one process:
+
+| Path | Before | After |
+| --- | --- | --- |
+| OpenAI | 35.0 ms | 18.4 ms |
+| vLLM, text held back (default) | 37.4 ms | 18.4 ms |
+| vLLM, thinking off | 36.1 ms | 18.2 ms |
+
+The yielded text, the token counts and the usage record are the same; so are the
+figures on the oldest SDK release the package accepts. Three things differ:
+
+- The request carries one more header, `x-stainless-raw-response: stream`, which
+  is how the SDK is told not to parse the body itself.
+- A malformed chunk (not an object, `choices` that is not a list, a null choice,
+  a choice with no delta) is skipped. Some of these used to end the stream with
+  a provider error.
+- Closing the stream early closes the HTTP response before the close returns,
+  rather than when the generator is garbage-collected (see
+  [Resilience](resilience.md#streaming-async-generators) for the same change in
+  the circuit breaker).
+
+Turns with tools (`generate_messages_stream`) and the buffered `generate` still
+use the typed response. No call was made to a real OpenAI or vLLM endpoint for
+these figures.
 
 ### Streaming with tool calls
 

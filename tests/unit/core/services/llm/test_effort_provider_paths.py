@@ -195,6 +195,20 @@ class _ChatStream:
         return _gen()
 
 
+def _text_stream(client):
+    """Fake the SDK seam the text stream reads; returns the ``create`` mock.
+
+    ``chat.completions.with_streaming_response.create(...)`` is a context
+    manager whose response ``parse``s into the stream of chunks.
+    """
+    response = MagicMock()
+    response.parse = AsyncMock(return_value=_ChatStream())
+    create = MagicMock()
+    create.return_value.__aenter__.return_value = response
+    client.chat.completions.with_streaming_response.create = create
+    return create
+
+
 @pytest.mark.asyncio
 class TestOpenAIWireProvidersIgnoreIt:
     """OpenAI and vLLM speak Chat Completions, which rejects an unknown field."""
@@ -249,12 +263,12 @@ class TestOpenAIWireProvidersIgnoreIt:
     @pytest.mark.parametrize("make", ["_openai", "_vllm"])
     async def test_text_stream_does_not_forward_it(self, make):
         client = MagicMock()
-        client.chat.completions.create = AsyncMock(return_value=_ChatStream())
+        create = _text_stream(client)
         provider = getattr(self, make)(client)
 
         _ = [c async for c in provider.generate_stream("hi", "gpt-5", effort="high")]
 
-        assert "effort" not in client.chat.completions.create.call_args.kwargs
+        assert "effort" not in create.call_args.kwargs
 
 
 @pytest.mark.asyncio

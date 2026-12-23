@@ -7,6 +7,7 @@ isolating faulty dependencies and allowing them to recover through
 monitored state transitions (Closed -> Open -> Half-Open).
 """
 
+import contextlib
 import inspect
 import threading
 import time
@@ -195,16 +196,22 @@ class CircuitBreaker:
                 """Async-generator execution wrapper."""
                 with self._sync_lock:
                     self._check_state()
-                try:
-                    async for item in func(*args, **kwargs):
-                        yield item
-                except Exception as e:
-                    self._record_failure(e)
-                    raise
-                else:
-                    # Only a fully consumed stream counts as a success; an
-                    # abandoned stream (GeneratorExit) records nothing.
-                    self._record_success()
+                # ``aclosing``: a caller that stops early closes this wrapper,
+                # and the stream it wraps must be closed with it. Left to the
+                # garbage collector, the provider's HTTP response stayed open
+                # (and its connection out of the pool) until some later turn
+                # of the loop.
+                async with contextlib.aclosing(func(*args, **kwargs)) as stream:
+                    try:
+                        async for item in stream:
+                            yield item
+                    except Exception as e:
+                        self._record_failure(e)
+                        raise
+                    else:
+                        # Only a fully consumed stream counts as a success; an
+                        # abandoned stream (GeneratorExit) records nothing.
+                        self._record_success()
 
             return async_gen_wrapper
 

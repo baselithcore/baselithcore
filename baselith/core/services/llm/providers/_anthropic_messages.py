@@ -29,14 +29,13 @@ from baselith.core.services.llm.messages import (
     render_as_prompt,
     to_anthropic,
 )
+from baselith.core.services.llm.model_capabilities import prompt_cache_min_chars
 from baselith.core.services.llm.providers._anthropic_mapping import (
     _PROMPT_CACHE_ENABLED,
     _PROMPT_CACHE_MIN_CHARS,
-    _apply_tool_cache_control,
-    _build_system_param,
+    _build_prefix,
     _to_anthropic_tool_choice,
     _to_anthropic_tools,
-    shown_tool_chars,
 )
 from baselith.core.services.llm.providers._anthropic_request import (
     build_request_kwargs,
@@ -70,6 +69,7 @@ def apply_history_cache_control(
     wire: list[dict[str, Any]],
     *,
     prefix_chars: int = 0,
+    min_chars: int = _PROMPT_CACHE_MIN_CHARS,
 ) -> list[dict[str, Any]]:
     """Mark the end of the conversation with an ephemeral cache breakpoint.
 
@@ -91,6 +91,7 @@ def apply_history_cache_control(
         wire: The Anthropic ``messages`` array.
         prefix_chars: Serialized size of everything that renders *ahead of* the
             messages — the tool block and the system prompt.
+        min_chars: The cacheable minimum for the target model.
 
     Returns:
         list[dict]: The same array, with the final content block of the final
@@ -99,7 +100,7 @@ def apply_history_cache_control(
     if not wire or not _PROMPT_CACHE_ENABLED:
         return wire
     total = prefix_chars + sum(len(str(entry)) for entry in wire)
-    if total < _PROMPT_CACHE_MIN_CHARS:
+    if total < min_chars:
         return wire
     last = wire[-1]
     blocks = last.get("content")
@@ -123,22 +124,21 @@ def _build_create_kwargs(
     kwargs: dict[str, Any],
 ) -> dict[str, Any]:
     """Shape the ``messages.create`` request for one message-API turn."""
-    system_param = _build_system_param(system or kwargs.get("system") or "")
-    tool_entries = (
-        _apply_tool_cache_control(_to_anthropic_tools(tools, defer=True))
-        if tools
-        else None
-    )
-    deferred = frozenset(spec.name for spec in tools or () if spec.deferred)
+    min_chars = prompt_cache_min_chars(model)
     # Everything that renders ahead of the messages counts toward the cacheable
     # minimum; see ``apply_history_cache_control``.
-    prefix_chars = len(str(system_param)) + (
-        shown_tool_chars(tool_entries) if tool_entries else 0
+    tool_entries, system_param, prefix_chars = _build_prefix(
+        _to_anthropic_tools(tools, defer=True) if tools else None,
+        system or kwargs.get("system") or "",
+        min_chars=min_chars,
     )
+    deferred = frozenset(spec.name for spec in tools or () if spec.deferred)
     create_kwargs: dict[str, Any] = {
         "model": model,
         "messages": apply_history_cache_control(
-            to_anthropic(messages, deferred=deferred), prefix_chars=prefix_chars
+            to_anthropic(messages, deferred=deferred),
+            prefix_chars=prefix_chars,
+            min_chars=min_chars,
         ),
         "system": system_param,
         **build_request_kwargs(model, kwargs),

@@ -55,6 +55,7 @@ __all__ = [
     "configured_max_tokens",
     "default_max_tokens",
     "listed_capabilities_for",
+    "prompt_cache_min_chars",
     "rejects_forced_tool_choice",
     "supports_sampling_params",
 ]
@@ -108,6 +109,17 @@ _HAIKU_MAX_OUTPUT_TOKENS = 64000
 _LEGACY_8K_MAX_OUTPUT_TOKENS = 8192
 _LEGACY_MAX_OUTPUT_TOKENS = 4096
 
+#: Shortest prefix a ``cache_control`` breakpoint can cache, in tokens. 1024 is
+#: what most families need; the 5.x ones (Sonnet 5 excepted) cache from 512.
+#: Families that need more (2048 on Opus 4.7, 4096 on Opus 4.6 and Haiku 4.5)
+#: are deliberately not recorded: a breakpoint on a prefix the API finds too
+#: short is ignored without error or charge, so a floor that is too low costs
+#: nothing, while one that is too high gives up a cache hit.
+_CACHE_MIN_TOKENS = 1024
+_CACHE_MIN_TOKENS_5X = 512
+#: Rough characters per token, used to compare the floor with a rendered size.
+_CACHE_CHARS_PER_TOKEN = 4
+
 
 @dataclass(frozen=True, slots=True)
 class ModelCapabilities:
@@ -136,6 +148,9 @@ class ModelCapabilities:
             ``defer_loading`` and loaded by a ``tool_reference`` (Claude 4.5 and
             later). False for an unlisted id: it is then shown the loaded tools
             as ordinary ones, which every model accepts.
+        prompt_cache_min_tokens: Shortest prefix a cache breakpoint is worth
+            spending on. Only ever lower than the general 1024, never higher
+            (see ``_CACHE_MIN_TOKENS``).
     """
 
     thinking_mode: ThinkingMode = ThinkingMode.BUDGET
@@ -147,6 +162,7 @@ class ModelCapabilities:
     max_output_tokens: int = _MAX_OUTPUT_TOKENS
     thinking_on_by_default: bool = False
     supports_deferred_tools: bool = False
+    prompt_cache_min_tokens: int = _CACHE_MIN_TOKENS
 
 
 #: Families that speak adaptive thinking and refuse sampling params.
@@ -164,11 +180,18 @@ _MODERN_NO_FORCED_TOOLS = ModelCapabilities(
     rejects_forced_tool_choice=True,
     supports_deferred_tools=True,
 )
-#: The 5.x families: omitting ``thinking`` runs adaptive thinking.
-_MODERN_5 = replace(_MODERN, thinking_on_by_default=True)
-_MODERN_5_NO_FORCED_TOOLS = replace(
-    _MODERN_NO_FORCED_TOOLS, thinking_on_by_default=True
+#: The 5.x families: omitting ``thinking`` runs adaptive thinking, and a
+#: prefix of 512 tokens is already cacheable.
+_MODERN_5 = replace(
+    _MODERN, thinking_on_by_default=True, prompt_cache_min_tokens=_CACHE_MIN_TOKENS_5X
 )
+_MODERN_5_NO_FORCED_TOOLS = replace(
+    _MODERN_NO_FORCED_TOOLS,
+    thinking_on_by_default=True,
+    prompt_cache_min_tokens=_CACHE_MIN_TOKENS_5X,
+)
+#: Sonnet 5 is the one 5.x family still on the 1024-token cache floor.
+_SONNET_5 = replace(_MODERN_5, prompt_cache_min_tokens=_CACHE_MIN_TOKENS)
 #: The 4.6 generation: adaptive recommended, sampling still accepted, no xhigh.
 _GEN_4_6 = ModelCapabilities(
     thinking_mode=ThinkingMode.ADAPTIVE,
@@ -224,7 +247,11 @@ _MODERN_UNLISTED = ModelCapabilities(
 #: ``thinking`` param is omitted, so a new one is assumed to as well. The
 #: assumption is cheap to be wrong about: an explicit off request becomes
 #: ``output_config.effort = "low"``, which every adaptive family accepts.
-_MODERN_UNLISTED_5 = replace(_MODERN_UNLISTED, thinking_on_by_default=True)
+_MODERN_UNLISTED_5 = replace(
+    _MODERN_UNLISTED,
+    thinking_on_by_default=True,
+    prompt_cache_min_tokens=_CACHE_MIN_TOKENS_5X,
+)
 
 #: Model-id prefix → capabilities. Longest matching prefix wins, so every
 #: ``-5-N`` release needs its own row or it inherits the shorter ``-5`` one.
@@ -246,7 +273,7 @@ _TABLE: dict[str, ModelCapabilities] = {
     # Sonnet 5.5 rejects a forced ``tool_choice`` (Sonnet 5 does not); the longer
     # prefix keeps it off the ``claude-sonnet-5`` row below.
     "claude-sonnet-5-5": _MODERN_5_NO_FORCED_TOOLS,
-    "claude-sonnet-5": _MODERN_5,
+    "claude-sonnet-5": _SONNET_5,
     "claude-sonnet-4-6": _GEN_4_6,
     # Haiku 5.5 is a modern family (adaptive thinking, no sampling params, every
     # effort tier up to ``max``, 128K output) and, unlike Sonnet 5.5, takes a
@@ -346,6 +373,18 @@ def supports_sampling_params(model: str) -> bool:
 def rejects_forced_tool_choice(model: str) -> bool:
     """Whether a forced ``tool_choice`` (``any``/``tool``) 400s on *model*."""
     return capabilities_for(model).rejects_forced_tool_choice
+
+
+def prompt_cache_min_chars(model: str) -> int:
+    """Rendered size from which a cache breakpoint is worth placing on *model*.
+
+    Args:
+        model: Provider model id.
+
+    Returns:
+        int: The family's cacheable minimum, converted to characters.
+    """
+    return capabilities_for(model).prompt_cache_min_tokens * _CACHE_CHARS_PER_TOKEN
 
 
 def default_max_tokens(model: str, *, streaming: bool = False) -> int:

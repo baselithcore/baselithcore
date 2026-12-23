@@ -78,6 +78,11 @@ success at generator construction and any mid-stream error was a silent no-op, s
 a failing streaming LLM call never tripped the breaker. A fully consumed stream
 records a success; a stream abandoned before completion records nothing.
 
+Closing the wrapped stream closes the generator behind it before the close
+returns (`contextlib.aclosing`). The wrapper used to drop it instead, which left
+the provider's HTTP response open, and its connection out of the pool, until the
+garbage collector finalised the generator some loop turns later.
+
 ### Answers are not outages
 
 An exception class that sets `breaker_neutral = True` is invisible to the

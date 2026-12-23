@@ -6,7 +6,6 @@ closed by ``</think>`` with no opening tag.
 
 from __future__ import annotations
 
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -29,8 +28,22 @@ def _completion(text: str) -> MagicMock:
 
 
 def _chunk(content=None, reasoning=None):
-    delta = SimpleNamespace(content=content, reasoning_content=reasoning)
-    return SimpleNamespace(choices=[SimpleNamespace(delta=delta)], usage=None)
+    """One chunk as the text stream reads it: the decoded JSON object."""
+    delta = {"content": content, "reasoning_content": reasoning}
+    return {"choices": [{"delta": delta}], "usage": None}
+
+
+def _text_stream(client, chunks):
+    """Fake the SDK seam the text stream reads.
+
+    ``chat.completions.with_streaming_response.create(...)`` is a context
+    manager whose response ``parse``s into the stream of chunks.
+    """
+    response = MagicMock()
+    response.parse = AsyncMock(return_value=_aiter(chunks))
+    create = MagicMock()
+    create.return_value.__aenter__.return_value = response
+    client.chat.completions.with_streaming_response.create = create
 
 
 async def _aiter(items):
@@ -76,7 +89,7 @@ async def test_stream_holds_back_reasoning(provider):
         _chunk("ao"),
     ]
     client = AsyncMock()
-    client.chat.completions.create.return_value = _aiter(chunks)
+    _text_stream(client, chunks)
     with patch(_SDK) as sdk:
         sdk.AsyncOpenAI.return_value = client
         texts = [t async for t, _ in provider.generate_stream("hi", model="qwen")]
@@ -88,7 +101,7 @@ async def test_a_parsing_server_streams_without_holding_back(provider):
     """With --reasoning-parser the reasoning arrives in its own field."""
     chunks = [_chunk(reasoning="thinking…"), _chunk("ci"), _chunk("ao")]
     client = AsyncMock()
-    client.chat.completions.create.return_value = _aiter(chunks)
+    _text_stream(client, chunks)
     with patch(_SDK) as sdk:
         sdk.AsyncOpenAI.return_value = client
         texts = [t async for t, _ in provider.generate_stream("hi", model="qwen")]

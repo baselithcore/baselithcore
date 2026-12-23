@@ -8,7 +8,6 @@ OpenAI's cache billed at the full input rate.
 
 from __future__ import annotations
 
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -18,13 +17,10 @@ from baselith.core.models.pricing import ModelPrice
 from baselith.core.services.llm.usage import Usage, billed_usage
 
 
-def _chunk(text: str | None = None, usage: Any = None) -> Any:
-    choices = (
-        [SimpleNamespace(delta=SimpleNamespace(content=text))]
-        if text is not None
-        else []
-    )
-    return SimpleNamespace(choices=choices, usage=usage)
+def _chunk(text: str | None = None, usage: Any = None) -> dict[str, Any]:
+    """One chunk as the text stream reads it: the decoded JSON object."""
+    choices = [{"delta": {"content": text}}] if text is not None else []
+    return {"choices": choices, "usage": usage}
 
 
 class _Stream:
@@ -43,8 +39,13 @@ class _Stream:
 
 
 def _provider(chunks: list[Any]):
+    # The SDK seam of the text stream: ``with_streaming_response.create`` is a
+    # context manager whose response ``parse``s into the stream of chunks.
+    response = MagicMock()
+    response.parse = AsyncMock(return_value=_Stream(chunks))
     client = MagicMock()
-    client.chat.completions.create = AsyncMock(return_value=_Stream(chunks))
+    create = client.chat.completions.with_streaming_response.create
+    create.return_value.__aenter__.return_value = response
     with patch(
         "baselith.core.services.llm.providers.openai_provider.openai"
     ) as mock_openai:
@@ -56,12 +57,12 @@ def _provider(chunks: list[Any]):
         return provider
 
 
-_TERMINAL = SimpleNamespace(
-    prompt_tokens=1000,
-    completion_tokens=50,
-    total_tokens=1050,
-    prompt_tokens_details=SimpleNamespace(cached_tokens=800),
-)
+_TERMINAL = {
+    "prompt_tokens": 1000,
+    "completion_tokens": 50,
+    "total_tokens": 1050,
+    "prompt_tokens_details": {"cached_tokens": 800},
+}
 
 
 @pytest.mark.asyncio
