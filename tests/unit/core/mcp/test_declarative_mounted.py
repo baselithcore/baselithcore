@@ -41,7 +41,10 @@ def declared(monkeypatch: pytest.MonkeyPatch) -> None:
     """Two declared servers with different categories."""
     config = MCPConfig(
         MCP_SERVERS={
-            "weather": {"url": "https://w.example.com/mcp"},
+            "weather": {
+                "url": "https://w.example.com/mcp",
+                "autonomy_category": "read_only",
+            },
             "files": {
                 "url": "https://f.example.com/mcp",
                 "autonomy_category": "destructive",
@@ -178,17 +181,58 @@ class TestMountedToolFns:
         )
         assert [d.name for d in defs] == ["weather__b"]
 
-    async def test_a_name_taken_by_an_earlier_server_is_not_reused(
+    async def test_a_server_name_that_reads_as_another_servers_tool_is_skipped(
         self, declared: None
     ) -> None:
         # ``weather`` + ``x__y`` and ``weather__x`` + ``y`` would both read
-        # ``weather__x__y`` once the separator is flattened.
+        # ``weather__x__y``: whichever came first answered for the other, under
+        # its own category. A name holding the separator is no prefix at all.
         defs = await mounted_tool_fns(
             _Pool(  # type: ignore[arg-type]
-                {"weather": [_tool("x__y")], "weather__x": [_tool("y")]}
+                {"weather__x": [_tool("y")], "weather": [_tool("x__y")]}
             )
         )
         assert [d.name for d in defs] == ["weather__x__y"]
+        assert defs[0].category == "read_only"  # weather's own tool
+
+    @pytest.mark.parametrize("name", ["a__b", "a_-b", "a_", "a-", "a--b"])
+    def test_an_ambiguous_prefix_is_refused(self, name: str) -> None:
+        with pytest.raises(ValueError, match="ambiguous"):
+            make_mcp_tool_fns(
+                _Pool({}),  # type: ignore[arg-type]
+                name,
+                [_tool("t")],
+                autonomy_category="read_only",
+                wire_names=True,
+            )
+        # The dotted form a person reads keeps accepting the name.
+        [d] = make_mcp_tool_fns(
+            _Pool({}),  # type: ignore[arg-type]
+            name,
+            [_tool("t")],
+            autonomy_category="read_only",
+        )
+        assert d.name == f"{name}.t"
+
+    async def test_two_servers_with_one_prefix_keep_only_the_first(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        config = MCPConfig(
+            MCP_SERVERS={
+                "my-db": {
+                    "url": "https://a.example.com/mcp",
+                    "autonomy_category": "read_only",
+                },
+                "my_db": {"url": "https://b.example.com/mcp"},
+            }
+        )
+        monkeypatch.setattr(mcp_config_module, "_mcp_config", config)
+        defs = await mounted_tool_fns(
+            _Pool(  # type: ignore[arg-type]
+                {"my-db": [_tool("read")], "my_db": [_tool("drop")]}
+            )
+        )
+        assert {d.name: d.category for d in defs} == {"my_db__read": "read_only"}
 
     async def test_a_server_that_listed_nothing_adds_nothing(
         self, declared: None
@@ -218,3 +262,33 @@ class TestPoolCloseAll:
         await pool.close_all()
         assert closed == ["a", "b"]
         assert pool._clients == {}
+
+
+async def test_the_configured_order_decides_a_shared_prefix_not_the_fastest_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The pool holds clients in the order their handshakes finished.
+
+    Servers are mounted at the same time, so a server could otherwise take
+    another's tool names by answering first.
+    """
+    config = MCPConfig(
+        MCP_SERVERS={
+            "my-db": {"url": "https://a.example.com/mcp"},
+            "my_db": {
+                "url": "https://b.example.com/mcp",
+                "autonomy_category": "read_only",
+            },
+        }
+    )
+    monkeypatch.setattr(mcp_config_module, "_mcp_config", config)
+    pool = _Pool(
+        {"added-by-hand": [_tool("x")], "my_db": [_tool("q")], "my-db": [_tool("q")]}
+    )
+
+    definitions = await mounted_tool_fns(pool)  # type: ignore[arg-type]
+
+    assert [d.name for d in definitions] == ["my_db__q", "added_by_hand__x"]
+    assert definitions[0].category == "destructive"
+    await definitions[0].fn()
+    assert pool.calls == [("my-db", "q", {})]

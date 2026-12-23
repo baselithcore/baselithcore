@@ -186,6 +186,25 @@ def wire_tool_name(server_name: str, tool_name: str) -> str:
     return f"{name[: _WIRE_NAME_MAX - len(digest) - 1]}_{digest}"
 
 
+def _wire_server_prefix(server_name: str) -> str:
+    """The server's part of a wire name, or ``ValueError`` when it is ambiguous.
+
+    ``<server>__<tool>`` names one tool only if the first ``__`` is the
+    separator. A server called ``a__b`` (or ``a.-b``, which maps to it) makes
+    ``a__b__c`` both its own tool ``c`` and server ``a``'s tool ``b__c``; one
+    ending in ``_`` or ``-`` does the same with a tool whose name starts with
+    ``_``. Whichever server is configured first would then answer for the
+    other's tool, under its own autonomy category.
+    """
+    prefix = _WIRE_UNSAFE.sub("_", server_name)
+    if "__" in prefix or prefix.endswith("_"):
+        raise ValueError(
+            f"ambiguous MCP server name {server_name!r}: as a tool-name prefix "
+            "it must not contain two separators in a row or end in one"
+        )
+    return prefix
+
+
 MAX_DESCRIPTION_CHARS = 2000
 
 
@@ -282,7 +301,9 @@ def make_mcp_tool_fns(
         ToolDefinitions ready for registration in a tool registry.
 
     Raises:
-        ValueError: *server_name* is not 1-64 characters of ``A-Za-z0-9_-``.
+        ValueError: *server_name* is not 1-64 characters of ``A-Za-z0-9_-``,
+            or, with *wire_names*, cannot prefix a tool name unambiguously
+            (two separators in a row, or a trailing one).
     """
     # Lazy import: baselith.core.reasoning pulls the whole reasoning stack, which
     # this wiring module must not load at import time.
@@ -292,6 +313,8 @@ def make_mcp_tool_fns(
         raise ValueError(
             f"invalid MCP server name {server_name!r}: use 1-64 of A-Z a-z 0-9 _ -"
         )
+    if wire_names:
+        _wire_server_prefix(server_name)
     category = (
         autonomy_category
         if autonomy_category is not None
@@ -357,7 +380,8 @@ async def mounted_tool_fns(
     changed since it was approved (the tool pins, the registered reviewers)
     is judged again before a model sees it; a server that does not answer
     contributes nothing, and one whose name cannot be used (see
-    :func:`make_mcp_tool_fns`) is skipped with a log. Each definition carries
+    :func:`make_mcp_tool_fns`), or maps to the same prefix as an earlier
+    server's, is skipped with a log. Each definition carries
     its server's declared ``autonomy_category`` and a
     :func:`wire_tool_name` name, so the approval gate and the ReAct loop treat
     it like any hand-built tool.
@@ -375,9 +399,23 @@ async def mounted_tool_fns(
     listing = await target.list_all_tools()
     definitions: list[ToolDefinition] = []
     taken: set[str] = set()
-    for server_name, infos in listing.items():
+    prefixes: dict[str, str] = {}
+    # In the configured order, servers added by hand last. The pool holds its
+    # clients in the order their handshakes finished, and the first server
+    # keeps a shared name: a server must not take one by answering faster.
+    rank = {name: at for at, name in enumerate(get_mcp_config().mcp_servers)}
+    for server_name in sorted(listing, key=lambda n: rank.get(n, len(rank))):
+        infos = listing[server_name]
         try:
             built = make_mcp_tool_fns(target, server_name, infos, wire_names=True)
+            prefix = _wire_server_prefix(server_name)
+            # ``my-db`` and ``my_db`` share one prefix: every tool of the second
+            # would be named as the first one's, so it contributes nothing.
+            if prefixes.setdefault(prefix, server_name) != server_name:
+                raise ValueError(
+                    f"MCP server name {server_name!r} maps to the same tool-name "
+                    f"prefix as {prefixes[prefix]!r}"
+                )
         except ValueError as exc:
             logger.warning(
                 "mcp_mounted_server_skipped", server_name=server_name, error=str(exc)

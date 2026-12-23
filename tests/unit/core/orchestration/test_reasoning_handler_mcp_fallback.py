@@ -53,7 +53,10 @@ def _tool(name: str) -> MCPToolInfo:
 def _declared_servers(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     config = MCPConfig(
         MCP_SERVERS={
-            "clock": {"url": "https://c.example.com/mcp"},
+            "clock": {
+                "url": "https://c.example.com/mcp",
+                "autonomy_category": "read_only",
+            },
             "files": {
                 "url": "https://f.example.com/mcp",
                 "autonomy_category": "destructive",

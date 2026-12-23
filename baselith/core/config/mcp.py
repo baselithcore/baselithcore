@@ -30,6 +30,13 @@ logger = logging.getLogger(__name__)
 MIN_TOOL_RESULT_BYTES = 512
 
 
+#: ``orchestration.autonomy.ALL_CATEGORIES``, repeated because configuration
+#: must not import the orchestration package (a test holds the two equal).
+AUTONOMY_CATEGORIES = frozenset(
+    {"read_only", "mutating", "destructive", "external_side_effect", "self_modify"}
+)
+
+
 class MCPServerSpec(BaseModel):
     """Declarative description of one external MCP server to mount.
 
@@ -48,14 +55,25 @@ class MCPServerSpec(BaseModel):
         autonomy_category: Category stamped on every tool the server
             exposes (``read_only`` | ``mutating`` | ``destructive`` |
             ``external_side_effect`` | ``self_modify``), consulted by the
-            approval gate.
+            approval gate. Left out, the tools count as ``destructive``, the
+            most restrictive: a server whose tools only read says so.
     """
 
     command: str | None = None
     args: list[str] = Field(default_factory=list)
     env: dict[str, str] = Field(default_factory=dict)
     url: str | None = None
-    autonomy_category: str = "read_only"
+    autonomy_category: str = "destructive"
+
+    @field_validator("autonomy_category")
+    @classmethod
+    def _known_category(cls, value: str) -> str:
+        """Refuse a category the approval gate does not know (a typo used to
+        load, then fail every call of every tool of the server)."""
+        if value not in AUTONOMY_CATEGORIES:
+            known = ", ".join(sorted(AUTONOMY_CATEGORIES))
+            raise ValueError(f"autonomy_category must be one of {known}")
+        return value
 
     @model_validator(mode="after")
     def _exactly_one_transport(self) -> Self:

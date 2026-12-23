@@ -1067,9 +1067,18 @@ MCP_SERVERS='{"weather": {"command": "python", "args": ["/srv/mcp/weather_server
 `MCPServerSpec` fields: `command` + `args` + `env` for a stdio server, **or**
 `url` for a Streamable HTTP endpoint — exactly one of `command`/`url` must be
 set (validated at construction) — plus `autonomy_category` (default
-`"read_only"`; one of `read_only` | `mutating` | `destructive` |
+`"destructive"`; one of `read_only` | `mutating` | `destructive` |
 `external_side_effect` | `self_modify`). Do not put credentials in `env`
 entries (plain strings) — prefer the server reading its own secret store.
+
+!!! warning "A server that only reads has to say so"
+    An entry that leaves `autonomy_category` out gets `destructive`, the most
+    restrictive category: under a supervised or semi-autonomous policy every one
+    of its tools needs approval. Nothing in a tool listing proves that a server only reads, so the
+    operator states it: set `"autonomy_category": "read_only"` on each server
+    whose tools have no side effects. A value outside the five above fails
+    validation when the configuration is loaded, instead of loading and then
+    failing every call of every tool of that server.
 
 `mount_configured_servers(pool)` (`baselith/core/mcp/declarative.py`, exported from
 `baselith.core.mcp`) connects every configured server into an `MCPConnectionPool` (via
@@ -1149,6 +1158,18 @@ unique and identical across restarts. A name that collides with an earlier one
 after the mapping is skipped. The call itself still goes to the server under the
 tool's own name.
 
+`<server>__<tool>` names one tool only while the first `__` is the separator, so
+the server's part of the name has to be unambiguous:
+
+| Server name | What happens | Why |
+| ----------- | ------------ | --- |
+| Maps to a prefix that contains `__` (`a__b`, `a-_b`) or ends in `_` (`db_`, `db-`) | `make_mcp_tool_fns(..., wire_names=True)` raises `ValueError`; `mounted_tool_fns` logs `mcp_mounted_server_skipped` and offers none of its tools | `a__b__c` would be both this server's tool `c` and server `a`'s tool `b__c` |
+| Maps to the same prefix as a server configured before it (`my-db` after `my_db`), whichever connects first | `mounted_tool_fns` logs `mcp_mounted_server_skipped` and offers none of the later server's tools | Every tool of the second would be named as the first one's, and answered under the first one's `autonomy_category` |
+
+Name the servers in `MCP_SERVERS` with single separators and no trailing one, and
+do not rely on `-` versus `_` to tell two of them apart. The dotted
+`<server>.<tool>` form is not affected.
+
 Safety posture, in order:
 
 - **Allowlist fail-closed** — stdio commands are still gated by the
@@ -1164,7 +1185,8 @@ Safety posture, in order:
   treats external tools with the caution the operator declared. A server that
   is **not** in `MCP_SERVERS` and gets no explicit `autonomy_category=`
   defaults to the most restrictive category, `destructive` (it used to be
-  `read_only`), with a deprecation warning in the log.
+  `read_only`), with a deprecation warning in the log. A declared server that
+  states no category gets the same `destructive`.
 - **Server text is untrusted** — the server name must match `[A-Za-z0-9_-]{1,64}`
   (`ValueError` otherwise); a tool whose name is not `[A-Za-z0-9_.-]{1,64}`, or
   repeats an earlier one, is skipped; descriptions lose control and bidi
@@ -1326,13 +1348,20 @@ approves the change with `client.approve_tool(name)` (or
 `pool.approve_tool(server, name)`), or a [tool-list reviewer](#tool-list-review)
 reports that a person approved it (`ToolListReview.approved`). A server that never changes a tool is served
 exactly as before, a tool the server adds later is pinned on first sight, a server
-that reverts a change is trusted again without approval, and a name listed twice is
-not pinned (a pinned name serves only the copy that matches its pin). The change is
+that reverts a change is trusted again without approval. The change is
 logged once at WARNING as `mcp_tool_spec_changed` with the server identity and the
 tool name, never the description or the schema. `MCPConnectionPool` keeps a server's
 pins when it is removed and mounted again under the same name, and adopts them only
 when it is the same server (same identity), so a re-mount in a running process is
 compared with what was approved; a name pointed at another server pins afresh.
+
+**A name listed more than once is withheld, every copy of it.** MCP tool names are
+unique per server, so nothing says which copy is the tool. The name is not returned
+from `list_tools()`, is never pinned and is not offered for approval (there is no
+single contract to approve), whether or not it was pinned before; `call_tool()`
+refuses it. It is logged once at WARNING as `mcp_tool_name_ambiguous` with the server
+identity and the tool name. The name is served again from the first listing that
+names it once, where the usual pin rules apply.
 
 The pins are held in memory (`client.tool_pins`: `pending()` lists what is
 awaiting approval, `snapshot()` and `restore()` save and load `{name: spec_hash}`),
@@ -1906,8 +1935,8 @@ The implementations behind the bundled RAG and reasoning tools live in
 
 | Tool | What it now does | When the service is unavailable |
 | --- | --- | --- |
-| `search_knowledge_base` | Embeds the query off the event loop and searches through `VectorStoreService`, returning each hit's id, content, score and metadata | One-entry list carrying `error`; an empty corpus returns `[]`, which is a different answer |
-| `index_document` | Indexes the document through `VectorStoreService` and reports `chunks_written` | `{"status": "error", "error": ...}` — `status` is only `indexed` when the store confirmed a write |
+| `search_knowledge_base` | Embeds the query off the event loop and searches through `VectorStoreService`, returning each hit's id, content, score and metadata | One-entry list carrying `error`; an empty corpus returns `[]`, which is a different answer. A collection that is not exposed gets the same one-entry `error`, and nothing is searched |
+| `index_document` | Indexes the document through `VectorStoreService` and reports `chunks_written` | `{"status": "error", "error": ...}` — `status` is only `indexed` when the store confirmed a write. A collection that is not exposed, or metadata with a reserved key, gets the same answer and nothing is written |
 | `plan_task` | Runs the [Tree-of-Thoughts](reasoning.md) search and returns its steps and winning solution | `{"status": "error", "error": ...}` — never a canned plan |
 
 !!! danger "They used to return invented data"
@@ -1924,8 +1953,20 @@ The implementations behind the bundled RAG and reasoning tools live in
 !!! note "The `default` collection is a sentinel, not a collection name"
     The tool schemas advertise `default` as the collection; it means *the
     configured collection*. Passing it through would search a collection
-    literally named `default`. Any other value is used as-is. `top_k` falls
-    back to `MCP_RAG_DEFAULT_TOP_K` (default `5`).
+    literally named `default`. `top_k` falls back to `MCP_RAG_DEFAULT_TOP_K`
+    (default `5`).
+
+What a client may name is bounded the way the
+[knowledge API](knowledge-api.md) bounds it:
+
+| Argument | Bound | Otherwise |
+| -------- | ----- | --------- |
+| `collection` | `default`, or a name listed in `KNOWLEDGE_COLLECTIONS` | The tool returns its error answer and reads or writes nothing. A tenant's store holds more than the knowledge base (the runtime keeps collections of its own beside it), so a client may only name what the operator exposed |
+| `top_k` (`search_knowledge_base`) | At most `50` (`MAX_TOP_K`), whatever the client asks for | A value that is not a positive integer falls back to `MCP_RAG_DEFAULT_TOP_K`. Each hit is a whole chunk in the answer |
+| `metadata` (`index_document`) | No key the store owns: `text`, `chunk_body`, `source`, `document_id`, `tenant_id`, `chunk_index`, `chunk_count`, `ingestion_chunks` and the passage keys (`RESERVED_PAYLOAD_KEYS` in `baselith/core/services/vectorstore/_indexing.py`) | The document is refused with the list of offending keys. `tenant_id` is what isolation reads and `ingestion_chunks` is how the pipeline is handed ready-made chunks: neither is a client's to set |
+
+To let MCP clients search or fill a collection other than the configured one,
+list it in `KNOWLEDGE_COLLECTIONS`.
 
 !!! note "`plan_task` searches on a short leash"
     The caller is an MCP client the server does not control and every

@@ -251,8 +251,15 @@ value still raises `SettingsError` out of the whole settings class:
 MCP_SERVERS=weather
 
 # The only accepted form
-MCP_SERVERS='{"weather": {"command": "python", "args": ["/srv/mcp/weather_server.py"]}}'
+MCP_SERVERS='{"weather": {"command": "python", "args": ["/srv/mcp/weather_server.py"], "autonomy_category": "read_only"}}'
 ```
+
+Each `MCPServerSpec` is validated when `MCPConfig` is built. An entry that leaves
+`autonomy_category` out gets `destructive`, the most restrictive category, so a
+server whose tools only read states `read_only` as above; a value that is not one
+of `read_only`, `mutating`, `destructive`, `external_side_effect` or `self_modify`
+raises a `ValidationError` out of `MCPConfig`. See
+[MCP › `MCP_SERVERS`](mcp.md#declarative-external-server-registry-mcp_servers).
 
 Adding a `csv_list` validator to one of these would be wrong, not merely
 unnecessary: `csv_list` returns a list of strings, and the field needs a mapping.

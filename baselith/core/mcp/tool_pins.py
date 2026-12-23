@@ -13,8 +13,11 @@ records it and compares it:
   reviewer reports that a person did (``ToolListReview.approved``). The reviewers
   see the changed tool: the one that keeps the approvals has to show it to someone;
 * a tool the server adds later is pinned on first sight, like the first listing;
-* a name listed more than once is not pinned (nothing says which copy is the
-  tool), but once a name is pinned only the copies that match the pin are served.
+* a name listed more than once is **withheld, every copy of it**, pinned or not.
+  MCP tool names are unique per server, so nothing says which copy is the tool,
+  and a name that was never pinned could be rewritten later with no pin to
+  notice: a server that listed each tool twice from the first day had no pins
+  at all.
 
 Only names are logged, with the server's identity (never a credential, see
 :mod:`baselith.core.mcp.server_identity`): never a description or a schema.
@@ -65,6 +68,7 @@ class ToolPins:
         self.identity = identity
         self._pinned: dict[str, str] = {}
         self._pending: dict[str, str] = {}
+        self._ambiguous: set[str] = set()
         self._lock = threading.Lock()
 
     def screen(
@@ -72,8 +76,9 @@ class ToolPins:
     ) -> tuple[list[MCPToolInfo], list[str]]:
         """Pin the new tools of a listing and withhold the changed ones.
 
-        A name listed more than once is not pinned; if it is already pinned,
-        the copies that do not match the pin are withheld.
+        Every copy of a name listed more than once is withheld, and the name is
+        neither pinned nor left awaiting approval: there is no single contract
+        to approve.
 
         Args:
             tools: The parsed listing, in server order.
@@ -84,14 +89,22 @@ class ToolPins:
             order, and the names that may not.
         """
         counts = Counter(tool.name for tool in tools)
+        duplicated = {name for name, count in counts.items() if count > 1}
         served: list[MCPToolInfo] = []
         withheld: list[str] = []
         with self._lock:
+            for name in sorted(duplicated):
+                withheld.append(name)
+                self._log_ambiguous(
+                    name, server_name, first=name not in self._ambiguous
+                )
+            self._ambiguous = duplicated
             for tool in tools:
+                if tool.name in duplicated:
+                    continue
                 pinned = self._pinned.get(tool.name)
                 if pinned is None:
-                    if counts[tool.name] == 1:
-                        self._pinned[tool.name] = tool.spec_hash
+                    self._pinned[tool.name] = tool.spec_hash
                     served.append(tool)
                 elif pinned == tool.spec_hash:
                     self._pending.pop(tool.name, None)
@@ -102,6 +115,18 @@ class ToolPins:
                     withheld.append(tool.name)
                     self._log_change(tool.name, server_name, first=first)
         return served, withheld
+
+    def _log_ambiguous(
+        self, tool: str, server_name: str | None, *, first: bool
+    ) -> None:
+        log = logger.warning if first else logger.debug
+        log(
+            "mcp_tool_name_ambiguous",
+            server=self.identity,
+            server_name=server_name,
+            tool=bounded(tool, 80),
+            action="every copy withheld: the server lists the name more than once",
+        )
 
     def _log_change(self, tool: str, server_name: str | None, *, first: bool) -> None:
         log = logger.warning if first else logger.debug
