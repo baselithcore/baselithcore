@@ -60,7 +60,7 @@ export type { BaselithClientOptions } from './transport.js';
 
 /** Default `resumeRun` timeout: the server runs the resumed loop in-request (~600 s). */
 const DEFAULT_RESUME_TIMEOUT_MS = 660_000;
-const VERSION = '1.9.0';
+const VERSION = '1.10.0';
 const USER_AGENT = `baselith-sdk-ts/${VERSION}`;
 
 /** The run events an open SSE response carries. */
