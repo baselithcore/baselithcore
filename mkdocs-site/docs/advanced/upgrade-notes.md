@@ -15,6 +15,84 @@ v0.4.0 module moves, see the [Migration Guide](migration-guide.md).
 
 ---
 
+## An MCP server that only reads must say so; a release needs its version in the tree
+
+Changes a running deployment can notice. The first four ask something of some
+operators; check them before the roll-out. Items 5 and 6 concern only a deployment
+that ran a build of this release before it was tagged.
+
+1. **A declared MCP server that states no `autonomy_category` is now `destructive`.**
+   Before, an `MCP_SERVERS` entry without the key was `read_only`, so its tools ran
+   unasked. Now they are gated like destructive tools: under a supervised or
+   semi-autonomous policy every one needs approval. **Add `"autonomy_category": "read_only"` to each server whose
+   tools only read.** A value that is not one of the five categories now fails when the
+   configuration is loaded; before, it loaded and every call of that server's tools
+   failed. See [MCP › `MCP_SERVERS`](../core-modules/mcp.md#declarative-external-server-registry-mcp_servers).
+2. **An ambiguous MCP server name offers no tools to a `react` run.** The tools of the
+   mounted servers are named `<server>__<tool>`. A server whose name, with `-` read as
+   `_`, contains `__` or ends in `_` (`a__b`, `db-`) is refused, and a server whose name
+   maps to the same prefix as an earlier one (`my-db` after `my_db`) is skipped; both
+   log `mcp_mounted_server_skipped`. Before, such a pair could answer for each other's
+   tools. **Rename the server in `MCP_SERVERS`.** See
+   [MCP › Wire names](../core-modules/mcp.md#wire-names).
+3. **An MCP tool name that a server lists more than once is withheld, every copy.** It
+   is not listed, not pinned, not offered for approval, and a call to it is refused;
+   `mcp_tool_name_ambiguous` is logged. Before, an unpinned duplicate was served.
+   Nothing to do on a server that names each tool once. See
+   [MCP › Tool metadata and pinning](../core-modules/mcp.md#tool-metadata-and-pinning).
+4. **The built-in MCP knowledge tools reach only exposed collections.**
+   `search_knowledge_base` and `index_document` accept `default` or a collection listed
+   in `KNOWLEDGE_COLLECTIONS`; any other name returns an error and reads or writes
+   nothing. Before, any name was used as given. **List in `KNOWLEDGE_COLLECTIONS` the
+   collections your MCP clients name.** `top_k` is capped at 50, and `index_document`
+   refuses metadata that carries a key the store owns (`tenant_id`, `document_id`,
+   `ingestion_chunks`, …). See
+   [MCP › The bundled tools](../core-modules/mcp.md#the-bundled-tools-call-the-real-services).
+5. **Pre-release builds only — pgvector with hybrid search: run
+   `baselith vectorstore enable-hybrid` once more per collection.** Keyword search on
+   pgvector is new in this release, and its table stores each chunk's tenant, which
+   every keyword query filters on. A table created by an earlier build of this release
+   has no such column and is not used: the collection is searched by vector until the
+   command has run. It adds the column, fills it from the stored payload, and indexes
+   the chunks written meanwhile; nothing is embedded again. A chunk rewritten between
+   the two runs keeps its earlier keywords until it is written again. Qdrant is not
+   affected. See [Services › Hybrid Search](../core-modules/services.md#hybrid-search).
+6. **Pre-release builds only — user memories saved with a link stay.** A candidate
+   fact that contains a link is no longer kept (see
+   [user memories](../core-modules/user-memories.md#what-is-kept)), but facts stored by
+   an earlier build are not checked again; a user deletes them with `DELETE /memories`.
+7. **A user may hold 8 run feeds open per replica.** One more
+   `GET /agent/runs/{run_id}/events` answers `429` `too_many_feeds` with
+   `Retry-After: 5`. A client that opens a feed per run should close the ones it no
+   longer shows, and retry on `429`. The admin `GET /runs/{run_id}/events` is
+   unchanged. See [REST › Stop or follow your own run](../api/rest.md#stop-or-follow-your-own-run).
+8. **An A2UI `action` no longer accepts a URL.** `Button.action` and `Form.action` are
+   event names: 1 to 128 characters of `A-Z a-z 0-9 _ . : - /`, no scheme, no leading
+   `//`. Before, any string of up to 128 characters passed. A blueprint that carries
+   `https://…` or `orders:refund` there now fails validation; use `orders.refund` or
+   `orders/refund`. `id` is capped at 128 characters, `metadata` and `payload` at 16 KiB
+   of JSON and 8 levels. See [A2A › A2UI](../core-modules/a2a.md#whitelisted-components).
+9. **A nested agent answers to the request's tool contract.** A typed `Agent` built
+   inside an orchestrated request, or run as an agent tool of another agent, inherits
+   the `allowed_tools` / `must_not` of that request or of that agent, whatever
+   autonomy policy it carries. Before, it had no contract and could call a tool
+   the request itself would have been refused. A handler whose agent needs other tools
+   lists them in the request's contract, or gives the agent a contract of its own. See
+   [Agent › Inside an orchestrated request](../core-modules/agent.md#inside-an-orchestrated-request).
+10. **A span that fails on a database error carries its class and SQLSTATE only**
+    (`UniqueViolation (SQLSTATE 23505)`), with no exception event. Before, the driver's
+    message, which quotes row values, and the stack trace were exported. An alert or a
+    trace search on the message text of such spans needs the SQLSTATE instead; logs are
+    unchanged. See
+    [Observability › Database errors on a span](../core-modules/observability-module.md#database-errors-on-a-span).
+11. **Releases, for whoever cuts them.** A release is refused unless the version it
+    computes is already the one in `baselith/core/_version.py`: set it in a pull request
+    first ([Publishing](publishing.md#1-versioning-is-automatic)). The release image is
+    built without a layer cache, so each release is a cold build
+    ([Deployment › Release pipeline](deployment.md#release-pipeline)).
+
+---
+
 ## A tool-list reviewer sees the MCP tools whose contract changed
 
 Only for a deployment that registers an MCP [tool-list
