@@ -60,8 +60,12 @@ class UserMemoryDataProvider:
         }
 
     async def erase(self, subject_id: str) -> int:
-        """Delete every fact, the user's pause and a restriction."""
-        # The sweep that clears what an erasure leaves runs with the feature.
+        """Delete every fact and lift a restriction. The user's pause stays.
+
+        Dropping the pause would start learning again about somebody who had
+        said no, at the moment they ask to be forgotten.
+        """
+        # The sweep that clears the moment of an erasure runs with the feature.
         return await self.service.store.erase(
             subject_id, cutoff=self.service.config.enabled
         )

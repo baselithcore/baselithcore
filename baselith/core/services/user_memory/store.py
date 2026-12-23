@@ -112,11 +112,13 @@ class UserMemoryStore(Protocol):
         ...
 
     async def erase(self, user_id: str, *, cutoff: bool = True) -> int:
-        """Delete the memories *and* the user's switches; returns the memories.
+        """Delete the memories and lift a restriction; returns the memories.
 
-        With ``cutoff``, as after :meth:`clear`, what was said before is not saved
-        afterwards: the moment of the erasure stays until :meth:`purge` finds it
-        useless. Without it nothing stays, for when nothing is being learned.
+        The user's pause stays: it is their refusal, and asking for deletion does
+        not take it back. With ``cutoff``, as after :meth:`clear`, what was said
+        before is not saved afterwards: the moment of the erasure stays until
+        :meth:`purge` finds it useless. Without it only a pause stays, for when
+        nothing is being learned.
         """
         ...
 
@@ -222,7 +224,6 @@ class InMemoryUserMemoryStore:
         removed = await self.clear(user_id)
         if not cutoff:
             del self._cleared[self._owner(user_id)]
-        self._paused.discard(self._owner(user_id))
         self._restricted.discard(self._owner(user_id))
         return removed
 

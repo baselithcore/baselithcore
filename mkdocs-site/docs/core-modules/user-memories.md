@@ -185,10 +185,13 @@ run waits up to `USER_MEMORY_TIMEOUT_SECONDS`, after its result is published.
     - A **restriction** stops learning and use, like the pause, but it is separate:
       `GET /memories` shows it as `restricted`, the user cannot lift it, and lifting it
       leaves a pause of theirs in place.
-    - An **erasure** removes the facts, the pause and the restriction. A message sent
-      before it and still being read is not stored. For that, the moment of the erasure
-      is kept with the user's id for two days, until the sweep deletes it; with the
-      feature off nothing is kept.
+    - An **erasure** removes the facts and the restriction. A message sent before it and
+      still being read is not stored. For that, the moment of the erasure is kept with
+      the user's id for two days, until the sweep deletes it; with the feature off it is
+      not kept.
+    - A **pause survives an erasure**. Lifting it would start learning again about
+      somebody who had said no, so the user's id and the pause stay, and nothing else,
+      until that user resumes. An export shows it as `paused`.
 - **Holds.** While a [destruction hold](privacy.md#destruction-holds) covers the person,
   nothing is deleted: the routes answer `409`, the sweep skips them, and a correction is
   stored beside the old fact.

@@ -143,15 +143,27 @@ class UserMemoryStoreContract:
         assert await self._keep(store, "ann", memory("later", at=time.time() + 1)) == 1
         assert texts(await store.list_for("bob", since=ALL)) == ["c"]
 
-    async def test_delete_all_keeps_the_pause_and_erasure_removes_it(self, store, acme):
+    @pytest.mark.parametrize("cutoff", [True, False])
+    async def test_neither_deletion_nor_erasure_lifts_the_pause(
+        self, store, acme, cutoff
+    ):
+        """Asking to be forgotten does not take back a "no"."""
         await self._keep(store, "ann", memory("a"))
         await store.set_paused("ann", True)
         assert await store.clear("ann") == 1
         assert (await store.status("ann")).paused
-        assert await store.erase("ann") == 0
-        assert await store.status("ann") == MemoryStatus(True, False)
-        assert await self._keep(store, "ann", memory("b")) == 1
-        assert await store.erase("ann") == 1
+        await store.set_restricted("ann", True)
+        assert await store.erase("ann", cutoff=cutoff) == 0
+        assert await store.status("ann") == MemoryStatus(True, True, False)
+        assert await self._keep(store, "ann", memory("b")) == 0
+        # Nor does the sweep, however late; resuming is the user's to do.
+        await store.purge(5 * DAY)
+        assert (await store.status("ann")).paused
+        await store.set_paused("ann", False)
+        later = memory("c", at=time.time() + 1)
+        assert await self._keep(store, "ann", later) == 1
+        assert await store.erase("ann", cutoff=cutoff) == 1
+        assert await store.status("ann") == MemoryStatus(True)
 
     async def test_an_erasure_also_reaches_what_is_still_being_read(self, store, acme):
         await self._keep(store, "ann", memory("a"))
@@ -162,7 +174,7 @@ class UserMemoryStoreContract:
 
     async def test_an_erasure_can_leave_nothing_at_all(self, store, acme):
         said_before = memory("said before", at=time.time())
-        await store.set_paused("ann", True)
+        await store.set_restricted("ann", True)
         await store.erase("ann", cutoff=False)
         assert await store.status("ann") == MemoryStatus(True)
         assert await self._keep(store, "ann", said_before) == 1

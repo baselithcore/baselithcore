@@ -123,18 +123,28 @@ WHERE tenant_id = %s AND user_id = %s AND id IN (
 
 _CLEAR = "DELETE FROM user_memories WHERE tenant_id = %s AND user_id = %s"
 
-_DROP_SETTINGS = """
-DELETE FROM user_memory_settings WHERE tenant_id = %s AND user_id = %s
+# What an erasure leaves of a user's row when nothing is being learned: the pause
+# if there is one, else no row. The two statements cover the two cases.
+_DROP_UNPAUSED = """
+DELETE FROM user_memory_settings
+WHERE tenant_id = %s AND user_id = %s AND enabled
+"""
+_KEEP_ONLY_PAUSE = """
+UPDATE user_memory_settings
+SET restricted = false, updated_by = NULL, cleared_at = NULL,
+    updated_at = EXTRACT(EPOCH FROM clock_timestamp())
+WHERE tenant_id = %s AND user_id = %s
 """
 
-# An erasure leaves one thing, the moment it happened: deleting the row would let
-# a message being read at that moment be saved after it.
+# While memories are learned an erasure also leaves the moment it happened:
+# deleting the row would let a message being read at that moment be saved after
+# it. ``enabled`` is not touched on a row that exists: a person who said no and
+# then asks for deletion has not said yes.
 _ERASE_SWITCHES = """
 INSERT INTO user_memory_settings
     (tenant_id, user_id, enabled, updated_at, cleared_at)
 VALUES (%s, %s, true, EXTRACT(EPOCH FROM clock_timestamp()), %s)
 ON CONFLICT (tenant_id, user_id) DO UPDATE SET
-    enabled = true,
     restricted = false,
     updated_by = NULL,
     updated_at = EXCLUDED.updated_at,
@@ -282,7 +292,8 @@ class PostgresUserMemoryStore:
             if cutoff:
                 await cur.execute(_ERASE_SWITCHES, (tenant, user_id, time.time()))
             else:
-                await cur.execute(_DROP_SETTINGS, (tenant, user_id))
+                await cur.execute(_DROP_UNPAUSED, (tenant, user_id))
+                await cur.execute(_KEEP_ONLY_PAUSE, (tenant, user_id))
         return removed
 
     async def purge(
