@@ -424,6 +424,11 @@ loaded plugins are registered into — `PluginLoader(plugins_dir, registry,
 lifecycle_manager=None)`; the optional `lifecycle_manager` receives state
 transitions.
 
+Loading from a directory of your own does not hide the bundled plugins: the
+real `baselith.plugins` package is imported first and your directory goes last
+on its path, so `baselith.plugins.<bundled>` keeps importing, and a module of
+the same name in your directory does not replace the bundled one.
+
 The application runtime (`baselith/core/api/lifespan.py`) builds its loader and its
 `ResourceAnalyzer` on `PLUGIN_PLUGINS_PATH` (`PluginConfig.plugins_path`),
 the same root [marketplace](marketplace.md#configuration) installs write to.
