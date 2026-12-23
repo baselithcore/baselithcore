@@ -34,8 +34,6 @@ from collections.abc import Sequence
 from importlib.util import find_spec
 from typing import Any
 
-import numpy as np
-
 from baselith.core.config.inference import get_embedding_config, get_rerank_config
 from baselith.core.observability.logging import get_logger
 
@@ -156,6 +154,8 @@ class RemoteEmbeddingModel:
         self, sentences: str | Sequence[str], convert_to_numpy: bool, is_query: bool
     ) -> Any:
         """One text or a list; mirrors ``SentenceTransformer.encode``'s shapes."""
+        import numpy as np
+
         from baselith.core.services.inference import get_sync_inference
 
         single = isinstance(sentences, str)
@@ -181,6 +181,8 @@ class RemoteCrossEncoder:
 
     def predict(self, sentences: Sequence[tuple[str, str]], **_kwargs: Any) -> Any:
         """Score ``(query, passage)`` pairs in input order (calls grouped by query)."""
+        import numpy as np
+
         from baselith.core.services.inference import get_sync_inference
 
         pairs = list(sentences)

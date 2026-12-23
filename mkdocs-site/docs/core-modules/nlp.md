@@ -288,5 +288,8 @@ runtime (an image built with `ML_RUNTIME=remote`) a different served
 always requires `BASELITH_EMBEDDING_DIM == VECTORSTORE_EMBEDDING_DIM` — both
 checked on first use, before a vector is written or searched. The reranker
 stand-in scores every pair: past `BASELITH_RERANK_MAX_CANDIDATES` it calls the
-service once per chunk, preserving order. See
+service once per chunk, preserving order. `numpy` is imported inside the
+embedding and `predict` calls that use it, so importing
+`baselith.core.nlp._remote`, and booting an application that uses the remote
+embedder, does not load it. See
 [Inference Services](../advanced/inference-services.md).

@@ -166,7 +166,9 @@ class TestQueueUrlResolution:
             captured["url"] = url
             return MagicMock()
 
-        monkeypatch.setattr(tq.BlockingConnectionPool, "from_url", fake_from_url)
+        import redis
+
+        monkeypatch.setattr(redis.BlockingConnectionPool, "from_url", fake_from_url)
         tq.get_queue_redis_connection()
 
         # The consumer side (baselith.core.task_queue.worker) resolves via get_redis_url().

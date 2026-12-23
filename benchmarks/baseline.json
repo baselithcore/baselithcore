@@ -77,15 +77,15 @@
     "imports.cli.modules": 490,
     "imports.config.heavy": "",
     "imports.config.modules": 274,
-    "imports.factory.heavy": "numpy",
-    "imports.factory.modules": 1412,
+    "imports.factory.heavy": "",
+    "imports.factory.modules": 1328,
     "imports.worker.heavy": "",
     "imports.worker.modules": 922,
-    "startup.heavy_after_factory": "numpy",
-    "startup.heavy_loaded": "numpy,opentelemetry",
-    "startup.modules_after_create_app": 1505,
-    "startup.modules_after_factory": 1490,
-    "startup.modules_at_ready": 1769,
+    "startup.heavy_after_factory": "",
+    "startup.heavy_loaded": "opentelemetry",
+    "startup.modules_after_create_app": 1421,
+    "startup.modules_after_factory": 1406,
+    "startup.modules_at_ready": 1649,
     "startup.threads_at_ready": 3
   }
 }

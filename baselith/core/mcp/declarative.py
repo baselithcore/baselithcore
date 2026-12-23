@@ -26,6 +26,7 @@ asks for ``strategy="react"`` and supplies no tools.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
@@ -96,15 +97,15 @@ async def mount_configured_servers(
         respectively) — its absence from the map is the signal.
     """
     cfg = config if config is not None else get_mcp_config()
-    mounted: dict[str, list[str]] = {}
-    for name, spec in cfg.mcp_servers.items():
+
+    async def _mount_one(name: str, spec: MCPServerSpec) -> list[str] | None:
         try:
             client = _build_client(spec, cfg)
         except ValueError as exc:
             logger.warning(
                 "mcp_declarative_server_refused", server_name=name, error=str(exc)
             )
-            continue
+            return None
         try:
             await pool.add_client(name, client, env=spec.env or None)
             tools = await pool.get_client(name).list_tools()
@@ -112,14 +113,27 @@ async def mount_configured_servers(
             logger.warning(
                 "mcp_declarative_mount_failed", server_name=name, error=str(exc)
             )
-            continue
-        mounted[name] = [tool.name for tool in tools]
+            return None
+        names = [tool.name for tool in tools]
         logger.info(
             "mcp_declarative_server_mounted",
             server_name=name,
-            tool_count=len(mounted[name]),
+            tool_count=len(names),
             autonomy_category=spec.autonomy_category,
         )
+        return names
+
+    # Concurrently: a slow or unreachable server costs its own handshake, not
+    # the sum of every server listed before it. The map keeps the configured
+    # order whatever order the handshakes finish in.
+    outcomes = await asyncio.gather(
+        *(_mount_one(name, spec) for name, spec in cfg.mcp_servers.items())
+    )
+    mounted = {
+        name: tools
+        for name, tools in zip(cfg.mcp_servers, outcomes, strict=True)
+        if tools is not None
+    }
     return mounted
 
 

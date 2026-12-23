@@ -1086,6 +1086,17 @@ async with MCPConnectionPool() as pool:
         # register tool_defs in your tool registry
 ```
 
+The servers are mounted **concurrently**: each one's handshake and tool listing
+run side by side, so a slow or unreachable server costs its own wait and does not
+delay the servers listed after it. The returned mapping keeps the configured
+order, whatever order the handshakes finish in.
+
+`pool.add_client` connects **outside the pool's lock**, which it holds only to
+reserve the name and to register the connected client, so a slow connect does not
+block the other pool operations. While one `add_client` is connecting, a second
+one for the same name is refused with the same `ValueError` as a name already in
+the pool; when a connect fails, the name is free again and nothing is registered.
+
 **The application does this for you at startup.** When `MCP_SERVERS` is
 non-empty, the lifespan builds one `MCPConnectionPool`, keeps it on
 `app.state.mcp_pool`, and mounts the configured servers into it

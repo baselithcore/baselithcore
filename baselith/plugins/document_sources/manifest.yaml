@@ -37,5 +37,5 @@ permissions:
   - NOTION_API_TOKEN
   filesystem:
   - '*'
-integrity_sha256: e256c39f3ec353982a8454bfef1d8b0490fb6dcfbe97cda5e6387297a4b7eee2
+integrity_sha256: 3a9686afb1580c2929bcfd60e853b4030ea0e99541bfa11267e8ab6f04951e6d
 hash_surface_version: 5

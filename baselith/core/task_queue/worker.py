@@ -35,6 +35,7 @@ import time
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
+from importlib import import_module
 from multiprocessing import Process
 from types import FrameType
 from typing import Any, Protocol
@@ -442,6 +443,7 @@ def run_worker(
     # (terminal + forward) and RQ would read the second as a cold shutdown.
     if hasattr(os, "setpgrp"):
         os.setpgrp()
+    import_module("baselith.core.task_queue.jobs").preload()
     build_worker(queue_names, _connect(redis_url)).work(with_scheduler=with_scheduler)
 
 
@@ -478,6 +480,7 @@ def start_worker(
     logger.info(f"Redis URL: {redact_url_credentials(redis_url)}")
 
     if workers == 1:
+        import_module("baselith.core.task_queue.jobs").preload()
         build_worker(names, _connect(redis_url)).work(with_scheduler=with_scheduler)
         return
 
