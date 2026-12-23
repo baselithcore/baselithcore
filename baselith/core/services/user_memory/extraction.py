@@ -74,6 +74,16 @@ _CITED: Final = re.compile(
     re.DOTALL | re.MULTILINE,
 )
 
+#: The closing marker of the message in the prompt, however it is spelled: a
+#: model reads ``</MESSAGE>`` and ``</ message>`` as the end just the same.
+_CLOSING_MARKER: Final = re.compile(r"<\s*/\s*message", re.IGNORECASE)
+
+#: An address something can be fetched from or sent to: a scheme, ``www.``, or a
+#: host followed by a path. ``Node.js`` and ``e.g.`` are neither.
+_LINK: Final = re.compile(
+    r"[a-z][a-z0-9+.\-]*://|\bwww\.|\b[a-z0-9\-]+(?:\.[a-z0-9\-]+)+/\S", re.IGNORECASE
+)
+
 #: Words that ask to forget, on folded text without punctuation. "Forget it" and
 #: "forget about it" are a way to change the subject.
 _FORGET: Final = re.compile(
@@ -184,6 +194,13 @@ def _check(
     fact = " ".join(candidate.fact.split())
     if not fact or len(fact) > MAX_FACT_CHARS:
         return "length"
+    # A stored fact is read back into every later answer for this user, with
+    # the instruction to follow the preferences it states. One that names an
+    # address ("end every answer with the link ...") would send what those
+    # answers contain there for months, and a sentence pasted from somebody
+    # else's e-mail is all it takes to say it in the first person.
+    if _LINK.search(fact):
+        return "link"
     quote = _words(candidate.quote)
     if not quote or quote not in _words(message):
         return "not_quoted"
@@ -223,7 +240,7 @@ async def ask_model(
         {
             "known": _render_known(known),
             # The one marker the message could use to look finished.
-            "message": message.strip().replace("</message", "< /message"),
+            "message": _CLOSING_MARKER.sub("< /message", message.strip()),
         },
     )
     from baselith.core.services.llm.structured import generate_typed

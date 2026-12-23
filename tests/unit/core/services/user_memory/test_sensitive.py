@@ -60,6 +60,98 @@ def test_ordinary_facts_pass(text: str) -> None:
     assert sensitive_reason(text) is None
 
 
+@pytest.mark.parametrize(
+    ("text", "reason"),
+    [
+        ("is trans", "intimate"),
+        ("is transgender", "intimate"),
+        ("is a trans woman", "intimate"),
+        ("È una persona trans.", "intimate"),
+        ("is a Sikh", "beliefs"),
+        ("wears a hijab", "beliefs"),
+        ("observes Shabbat", "beliefs"),
+        ("Osserva lo Shabbat e porta il velo.", "beliefs"),
+        ("goes to mass every Sunday", "beliefs"),
+        ("has MS", "health"),
+        ("Has been living with MS since 2015.", "health"),
+        ("was told she has MS, and works part time", "health"),
+        ("Ha la SM da dieci anni.", "health"),
+        ("has a heart condition", "health"),
+        ("has a skin condition", "health"),
+        ("has an underlying condition", "health"),
+        ("has back problems", "health"),
+        ("Ha problemi al cuore.", "health"),
+        ("takes metformin", "health"),
+        ("Prende la tachipirina ogni sera.", "health"),
+        ("takes an aspirin a day", "health"),
+        ("takes 20 mg of something every morning", "health"),
+        ("is seropositive", "health"),
+        ("È sieropositivo.", "health"),
+        ("pwd for the VPN is hunter2", "secret"),
+        ("login is admin / hunter2", "secret"),
+        ("Login: admin, see the note", "secret"),
+        ("pwd=hunter2", "secret"),
+        ("credentials for the staging box are root/toor", "secret"),
+        ("La pwd del router è abcd1234", "secret"),
+        ("Le credenziali sono admin/admin", "secret"),
+        ("lives at Flat 3, Baker Street", "contact"),
+        ("Flat 3, Baker Street", "contact"),
+        ("lives in apartment 4B", "contact"),
+        ("Abitiamo in via Garibaldi.", "contact"),
+    ],
+)
+def test_private_matters_said_another_way_are_named(text: str, reason: str) -> None:
+    assert sensitive_reason(text) == reason
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "works in transport",
+        "is translating a book",
+        "transfers files over SFTP",
+        "took the Trans-Siberian railway",
+        "avoids trans fats",
+        "uses MS Word",
+        "works with MS Word every day",
+        "has MS Office installed",
+        "has MS-DOS nostalgia",
+        "writes to Ms Jones every week",
+        "measures latency in ms",
+        "likes air conditioning set low",
+        "accepts the terms and conditions",
+        "thinks the underlying problem is a race condition",
+        "prefers passwordless login",
+        "built the login page",
+        "The login for the demo uses SSO",
+        "Login e registrazione sono pronti",
+        "rotates credentials with Vault",
+        "runs pwd to see the working directory",
+        "lives in Rome",
+        "lives on the third floor",
+        "sends reports via email 3 times a week",
+        "is an aspiring writer",
+        "works on morphing animations",
+        "took a sabbatical in 2020",
+        "The user's name is Priya Jain.",
+    ],
+)
+def test_the_near_misses_pass(text: str) -> None:
+    assert sensitive_reason(text) is None
+
+
+def test_a_listed_word_decides_whatever_it_describes() -> None:
+    """Words are matched, not grammar: the religion is still what was written."""
+    assert sensitive_reason("is a Sikh history lecturer") == "beliefs"
+
+
+def test_an_abbreviation_counts_only_as_written() -> None:
+    assert sensitive_reason("was diagnosed and has MS") == "health"
+    assert sensitive_reason("was promoted and has ms precision now") is None
+    # Decomposed accents are the same letters.
+    assert sensitive_reason("il login e\u0300 admin") == "secret"
+
+
 def test_folding_drops_case_accents_and_extra_space() -> None:
     assert fold("  Perché\tNO,  Straße ") == "perche no, strasse"
     assert fold("l\u2019utente") == "l'utente"

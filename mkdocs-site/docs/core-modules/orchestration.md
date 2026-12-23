@@ -370,7 +370,9 @@ prompt reads `Conversation so far:`, then `Context:`, `Question:` and `Answer:`;
 without it the first block is omitted. When the caller has [user
 memories](user-memories.md), an `About the user` section comes before everything else and
 `RAG_USER_MEMORY_RULE` is added to the system prompt (`rag_system_prompt`); without them
-both prompts are unchanged. The retrieved context stays the only
+both prompts are unchanged. The context key they travel under, `user_memories`, is the
+server's: `recall_user_memories` drops whatever a caller sent there, with the feature on
+or off. The retrieved context stays the only
 source of facts. Retrieval searches with the question as typed unless
 [query condensation](#retrieval-policy-relevance-floor-and-query-condensation)
 is switched on.

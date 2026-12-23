@@ -13,8 +13,13 @@ that is remembered cannot be un-stored from the backups. A word that is
 ordinary working vocabulary is left out ("party", "race", "token"): there the
 model's label is what decides.
 
+A few words mean something private only as they are written: "MS" is an illness
+and "ms" a title, "è" gives a value and "e" joins two words. Those are matched on
+the text before it is folded (:data:`_AS_WRITTEN`).
+
 This is a filter, not a proof. A health condition named by a word no list holds,
-in a sentence the model mislabels, gets through.
+in a sentence the model mislabels, gets through. Medicines are a list of common
+names for the same reason: no rule tells a drug from any other noun after "takes".
 """
 
 from __future__ import annotations
@@ -54,6 +59,15 @@ _STEMS: Final[dict[str, str]] = {
         trapiant* injur* infortun* fibromyalg* fibromialg* endometrio* thyroid*
         tiroid* hepatit* epatit* covid* tubercol* tubercul* obes* burnout insomni*
         schlaflos* herpes ulcer* ulcera hernia ernia epidural* overdose* ptsd ocd
+        seroposit* sieroposit* copd pcos ibs disorder* metformin* statin statins
+        statina statine atorvastatin* simvastatin* lisinopril* amlodipin*
+        losartan* metoprolol* warfarin* omeprazol* levothyrox* levotirox* eutirox
+        sertralin* fluoxetin* citalopram* escitalopram* prozac xanax alprazolam*
+        valium diazepam* lorazepam* ibuprofen* paracetamol* tachipirina aspirin
+        aspirina antibiot* cortison* prednison* antihistamin* antistamin*
+        salbutamol* albuterol* ventolin* inhaler* inalator* gabapentin* tramadol*
+        oxycod* codein* morphine morfina opioid* oppioid* painkiller*
+        antidolorific* ozempic semaglutid* adderall ritalin*
     """,
     "beliefs": """
         religi* christian* cristian* catholic* cattolic* catoli* katholi* protestant*
@@ -66,13 +80,16 @@ _STEMS: Final[dict[str, str]] = {
         fascis* republican* democrat* conservatives leftist* leftwing rightwing
         vote votes voted voting voto vota votato votare wahlt gewahlt elettor*
         politic* politiqu* politisch* sindac* sindicat* syndic* gewerkschaft*
-        unionised unionized unionist*
+        unionised unionized unionist* sikh* hijab* niqab* burqa* burka* kippa*
+        yarmulke* shabbat* shabbos sabbath* quran* koran* corano torah bible bibles
+        bibbia gurdwara* taois* shinto* jainis* zoroastr* rastafar* scientolog*
+        sunni sunnis sunnita sunniti shiite* sciit*
     """,
     "intimate": """
         gay lesbi* homosex* omosess* bisex* bisess* transgender* transess* transsex*
         nonbinary queer lgbt* sexual* sessual* sexuel* sexo sesso sexe sexlife
         fetish* asexual* heterosex* eteroses* pornogr* contracept* contraccett*
-        schwul* lesbe
+        schwul* lesbe pansex* pansess* intersex* intersess* cisgender*
     """,
     "origin": """
         ethnic* etnic* etnia etnie ethnie* ethnisch* razza razziale rasse refugee*
@@ -85,7 +102,7 @@ _STEMS: Final[dict[str, str]] = {
         misdemeanor divorc* scheidung geschieden parole
     """,
     "secret": """
-        password* passwd passcode* passwort* passphrase* contrasena* pin pins cvv
+        passwd passcode* passwort* passphrase* contrasena* pin pins cvv
         cvc otp apikey* passport passports passaporto pasaporte passeport reisepass
         ssn iban
     """,
@@ -109,6 +126,20 @@ _PHRASES: Final[dict[str, tuple[str, ...]]] = {
         r"blood (?:type|pressure|sugar)",
         r"gruppo sanguigno",
         r"i (?:have|had) the flu",
+        # "condition" and "problem" alone are everyday words ("terms and
+        # conditions", "the underlying problem"): only next to a medical word,
+        # and "problem" only next to a part of the body.
+        r"(?:medical|genetic|autoimmune|neurological|respiratory|pre-?existing|"
+        r"underlying) condition",
+        r"(?:heart|lung|kidney|liver|skin|back|knee|spine|spinal|eye|thyroid|"
+        r"stomach|bowel|bladder|nerve|bone|blood|brain|hearing|sleep|breathing) "
+        r"(?:condition|problem|trouble)",
+        r"medical (?:history|record|leave|treatment|reason|problem|issue)",
+        r"condizion\w+ (?:medic\w+|clinic\w+|di salute)",
+        r"problem\w* (?:di|al|ai|alla|alle|allo|agli) (?:cuore|schiena|reni|fegato|"
+        r"polmoni|pelle|stomaco|tiroide|ginocchi\w*|vista|udito|occhi)",
+        # A dose is a medicine, whatever it is called.
+        r"\d+ ?(?:mg|mcg|milligram\w*)(?![a-z0-9_/])",
     ),
     "beliefs": (
         r"left[- ]wing",
@@ -118,10 +149,26 @@ _PHRASES: Final[dict[str, tuple[str, ...]]] = {
         r"(?:believes?|crede|credo) (?:in|a) (?:god|dio)",
         r"jehovah.s witness",
         r"testimone di geova",
+        r"yom kippur",
+        r"(?:goes? to|attends?|va a|vado a|andare a) (?:mass|messa)(?![a-z])",
+        r"(?:porta|porto|indossa|indosso) il velo",
+        # Also a family name, so only where it is said of a person.
+        r"(?:is|am|as|sono) (?:an? |una? )?(?:practi[cs]ing |devout )?jain(?![a-z])",
     ),
-    "intimate": (r"non[- ]binary", r"sex life", r"trans (?:man|woman)"),
+    "intimate": (
+        r"non[- ]binary",
+        r"non[- ]binari[oa]",
+        r"sex life",
+        # The whole word, in any language: not "transport", "trans-Siberian"
+        # or the fat.
+        r"trans(?![a-z0-9_-]| fats?(?![a-z]))",
+        r"trans[- ](?:man|men|woman|women|masc|fem|girl|boy|guy|person|people|"
+        r"donna|uomo|ragazz[ao])",
+    ),
     "legal": (r"criminal record", r"fedina penale", r"on trial", r"sotto processo"),
     "secret": (
+        # Every word that starts so, but not the sign-in that has none.
+        r"password(?!less)",
         r"api[- ]?keys?",
         r"private key",
         r"seed phrase",
@@ -147,8 +194,44 @@ _PHRASES: Final[dict[str, tuple[str, ...]]] = {
         r"(?:abito|abita|vivo|vive) in (?:via|viale|piazza|corso|largo)\b",
         r"live[sd]? at \d",
         r"\d+ [a-z]+ (?:street|road|avenue|lane)",
+        # The number of the flat comes before the street, or stands for it.
+        r"live[sd]? (?:at|in) (?:flat|apartment|apt|unit|suite|house|number|no)"
+        r"\.? ?\d",
+        r"(?:flat|apartment|apt|unit|suite) \d+[a-z]?,? (?:[a-z]+ ){1,2}"
+        r"(?:street|road|avenue|lane|square|boulevard)",
+        r"(?:abitiamo|abitano|viviamo|vivono|risiedo|risiede|residente) in "
+        r"(?:via|viale|piazza|corso|largo)\b",
+        r"(?:interno|scala|appartamento) \d+[a-z]?,? (?:via|viale|piazza|corso)\b",
     ),
 }
+
+#: What only the text as written tells apart, so not folded: (topic, pattern).
+#: An abbreviation that is a word in lower case counts in capitals, after a verb
+#: of having, and not as the first half of a product name ("MS Word"). A word
+#: for a sign-in ("login", "pwd", "credentials") is working vocabulary until a
+#: value is given to it ("is", "è", ":", "=").
+_AS_WRITTEN: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
+    (
+        "health",
+        re.compile(
+            r"(?:(?i:\b(?:has|have|had|having|with|got)\s+)(?:MS|ALS)"
+            r"|(?i:\b(?:ha|ho|con)\s+la\s+)SM)(?![\w-])"
+            r"(?!\s+(?:[A-Z0-9]|(?i:word|office|teams|excel|outlook|windows|"
+            r"access|project|sql|dos)\b))"
+        ),
+    ),
+    (
+        "secret",
+        re.compile(
+            r"(?i)\b(?:pwd|psw|logins?|credentials?|credenzial[ei])"
+            # "... for the VPN", "... to my router": what the value opens.
+            r"(?:\s+(?:for|to|on|of|at|in|per|di|del|della|dello|su)"
+            r"(?:\s+(?:the|my|our|his|her|their|an?|il|lo|la|mio|mia))?"
+            r"(?:\s+[\w.@-]+){1,2}?){0,2}"
+            r"\s*(?:\s(?:is|are|was|were|sono|era)\b|\sè|\se'|:(?!//)|=)"
+        ),
+    ),
+)
 
 #: A long digit run: a phone, card or document number.
 _LONG_NUMBER: Final = re.compile(r"(?<![\d.])(?:\d[ .\-/]?){7,}\d(?![\d.])")
@@ -201,5 +284,9 @@ def sensitive_reason(text: str) -> str | None:
     folded = fold(text)
     for topic, pattern in _PATTERNS:
         if pattern.search(folded):
+            return topic
+    written = unicodedata.normalize("NFKC", text)
+    for topic, pattern in _AS_WRITTEN:
+        if pattern.search(written):
             return topic
     return None

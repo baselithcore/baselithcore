@@ -23,7 +23,7 @@ queued run any more than in a request.
 
 What people say about themselves can be remembered across conversations by
 `baselith/core/services/user_memory/`: off by default, described in [User
-Memories](user-memories.md).
+Memories](user-memories.md); it reads at most four waiting messages per user.
 
 ## Overview
 

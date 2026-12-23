@@ -79,8 +79,10 @@ their messages are never read:
 ## What is kept
 
 After the answer is sent, one model call reads **the user's message**, never the answer
-and never the documents. A fact is stored only when it passes checks the model has no
-say in:
+and never the documents. The message is fenced between `<message>` markers in the
+prompt, and a closing marker written inside it, in any case or spacing (`</MESSAGE>`,
+`</ message>`), is defused first, so the message cannot end its own fence. A fact is
+stored only when it passes checks the model has no say in:
 
 1. **The topic is one of six:** identity, preference, work, project, skill, interest.
    The model has labels for private topics as well (health, beliefs, money, contacts,
@@ -90,8 +92,17 @@ say in:
 3. **Nothing sensitive** in the fact or in the sentence it came from: word lists in
    English, Italian, French, Spanish and German for health, religion, politics, unions,
    sexual life, origin, crimes, money, secrets and addresses, plus the shapes of e-mail
-   addresses, keys and long numbers.
+   addresses, keys and long numbers. The health list includes common medicine names
+   and the shape of a dose (`20 mg`). A few forms are matched on the text as written,
+   because case or an accent is what makes them private: an upper-case abbreviation
+   after a verb of having ("has MS", not "MS Word"), and a sign-in word that is given
+   a value ("the login for the VPN is ...").
 4. **It does not read as an instruction** to the assistant.
+5. **It holds no link:** a scheme (`https://`, any `scheme://`), `www.`, or a host
+   followed by a path (`example.com/x`). Such a fact is dropped with reason `link`. A
+   stored fact is read into every later answer for that user as a preference to follow,
+   so it must not be a way to plant an address there. `Node.js` and `e.g.` are not
+   links.
 
 A repeated fact is stored once and its expiry starts again. A correction ("I moved to
 Milan") replaces the old fact. At most `USER_MEMORY_MAX_PER_USER` (100) are kept; past
@@ -118,9 +129,10 @@ another approach" as a request to delete. The second is now refused in code. Pre
 model of at least the larger size.
 
 !!! warning "The filter is not a proof"
-    The lists hold common words. An illness named by a word that is not in them, in a
-    sentence the model labels as ordinary, is stored. The lists also over-match on
-    purpose: "I am a doctor" is not remembered, because "doctor" is on the health list.
+    The lists hold common words: it is a word list, not a classifier. An illness or a
+    medicine named by a word that is not in them, in a sentence the model labels as
+    ordinary, is stored. The lists also over-match on purpose: "I am a doctor" is not
+    remembered, because "doctor" is on the health list.
 
 ## How answers use it
 
@@ -136,7 +148,10 @@ for and "my office" being understood. A stored belief that contradicted the docu
 never won over it. `qwen2.5:3b` followed every preference except the language (18 of 21,
 against 14).
 
-- **A handler of yours** reads the same block from `context["user_memories"]`.
+- **A handler of yours** reads the same block from `context["user_memories"]`. The key
+  is the server's: whatever a caller sent under it is discarded on every request,
+  with the feature on or off, so only what the store holds reaches a prompt as "what
+  the user said about themselves".
 - **Agent (ReAct) runs do not use memories.** Their system prompt is part of what a
   durable run replays, so facts that change between two attempts would break the resume.
 - **A prompt with memories skips the semantic cache:** the answer is that person's.
@@ -149,8 +164,12 @@ against 14).
   more than 4,000 characters are not read. `USER_MEMORY_MODEL` picks a cheaper model.
 - **One indexed database read per request**, at the same time as the other lookups.
   Past two seconds, or on an error, the answer is written without memories.
-- **Four calls at a time per process**, 256 waiting. Beyond that messages are answered
-  and not read, and `user_memory_backlog_full` is logged.
+- **Four calls at a time per process**, 256 waiting or being read (`MAX_BACKLOG`), and
+  at most 4 of one user (`MAX_PENDING_PER_OWNER`): one user's messages are read one at
+  a time, so a burst from one user must not fill the backlog for everybody else.
+  Beyond either limit messages are answered and not read, and
+  `user_memory_backlog_full` is logged with `reason: owner` (the user's limit) or
+  `reason: process` (the global one).
 
 On shutdown the process waits five seconds for the messages being read. A queued agent
 run waits up to `USER_MEMORY_TIMEOUT_SECONDS`, after its result is published.

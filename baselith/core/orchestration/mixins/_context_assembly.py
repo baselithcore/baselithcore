@@ -154,9 +154,14 @@ async def recall_user_memories(context: dict[str, Any]) -> None:
     Independent of the memory manager: the block lands under ``user_memories``
     (see :mod:`baselith.core.services.user_memory.prompt`) for the handlers that
     read it. Nothing is loaded or queried while the feature is off.
+
+    The key is the server's: whatever a caller's context held under it is
+    dropped first, so a block written by anything but the store never reaches
+    the prompt as "what the user said about themselves", feature on or off.
     """
     from baselith.core.config.memory import get_user_memory_config
 
+    context.pop("user_memories", None)
     if not get_user_memory_config().enabled:
         return
     from baselith.core.services.user_memory.prompt import inject_user_memories

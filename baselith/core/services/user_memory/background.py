@@ -7,7 +7,8 @@ order they were sent, so "I live in Rome" followed by "I moved to Milan" ends in
 Milan.
 
 Best effort by design: a failure is logged without the text of the message, and
-past :data:`MAX_BACKLOG` messages waiting the new ones are not read.
+the new messages are not read past :data:`MAX_PENDING_PER_OWNER` waiting for one
+user or :data:`MAX_BACKLOG` waiting in all.
 """
 
 from __future__ import annotations
@@ -21,26 +22,49 @@ from baselith.core.observability.logging import get_logger
 
 logger = get_logger(__name__)
 
-__all__ = ["MAX_BACKLOG", "drain_learning", "schedule_learning"]
+__all__ = [
+    "MAX_BACKLOG",
+    "MAX_PENDING_PER_OWNER",
+    "drain_learning",
+    "schedule_learning",
+]
 
 #: Messages read at the same time by one process.
 _CONCURRENCY = 4
 #: Messages waiting or being read, past which new ones are skipped.
 MAX_BACKLOG = 256
+#: Messages of one user waiting or being read, past which that user's new ones
+#: are skipped. One user's messages are read one at a time, so a burst from one
+#: user would otherwise sit in the whole backlog and nobody else would be read.
+MAX_PENDING_PER_OWNER = 4
 
 _tasks: set[asyncio.Task[None]] = set()
 _order: WeakValueDictionary[tuple[str, str], asyncio.Lock] = WeakValueDictionary()
+#: Per (tenant, user): messages waiting or being read. Only users who have some.
+_pending: dict[tuple[str, str], int] = {}
 _slots: tuple[asyncio.AbstractEventLoop, asyncio.Semaphore] | None = None
 
 
 def _semaphore() -> asyncio.Semaphore:
     """The process's slots; rebuilt when the event loop changes (jobs, tests)."""
-    global _slots
+    global _slots, _pending
     loop = asyncio.get_running_loop()
     if _slots is None or _slots[0] is not loop:
         _slots = (loop, asyncio.Semaphore(_CONCURRENCY))
         _order.clear()
+        # A new map, not a cleared one: a task of the loop that went away still
+        # holds the old map, and what it gives back must not be taken from here.
+        _pending = {}
     return _slots[1]
+
+
+def _done(pending: dict[tuple[str, str], int], key: tuple[str, str]) -> None:
+    """One of ``key``'s messages is no longer waiting; forget a user with none."""
+    left = pending.get(key, 0) - 1
+    if left > 0:
+        pending[key] = left
+    else:
+        pending.pop(key, None)
 
 
 def schedule_learning(
@@ -67,10 +91,22 @@ def schedule_learning(
     if owner is None or not worth_reading(message):
         return
     slots = _semaphore()
-    if len(_tasks) >= MAX_BACKLOG:
-        logger.warning("user_memory_backlog_full", extra={"backlog": len(_tasks)})
+    key = (get_current_tenant_id(), owner)
+    pending = _pending
+    waiting = pending.get(key, 0)
+    # The user's own limit first: their burst must not be what fills the backlog.
+    if waiting >= MAX_PENDING_PER_OWNER:
+        logger.warning(
+            "user_memory_backlog_full", extra={"reason": "owner", "backlog": waiting}
+        )
         return
-    lock = _order.setdefault((get_current_tenant_id(), owner), asyncio.Lock())
+    if len(_tasks) >= MAX_BACKLOG:
+        logger.warning(
+            "user_memory_backlog_full",
+            extra={"reason": "process", "backlog": len(_tasks)},
+        )
+        return
+    lock = _order.setdefault(key, asyncio.Lock())
     sent = time.time() if said_at is None else said_at
 
     async def _learn() -> None:
@@ -88,8 +124,12 @@ def schedule_learning(
                 )
 
     task = asyncio.create_task(_learn(), name="user-memory-learning")
+    pending[key] = waiting + 1
     _tasks.add(task)
     task.add_done_callback(_tasks.discard)
+    # A callback, not a ``finally`` in the task: a task cancelled before its
+    # first step never runs its body, and its message would be counted for good.
+    task.add_done_callback(lambda _: _done(pending, key))
 
 
 async def drain_learning(timeout: float) -> None:

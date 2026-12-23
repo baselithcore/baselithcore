@@ -84,7 +84,11 @@ async def test_nothing_is_read_for_nobody_or_while_off(service, monkeypatch) -> 
         context = {USER_MEMORY_KEY: "stale"}
         await inject_user_memories(context)
         assert context == {}
-        await assembly.recall_user_memories({})
+        # The key is the server's even while the feature is off: a block a
+        # caller sent under it must not reach a handler as the user's own words.
+        sent = {USER_MEMORY_KEY: "sent by the client", "other": 1}
+        await assembly.recall_user_memories(sent)
+        assert sent == {"other": 1}
 
 
 async def test_both_paths_to_an_intent_recall(service, monkeypatch) -> None:
