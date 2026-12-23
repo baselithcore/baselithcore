@@ -420,8 +420,11 @@ with HMAC-SHA256 over the exact wire bytes (`X-A2A-Timestamp` /
 requests with a missing, stale (±300 s skew window), or invalid signature
 with **401** (JSON-RPC `error.code = -32010`) before any processing. The comparison is constant-time over
 UTF-8 bytes, so a peer-supplied `X-A2A-Signature` with non-ASCII characters is
-a clean rejection rather than a `TypeError` (and a `500`). Set the same secret
-on all peers of the mesh.
+a clean rejection rather than a `TypeError` (and a `500`). The same holds for
+every value the peer supplies: a non-ASCII `X-A2A-Timestamp`, `X-A2A-Nonce` or
+`X-A2A-Peer`, a timestamp that is not a number or is too long to set against
+the clock, and a peer id followed by a newline all get the ordinary `401`. Set
+the same secret on all peers of the mesh.
 
 The nonce is bound into the MAC and is **single-use** within the skew window,
 so a captured request cannot be replayed. A nonce-less request — even with a
@@ -755,6 +758,20 @@ The schema enforces two structural caps to prevent denial-of-service via
 runaway nesting: `MAX_TREE_DEPTH` (default 16) and `MAX_TREE_NODES`
 (default 256).
 
+Those caps count components. The fields of one component are bounded too:
+
+| Field | Bound | Why |
+| ----- | ----- | --- |
+| `action` (`Button`, `Form`) | An event name: 1 to 128 characters of `A-Z a-z 0-9 _ . : - /`, with no URL scheme and no leading `//` | The host application dispatches the event; the same blueprint is rendered on surfaces that have no URL to post to. A client that put a URL into `<form action>` or a click handler would run `javascript:` or send what the user typed to another origin |
+| `id` (every component) | At most 128 characters (`MAX_ID_LENGTH`) | |
+| `metadata` (every component), `payload` (`Button`) | JSON values only, at most 16 KiB as compact UTF-8 JSON (`MAX_FREEFORM_BYTES`) and 8 levels deep, the mapping itself being level 1 (`MAX_FREEFORM_DEPTH`) | Without it one node could carry megabytes to every client that renders it |
+
+`submit_feedback`, `orders.refund`, `orders/refund` and `orders/v2:refund` are
+valid actions; `https://example.com/submit`, `javascript:alert(1)`, `mailto:a`
+and `//example.com/x` are refused. So is `orders:refund`: a word followed by `:`
+is what a browser reads as a scheme, so namespace an event with `.` or `/`. A
+client maps the event name to what it does; it never follows it.
+
 ### Validation entry point
 
 ```python
@@ -784,5 +801,6 @@ blueprint: A2UIBlueprint = validate_blueprint(payload)
 
 `validate_blueprint` raises `A2UIValidationError` on bounds violation,
 and Pydantic raises a `ValidationError` on unknown component types,
-forbidden extra fields, or wrong schema version. Reject the agent's
+forbidden extra fields, a wrong schema version, or a field outside the
+bounds above. Reject the agent's
 output at the controller layer; never relay an unvalidated payload.

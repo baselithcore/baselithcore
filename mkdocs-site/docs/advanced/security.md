@@ -2155,6 +2155,16 @@ cached entry.
   only `http`/`https`/`mailto` or relative URLs; `javascript:` / `data:` /
   `vbscript:` (including whitespace/control-char obfuscation) are rejected at
   schema validation, closing the agent-driven XSS path.
+- **An A2UI `action` is an event name, never a URL.** `Button.action` and
+  `Form.action` accept 1 to 128 characters of `A-Z a-z 0-9 _ . : - /` with no
+  URL scheme and no leading `//` (`orders:refund` reads as a scheme and is
+  refused; `orders.refund` is not), so a client that renders the value into a form
+  or a click handler cannot be made to run script or post elsewhere. `id` is
+  capped at 128 characters, and `metadata` / `payload` at 16 KiB of JSON, 8
+  levels deep. See [A2A › A2UI](../core-modules/a2a.md#whitelisted-components).
+- **Malformed A2A signature headers get the ordinary `401`.** A non-ASCII
+  timestamp, nonce, signature or peer id, or a timestamp too long to compare
+  with the clock, is refused like a wrong MAC, never answered with a `500`.
 - **A2A errors say nothing.** An unhandled exception on the dispatch,
   streaming-dispatch or message paths returns a bare JSON-RPC `-32603`
   `"Internal error"` with no `data`. The exception text — psycopg/redis
