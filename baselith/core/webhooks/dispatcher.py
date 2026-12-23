@@ -72,6 +72,9 @@ class _NoCookies(CookiePolicy):
 #: the security scanners quiet without a suppression.
 _JITTER = random.SystemRandom()
 
+#: Delivery records written at the same time (see ``WebhookDispatcher._record``).
+_RECORD_SLOTS = 4
+
 
 class WebhookDispatcher:
     """Delivers signed events to endpoints with retry and dead-lettering."""
@@ -86,6 +89,7 @@ class WebhookDispatcher:
         self._config = config or get_webhook_config()
         self._client = http_client
         self._owns_client = http_client is None
+        self._recording = asyncio.Semaphore(_RECORD_SLOTS)
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
@@ -198,7 +202,7 @@ class WebhookDispatcher:
                 if 200 <= status_code < 300:
                     delivery.status = DeliveryStatus.SUCCESS
                     delivery.completed_at = time.time()
-                    return await self._store.record_delivery(delivery)
+                    return await self._record(delivery)
                 last_error = f"http_{status_code}"
                 # Deterministic client errors (bad signature config, revoked
                 # endpoint, 404) fail identically on every attempt — retrying
@@ -362,4 +366,16 @@ class WebhookDispatcher:
                 "error": error,
             },
         )
-        return await self._store.record_delivery(delivery)
+        return await self._record(delivery)
+
+    async def _record(self, delivery: WebhookDelivery) -> WebhookDelivery:
+        """Write the delivery record, a few at a time.
+
+        The HTTP fan-out is bounded by ``max_connections``; the records it
+        produces were not. A relay batch whose receivers all answer quickly
+        finishes at once, and one database connection per record then filled the
+        pool's waiting queue: the records were refused after the POST had gone
+        out, and the API requests sharing the pool were refused with them.
+        """
+        async with self._recording:
+            return await self._store.record_delivery(delivery)

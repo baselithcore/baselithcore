@@ -115,6 +115,25 @@ async with get_async_cursor() as cur:
   measured on the database clock, so two replicas never deliver the same row at
   once and clock skew cannot hand over a live lease. Keep
   `WEBHOOK_OUTBOX_LEASE_SECONDS` above one event's worst-case delivery time.
+- **A poll that finds nothing due reads the index, not the queue.** The time
+  tests in the `WHERE` clauses of the claim and of the dead-entry purge compare
+  against `now()`; the values that are written (`locked_until`,
+  `next_attempt_at`) still read `clock_timestamp()`. Both are the database
+  clock, a statement apart at most, but `clock_timestamp()` is volatile: Postgres
+  must call it again for every row, so a comparison against it cannot use an
+  index. Measured on Postgres 16 with 300,000 pending rows, none of them due,
+  the claim went from 23,899 buffers and 89.7 ms to 3 buffers and 0.02 ms, per
+  poll and per replica.
+- **One subscriber lookup per `(tenant, event type)` in a batch.** The relay asks
+  `WebhookService.subscribers` once for each pair a claimed batch holds and
+  hands the answer to every row of that pair, instead of asking once per row.
+- **At most 4 rows are settled at a time.** Deleting a delivered row,
+  rescheduling a failed one and burying an exhausted one each take a pooled
+  database connection, and a relay runs no more than 4 of them at once
+  (`_SETTLE_SLOTS` in `baselith/core/webhooks/relay.py`). The reason is the one
+  given for delivery records under
+  [Delivery, retries & dead-lettering](#delivery-retries--dead-lettering); the
+  guarantee is still at least once.
 - **Durable only with `WEBHOOK_STORE=postgres`.** The table comes from migration
   `016_webhook_outbox`. With the `memory` store the outbox queues in-process and
   survives nothing; `cur` is ignored.
@@ -151,6 +170,23 @@ that tenant's payload to the default tenant's subscribers instead.
 `parse_signature_header` (`baselith/core/webhooks/signing.py`) returns the
 parsed `(timestamp, v1)` pair for callers that remember used signatures — the
 header grammar is lenient, so the raw string is not an identity.
+
+`emit` builds the event and hands it to `deliver_event`, which a caller holding
+a `WebhookEvent` can use directly. `service.subscribers(tenant_id, event_type)`
+returns the tenant's endpoints subscribed to an event type, and
+`deliver_event(event, *, endpoints=None)` accepts that list when the caller
+already has it (the outbox relay asks once for a whole batch); left out, the
+subscribers are looked up as before:
+
+```python
+from baselith.core.webhooks import WebhookEvent
+
+event = WebhookEvent(
+    type="chat.completed", tenant_id="acme", data={"conversation_id": "c1"}
+)
+endpoints = await service.subscribers("acme", "chat.completed")
+deliveries = await service.deliver_event(event, endpoints=endpoints)
+```
 
 Framework components emit through the same seam:
 
@@ -338,6 +374,15 @@ headers can neither forge nor shadow them, with or without the setting.
   strict=True)`, so a length mismatch between the two — which would mean a
   delivery got silently dropped or misattributed — raises instead of pairing
   wrong.
+- Delivery records are written at most 4 at a time per dispatcher
+  (`_RECORD_SLOTS` in `baselith/core/webhooks/dispatcher.py`). The HTTP fan-out
+  was already bounded by `WEBHOOK_MAX_CONNECTIONS` and still is; the records it
+  produces were not. An outbox batch whose receivers answer quickly finished all
+  at once and took one pooled database connection per delivery and per row: with
+  50 events and 5 endpoints that filled the pool's waiting queue, so the records
+  were refused after the POST had gone out, and the API requests sharing the
+  pool were refused with them. HTTP concurrency and the delivery guarantees are
+  unchanged.
 
 ## SSRF protection
 

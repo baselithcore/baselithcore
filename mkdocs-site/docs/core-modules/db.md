@@ -892,6 +892,16 @@ could only answer with a seq scan, and strips `steps`, `trajectory`,
 `plugin_data` and `answer` server-side (a 500-run page went from 427 kB to
 94 kB on the wire).
 
+The time tests in the `WHERE` clauses of the user-memory retention sweep and of
+the webhook outbox read `now()`, not `clock_timestamp()`. Both are the database
+clock, but `clock_timestamp()` is volatile, so a comparison against it cannot
+use an index. Measured on Postgres 16: the user-memory retention sweep
+over 500,000 rows went from a sequential scan (26,501 buffers, 124 ms) to a
+bitmap scan of `ix_user_memories_updated_at` (9,012 buffers, 6 ms), and the
+webhook outbox claim with 300,000 pending rows, none of them due, from 23,899
+buffers (89.7 ms) to 3 (0.02 ms); see
+[Webhooks › Transactional outbox](webhooks.md#transactional-outbox-webhook_outbox_enabled).
+
 To override the limit for specific long-running operations (e.g. migrations), run the following inside that transaction:
 
 ```sql

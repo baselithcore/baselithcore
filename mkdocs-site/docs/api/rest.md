@@ -319,8 +319,12 @@ GET /v1/webhooks/deliveries?limit=50&cursor=eyJvZmZzZXQiOjUwfQ
 | `GET /approvals` | `pending` | newest first; keyset cursor on `(updated_at, run_id)` |
 
 `GET /approvals` lists only runs whose status is `awaiting_approval` (crash
-recovery rows are never scanned) and loads only the page's checkpoints,
-concurrently. Its cursor is a keyset, so a decision landing between two page
+recovery rows are never scanned) and loads only the page's checkpoints. It reads
+them through `load_checkpoints`
+(`baselith/core/orchestration/checkpoint_projection.py`): one
+`run_id = ANY(...)` statement on a store that implements `load_many` (the
+Postgres store), instead of one statement and one pooled connection per run. A
+run that cannot be read is left out of the page rather than failing it. Its cursor is a keyset, so a decision landing between two page
 fetches — which removes that run from the listing — never makes the next page
 skip or repeat an entry. The listing covers the 500 most recent pending runs;
 a fuller backlog logs `approvals_listing_window_full`.

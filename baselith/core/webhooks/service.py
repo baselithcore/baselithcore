@@ -17,6 +17,7 @@ in.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from typing import Any
 
 from pydantic import SecretStr
@@ -150,13 +151,29 @@ class WebhookService:
         event = WebhookEvent(type=event_type, tenant_id=tenant_id, data=data)
         return await self.deliver_event(event)
 
-    async def deliver_event(self, event: WebhookEvent) -> list[WebhookDelivery]:
+    async def subscribers(
+        self, tenant_id: str, event_type: str
+    ) -> list[WebhookEndpoint]:
+        """The endpoints of ``tenant_id`` subscribed to ``event_type``."""
+        return await self._store.endpoints_for_event(tenant_id, event_type)
+
+    async def deliver_event(
+        self,
+        event: WebhookEvent,
+        *,
+        endpoints: Sequence[WebhookEndpoint] | None = None,
+    ) -> list[WebhookDelivery]:
         """Deliver an already-built ``event`` to its tenant's subscribers.
+
+        ``endpoints`` is the answer of :meth:`subscribers` when the caller
+        already has it (the relay asks once for a whole batch); left out, it is
+        looked up here.
 
         Raises whatever the store raises (for instance an unreachable
         database): the outbox relay relies on that to reschedule the row.
         """
-        endpoints = await self._store.endpoints_for_event(event.tenant_id, event.type)
+        if endpoints is None:
+            endpoints = await self.subscribers(event.tenant_id, event.type)
         if not endpoints:
             return []
         results = await asyncio.gather(

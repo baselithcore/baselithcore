@@ -254,3 +254,83 @@ class TestDepthGauge:
         await relay.stop()
 
         assert _rows("dead") == 1
+
+
+class TestRelayDatabaseFootprint:
+    """A batch must not take one connection per row, per endpoint, per lookup."""
+
+    async def test_one_subscriber_lookup_per_event_type_in_a_batch(self) -> None:
+        service, outbox = await _service(_ok)
+        for _ in range(12):
+            await service.publish("a.b", {}, tenant_id="default")
+        store = service._store
+        real, calls = store.endpoints_for_event, []
+
+        async def counted(tenant_id: str, event_type: str) -> Any:
+            calls.append((tenant_id, event_type))
+            return await real(tenant_id, event_type)
+
+        store.endpoints_for_event = counted  # type: ignore[method-assign]
+        assert await _relay(service, outbox).drain_once() == 12
+        assert calls == [("default", "a.b")]
+        assert await outbox.count() == 0
+
+    async def test_a_failed_lookup_reschedules_every_row_that_asked(self) -> None:
+        service, outbox = await _service(_ok)
+        for _ in range(3):
+            await service.publish("a.b", {}, tenant_id="default")
+
+        async def down(tenant_id: str, event_type: str) -> Any:
+            raise ConnectionError("database unreachable")
+
+        service._store.endpoints_for_event = down  # type: ignore[method-assign]
+        assert await _relay(service, outbox).drain_once() == 3
+        assert await outbox.count() == 3  # nothing delivered, nothing dropped
+
+    async def test_records_and_settlements_take_a_bounded_number_of_slots(
+        self,
+    ) -> None:
+        from baselith.core.webhooks import dispatcher as dispatcher_module
+        from baselith.core.webhooks import relay as relay_module
+
+        service, outbox = await _service(_ok)
+        for _ in range(40):
+            await service.publish("a.b", {}, tenant_id="default")
+        live = {"record": 0, "settle": 0}
+        peak = {"record": 0, "settle": 0}
+
+        def tracked(kind: str, call: Any) -> Any:
+            async def run(*args: Any, **kwargs: Any) -> Any:
+                live[kind] += 1
+                peak[kind] = max(peak[kind], live[kind])
+                try:
+                    await asyncio.sleep(0)  # let every other row reach this point
+                    await asyncio.sleep(0)
+                    return await call(*args, **kwargs)
+                finally:
+                    live[kind] -= 1
+
+            return run
+
+        store = service._store
+        store.record_delivery = tracked("record", store.record_delivery)  # type: ignore[method-assign]
+        outbox.complete = tracked("settle", outbox.complete)  # type: ignore[method-assign]
+        assert await _relay(service, outbox).drain_once() == 40
+        assert 1 <= peak["record"] <= dispatcher_module._RECORD_SLOTS
+        assert 1 <= peak["settle"] <= relay_module._SETTLE_SLOTS
+        assert await outbox.count() == 0
+
+
+class TestTimeTestsCanUseAnIndex:
+    """A comparison against a volatile clock read scans the whole table."""
+
+    def test_no_where_clause_compares_against_clock_timestamp(self) -> None:
+        from baselith.core.services.user_memory import store_postgres as memories
+        from baselith.core.webhooks import outbox_postgres as queue
+
+        due = queue._CLAIM.split("UPDATE webhook_outbox", 1)[0]
+        for where in (due, queue._PURGE_DEAD, memories._PURGE):
+            assert "clock_timestamp()" not in where
+            assert "EXTRACT(EPOCH FROM now())::float8" in where
+        # What is written is still the wall clock of the statement.
+        assert "clock_timestamp()" in queue._CLAIM.split("UPDATE webhook_outbox", 1)[1]

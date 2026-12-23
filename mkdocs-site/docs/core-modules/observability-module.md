@@ -814,6 +814,14 @@ that arrive together share one transaction and one `fsync`
 (`AUDIT_BATCH_SIZE`, `AUDIT_BATCH_LINGER_MS`, `AUDIT_QUEUE_SIZE`, with back-pressure
 when the queue is full); see [Group commit](audit-trail.md#group-commit).
 
+Each group commit brings the truncation checkpoint up to the chain
+(`reconcile` in `baselith/core/observability/audit_checkpoint.py`), which starts by
+reading the chain's bounds. They are read with two scalar subqueries,
+`(SELECT MIN(seq) FROM audit_log)` and `(SELECT MAX(seq) FROM audit_log)`, each
+an index seek. A single `SELECT MIN(seq), MAX(seq)` returns the same two numbers,
+but SQLite answers it by scanning the table: measured on 300,000 rows in an
+in-memory SQLite, the read went from 5.5 ms to 0.005 ms per group commit.
+
 The tool path has three members of `AuditEventType`. `TOOL_INVOKE`
 (`tool.invoke`) and `TOOL_BLOCKED` (`tool.blocked`) are written by the
 orchestration enforcement chokepoint, one per gated tool call.

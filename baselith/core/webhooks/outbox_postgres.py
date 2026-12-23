@@ -8,8 +8,8 @@ row-level-security policy as the other webhook tables.
 Claiming uses ``FOR UPDATE SKIP LOCKED`` plus a lease, so any number of relays
 (every API replica) drain the same table without delivering a row twice at the
 same time. Every "is it due / is the lease over" test runs on the database
-clock (``clock_timestamp()``), so clock skew between replicas cannot hand a
-live lease to a second relay.
+clock, so clock skew between replicas cannot hand a live lease to a second
+relay.
 """
 
 from __future__ import annotations
@@ -25,9 +25,13 @@ from baselith.core.webhooks.outbox import OutboxEntry, OutboxState
 
 __all__ = ["PostgresOutbox"]
 
-# Every clock read below is the database's own, in epoch seconds
-# (``EXTRACT(EPOCH FROM clock_timestamp())``), spelled out in each statement:
-# the SQL is static text, never assembled from parts.
+# Every clock read below is the database's own, in epoch seconds, spelled out
+# in each statement: the SQL is static text, never assembled from parts. A value
+# that is *written* reads ``clock_timestamp()``; a value a ``WHERE`` *compares
+# against* reads ``now()``. Both are the database clock, a statement apart at
+# most, but ``clock_timestamp()`` is volatile: the planner must call it again
+# for every row, so a comparison against it can never use an index and the
+# claim becomes a scan of the whole queue whenever nothing is due.
 _INSERT = """
 INSERT INTO webhook_outbox
     (id, tenant_id, event_type, payload, status, attempts, next_attempt_at, created_at)
@@ -40,9 +44,9 @@ _CLAIM = """
 WITH due AS (
     SELECT id FROM webhook_outbox
     WHERE status = 'pending'
-      AND next_attempt_at <= EXTRACT(EPOCH FROM clock_timestamp())
+      AND next_attempt_at <= EXTRACT(EPOCH FROM now())::float8
       AND (locked_until IS NULL
-           OR locked_until <= EXTRACT(EPOCH FROM clock_timestamp()))
+           OR locked_until <= EXTRACT(EPOCH FROM now())::float8)
     ORDER BY next_attempt_at
     LIMIT %s
     FOR UPDATE SKIP LOCKED
@@ -71,7 +75,7 @@ _PURGE_DEAD = """
 DELETE FROM webhook_outbox WHERE id IN (
     SELECT id FROM webhook_outbox
     WHERE status = 'dead'
-      AND created_at < EXTRACT(EPOCH FROM clock_timestamp()) - %s
+      AND created_at < EXTRACT(EPOCH FROM now())::float8 - %s
     LIMIT %s
 )
 """

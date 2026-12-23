@@ -1630,7 +1630,13 @@ Summaries deliberately omit the heavy fields (`trajectory`, `steps`,
 them. The Postgres store strips them in SQL (`data - 'steps' - …`), shipping
 only the trajectory's length, and appends its `tenant_id` / `status` filters
 only when given so a prepared statement's generic plan can still use the
-tenant index. Both shipped stores implement it natively (Postgres orders by
+tenant index. The statement selects the page first, in a subquery that orders by
+`updated_at` and applies the limit, and projects only those rows; written flat,
+Postgres evaluated the projection below the sort and so read and decoded the
+document of every run the filters matched in order to keep one page. Measured on
+Postgres 16 with 2,000 runs holding large documents, one tenant and a page of
+50: 13,522 buffers and 18.5 ms before, 1,372 buffers and 1.9 ms after, the same
+rows in the same order. Both shipped stores implement it natively (Postgres orders by
 `updated_at` and filters server-side); a store without the method degrades to
 its resumable ids loaded individually, so protocol-only stores still answer.
 An unset `tenant_id` on a row is treated as the `default` tenant, matching the
@@ -2050,7 +2056,11 @@ and the `/approvals` API. Set it to `false` to run without checkpointing:
   (admin Basic Auth):
     - `GET /approvals` — runs paused `awaiting_approval` (tool, category,
       query, tenant). Each entry's `pending_approval` carries `tool_name`,
-      `args_digest` and the `args_preview` the reviewer reads.
+      `args_digest` and the `args_preview` the reviewer reads. The page's runs
+      are loaded through `load_checkpoints`: one `run_id = ANY(...)` statement
+      on a store with `load_many`, not one statement and one pooled connection
+      per run; a run that cannot be read is left out of the page instead of
+      failing it.
     - `POST /approvals/{run_id}/decision` — record
       `{"approved": true|false, "tool_name": ..., "args_digest": ..., "approver": ..., "reason": ...}`.
       Echo the listing's `tool_name` and `args_digest` so the decision binds to
