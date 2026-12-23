@@ -194,7 +194,9 @@ services:
     ports:
       - '127.0.0.1:6379:6379'
     volumes:
-      - redis_data:/data
+      # Not /data: the image starts Redis with `--dir /var/lib/falkordb/data`, so
+      # a volume on /data stays empty and the data dies with the container.
+      - redis_data:/var/lib/falkordb/data
     healthcheck:
       # An empty REDISCLI_AUTH would still send AUTH "" (noisy error on a
       # password-less server), so drop it when no password is configured.

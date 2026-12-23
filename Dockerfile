@@ -364,7 +364,9 @@ for repo in sorted(cache.glob("models--*")):
     if pickled.is_symlink():
         blob = pickled.resolve()
         pickled.unlink()
-        blob.unlink()
+        # missing_ok: two snapshots can link the same blob, so a second pass
+        # (or a re-run of this layer on a warm cache) finds it already gone.
+        blob.unlink(missing_ok=True)
     print(f"[docker] {repo.name}: model.safetensors linked into main; no pickled copy left")
 
 # The invariant, checked rather than assumed: every weight blob in the cache is
@@ -381,7 +383,8 @@ for repo in sorted(cache.glob("models--*")):
     orphans += [
         blob
         for blob in (repo / "blobs").iterdir()
-        if blob.stat().st_size > 50 * 2**20 and blob.resolve() not in reachable
+        # exists(): a dangling entry (a blob unlinked above) has no size to stat.
+        if blob.exists() and blob.stat().st_size > 50 * 2**20 and blob.resolve() not in reachable
     ]
 if orphans:
     print(

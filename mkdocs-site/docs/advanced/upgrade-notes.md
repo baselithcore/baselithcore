@@ -46,6 +46,69 @@ What a running deployment can notice. Only item 2 may ask something of you.
 
 ---
 
+## Copy the FalkorDB data out before you recreate its container
+
+**Every Compose deployment that runs FalkorDB.** Do this before anything that recreates the
+container: this upgrade, `docker compose down`, a change to its environment.
+
+The compose files mounted the volume on `/data`, but the image keeps its files in
+`/var/lib/falkordb/data`. The volume stayed empty and the knowledge graph, the job queue
+and the token revocations lived inside the container: a restart kept them, recreating the
+container deleted them. The volume is now mounted where the data is. The new mount starts
+empty, so carry the data over **with the old files still in place**:
+
+```bash
+export COMPOSE_FILE=compose.prod.yaml
+alias stack='docker compose --env-file configs/.env.production'
+
+# 1. Before updating the checkout: stop the writers, save, copy out
+stack stop api worker
+stack exec falkordb redis-cli DBSIZE          # write the numbers down
+stack exec falkordb redis-cli GRAPH.LIST
+stack exec falkordb redis-cli SAVE
+stack cp falkordb:/var/lib/falkordb/data ./falkordb-backup
+ls -l ./falkordb-backup/dump.rdb              # must exist, and not be empty
+
+# 2. Update the checkout, set APP_BASE_URL (next section), then fill the new
+#    volume before Redis starts
+stack stop falkordb
+stack create falkordb
+stack cp ./falkordb-backup/. falkordb:/var/lib/falkordb/data/
+stack up -d falkordb
+stack exec falkordb redis-cli DBSIZE          # the same numbers
+stack exec falkordb redis-cli GRAPH.LIST
+
+# 3. Start the rest
+stack up -d
+```
+
+With `compose.yaml` and `docker-compose.core.yml` the service is called `redis`, and the
+steps are the same. In `compose.prod.yaml` the volume has a new name, `falkordb_state`.
+**Check your backups**: a job that archived the old volume, or copied `/data/dump.rdb`,
+saved nothing.
+
+---
+
+## The production stack needs a public URL, and the gateway starts
+
+Only for `compose.prod.yaml` and the Helm chart.
+
+1. **`APP_BASE_URL` is required by `compose.prod.yaml`.** With `AUTH_REQUIRED=true` the API
+   already refused to start in production without a JWT issuer and audience; the stack now
+   says so before it starts anything. Set it to the public URL (`https://host`, no trailing
+   slash). Values you already have in `JWT_ISSUER` and `JWT_AUDIENCE` still win.
+2. **The Helm chart sets `APP_BASE_URL` from the first ingress host**, only for
+   `APP_ENV=production` with `AUTH_REQUIRED=true`. A release that starts today because
+   `BASELITH_ALLOW_UNBOUND_JWT` is in its Secret or `extraEnv` now gets bound tokens, and
+   its users sign in again once. Put that flag under `config` to keep the old behaviour.
+3. **The nginx gateway gets the `CHOWN` capability**, without which it exits at startup, and
+   resolves the API again after its container is recreated instead of answering 502.
+4. **Do not set `REDIS_APPENDONLY=yes` on a volume that holds data** before reading
+   [how to switch it on](redis-tiering.md#turning-on-the-append-only-file): restarted that
+   way, Redis comes up empty.
+
+---
+
 ## Scheduled workflows run on one replica
 
 Only with `WORKFLOWS_SCHEDULER_ENABLED=true` and `CACHE_BACKEND=redis`. Each process with

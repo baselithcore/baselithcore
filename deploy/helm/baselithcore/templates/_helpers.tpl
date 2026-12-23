@@ -221,6 +221,32 @@ whether the host is covered by an ``ingress.tls`` entry.
 {{- end -}}
 
 {{/*
+Public URL of the release, from the first ingress host; empty when there is none.
+
+`APP_ENV=production` with `AUTH_REQUIRED=true` and no JWT issuer/audience is a
+hard startup abort (baselith/core/api/startup_checks.py), and the application
+derives both claims from APP_BASE_URL. Rendered for that combination only: on a
+release that starts without it, adding the claims would turn strict validation
+on and refuse the tokens already issued. A JWT_ISSUER / JWT_AUDIENCE /
+APP_BASE_URL in the Secret or in extraEnv still wins, both are read after the
+ConfigMap. A wildcard host is not an address, so it is skipped.
+*/}}
+{{- define "baselithcore.appBaseUrl" -}}
+{{- $config := .Values.config -}}
+{{- $bound := or (hasKey $config "APP_BASE_URL") (hasKey $config "BASELITH_ALLOW_UNBOUND_JWT") -}}
+{{- $strict := and (eq (toString $config.APP_ENV) "production") (eq (toString $config.AUTH_REQUIRED) "true") -}}
+{{- if and .Values.ingress.enabled $strict (not $bound) -}}
+{{- $url := "" -}}
+{{- range (include "baselithcore.allowOrigins" . | fromJsonArray) -}}
+{{- if and (not $url) (not (contains "*" .)) -}}
+{{- $url = . -}}
+{{- end -}}
+{{- end -}}
+{{- $url -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 Non-secret env, shared by the ConfigMap the pods read and the hook-scoped copy
 the migration Job reads, so the two can never drift.
 */}}
@@ -233,6 +259,9 @@ TRUSTED_HOSTS: {{ include "baselithcore.trustedHosts" . | quote }}
 {{- end }}
 {{- if and (not (hasKey .Values.config "ALLOW_ORIGINS")) .Values.ingress.enabled }}
 ALLOW_ORIGINS: {{ include "baselithcore.allowOrigins" . | quote }}
+{{- end }}
+{{- with (include "baselithcore.appBaseUrl" .) }}
+APP_BASE_URL: {{ . | quote }}
 {{- end }}
 {{- if and .Values.database.poolMaxSize (not (hasKey .Values.config "DB_POOL_MAX_SIZE")) }}
 DB_POOL_MAX_SIZE: {{ .Values.database.poolMaxSize | quote }}

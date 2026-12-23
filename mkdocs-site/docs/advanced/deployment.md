@@ -207,8 +207,10 @@ services:
     # (`openssl rand -hex 32`), or percent-encode it.
     # Passed via REDIS_ARGS (not a command override) so the image's default
     # entrypoint keeps loading the FalkorDB graph module.
+    # REDIS_APPENDONLY=yes turns the append-only file on. New volumes only:
+    # see redis-tiering.md before setting it on a volume that holds data.
     environment:
-      - REDIS_ARGS=--requirepass ${REDIS_PASSWORD:?REDIS_PASSWORD must be set}
+      - REDIS_ARGS=--requirepass ${REDIS_PASSWORD:?REDIS_PASSWORD must be set} --appendonly ${REDIS_APPENDONLY:-no}
       # redis-cli reads REDISCLI_AUTH: the healthcheck authenticates without
       # the password on its command line.
       - REDISCLI_AUTH=${REDIS_PASSWORD}
@@ -219,7 +221,9 @@ services:
     ports:
       - "127.0.0.1:6379:6379"
     volumes:
-      - falkordb_data:/data
+      # Not /data: the image starts Redis with `--dir /var/lib/falkordb/data`, so
+      # a volume on /data stays empty and the data dies with the container.
+      - falkordb_state:/var/lib/falkordb/data
     networks:
       - app_net
     security_opt:
@@ -371,10 +375,13 @@ services:
     # and `user nginx;` (deploy/nginx/nginx.conf) makes it fork its workers as
     # an unprivileged user, which needs SETUID/SETGID. Without them nginx exits
     # at startup with "setgid(101) failed (1: Operation not permitted)".
+    # CHOWN: the master chowns its temp dirs on the /var/cache/nginx tmpfs
+    # to the worker user at startup; without it nginx exits there.
     cap_add:
       - NET_BIND_SERVICE  # bind :80 as a non-root worker
       - SETGID            # master -> worker privilege drop
       - SETUID
+      - CHOWN             # temp dirs on the tmpfs -> worker user
     tmpfs:
       - /var/cache/nginx
       - /var/run
@@ -433,7 +440,7 @@ services:
     restart: unless-stopped
 
 volumes:
-  falkordb_data:
+  falkordb_state:
   postgres_data:
   qdrant_data:
   prometheus_data:
@@ -1131,7 +1138,10 @@ mounts.
 ```bash
 # Fill in the production env file. Both api and worker read it via
 # `env_file: configs/.env.production`; the preflight requires DB_HOST,
-# DB_PASSWORD, SECRET_KEY (>= 32 chars), SANDBOX_DOCKER_HOST and SANDBOX_CERTS_DIR.
+# DB_PASSWORD, SECRET_KEY (>= 32 chars), APP_BASE_URL, SANDBOX_DOCKER_HOST and
+# SANDBOX_CERTS_DIR. APP_BASE_URL is the public https URL: with AUTH_REQUIRED=true
+# the api refuses to start in production unless the JWT issuer/audience are
+# bound, and both are derived from it (explicit JWT_ISSUER/JWT_AUDIENCE win).
 $EDITOR configs/.env.production
 
 # Run preflight checks (required vars, sandbox certs, external daemon reachability)
@@ -1141,13 +1151,41 @@ $EDITOR configs/.env.production
 export COMPOSE_FILE=compose.prod.yaml
 
 # Start all services. --env-file feeds compose interpolation
-# (DB_PASSWORD, REDIS_PASSWORD, QDRANT_API_KEY, SANDBOX_DOCKER_HOST,
-#  SANDBOX_CERTS_DIR, SENTRY_DSN)
+# (DB_PASSWORD, REDIS_PASSWORD, QDRANT_API_KEY, APP_BASE_URL,
+#  SANDBOX_DOCKER_HOST, SANDBOX_CERTS_DIR, SENTRY_DSN)
 docker compose --env-file configs/.env.production up -d
+
+# Once the api is healthy (it runs the core Alembic migrations at boot), build
+# the enabled plugins' own tables, then restart so the plugins that booted
+# against a missing schema initialise again. Repeat after every upgrade and
+# after enabling a plugin. The exit code is the number of plugins that failed.
+docker compose --env-file configs/.env.production exec api baselith plugin schema-init
+docker compose --env-file configs/.env.production restart api worker
 
 # Verify status
 docker compose ps
 ```
+
+!!! note "Plugin schemas are a deploy step in Compose"
+    The Helm chart (`database.pluginSchemaInit`) can run
+    [`baselith plugin schema-init`](../api/cli.md#plugin-schema-init-build-plugin-schemas-at-deploy-time)
+    for you; `compose.prod.yaml` does not, because the serving process must not
+    hold DDL. Skip it and every plugin that keeps its own tables fails at its
+    first query (`relation ... does not exist`).
+
+!!! note "Shipping the tree with `git archive`"
+    `.gitattributes` excludes `/tests/`, `/benchmarks/`, `/.github/` and
+    `/.devcontainer/` from archives, anchored at the root. A plugin's own
+    `tests/` directory is part of the tree its `integrity_sha256` covers, so an
+    archive that drops it makes the plugin fail its integrity check on the
+    target.
+
+!!! note "Recreating the api behind the gateway"
+    The gateway resolves `api` through Docker's embedded DNS
+    (`resolver 127.0.0.11` plus `server api:8000 resolve` in
+    `deploy/nginx/nginx.conf`), so `docker compose up -d api` recreating the
+    container at a new address does not leave nginx answering `502` until it
+    is restarted.
 
 ---
 
@@ -1866,15 +1904,19 @@ find "${BACKUP_DIR}" -name "backup_*.sql.gz" -mtime +30 -delete
 
 ### Redis Backups
 
-Redis AOF provides automatic persistence. Manual snapshots:
+The data directory of the FalkorDB image is `/var/lib/falkordb/data`, not `/data`:
 
 ```bash
-# Trigger manual snapshot (add -a "$REDIS_PASSWORD" when --requirepass is armed)
-docker compose exec falkordb redis-cli BGSAVE
+# Write a snapshot and wait for it (redis-cli authenticates through REDISCLI_AUTH)
+docker compose exec falkordb redis-cli SAVE
 
-# Copy RDB file
-docker compose cp falkordb:/data/dump.rdb ./backups/redis/
+# Copy it out
+docker compose cp falkordb:/var/lib/falkordb/data/dump.rdb ./backups/redis/
 ```
+
+`SAVE` blocks Redis while it writes. On a large graph use `BGSAVE` and wait until
+`redis-cli LASTSAVE` changes before copying. A backup job that archives the volume must
+name `falkordb_state` (`redis_data` in `compose.yaml`).
 
 ### Application State Backups
 

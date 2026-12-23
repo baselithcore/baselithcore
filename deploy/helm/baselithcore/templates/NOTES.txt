@@ -23,6 +23,15 @@ WARNING: secrets.create=true but no secrets.data provided. Set SECRET_KEY (and
 DB/LLM credentials) via --set-string secrets.data.SECRET_KEY=... or, preferably,
 point secrets.existingSecret at a Secret managed by External Secrets / Vault.
 {{- end }}
+{{- $cfg := .Values.config }}
+{{- if and (eq (toString $cfg.APP_ENV) "production") (eq (toString $cfg.AUTH_REQUIRED) "true") (not (include "baselithcore.appBaseUrl" .)) (not (or $cfg.APP_BASE_URL (and $cfg.JWT_ISSUER $cfg.JWT_AUDIENCE) $cfg.BASELITH_ALLOW_UNBOUND_JWT)) }}
+
+WARNING: nothing in the chart values binds the tokens to this deployment, and
+in production the API refuses to start without a JWT issuer and audience. Set
+config.APP_BASE_URL to the public URL of the release (the chart derives it from
+the first ingress host when the ingress is on), unless the Secret or extraEnv
+already carries APP_BASE_URL or JWT_ISSUER and JWT_AUDIENCE.
+{{- end }}
 {{- if not .Values.autoscaling.enabled }}
 
 Autoscaling disabled: running {{ .Values.replicaCount }} fixed replica(s).
