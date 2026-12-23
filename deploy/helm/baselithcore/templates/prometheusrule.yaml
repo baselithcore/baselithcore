@@ -130,10 +130,12 @@ spec:
         # changing.
         #
         # The streaming routes are excluded, and that is not tidiness. The
-        # events route is matched as `/runs/.*/events` rather than by its
-        # literal template: the label value is `/runs/{run_id}/events`, and a
-        # PromQL string literal rejects `\{`, so escaping the braces for RE2 is
-        # not available — the wildcard also survives a rename of the path param.
+        # events routes (`/runs/…`, `/agent/runs/…` and their `/v1` aliases) are
+        # matched with a wildcard rather than by their literal templates: the
+        # label value is `/runs/{run_id}/events`, and a PromQL string literal
+        # rejects `\{`, so escaping the braces for RE2 is not available — the
+        # wildcard also survives a rename of the path param. A matcher is
+        # anchored at both ends, so every prefix has to be spelled out.
         # They are instrumented like everything else and they are *designed* to
         # stay open for minutes, so a deployment serving one stream and ten
         # probes has a slow ratio near 10% while behaving perfectly. Health
@@ -144,8 +146,8 @@ spec:
           expr: |-
             (
               1 - (
-                (sum(rate(http_request_duration_seconds_bucket{namespace="{{ $ns }}",le="1.0",route!~"/chat/stream|/v1/chat/stream|/runs/.*/events|/mcp"}[10m])) or vector(0))
-                / clamp_min(sum(rate(http_request_duration_seconds_count{namespace="{{ $ns }}",route!~"/chat/stream|/v1/chat/stream|/runs/.*/events|/mcp"}[10m])), 1)
+                (sum(rate(http_request_duration_seconds_bucket{namespace="{{ $ns }}",le="1.0",route!~"/chat/stream|/v1/chat/stream|(/v1)?(/agent)?/runs/.*/events|/mcp"}[10m])) or vector(0))
+                / clamp_min(sum(rate(http_request_duration_seconds_count{namespace="{{ $ns }}",route!~"/chat/stream|/v1/chat/stream|(/v1)?(/agent)?/runs/.*/events|/mcp"}[10m])), 1)
               )
             ) > {{ $t.httpSlowRatio }}
           for: 15m
