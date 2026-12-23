@@ -181,7 +181,7 @@ SEEDS: dict[str, dict[str, Any]] = {
     },
     "user_memory_settings": {
         "key": "user_id",
-        "row": {"user_id": MARKER, "updated_at": 1.0},
+        "row": {"user_id": MARKER, "enabled": True, "updated_at": 1.0},
     },
 }
 

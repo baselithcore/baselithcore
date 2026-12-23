@@ -265,3 +265,17 @@ def test_adoption_revision_is_irreversible_by_design(monkeypatch) -> None:
     assert ("interactions", "tenant_id") in created["columns"]
     assert ("feedback", "tenant_id") in created["columns"]
     assert not any(s.startswith(("DROP", "DELETE", "TRUNCATE")) for s in upgrade)
+
+
+def test_no_index_holds_the_text_of_a_feedback_question(monkeypatch) -> None:
+    """A btree entry over 2,704 bytes is refused, and the feedback with it."""
+    on_query: set[str] = set()
+    for module in MIGRATIONS:
+        for stmt in _run(module, "upgrade", monkeypatch):
+            on_query -= set(_DROP_INDEX.findall(stmt))
+            match = re.search(
+                r"(\w+) ON chat_feedback ?\(([^)]*\bquery\b[^)]*)\)", stmt
+            )
+            if match:
+                on_query.add(match.group(1))
+    assert on_query == set()

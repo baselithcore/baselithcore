@@ -15,6 +15,16 @@ v0.4.0 module moves, see the [Migration Guide](migration-guide.md).
 
 ---
 
+## Feedback on a long question is stored
+
+Migration `021_drop_feedback_query_idx` drops two indexes on `chat_feedback` that refused
+a question over about 2,700 bytes: the feedback passed validation and then failed. No
+query of ours used them. Dropping them needs an exclusive lock for a moment and does not
+depend on the size of the table. If a query **of yours** looks feedback up by its exact
+text, give it an index on `md5(query)`. A downgrade does not put the two back.
+
+---
+
 ## An MCP server that only reads must say so; a release needs its version in the tree
 
 Changes a running deployment can notice. The first four ask something of some

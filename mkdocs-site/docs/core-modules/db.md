@@ -871,6 +871,7 @@ Checked with `EXPLAIN (ANALYZE, BUFFERS)` against a seeded
 | Query | Index |
 | ----- | ----- |
 | Feedback list / analytics (`tenant_id = ? [AND timestamp >= ?] ORDER BY timestamp DESC LIMIT`) | `idx_chat_feedback_tenant_timestamp` |
+| Feedback analytics by question (`tenant_id = ? GROUP BY query`) | none on `query`, on purpose (see below) |
 | Document rollup (`… AND sources IS NOT NULL`) | `idx_chat_feedback_tenant_sources` (partial) |
 | Interactions by session | `idx_interactions_tenant_session_ts` |
 | Webhook deliveries per tenant | `ix_webhook_deliveries_tenant_created` |
@@ -882,6 +883,14 @@ Checked with `EXPLAIN (ANALYZE, BUFFERS)` against a seeded
 | User-memory retention sweep (`updated_at < ?`, all tenants) | `ix_user_memories_updated_at` (migration 020) |
 | Tool-ledger retention sweep | `ix_tool_invocations_created_at`, via a redundant `created_at` bound (see below) |
 | Checkpoint run listing (`tenant_id = ?`) | `idx_agent_checkpoints_resumable` |
+
+`chat_feedback.query` is deliberately **not** indexed either. It holds a question
+of up to 8,000 characters and a btree entry cannot exceed 2,704 bytes, so until
+migration `021_drop_feedback_query_idx` feedback on a long question passed
+validation and then failed to insert. No statement looks a question up by its
+text, and the analytics grouping chose the same plan with and without the two
+indexes that migration drops. Do not index a column of free text whole: use a
+digest or a bounded prefix.
 
 `updated_at` is deliberately **not** indexed on `tool_invocations` or
 `agent_checkpoints`: it is rewritten on every tool completion and every
