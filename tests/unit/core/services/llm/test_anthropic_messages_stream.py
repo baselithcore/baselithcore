@@ -91,7 +91,6 @@ def _provider(turns: list[_Stream]):
         manager.__aexit__ = AsyncMock(return_value=False)
         managers.append(manager)
     client.messages.stream.side_effect = managers
-    client.messages.create = AsyncMock(return_value=turns[0]._final)
     with patch(
         "baselith.core.services.llm.providers.anthropic_provider.anthropic"
     ) as mock_anthropic:
@@ -168,7 +167,9 @@ async def test_tool_calls_are_delivered_whole_never_as_text() -> None:
 async def test_the_request_is_the_one_the_buffered_turn_sends() -> None:
     """Same messages, system, tools and cache markers: one prompt prefix."""
     final = final_message([TextBlock(type="text", text="ok")])
-    provider, client = _provider([_Stream([text_delta("ok")], final)])
+    provider, client = _provider(
+        [_Stream([text_delta("ok")], final), _Stream([], final)]
+    )
     # A tool block large enough to earn its own cache breakpoint.
     big_tool = LLMToolSpec(
         name="clock", description="x" * 5000, parameters={"type": "object"}
@@ -179,8 +180,7 @@ async def test_the_request_is_the_one_the_buffered_turn_sends() -> None:
         HISTORY, MODEL, tools=[big_tool], system="be brief"
     )
 
-    streamed = client.messages.stream.call_args.kwargs
-    buffered = client.messages.create.call_args.kwargs
+    streamed, buffered = (c.kwargs for c in client.messages.stream.call_args_list)
     for key in ("model", "messages", "system", "tools", "tool_choice"):
         assert streamed[key] == buffered[key], key
     assert streamed["tools"][-1]["cache_control"] == {"type": "ephemeral"}

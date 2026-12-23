@@ -246,6 +246,31 @@ def _status_code(exc: BaseException) -> int | None:
     return status
 
 
+#: The status each Anthropic error type stands for. An error that ends a stream
+#: arrives after the ``200`` that opened it, so the type in the event is the only
+#: place that says whether it was a throttle, an outage or a bad request.
+_STREAM_ERROR_STATUS: dict[str, int] = {
+    "invalid_request_error": 400,
+    "authentication_error": 401,
+    "billing_error": 402,
+    "permission_error": 403,
+    "not_found_error": 404,
+    "request_too_large": 413,
+    "rate_limit_error": 429,
+    "api_error": 500,
+    "timeout_error": 504,
+    "overloaded_error": 529,
+}
+
+
+def _stream_error_status(exc: BaseException) -> int | None:
+    """The status an error event inside a ``200`` stream stands for."""
+    body = getattr(exc, "body", None)
+    error = body.get("error") if isinstance(body, dict) else None
+    kind = error.get("type") if isinstance(error, dict) else None
+    return _STREAM_ERROR_STATUS.get(kind) if isinstance(kind, str) else None
+
+
 def safe_error_text(exc: BaseException) -> str:
     """A description of *exc* that can never carry a body, prompt or header.
 
@@ -294,13 +319,17 @@ def map_provider_exception(
     names = _class_names(exc)
 
     # Timeout before connection: both SDKs nest APITimeoutError under
-    # APIConnectionError, so the broader check would swallow it.
-    if "APITimeoutError" in names or isinstance(exc, TimeoutError):
+    # APIConnectionError, so the broader check would swallow it. The SDKs wrap
+    # what fails before the response; while a stream is read, httpx's own
+    # classes come through (``TimeoutException`` under ``TransportError``).
+    if names & {"APITimeoutError", "TimeoutException"} or isinstance(exc, TimeoutError):
         return LLMTimeoutError(message)
-    if "APIConnectionError" in names:
+    if names & {"APIConnectionError", "TransportError"}:
         return LLMConnectionError(message)
 
     status = _status_code(exc)
+    if status is not None and status < 400:
+        status = _stream_error_status(exc)
     if status == 429 or "RateLimitError" in names:
         return LLMRateLimitError(
             message,

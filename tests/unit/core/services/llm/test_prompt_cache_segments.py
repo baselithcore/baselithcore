@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from baselith.core.services.llm.prompt_parts import SegmentedPrompt
+from tests.unit.core.services.llm.anthropic_fakes import stream_of
 
 pytestmark = pytest.mark.asyncio
 
@@ -165,6 +166,7 @@ class TestNonStreamPathBlocks:
         response.usage.cache_creation_input_tokens = 0
         response.usage.cache_read_input_tokens = 0
         client.messages.create = AsyncMock(return_value=response)
+        client.messages.stream = stream_of(client.messages.create)
         provider = _provider(client)
         prefix, rest = "h" * 5000, "q" * 300
 

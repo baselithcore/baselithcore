@@ -591,6 +591,13 @@ CHAT_HISTORY_TRIM_STEP=1             # Turns dropped at once when CHAT_MEMORY_MA
     cache backends read `0` as "never expire". See
     [Services › Search Result Cache](services.md#search-result-cache).
 
+!!! note "What the request timeout measures"
+    `request_timeout` (default `120`, env `LLM_REQUEST_TIMEOUT`) is the longest
+    silence accepted from a provider. For a reply that is not streamed that is the
+    whole call. Anthropic replies are always read as a stream, so a long answer is
+    not cut off by it: see
+    [Services › Retry & Circuit-Breaker Layering](services.md#retry-circuit-breaker-layering).
+
 !!! note "Bounding LLM concurrency"
     `max_concurrent_requests` (default `0` = unlimited, env
     `LLM_MAX_CONCURRENT_REQUESTS`) caps simultaneously in-flight

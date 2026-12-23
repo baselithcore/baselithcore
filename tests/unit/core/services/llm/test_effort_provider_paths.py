@@ -13,6 +13,7 @@ import pytest
 
 from baselith.core.services.llm.messages import Message
 from baselith.core.services.llm.tool_calling import LLMToolSpec, ToolChoice
+from tests.unit.core.services.llm.anthropic_fakes import stream_of
 
 pytestmark = pytest.mark.unit
 
@@ -53,6 +54,7 @@ def _anthropic(client):
 def _anthropic_client():
     client = MagicMock()
     client.messages.create = AsyncMock(return_value=_anthropic_response())
+    client.messages.stream = stream_of(client.messages.create)
     return client
 
 

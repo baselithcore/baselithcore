@@ -224,12 +224,14 @@ class LLMConfig(LLMExtensionSettings):
     )
 
     # == Client timeouts ==
-    # Hard per-request deadline at the SDK/HTTP layer. SDK defaults (600s for
+    # Longest silence accepted at the SDK/HTTP layer. SDK defaults (600s for
     # Anthropic/OpenAI) let a hung upstream block a caller for ~10 minutes.
     request_timeout: float = Field(
         default=120.0,
         gt=0,
-        description="Total per-request timeout (seconds) for provider SDK calls",
+        description="Seconds a provider call may stay silent before it is given "
+        "up. It bounds the whole wait for a reply that is not streamed; Anthropic "
+        "replies are always read as a stream, so a long answer is not cut off.",
     )
 
     connect_timeout: float = Field(
@@ -265,10 +267,9 @@ class LLMConfig(LLMExtensionSettings):
         "never leaks. Env: LLM_VLLM_LIVE_STREAM_MODELS via the LLM_ prefix.",
     )
 
-    # Per-process cap on simultaneously in-flight provider calls. Token
-    # budgets and rate limits bound spend per request/minute, but nothing
-    # bounded concurrency: a burst of requests opened that many provider
-    # streams at once. 0 (default) keeps the historical unlimited behavior.
+    # Per-process cap on simultaneously in-flight provider calls: token
+    # budgets and rate limits bound spend per request/minute, not how many
+    # provider calls a burst of requests opens at once.
     max_concurrent_requests: int = Field(
         default=0,
         ge=0,

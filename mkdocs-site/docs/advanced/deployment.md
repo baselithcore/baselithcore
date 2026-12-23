@@ -1321,7 +1321,8 @@ server {
 
         # Timeout for LLM (long responses): above LLM_REQUEST_TIMEOUT (120s
         # default), or a synchronous POST /chat still working on a slow
-        # answer is cut into a 504 by the edge.
+        # answer is cut into a 504 by the edge. An Anthropic answer may take
+        # longer than that timeout: raise this one, or use /chat/stream.
         proxy_read_timeout 180s;
         proxy_connect_timeout 10s;
     }

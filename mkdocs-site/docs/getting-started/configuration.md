@@ -962,7 +962,7 @@ Declared in `baselith.core.config.services`.
 | `LLM_OPENAI_REASONING_EFFORT` | `str \| None` | *empty* | Default reasoning_effort for every OpenAI request (none, low, medium, high); empty sends nothing. Skipped for gpt-3/gpt-4 models. |
 | `LLM_PREFLIGHT` | `Literal['auto', 'off', 'warn', 'strict']` | `auto` | Startup LLM posture check: 'auto' (default) fails startup in a production environment and warns elsewhere, 'warn' always logs, 'strict' always fails, 'off' skips. Never calls a hosted provider. |
 | `LLM_PROVIDER` | `Literal['openai', 'ollama', 'huggingface', 'anthropic', 'gemini', 'vllm']` | `ollama` | LLM provider (openai, ollama, huggingface, anthropic, gemini, or vllm) |
-| `LLM_REQUEST_TIMEOUT` | `float` | `120.0` | Total per-request timeout (seconds) for provider SDK calls |
+| `LLM_REQUEST_TIMEOUT` | `float` | `120.0` | Seconds a provider call may stay silent before it is given up. It bounds the whole wait for a reply that is not streamed; Anthropic replies are always read as a stream, so a long answer is not cut off. |
 | `LLM_ROUTING_ENABLED` | `bool` | `False` | Enable cost-aware model routing by task category. |
 | `LLM_ROUTING_MAX_COST_PER_1K_USD` | `float \| None` | *empty* | Budget cap for routed calls: when the routed model's approximate cost per 1K tokens exceeds it, the priciest model in the policy pool that fits is used instead (cheapest if none fits). Empty disables the cap. |
 | `LLM_ROUTING_POLICY` | `str` | *empty* | JSON object mapping task category to model id (e.g. '{"planning": "gpt-4o", "classification": "gpt-4o-mini"}'). Empty uses the built-in default policy. |

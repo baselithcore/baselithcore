@@ -40,6 +40,7 @@ from baselith.core.services.llm.providers._anthropic_messages import (
     _build_create_kwargs,
     result_from_turn,
 )
+from baselith.core.services.llm.providers._anthropic_response import require_complete
 from baselith.core.services.llm.providers._anthropic_streaming import _content_delta
 from baselith.core.services.llm.stop_reasons import (
     MAX_PAUSE_TURN_CONTINUATIONS,
@@ -113,7 +114,7 @@ async def stream_messages(
                         delta = _content_delta(event)
                         if delta is not None and delta[0] == "text" and delta[2]:
                             yield TextDelta(delta[2])
-                    response = await stream.get_final_message()
+                    response = require_complete(await stream.get_final_message())
             except Exception as exc:
                 if turn == 0:
                     raise

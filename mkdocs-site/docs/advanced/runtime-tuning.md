@@ -233,7 +233,8 @@ can no longer outlive the request deadline. An overrun cancels the underlying
 call and raises `BudgetExceededError("max_seconds")` — the same signal the
 loop's `tick()` raises. Outside an orchestrated request (no ambient budget or
 no `max_seconds`) nothing changes. The static SDK timeout
-(`LLM_REQUEST_TIMEOUT`, default 120 s) still applies as the outer bound, and
+(`LLM_REQUEST_TIMEOUT`, default 120 s) still applies as the outer bound (for
+Anthropic, whose replies are read as a stream, it bounds each silence), and
 now covers **all** providers: Ollama and HuggingFace clients previously had no
 deadline and could pin a worker on a hung local server.
 

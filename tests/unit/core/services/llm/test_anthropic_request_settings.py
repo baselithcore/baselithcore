@@ -17,6 +17,7 @@ from pydantic import SecretStr
 from baselith.core.config.services import LLMConfig
 from baselith.core.services.llm.exceptions import LLMProviderError
 from baselith.core.services.llm.provider_factory import create_provider
+from tests.unit.core.services.llm.anthropic_fakes import stream_of
 
 pytestmark = pytest.mark.unit
 
@@ -141,6 +142,7 @@ class TestFactory:
         response.usage.cache_read_input_tokens = 0
         client = MagicMock()
         client.messages.create = AsyncMock(return_value=response)
+        client.messages.stream = stream_of(client.messages.create)
         provider.client = client
 
         await provider.generate(

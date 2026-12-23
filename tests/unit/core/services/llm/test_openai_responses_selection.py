@@ -36,6 +36,7 @@ from baselith.core.services.llm.providers.openai_provider import OpenAIProvider
 from baselith.core.services.llm.providers.openai_responses_provider import (
     OpenAIResponsesProvider,
 )
+from tests.unit.core.services.llm.anthropic_fakes import stream_of
 from tests.unit.core.services.llm.openai_responses_support import (
     MODEL,
     load,
@@ -326,6 +327,7 @@ class TestTheCarrierNeverReachesAnotherProvider:
         reply.usage.cache_read_input_tokens = 0
         client = MagicMock()
         client.messages.create = AsyncMock(return_value=reply)
+        client.messages.stream = stream_of(client.messages.create)
         with patch(
             "baselith.core.services.llm.providers.anthropic_provider.anthropic"
         ) as sdk:

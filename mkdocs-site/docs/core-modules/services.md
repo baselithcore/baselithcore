@@ -1722,6 +1722,21 @@ fields tune the timeouts:
 | `request_timeout` | 120 s | `LLM_REQUEST_TIMEOUT` |
 | `connect_timeout` | 5 s | `LLM_CONNECT_TIMEOUT` |
 
+`request_timeout` counts the silence between two reads. A reply that is not
+streamed is one long silence, so there it bounds the whole call. **Anthropic
+replies are always read as a stream**, also when the caller waits for the
+finished message (`_anthropic_create.py`): the API keeps data coming while the
+model thinks, so a turn may take longer than `request_timeout`, and one that
+does is no longer cut off, billed and sent again. What the stream adds:
+
+- A turn still being written after ten minutes (longer for a very large
+  `max_tokens`: an hour per 128,000 tokens) is given up and **not** retried.
+- A connection that closes before the turn says why it stopped is an
+  `LLMConnectionError`, not a short answer.
+- An error that arrives inside the open stream is classified by its type
+  (`overloaded_error`, `rate_limit_error`, …) and retried like the same error
+  sent as an HTTP status.
+
 #### Honouring the provider's `Retry-After`
 
 A 429 usually carries the provider's own answer to *when to come back*. Backing
