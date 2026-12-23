@@ -381,27 +381,27 @@ async def test_requests_that_arrive_during_a_check_share_its_report(
 async def test_the_three_parts_of_a_check_run_together(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Each part waits for the other two: run in sequence, the first never returns."""
     import asyncio
-    import time
+
+    together = asyncio.Barrier(3)
 
     async def slow_plugins(*a: object, **k: object) -> CheckReport:
-        await asyncio.sleep(0.3)
+        await together.wait()
         return _report()
 
     async def slow_system(*a: object, **k: object) -> SystemUpdate:
-        await asyncio.sleep(0.3)
+        await together.wait()
         return _sys_update()
 
     async def slow_distribution(*a: object, **k: object) -> None:
-        await asyncio.sleep(0.3)
+        await together.wait()
 
     monkeypatch.setattr(svc_mod, "run_check", slow_plugins)
     monkeypatch.setattr(svc_mod, "check_system", slow_system)
     monkeypatch.setattr(svc_mod, "distribution_part", slow_distribution)
     svc = svc_mod.PluginUpdateService(_sys_cfg(tmp_path, with_plugins=True))
-    started = time.monotonic()
 
-    report = await svc.check_now()
+    report = await asyncio.wait_for(svc.check_now(), timeout=30)
 
-    assert time.monotonic() - started < 0.6  # in sequence: 0.9
     assert report.candidates and report.system is not None

@@ -149,10 +149,16 @@ async def test_an_overlapped_turn_replays_without_executing() -> None:
 
 
 async def test_a_step_is_keyed_the_same_whatever_order_the_calls_finished_in() -> None:
+    finished = {q: asyncio.Event() for q in "abc"}
+    waits_for = {"c": "b", "a": "c"}
+
     class _Staggered(_Tools):
         def definitions(self) -> list[ToolDefinition]:
             async def look(q: str) -> str:
-                await asyncio.sleep({"a": 0.04, "b": 0.0, "c": 0.02}[q])
+                if q in waits_for:
+                    await finished[waits_for[q]].wait()
+                    await asyncio.sleep(0.01)  # let the earlier call be recorded
+                finished[q].set()
                 return f"found {q}"
 
             return [ToolDefinition(name="look", fn=look, description="d")]
