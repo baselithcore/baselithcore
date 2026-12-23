@@ -141,6 +141,11 @@ The behaviour is tuned by `early_refresh_beta` — the constructor kwarg, or the
 BASELITH_CACHE_XFETCH_BETA=0
 ```
 
+Early refresh is only safe for a value the caller can recompute. The chat
+pipeline's conversation-history cache cannot be, so it is built with
+`early_refresh_beta=0.0` and the env var does not apply to it — see
+[Chat › Conversation History](chat.md#conversation-history).
+
 Independently, each written entry's TTL is jittered by up to +10% so entries
 created in the same burst do not all lapse at once.
 

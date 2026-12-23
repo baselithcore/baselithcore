@@ -76,7 +76,8 @@ python -m benchmarks.http_bench --profile chat   # 200 requests under pyinstrume
 The app runs through its real ASGI stack and a real lifespan with **no socket**.
 Cases: `health`, `authed` (API key), `unauth_401`, `bad_key_401`, `chat`
 (`POST /v1/chat`, a unique query each time so it costs a model call),
-`chat_cached` (the same query repeated) and `chat_stream`
+`chat_cached` (the same query repeated, each time in a new conversation, so
+the answer cache serves it) and `chat_stream`
 (`POST /v1/chat/stream`: TTFT = first SSE `data:` frame, tokens/s = the stub's
 `tokN` words delivered after that frame per second, total).
 

@@ -67,9 +67,19 @@ def fresh_chat_body() -> bytes:
     ).encode()
 
 
-REPEATED_CHAT_BODY = json.dumps(
-    {"query": "What is BaselithCore?", "conversation_id": "bench-fixed"}
-).encode()
+def repeated_chat_body() -> bytes:
+    """The same question every time, each in a conversation of its own.
+
+    A question repeated *inside* one conversation is not a repeated prompt: the
+    earlier turns are part of it, so the answer cache rightly misses. That
+    shape only looked cached while the history cache was dropping those turns.
+    """
+    return json.dumps(
+        {
+            "query": "What is BaselithCore?",
+            "conversation_id": f"bench-repeat-{next(_unique)}",
+        }
+    ).encode()
 
 
 @dataclass(frozen=True)
@@ -121,7 +131,7 @@ def cases(authed_path: str, *, chat: bool) -> list[Case]:
                 "POST",
                 "/v1/chat",
                 key,
-                REPEATED_CHAT_BODY,
+                repeated_chat_body,
                 iterations=200,
             ),
             Case(

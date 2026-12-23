@@ -559,6 +559,19 @@ writers on *different* workers are not serialised; a client that must never
 lose a turn under that race should not fire two turns of one conversation in
 parallel.
 
+Under `CACHE_BACKEND=redis` the turns live in the `history` namespace of
+`TenantScopedRedisCache`, and that namespace is built with
+`early_refresh_beta=0.0`:
+[probabilistic early refresh](cache.md#xfetch-probabilistic-early-refresh) is off
+for it, whatever `BASELITH_CACHE_XFETCH_BETA` is set to. Early refresh treats a
+still-valid entry as a miss so that one caller recomputes it ahead of the TTL.
+Conversation history cannot be recomputed: an early miss made a turn answer
+without the earlier turns and then overwrite the stored history with that turn
+alone. With it off, a history read is a plain `GET`, which also takes two `PTTL`
+commands out of every chat request: the deterministic Redis command count of a
+chat turn goes from 8 to 6, and of a turn answered from the response cache from
+7 to 5. The response, pre-check and rerank caches keep early refresh.
+
 ### Conversation history and the prompt cache
 
 The window slides by default: once `CHAT_MEMORY_MAX_TURNS` turns are stored, each
