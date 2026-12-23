@@ -10,12 +10,17 @@ from typing import AsyncIterator
 from urllib.parse import quote_plus
 
 from psycopg import AsyncConnection
+from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
 from baselith.core.config import get_storage_config
+from baselith.core.context import resolve_plugin_tenant_key
 from baselith.core.observability.logging import get_logger
 
 logger = get_logger(__name__)
+
+#: The manifest ``name``: the key a per-plugin tenancy override is stored under.
+PLUGIN_NAME = "example-plugin"
 
 # Reusing core storage config but targeting a custom database or existing one
 # For this example, we'll use the default core DB but create a separate table.
@@ -87,24 +92,35 @@ async def get_connection() -> AsyncIterator[AsyncConnection[object]]:
 
 
 async def ensure_schema():
-    """Create example tables."""
+    """Create the example tables; a failure reaches ``baselith plugin schema-init``.
+
+    ``tenant_id`` scopes every row to the tenant of the authenticated caller. The
+    ``ALTER`` upgrades a table created before the column existed; its rows go to
+    the ``default`` tenant.
+    """
     if not _storage_config.postgres_enabled:
         return
 
-    try:
-        async with get_connection() as conn:
-            async with conn.cursor() as cur:
-                await cur.execute("""
-                    CREATE TABLE IF NOT EXISTS example_items (
-                        id SERIAL PRIMARY KEY,
-                        name TEXT NOT NULL,
-                        created_at TIMESTAMPTZ DEFAULT NOW(),
-                        data JSONB
-                    );
-                """)
-        logger.info("Example Plugin: Schema ensured")
-    except Exception as e:
-        logger.error(f"Example Plugin: Schema initialization failed: {e}")
+    async with get_connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("""
+                CREATE TABLE IF NOT EXISTS example_items (
+                    id SERIAL PRIMARY KEY,
+                    tenant_id TEXT NOT NULL DEFAULT 'default',
+                    name TEXT NOT NULL,
+                    created_at TIMESTAMPTZ DEFAULT NOW(),
+                    data JSONB
+                );
+            """)
+            await cur.execute(
+                "ALTER TABLE example_items "
+                "ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'default';"
+            )
+            await cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_example_items_tenant "
+                "ON example_items (tenant_id);"
+            )
+    logger.info("Example Plugin: Schema ensured")
 
 
 class ExampleDAO:
@@ -112,20 +128,25 @@ class ExampleDAO:
 
     @staticmethod
     async def create_item(name: str, data: dict) -> int:
-        """Create a new item."""
+        """Create a new item for the current tenant."""
         async with get_connection() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(
-                    "INSERT INTO example_items (name, data) VALUES (%s, %s) RETURNING id",
-                    (name, data),
+                    "INSERT INTO example_items (tenant_id, name, data) "
+                    "VALUES (%s, %s, %s) RETURNING id",
+                    # psycopg does not adapt a plain dict: ``Jsonb`` says how.
+                    (resolve_plugin_tenant_key(PLUGIN_NAME), name, Jsonb(data)),
                 )
                 row = await cur.fetchone()
                 return row[0] if row else -1
 
     @staticmethod
     async def get_items() -> list:
-        """Get all items."""
+        """Get the items of the current tenant."""
         async with get_connection() as conn:
             async with conn.cursor() as cur:
-                await cur.execute("SELECT id, name, data FROM example_items")
+                await cur.execute(
+                    "SELECT id, name, data FROM example_items WHERE tenant_id = %s",
+                    (resolve_plugin_tenant_key(PLUGIN_NAME),),
+                )
                 return await cur.fetchall()

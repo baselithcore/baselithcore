@@ -11,10 +11,13 @@ opens lazily and the schema is created by ``init_schema`` at deploy time).
 """
 
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from psycopg.types.json import Jsonb
 
+from baselith.core.context import reset_tenant_context, set_tenant_context
 from baselith.core.plugins import PluginLoader, PluginRegistry
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
@@ -171,3 +174,66 @@ async def test_init_schema_creates_the_tables(monkeypatch: pytest.MonkeyPatch):
     await plugin.init_schema({})
 
     ensure_schema.assert_awaited_once()
+
+
+class _Cursor:
+    """Records what the DAO executes; ``fail`` makes every statement raise."""
+
+    def __init__(self, fail: Exception | None = None) -> None:
+        self.calls: list[tuple[str, tuple]] = []
+        self.fail = fail
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_exc) -> None:
+        return None
+
+    def cursor(self):
+        return self
+
+    async def execute(self, sql: str, params: tuple = ()) -> None:
+        if self.fail:
+            raise self.fail
+        self.calls.append((" ".join(sql.split()), params))
+
+    async def fetchone(self):
+        return (7,)
+
+    async def fetchall(self):
+        return []
+
+
+async def _persistence(monkeypatch: pytest.MonkeyPatch, cursor: _Cursor):
+    plugin = await _load_plugin()
+    module = __import__(
+        f"{type(plugin).__module__.rsplit('.', 1)[0]}.persistence", fromlist=["x"]
+    )
+    monkeypatch.setattr(module, "get_connection", lambda: cursor)
+    monkeypatch.setattr(
+        module, "_storage_config", SimpleNamespace(postgres_enabled=True)
+    )
+    return module
+
+
+async def test_items_are_written_and_read_under_the_callers_tenant(monkeypatch):
+    cursor = _Cursor()
+    persistence = await _persistence(monkeypatch, cursor)
+    token = set_tenant_context("acme")
+    try:
+        assert await persistence.ExampleDAO.create_item("a", {"k": 1}) == 7
+        await persistence.ExampleDAO.get_items()
+    finally:
+        reset_tenant_context(token)
+
+    (insert, values), (select, scope) = cursor.calls
+    assert "tenant_id" in insert and values[:2] == ("acme", "a")
+    # A plain dict is refused by psycopg ("cannot adapt type 'dict'").
+    assert isinstance(values[2], Jsonb) and values[2].obj == {"k": 1}
+    assert select.endswith("WHERE tenant_id = %s") and scope == ("acme",)
+
+
+async def test_a_failed_schema_step_is_not_reported_as_done(monkeypatch):
+    persistence = await _persistence(monkeypatch, _Cursor(OSError("no database")))
+    with pytest.raises(OSError, match="no database"):
+        await persistence.ensure_schema()
