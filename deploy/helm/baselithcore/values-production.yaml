@@ -95,6 +95,15 @@ worker:
   enabled: true
   replicaCount: 2
 
+# Each API worker and each queue worker pod keeps its own pool, so at full scale-out
+# this overlay asks PostgreSQL for (20 x 1 + 2) x poolMaxSize connections: 440 with
+# the application default of 20, 220 with 10. Ten per process is enough where a
+# request holds a connection for milliseconds. `maxConnections` is the server's own
+# max_connections: set it to the real figure (`SHOW max_connections`). At
+# PostgreSQL's default of 100 even 220 does not fit, and `helm install` says so.
+database:
+  poolMaxSize: 10
+
 serviceMonitor:
   enabled: true
 

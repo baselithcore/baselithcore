@@ -968,6 +968,8 @@ Three ways out, in the order to try them:
 
 1. **A smaller pool.** Most requests hold a connection for milliseconds; a pool
    of 5–10 per worker usually serves a replica that used to ask for 20.
+   `values-production.yaml` sets 10: 220 connections at its full scale-out of 22
+   processes, which needs a server with `max_connections` of at least 223.
 2. **A larger `max_connections`** on the server (and `database.maxConnections`
    in the chart to match). Each backend costs memory on the server, so size the
    instance for it.

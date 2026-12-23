@@ -216,3 +216,14 @@ def test_the_pool_size_value_reaches_the_pods_only_when_set() -> None:
         "--set", "database.poolMaxSize=8", "--set-string", "config.DB_POOL_MAX_SIZE=5"
     )
     assert pool(explicit) == "5"  # an explicit config key wins
+
+
+def test_the_production_overlay_halves_its_demand_and_still_says_what_it_needs() -> (
+    None
+):
+    overlay = ("-f", str(CHART_DIR / "values-production.yaml"))
+
+    assert "220 connections" in _notes(*overlay)  # (20 x 1 + 2) x 10
+    assert "connection budget" not in _notes(
+        *overlay, "--set", "database.maxConnections=300"
+    )
