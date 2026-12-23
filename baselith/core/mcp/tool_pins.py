@@ -9,7 +9,9 @@ records it and compares it:
 * the **first** listing of a server pins every tool it names;
 * a later listing in which a pinned tool's hash differs **withholds that tool**:
   it is not returned from ``list_tools`` and ``call_tool`` refuses it, until an
-  operator approves the change with :meth:`ToolPins.approve`;
+  operator approves the change with :meth:`ToolPins.approve`, or a registered
+  reviewer reports that a person did (``ToolListReview.approved``). The reviewers
+  see the changed tool: the one that keeps the approvals has to show it to someone;
 * a tool the server adds later is pinned on first sight, like the first listing;
 * a name listed more than once is not pinned (nothing says which copy is the
   tool), but once a name is pinned only the copies that match the pin are served.
@@ -40,7 +42,13 @@ from baselith.core.observability.logging import get_logger
 
 logger = get_logger(__name__)
 
-__all__ = ["ToolPins", "ensure_callable", "record_served", "screen_listing"]
+__all__ = [
+    "ToolPins",
+    "apply_review",
+    "ensure_callable",
+    "record_served",
+    "screen_listing",
+]
 
 
 class ToolPins:
@@ -105,18 +113,26 @@ class ToolPins:
             action="withheld until an operator approves the change",
         )
 
-    def approve(self, name: str) -> bool:
-        """Accept the contract the server now advertises for *name*.
+    def approve(self, name: str, spec_hash: str | None = None) -> bool:
+        """Accept a changed contract of *name*.
+
+        Args:
+            name: The tool.
+            spec_hash: The contract that was approved. ``None`` takes the last
+                one withheld, which another listing may have replaced meanwhile.
 
         Returns:
             ``True`` when a withheld change was approved; ``False`` when *name*
             has no change awaiting approval.
         """
         with self._lock:
-            new = self._pending.pop(name, None)
-            if new is None:
+            pending = self._pending.get(name)
+            new = spec_hash or pending
+            if new is None or new == self._pinned.get(name):
                 return False
             self._pinned[name] = new
+            if pending == new:
+                del self._pending[name]
         logger.info(
             "mcp_tool_spec_approved", server=self.identity, tool=bounded(name, 80)
         )
@@ -167,6 +183,35 @@ def screen_listing(client: Any, infos: list[MCPToolInfo]) -> list[MCPToolInfo]:
     return served
 
 
+def apply_review(
+    client: Any,
+    served: list[MCPToolInfo],
+    reviewed: list[MCPToolInfo],
+    approved: frozenset[str],
+) -> list[MCPToolInfo]:
+    """The tools that passed both the pins and the reviewers.
+
+    A tool the pins withheld goes on only when a reviewer reports its contract as
+    approved: the pin then moves to the contract that reviewer saw.
+
+    Args:
+        client: The client that listed.
+        served: What :func:`screen_listing` let through.
+        reviewed: What the reviewers allowed, out of the whole listing.
+        approved: The names a reviewer reports as approved.
+    """
+    unchanged = {id(tool) for tool in served}
+    result: list[MCPToolInfo] = []
+    for tool in reviewed:
+        if id(tool) not in unchanged:
+            if tool.name not in approved:
+                continue
+            _pins_of(client).approve(tool.name, tool.spec_hash)
+            _withheld_of(client).discard(tool.name)
+        result.append(tool)
+    return result
+
+
 def record_served(client: Any, served: list[MCPToolInfo], listed: set[str]) -> None:
     """Remember what a listing returned to the caller, after every reviewer ran.
 
@@ -176,7 +221,7 @@ def record_served(client: Any, served: list[MCPToolInfo], listed: set[str]) -> N
     Args:
         client: The client that listed.
         served: The tools the caller is given.
-        listed: The names that passed the pin check, before the reviewers.
+        listed: Every name of the listing.
     """
     kept = {info.name for info in served}
     client._withheld_tools = _withheld_of(client) | (listed - kept)

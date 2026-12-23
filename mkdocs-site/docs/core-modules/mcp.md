@@ -1312,7 +1312,8 @@ as `null`. `title` and `annotations` are not hashed.
 **withholds that tool**: it is not returned from `list_tools()`, `call_tool()`
 refuses it, and its schema is not mirrored into headers, until an operator
 approves the change with `client.approve_tool(name)` (or
-`pool.approve_tool(server, name)`). A server that never changes a tool is served
+`pool.approve_tool(server, name)`), or a [tool-list reviewer](#tool-list-review)
+reports that a person approved it (`ToolListReview.approved`). A server that never changes a tool is served
 exactly as before, a tool the server adds later is pinned on first sight, a server
 that reverts a change is trusted again without approval, and a name listed twice is
 not pinned (a pinned name serves only the copy that matches its pin). The change is
@@ -1567,6 +1568,7 @@ async def pin_contracts(
     return ToolListReview(
         allowed=allowed,
         reasons={t.name: "not approved" for t in tools if t.name not in allowed},
+        approved=allowed,   # a person accepted exactly these contracts
     )
 
 
@@ -1587,7 +1589,7 @@ unregister()
 | ---- | ---------- |
 | `register_tool_list_reviewer(reviewer, *, owner, fail_closed=True)` | Adds a reviewer for every listing in the process. `owner` (a plugin or component name, `ValueError` when blank) is logged with every failure and every withheld tool. Returns a callable that removes exactly this registration; calling it again does nothing. |
 | `ToolListReviewer` | The reviewer type: `async (server: MCPServerRef, tools: Sequence[MCPToolInfo]) -> ToolListReview \| None`. It receives a read-only sequence and must not mutate the descriptors. |
-| `ToolListReview(allowed=None, reasons={})` | The verdict. `allowed` is a `frozenset` of the tool names that may go on, and `None` allows every tool. `reasons` is a short reason per excluded tool, for the reviewer's own records: the core never reads it, and logs names only. |
+| `ToolListReview(allowed=None, reasons={}, approved=frozenset())` | The verdict. `allowed` is a `frozenset` of the tool names that may go on, and `None` allows every tool. `reasons` is a short reason per excluded tool, for the reviewer's own records: the core never reads it, and logs names only. `approved` names the tools whose contract, exactly as listed, a person approved: it lifts the pin of a changed tool (see below). |
 | `MCPServerRef(identity, transport, name=None)` | Which server the listing came from (see [Server identity](#server-identity)). |
 | `review_tool_list(server, tools)` | The function `list_tools()` calls. Returns the tools every registered reviewer allowed. |
 
@@ -1609,6 +1611,14 @@ in `baselith.core.mcp.tool_review` removes every reviewer, for tests.
   the schemas the HTTP transport keeps, like any withheld tool. With no
   reviewer registered nothing is checked and the listing is returned as the
   server sent it.
+- **A changed tool is shown, and stays withheld.** The reviewers see a tool
+  whose contract no longer matches its pin, so the one
+  that keeps the approvals can show the change to a person. Allowing it, or
+  having no opinion, does not serve it. Once a person has approved that contract
+  the reviewer names the tool in `approved`; if every reviewer allows the tool,
+  the pin moves to the contract that was reviewed and the tool is served again.
+  Name only what a person decided: a reviewer that fills `approved` by itself
+  switches the pins off.
 - **Order.** Reviewers run in registration order, and each sees the list the
   previous ones left.
 - **Intersection.** A reviewer that returns `None`, or a `ToolListReview` with
@@ -1740,9 +1750,9 @@ under [Observability › URL masking](observability-module.md#url-masking).
 - **Tools only.** Resources, resource templates and prompts are not reviewed,
   and neither is the server side: `MCPServer` answering `tools/list` to its own
   clients is unchanged.
-- **A listing, not a call.** `call_tool()` does not consult the reviewers: a
-  caller that names a withheld tool still sends the request. The call-time
-  controls (the autonomy category, tool hooks, the approval gate) stay what they
+- **A listing, not a call.** `call_tool()` does not run the reviewers again: it
+  refuses the names the last listing withheld, and a verdict that changed since
+  then is seen at the next listing. The call-time controls (the autonomy category, tool hooks, the approval gate) stay what they
   were. A tool definition you build from a list of names you assembled yourself
   was not reviewed either.
 - **A tool already registered is not recalled.** A definition registered with a

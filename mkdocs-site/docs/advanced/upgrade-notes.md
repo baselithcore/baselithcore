@@ -15,6 +15,24 @@ v0.4.0 module moves, see the [Migration Guide](migration-guide.md).
 
 ---
 
+## A tool-list reviewer sees the MCP tools whose contract changed
+
+Only for a deployment that registers an MCP [tool-list
+reviewer](../core-modules/mcp.md#tool-list-review). A tool that changed after it was
+pinned was dropped before the reviewers ran, so the reviewer could not show the change
+to anyone, and approving the new contract there did not bring the tool back until a
+restart.
+
+- The reviewers now receive the changed tool. It is **still withheld**, whatever they
+  allow, and still refused by name.
+- To bring it back, a reviewer that records a person's approval names the tool in the new
+  `ToolListReview.approved`. A reviewer that does not set it changes nothing, and
+  `client.approve_tool(name)` works as before.
+- A name listed twice is now withheld whole when a reviewer is registered, also when one
+  copy matches the pin. That copy was listed before, and its calls were refused.
+
+---
+
 ## The assistant can remember what users say about themselves
 
 Off by default, and off for every tenant until an administrator turns it on. Migration

@@ -26,10 +26,15 @@ from baselith.core.mcp.structured_scan import (
     scan_key,
     scan_subtree_as_block,
 )
-from baselith.core.mcp.tool_pins import ensure_callable, record_served, screen_listing
+from baselith.core.mcp.tool_pins import (
+    apply_review,
+    ensure_callable,
+    record_served,
+    screen_listing,
+)
 from baselith.core.mcp.tool_review import (
     has_tool_list_reviewers,
-    review_tool_list,
+    review_listing,
     server_ref_of,
 )
 from baselith.core.observability.logging import get_logger
@@ -225,16 +230,19 @@ class OperationsMixin:
         ]
 
         # A tool whose contract changed since it was approved is withheld
-        # before any reviewer or model sees it (see ``tool_pins``).
-        infos = screen_listing(self, [MCPToolInfo.from_wire(t) for t in tools])
-        listed = {info.name for info in infos}
+        # before any model sees it (see ``tool_pins``).
+        listing = [MCPToolInfo.from_wire(t) for t in tools]
+        infos = screen_listing(self, listing)
         if has_tool_list_reviewers():
             # Before anything sees the listing: a withheld tool's description
             # must never reach a model, nor its schema the header mirror.
             # The raw listing may come from the result cache; it is reviewed
             # again on every call, so a changed verdict applies at once.
-            infos = await review_tool_list(server_ref_of(self), infos)
-        record_served(self, infos, listed)
+            # The reviewers see the changed tools too: whoever keeps the
+            # approvals has to show the change to a person.
+            reviewed, approved = await review_listing(server_ref_of(self), listing)
+            infos = apply_review(self, infos, reviewed, approved)
+        record_served(self, infos, {info.name for info in listing})
         kept = {info.name for info in infos}
         tools = [t for t in tools if t["name"] in kept]
 

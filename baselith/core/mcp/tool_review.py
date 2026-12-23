@@ -21,6 +21,10 @@ Semantics:
   that reviewer's verdict.
 * With no reviewer registered nothing is built and the listing is returned
   as it is.
+* A tool whose contract changed since it was pinned
+  (:mod:`baselith.core.mcp.tool_pins`) is shown to the reviewers and stays
+  withheld whatever they allow. Only a verdict that names it in ``approved``
+  (a person accepted this very contract) moves the pin and lets it through.
 * With at least one reviewer registered, a name that appears more than once
   in one listing withholds **every** copy of it before any reviewer runs. MCP
   tool names are unique per server, and a reviewer allows by name: a server
@@ -99,10 +103,15 @@ class ToolListReview:
         allowed: The tool names that may go on; ``None`` allows every tool.
         reasons: Short reason per excluded tool, for the reviewer's own
             records and the debug log (names only are logged).
+        approved: The tool names whose contract, exactly as this listing
+            carries it, a person approved. It lifts the pin of a tool whose
+            contract changed, provided every reviewer also allows the tool.
+            Allowing a tool, or having no opinion on it, never does.
     """
 
     allowed: frozenset[str] | None = None
     reasons: Mapping[str, str] = field(default_factory=dict)
+    approved: frozenset[str] = frozenset()
 
 
 ToolListReviewer = Callable[
@@ -223,12 +232,24 @@ async def review_tool_list(
         reviewer failed. Every copy of a name listed more than once is
         withheld before the first reviewer sees the listing.
     """
+    return (await review_listing(server, tools))[0]
+
+
+async def review_listing(
+    server: MCPServerRef, tools: list[MCPToolInfo]
+) -> tuple[list[MCPToolInfo], frozenset[str]]:
+    """:func:`review_tool_list`, with the names a reviewer reports as approved.
+
+    Returns:
+        ``(tools, approved)``: ``approved`` holds only names still in ``tools``.
+    """
     with _lock:
         registrations = list(_registrations)
     if not registrations:
-        return tools
+        return tools, frozenset()
     timeout = _timeout()
     current = _without_ambiguous_names(server, list(tools))
+    approved: set[str] = set()
     for registration in registrations:
         try:
             verdict = await _verdict(registration, server, tuple(current), timeout)
@@ -242,9 +263,12 @@ async def review_tool_list(
                 fail_closed=registration.fail_closed,
             )
             if registration.fail_closed:
-                return []
+                return [], frozenset()
             continue
-        if verdict is None or verdict.allowed is None:
+        if verdict is None:
+            continue
+        approved.update(verdict.approved)
+        if verdict.allowed is None:
             continue
         allowed = verdict.allowed
         kept = [tool for tool in current if tool.name in allowed]
@@ -260,7 +284,7 @@ async def review_tool_list(
                 ],
             )
         current = kept
-    return current
+    return current, frozenset(approved & {tool.name for tool in current})
 
 
 def server_ref_of(client: object) -> MCPServerRef:
