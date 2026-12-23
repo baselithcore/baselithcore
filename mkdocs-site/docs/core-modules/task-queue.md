@@ -450,7 +450,8 @@ calling process becomes a `WorkerSupervisor` over `N` child workers:
 - **Stop signals reach every worker.** Kubernetes signals PID 1 only; the
   supervisor forwards SIGTERM/SIGINT to each child, where RQ runs its warm
   shutdown (a second signal is RQ's cold shutdown). It then joins them for at
-  most `stop_timeout` (100 s, inside the chart's 120 s worker grace),
+  most `stop_timeout` (100 s, inside the chart's 120 s worker grace and the
+  compose files' `stop_grace_period: 120s`),
   terminates what is still running and finally kills it, so the pod always
   exits instead of hanging until SIGKILL.
 - **A dead worker is replaced.** A child that exits while the supervisor is

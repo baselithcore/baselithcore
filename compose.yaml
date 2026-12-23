@@ -31,6 +31,9 @@ services:
     build:
       context: .
     container_name: baselith-core-api
+    # Longer than the API's own drain (30 s) plus teardown (40 s); Docker's
+    # 10 s default would kill open streams on every restart.
+    stop_grace_period: 80s
     env_file: configs/.env.production
     environment:
       - HOST=0.0.0.0
@@ -85,6 +88,8 @@ services:
     build:
       context: .
     container_name: baselith-core-worker
+    # Longer than the 100 s the worker gives the job in hand to finish.
+    stop_grace_period: 120s
     command: python -m baselith.core.task_queue.worker
     env_file: configs/.env.production
     volumes:

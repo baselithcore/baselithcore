@@ -372,8 +372,9 @@ platform on a runner of that architecture.
 
 The image precompiles the application tree (`python -m compileall
 --invalidation-mode checked-hash`) — pip already ships bytecode for
-site-packages, but `baselith/core/` and `plugins/` are copied as source and every
-worker recompiled them on boot. Hash-checked `.pyc` files stay valid
+site-packages, but the application itself (`backend.py` and the whole `baselith`
+package, its facade included) is copied as source and every worker recompiled it
+on boot. Hash-checked `.pyc` files stay valid
 regardless of mtimes and are re-validated against the source, so a bind-mounted
 edit in development is never served from a stale cache.
 

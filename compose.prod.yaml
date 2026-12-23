@@ -18,6 +18,11 @@ services:
       # toolchain stays in the build stage and never ships.
       context: .
     container_name: baselith-core-api
+    # Docker sends SIGKILL 10 s after SIGTERM unless told otherwise. The API
+    # drains open streams for up to GRACEFUL_SHUTDOWN_TIMEOUT (30 s) and then
+    # tears down for up to 40 s more, so the default killed every open stream
+    # and the teardown on each redeploy.
+    stop_grace_period: 80s
     env_file: configs/.env.production
     environment:
       - APP_ENV=production
@@ -276,6 +281,9 @@ services:
     build:
       context: .
     container_name: baselith-core-worker
+    # The worker lets the job in hand finish for up to 100 s before it stops;
+    # Docker's 10 s default killed it mid-job on every redeploy.
+    stop_grace_period: 120s
     env_file: configs/.env.production
     command: python -m baselith.core.task_queue.worker
     environment:

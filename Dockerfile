@@ -651,13 +651,13 @@ COPY --chown=appuser:appuser configs/ configs/
 COPY --chown=appuser:appuser templates/ templates/
 
 # --- Precompile the application bytecode ---
-# pip already ships .pyc for site-packages, but baselith/core/ and baselith/plugins/ arrive as
-# source, so every worker — and every restart during a rolling deploy — would
+# pip already ships .pyc for site-packages, but the baselith/ tree (the facade
+# included, which every import of the package runs first) arrives as source, so every worker — and every restart during a rolling deploy — would
 # recompile them on boot. checked-hash .pyc files stay valid regardless of
 # mtimes and are re-validated against the source, so a bind-mounted edit in
 # development is never served from a stale cache.
 RUN python -m compileall -q --invalidation-mode checked-hash \
-    /app/backend.py /app/baselith/core /app/baselith/plugins
+    /app/backend.py /app/baselith
 
 # --- Writable runtime directories ---
 RUN mkdir -p data logs documents qdrant_data \

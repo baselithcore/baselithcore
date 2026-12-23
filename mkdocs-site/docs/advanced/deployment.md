@@ -132,6 +132,11 @@ services:
       # toolchain stays in the build stage and never ships.
       context: .
     container_name: baselith-core-api
+    # Docker sends SIGKILL 10 s after SIGTERM unless told otherwise. The API
+    # drains open streams for up to GRACEFUL_SHUTDOWN_TIMEOUT (30 s) and then
+    # tears down for up to 40 s more, so the default killed every open stream
+    # and the teardown on each redeploy.
+    stop_grace_period: 80s
     env_file: configs/.env.production
     environment:
       - APP_ENV=production
@@ -293,6 +298,9 @@ services:
     build:
       context: .
     container_name: baselith-core-worker
+    # The worker lets the job in hand finish for up to 100 s before it stops;
+    # Docker's 10 s default killed it mid-job on every redeploy.
+    stop_grace_period: 120s
     env_file: configs/.env.production
     command: python -m baselith.core.task_queue.worker
     environment:
@@ -532,6 +540,14 @@ worth keeping: dependencies and the project distribution are built in earlier
 stages and only their install prefixes are copied forward, so no compiler
 toolchain reaches the shipped layers. `--target deps` still gets you a shell
 with the toolchain when a dependency build needs debugging.
+
+The application's bytecode is compiled at build time (`python -m compileall
+--invalidation-mode checked-hash`) for `backend.py` and the whole `baselith`
+package. Of the package it used to cover `baselith/core` and `baselith/plugins`
+only, which left out the facade, the module every import of `baselith` runs
+first. See
+[Runtime tuning › Container build reproducibility](runtime-tuning.md#container-build-reproducibility)
+for why the `.pyc` files are hash-checked.
 
 The dependency set is installed **from `uv.lock` with hashes**: `uv export
 --frozen` emits every pinned version together with the sha256 digests the
@@ -836,7 +852,10 @@ compose file, does not carry the opt-in recycling and access-log switches.)
   grace — so the Helm chart sets `terminationGracePeriodSeconds: 80`
   (5 + 30 + 40, plus a margin). The bare Kubernetes default of 30s is too short
   for this image: set the grace explicitly outside the chart, and raise it
-  first if you raise this. See
+  first if you raise this. `compose.yaml` and `compose.prod.yaml` do so with
+  `stop_grace_period: 80s` on `api`: Docker sends SIGKILL 10 s after SIGTERM
+  unless told otherwise, which is shorter than the drain alone, so the default
+  killed every open stream and the teardown on each redeploy. See
   [Connection-pool drain on shutdown](runtime-tuning.md#connection-pool-drain-on-shutdown)
   for the arithmetic.
 - **`--timeout-keep-alive`** — how long an idle client connection is kept
@@ -1044,6 +1063,11 @@ Processes background tasks:
 - External API integrations
 
 **Concurrency** parameter determines parallel task execution (adjust based on CPU cores).
+
+Both compose files give the service `stop_grace_period: 120s`. On a stop signal
+the worker lets the job in hand finish for up to 100 s (see
+[Task Queue › Running Workers](../core-modules/task-queue.md#running-workers));
+under Docker's default of 10 s it was killed mid-job on every redeploy.
 
 #### External Sandbox Host
 
@@ -1320,11 +1344,12 @@ server {
     # delivery. Regex so the versioned alias /v1/chat/stream is covered too —
     # a plain prefix location would let it fall through to `location /` and
     # its shorter read timeout. The other long-lived streams are listed as
-    # well: the run event feed (GET /runs/{id}/events), the MCP Streamable
+    # well: the run event feed (GET /runs/{id}/events and the run owner's
+    # GET /agent/runs/{id}/events), the MCP Streamable
     # HTTP transport (POST /mcp, SSE responses) — under `location /` each of
     # them was cut by the read timeout after a minute of silence (an agent waiting on a
     # slow LLM call).
-    location ~ ^(/v1)?/(chat/stream|runs/[^/]+/events|mcp)$ {
+    location ~ ^(/v1)?/(chat/stream|(agent/)?runs/[^/]+/events|mcp)$ {
         proxy_pass http://backend;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
@@ -1346,6 +1371,11 @@ server {
     }
 }
 ```
+
+The streaming location matches `/chat/stream`, `/runs/{id}/events`,
+`/agent/runs/{id}/events` (the feed a run's owner reads) and `/mcp`, each with
+and without the `/v1` prefix. A long-lived stream on any other path falls
+through to `location /` and its shorter read timeout.
 
 The `http` block of the shipped `deploy/nginx/nginx.conf` also sets
 `gzip_proxied any`. nginx's default is `off`: a request that arrives with a
@@ -1434,7 +1464,7 @@ request costs the app a worker, a quota lookup or a Redis round trip:
 | `api_req` | `location /` and synchronous chat | 30 r/s, burst 120 (`nodelay`) | `429` |
 | `auth_req` | `/admin`, `/admin/*`, `/v1/admin/*`, `/api/auth/*` (token and login endpoints an auth plugin serves) | 30 r/min, burst 20 (`nodelay`) | `429` |
 | `conn_per_ip` | every location | 64 concurrent requests per client | `429` |
-| `stream_conn` | the streaming location (`/chat/stream`, `/runs/{id}/events`, `/mcp`, and `/v1` aliases) | 16 concurrent streams per client | `429` |
+| `stream_conn` | the streaming location (`/chat/stream`, `/runs/{id}/events`, `/agent/runs/{id}/events`, `/mcp`, and `/v1` aliases) | 16 concurrent streams per client | `429` |
 
 Streams are exempt from `limit_req` — one stream is one request that lives for
 minutes, so its cost is concurrency, which `limit_conn` caps. `/health`
