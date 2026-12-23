@@ -657,7 +657,8 @@ only_mutate = [
   "baselith/core/security/secrets.py",
   "baselith/core/guardrails/input_guard.py",
 ]
-also_copy = ["pytest.ini"]
+# evals/red_team is the corpus the guardrail equivalence test reads.
+also_copy = ["pytest.ini", "evals/red_team"]
 # pytest.ini's addopts carry the repository-wide --cov-fail-under gate, which a
 # three-module test selection can never meet: it would fail every run, mutant
 # or not. Random order is off so a mutant's verdict does not depend on a seed.
