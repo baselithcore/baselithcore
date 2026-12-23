@@ -496,10 +496,11 @@ its own idempotent `init_schema()`, and gives it the **same** policy from
 `baselith.core.db.rls_policy` rather than a hand-written copy that drifts:
 
 ```python
+from baselith.core.db.connection import get_async_cursor
 from baselith.core.db.rls_policy import tenant_isolation_ddl
 
 async def init_schema(self, config: dict | None = None) -> None:
-    async with get_connection() as conn, conn.cursor() as cursor:
+    async with get_async_cursor() as cursor:
         await cursor.execute(MY_TABLES_DDL)
         await cursor.execute(tenant_isolation_ddl(["myplugin_notes"]))
 ```
