@@ -23,6 +23,7 @@ from baselith.core.services.vectorstore._dimension import (
 )
 from baselith.core.services.vectorstore.embedding_cache import (
     EmbedderProtocol,
+    EmbeddingVectorCache,
 )
 from baselith.core.services.vectorstore.exceptions import VectorStoreError
 from baselith.core.services.vectorstore.interfaces import VectorStoreProtocol
@@ -49,11 +50,9 @@ class VectorStoreService:
         """
         self.config = config or get_vectorstore_config()
 
-        # Initialize Embedding Cache (Redis): avoids re-calculating identical
-        # vectors. The TTL bounds Redis memory: without one, every unique
-        # chunk leaves a permanent key and memory grows until eviction/OOM.
-        # A non-numeric/malformed configured TTL degrades to the default
-        # rather than crashing service construction.
+        # Embedding cache (Redis, raw float32): identical chunks are not
+        # embedded twice. The TTL bounds Redis memory; a malformed configured
+        # TTL degrades to the default rather than crashing construction.
         _default_embedding_ttl = 7 * 24 * 3600
         try:
             embedding_ttl = int(
@@ -61,7 +60,7 @@ class VectorStoreService:
             )
         except (TypeError, ValueError):
             embedding_ttl = _default_embedding_ttl
-        self.cache = RedisCache(prefix="embedding", default_ttl=embedding_ttl)
+        self.cache = EmbeddingVectorCache(default_ttl=embedding_ttl)
 
         # Initialize Search Result Cache: improves performance for repeated queries.
         self.search_cache = RedisCache(prefix="search")

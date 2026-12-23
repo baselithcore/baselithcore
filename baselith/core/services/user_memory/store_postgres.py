@@ -153,7 +153,7 @@ WHERE user_id <> '' AND enabled AND NOT restricted
 _PURGE = """
 DELETE FROM user_memories WHERE id IN (
     SELECT id FROM user_memories
-    WHERE updated_at < EXTRACT(EPOCH FROM clock_timestamp()) - %s
+    WHERE updated_at < EXTRACT(EPOCH FROM now())::float8 - %s
       AND NOT (tenant_id || chr(31) || user_id = ANY(%s))
     LIMIT %s
 )

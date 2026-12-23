@@ -18,6 +18,7 @@ dependency — vectors cross the wire in pgvector's text encoding.
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -33,6 +34,7 @@ from baselith.core.services.vectorstore._dimension import (
 )
 from baselith.core.services.vectorstore.exceptions import VectorStoreError
 from baselith.core.services.vectorstore.providers._pgvector_encoding import (
+    _encode_points,
     _encode_vector,
 )
 from baselith.core.services.vectorstore.providers._pgvector_lexical import (
@@ -310,14 +312,7 @@ class PgVectorProvider(PgVectorLexicalMixin):
             "ON CONFLICT (id) DO UPDATE SET "
             "embedding = EXCLUDED.embedding, payload = EXCLUDED.payload"
         )
-        rows = [
-            (
-                str(point["id"]),
-                _encode_vector(point["vector"]),
-                jsoncodec.dumps(point.get("payload", {})).decode(),
-            )
-            for point in points
-        ]
+        rows = await asyncio.to_thread(_encode_points, points)
         # executemany: psycopg pipelines the whole batch instead of paying one
         # network round-trip per point on a single connection checkout.
         async with get_async_cursor() as cur:

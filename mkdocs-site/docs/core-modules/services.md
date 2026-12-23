@@ -2035,8 +2035,26 @@ baselith/core/services/vectorstore/
     [Cache](cache.md#embedding-vectors-redisvectorcache)); the entries an earlier
     release wrote under `...:embed:<dim>` are never read. Cached embeddings now **expire**
     after `VectorStoreConfig.embedding_cache_ttl` (default 7 days, env
-    `EMBEDDING_CACHE_TTL`); the backing `RedisCache` applies this as its
+    `EMBEDDING_CACHE_TTL`); the backing cache applies this as its
     `default_ttl`, so cache keys never accumulate unbounded.
+
+The index-time cache (`VectorStoreService.cache`, an `EmbeddingVectorCache`)
+stores vectors the same way: raw `float32` under
+`<CACHE_REDIS_PREFIX>:<tenant>:embedding:v2:<key>`. It used to write each
+vector as JSON, about 19.7 kB of decimal text for 1,024 dimensions, built
+and parsed on the event loop. For a batch of 2,080 chunks (cache work only,
+in-process Redis stand-in):
+
+| | JSON | `float32` |
+| --- | --- | --- |
+| Event loop held, write | 481 ms | 1.7 ms |
+| Event loop held, warm read | 235 ms | 29 ms |
+| Redis memory per vector | 19,731 B | 4,097 B |
+
+A hit still returns a list of floats with the same values. Entries written
+under `...:embedding:<key>` by an earlier release are not read again and
+expire on their TTL, so the first indexing run after the upgrade re-embeds
+what it finds. A Redis error is still a logged miss, never an exception.
 
 ### VectorStore Basic Usage
 
@@ -2147,6 +2165,16 @@ the agent loop may read back within the same turn. A fire-and-forget upsert
 would acknowledge before the point is visible and would report only
 request-level rejections, hiding post-acceptance failures. Pass `wait=False`
 explicitly if a caller knowingly accepts a non-durable write.
+
+The Qdrant provider sends an upsert in slices of 256 points (`batch_size`
+overrides it), each with the caller's `wait`. One request for a whole indexing
+batch (2,080 chunks of 1,024 dimensions) is a 47 MB body built in one
+uninterrupted half second on the event loop, and above the 32 MB a Qdrant server
+accepts by default; in slices the largest body is 5.8 MB and the longest stall
+about 80 ms (measured against a stub HTTP server, not a real Qdrant). A slice
+that fails leaves the earlier ones written; point ids are deterministic, so the
+retry or the per-document fallback overwrites them. The pgvector provider builds
+its rows (vector text and payload JSON) in a worker thread for the same reason.
 
 `index()` reports failures through its **return value**, not by raising: an
 embedding or upsert error is logged and yields a count lower than the number of

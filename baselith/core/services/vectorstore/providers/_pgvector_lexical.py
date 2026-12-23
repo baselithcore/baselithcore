@@ -38,6 +38,7 @@ from baselith.core.services.vectorstore.lexical import (
     lexical_text,
 )
 from baselith.core.services.vectorstore.providers._pgvector_encoding import (
+    _encode_points,
     _encode_vector,
 )
 from baselith.core.services.vectorstore.providers._pgvector_search import (
@@ -46,7 +47,6 @@ from baselith.core.services.vectorstore.providers._pgvector_search import (
     fetch_in_transaction,
     version_tuple,
 )
-from baselith.core.utils import jsoncodec
 
 logger = get_logger(__name__)
 
@@ -198,12 +198,14 @@ class PgVectorLexicalMixin(LexicalStore):
         from baselith.core.services.vectorstore.providers import pgvector_provider as pg
 
         table = pg._table(collection_name)
-        rows = await asyncio.to_thread(
-            _encode_rows, [(str(p["id"]), p.get("payload") or {}) for p in points]
+        rows, encoded = await asyncio.gather(
+            asyncio.to_thread(
+                _encode_rows, [(str(p["id"]), p.get("payload") or {}) for p in points]
+            ),
+            asyncio.to_thread(_encode_points, points),
         )
-        for row, point in zip(rows, points, strict=True):
-            row["vector"] = _encode_vector(point["vector"])
-            row["payload"] = jsoncodec.dumps(point.get("payload", {})).decode()
+        for row, (_, vector, payload) in zip(rows, encoded, strict=True):
+            row["vector"], row["payload"] = vector, payload
         sql = (
             f"WITH point AS (INSERT INTO {table} (id, embedding, payload) "  # noqa: S608  # nosec B608
             "VALUES (%(id)s, %(vector)s::vector, %(payload)s::jsonb) "

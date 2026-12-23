@@ -109,6 +109,11 @@ model produced `float32`); serializing a vector went from 21 µs to 0.2 µs and
 parsing it from 14 µs to 0.4 µs. A hit is a writable `float32` `numpy` array
 (`numpy` is imported on first use).
 
+The codec is also available as two functions, `encode_vector` and
+`decode_vector`, for a cache that keeps its own key scheme: the vector store's
+index-time embedding cache uses them (see
+[Services](services.md#vectorstore-structure), *Embedding Cache*).
+
 A JSON document never starts with `0x00`, so the format is self-describing, and the
 reader still accepts a JSON entry. The embedder writes under a **versioned key
 prefix** (`<CACHE_REDIS_PREFIX>:embed:v2:<dim>`), so entries an earlier release wrote

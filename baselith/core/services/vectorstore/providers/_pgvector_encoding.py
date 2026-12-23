@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Any
 
 from baselith.core.utils import jsoncodec
 
@@ -32,4 +33,23 @@ def _encode_vector(vector: Sequence[float]) -> str:
     return "[" + ",".join(repr(float(v)) for v in vector) + "]"
 
 
-__all__ = ["_encode_vector"]
+def _encode_points(points: Sequence[dict[str, Any]]) -> list[tuple[str, str, str]]:
+    """``(id, vector text, payload JSON)`` of each point, for an upsert.
+
+    Meant for ``asyncio.to_thread``: a float is written as its shortest
+    round-trip digits, about a quarter of a millisecond per 1,024-dimension
+    vector, so a 500-point batch encoded inline held the event loop for an
+    eighth of a second. In a thread the loop gets its turn back every few
+    milliseconds.
+    """
+    return [
+        (
+            str(point["id"]),
+            _encode_vector(point["vector"]),
+            jsoncodec.dumps(point.get("payload", {})).decode(),
+        )
+        for point in points
+    ]
+
+
+__all__ = ["_encode_points", "_encode_vector"]

@@ -47,6 +47,8 @@ logger = get_logger(__name__)
 # (tenant isolation, per-document operations). Without keyword payload
 # indexes Qdrant degrades to scanning as collections grow.
 _INDEXED_PAYLOAD_FIELDS = ("tenant_id", "document_id")
+#: Points per upsert request (see ``QdrantProvider.upsert``).
+_UPSERT_BATCH = 256
 
 
 class QdrantProvider(QdrantLexicalMixin):
@@ -203,27 +205,34 @@ class QdrantProvider(QdrantLexicalMixin):
         Args:
             collection_name: Name of the collection
             points: List of dicts with 'id', 'vector', 'payload'
-            **kwargs: Additional parameters (wait, batch_size, etc.)
+            **kwargs: ``wait`` (default ``True``) and ``batch_size``, the
+                number of points per request (default 256).
+
+        The points go out in slices rather than as one request. One request
+        for a 2,000-chunk indexing batch is a 47 MB body, built and serialised
+        in a single uninterrupted half second on the event loop, and above the
+        32 MB a Qdrant server accepts by default. A slice that fails leaves the
+        earlier ones written: point ids are deterministic, so the retry (or the
+        caller's per-document fallback) overwrites them.
         """
         try:
             wait = kwargs.get("wait", True)
+            batch_size = max(int(kwargs.get("batch_size") or _UPSERT_BATCH), 1)
             points = await self.points_to_store(collection_name, points)
 
-            # Convert to PointStruct
-            qdrant_points = [
-                PointStruct(
-                    id=point["id"],
-                    vector=point["vector"],
-                    payload=point.get("payload", {}),
+            for start in range(0, max(len(points), 1), batch_size):
+                await self.client.upsert(
+                    collection_name=collection_name,
+                    points=[
+                        PointStruct(
+                            id=point["id"],
+                            vector=point["vector"],
+                            payload=point.get("payload", {}),
+                        )
+                        for point in points[start : start + batch_size]
+                    ],
+                    wait=wait,
                 )
-                for point in points
-            ]
-
-            await self.client.upsert(
-                collection_name=collection_name,
-                points=qdrant_points,
-                wait=wait,
-            )
             logger.debug(f"Upserted {len(points)} points to '{collection_name}'")
         except Exception as e:
             self.forget_lexical(collection_name)
