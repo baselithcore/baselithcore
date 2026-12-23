@@ -15,6 +15,37 @@ v0.4.0 module moves, see the [Migration Guide](migration-guide.md).
 
 ---
 
+## Long Anthropic answers are no longer cut off, the LLM cap covers agents
+
+What a running deployment can notice. Only item 2 may ask something of you.
+
+1. **An Anthropic answer may take longer than `LLM_REQUEST_TIMEOUT`.** A turn that needed
+   more than 120 s to write was cut off, billed, and sent again, up to three times. The
+   timeout now measures how long the API stays silent. A turn still being written after ten
+   minutes is given up and not repeated. If a synchronous `POST /chat` can take that long,
+   the read timeout of your proxy (180 s in ours) is now what ends it: raise it, or use
+   `/chat/stream`.
+2. **`LLM_MAX_CONCURRENT_REQUESTS` now counts tool calls and agent turns.** It covered only
+   plain generation, so an agent run ignored it. It is off by default. **If you set it,
+   check that the number is right for agents too**; when it is too low, calls queue, and a
+   request whose time runs out in the queue ends with `BudgetExceededError`.
+3. **A database connection used less than a second ago is not probed again**
+   (`DB_POOL_CHECK_SKIP_SECONDS`, was `0`, now `1`). That is one round trip less per
+   checkout on a busy service. After a failover, a connection used in the last second fails
+   its first query instead of being replaced quietly. Set `0` for the earlier behaviour.
+4. **`values-production.yaml` sets `database.poolMaxSize: 10`** (was the default, 20): the
+   overlay asked PostgreSQL for 440 connections at full scale-out and now asks for 220.
+   Your own value still wins.
+5. **While Redis is down, a request with an `Idempotency-Key` no longer waits two seconds.**
+   After three failures in a row the check is skipped for three seconds at a time. Such
+   requests already ran without duplicate protection.
+6. **A plugin's bundles with a content digest in their name are cached for a year** by the
+   browser (`assets/index-Bx3kQ9_a.js`). Files without one are revalidated as before.
+7. **Migration `022_outbox_dead_index`** adds an index on the dead-lettered webhook events. It
+   is built without blocking writes.
+
+---
+
 ## Scheduled workflows run on one replica
 
 Only with `WORKFLOWS_SCHEDULER_ENABLED=true` and `CACHE_BACKEND=redis`. Each process with
