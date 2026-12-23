@@ -47,7 +47,8 @@ time.
 
 Connections and cursors are obtained through context-manager helpers. There
 is no public `get_pool()` — the pools (`_get_pool` / `_get_async_pool`) are
-internal and opened lazily on first use.
+internal and opened lazily on first use. Threads that ask for the sync pool at
+the same moment, as background workers do at boot, share the one that gets built.
 
 ```python
 from baselith.core.db.connection import (

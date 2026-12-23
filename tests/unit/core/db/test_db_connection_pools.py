@@ -9,6 +9,8 @@ never built.
 
 from __future__ import annotations
 
+import threading
+import time
 from contextlib import asynccontextmanager, contextmanager
 from typing import Any
 
@@ -123,6 +125,37 @@ def test_disabled_postgres_refuses_to_build_any_primary_pool(monkeypatch) -> Non
     with pytest.raises(RuntimeError, match="POSTGRES_ENABLED=false"):
         conn_mod._get_async_pool()
     assert conn_mod._POOL is None and conn_mod._ASYNC_POOL is None
+
+
+@pytest.mark.parametrize("getter", ["_get_pool", "_get_replica_pool"])
+def test_threads_that_arrive_together_share_one_pool(getter, monkeypatch) -> None:
+    # Two pools would mean one of them opened and the other, never opened, left
+    # in the module for every later checkout.
+    built: list[object] = []
+
+    def _slow_pool(**_kwargs: Any) -> object:
+        time.sleep(0.05)  # hold the window between the check and the assignment
+        built.append(object())
+        return built[-1]
+
+    monkeypatch.setattr(conn_mod, "ConnectionPool", _slow_pool)
+    monkeypatch.setattr(conn_mod, "_pool_policy", lambda *_a, **_k: {})
+    monkeypatch.setattr(conn_mod, "DB_REPLICA_CONNINFO", "postgresql://replica/db")
+    together = threading.Barrier(4)
+    got: list[object] = []
+
+    def _checkout() -> None:
+        together.wait(5)
+        got.append(getattr(conn_mod, getter)())
+
+    threads = [threading.Thread(target=_checkout) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(5)
+
+    assert len(built) == 1
+    assert got == built * 4
 
 
 def test_get_connection_opens_once_and_applies_the_timezone(monkeypatch) -> None:
