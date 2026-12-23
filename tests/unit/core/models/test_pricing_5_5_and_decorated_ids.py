@@ -26,6 +26,8 @@ pytestmark = pytest.mark.unit
 @pytest.mark.parametrize(
     ("model", "rates"),
     [
+        ("claude-opus-5-6", (4.0, 20.0, 0.20)),
+        ("claude-sonnet-5-6", (2.0, 10.0, 0.10)),
         ("claude-opus-5-5", (4.0, 20.0, 0.20)),
         ("claude-fable-5-2", (8.0, 40.0, 0.20)),
         ("claude-mythos-5-2", (8.0, 40.0, 0.20)),

@@ -162,6 +162,8 @@ class TestAnthropicRequest:
     ("model", "supported"),
     [
         ("claude-opus-5-5", True),
+        ("claude-opus-5-6", True),
+        ("claude-sonnet-5-6", True),
         ("claude-sonnet-4-6", True),
         ("claude-haiku-4-5", True),
         ("claude-3-5-sonnet-20241022", False),

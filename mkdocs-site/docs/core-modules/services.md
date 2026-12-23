@@ -174,8 +174,8 @@ print(result.text)                     # any assistant text
 
 A forced choice (`ANY` or `forced(...)`) is relaxed to `auto`, with an
 `anthropic_forced_tool_choice_downgraded` warning, on the Anthropic models that
-reject it with a 400: Fable 5.1 and 5.2, Mythos 5.1 and 5.2, Opus 5.5 and
-Sonnet 5.5 (Haiku 5.5 accepts it). The list lives in
+reject it with a 400: Fable 5.1 and 5.2, Mythos 5.1 and 5.2, Opus 5.5 and 5.6,
+Sonnet 5.5 and 5.6 (Haiku 5.5 accepts it). The list lives in
 `model_capabilities.py`, and a newer model id needs its own row there (and in
 `models/pricing.py`), because the longest-prefix match would otherwise give it
 the settings of the shorter family id.
@@ -678,7 +678,7 @@ The minimum is read from the model capability table
 
 | Family | Shortest cacheable prefix | Floor used |
 | --- | --- | --- |
-| Fable 5.x, Mythos 5.x, Opus 5 and 5.5, Sonnet 5.5, Haiku 5.5, and an unlisted `claude-*` 5.x id | 512 tokens | 2048 characters |
+| Fable 5.x, Mythos 5.x, Opus 5, 5.5 and 5.6, Sonnet 5.5 and 5.6, Haiku 5.5, and an unlisted `claude-*` 5.x id | 512 tokens | 2048 characters |
 | Every other model, Sonnet 5 included | 1024 tokens or more | 4096 characters |
 
 Opus 4.7 (2048 tokens), Opus 4.6 and Haiku 4.5 (4096 tokens) need more than the
@@ -1820,7 +1820,7 @@ returned, so the caller decides whether a partial answer is usable.
 
 The Anthropic provider supports an optional per-call **thinking budget**. Match the budget to the cognitive load of the task — hard problems benefit from a private reasoning scratchpad, while simple, high-volume calls do not (over-provisioning thinking wastes tokens and can degrade output).
 
-It is **opt-in**: when neither `effort` nor `thinking_budget` is passed, the request carries no thinking configuration and the **provider default** applies. That default depends on the family. On the 5.x families (Opus 5 and 5.5, Sonnet 5 and 5.5, Haiku 5.5, Fable 5.x, Mythos 5.x) a request without `thinking` runs adaptive thinking at the family's default effort. On Opus 4.8 / 4.7 and older it means no thinking. The capability table records this as `ModelCapabilities.thinking_on_by_default`.
+It is **opt-in**: when neither `effort` nor `thinking_budget` is passed, the request carries no thinking configuration and the **provider default** applies. That default depends on the family. On the 5.x families (Opus 5, 5.5 and 5.6, Sonnet 5, 5.5 and 5.6, Haiku 5.5, Fable 5.x, Mythos 5.x) a request without `thinking` runs adaptive thinking at the family's default effort. On Opus 4.8 / 4.7 and older it means no thinking. The capability table records this as `ModelCapabilities.thinking_on_by_default`.
 
 An explicit `effort="off"` is not the same as passing nothing. On a family where omitting `thinking` already means no thinking, it sends nothing. On a family that thinks by default it sends the smallest legal configuration: no `thinking` key and `output_config.effort = "low"`. Those families reject `{"type": "disabled"}`, and Sonnet 5.5 accepts its `between_tools` switch only under extra constraints, so the lowest effort tier is as far down as a request can go. Without this, an "off" call on a 5.x model thought at its default effort, which is harder than a `low` call. A `thinking_budget` above zero overrides `off`.
 

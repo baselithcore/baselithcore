@@ -199,10 +199,10 @@ def qualified_model_id(provider: str | None, model: str) -> str:
 
 
 # Date of the most recent vendor price table DEFAULT_PRICING was checked
-# against. Consumers (e.g. dashboards) display this instead of hand-syncing a
-# copy. It is NOT a full re-verification of every row. The 2026-12-22 pass
-# re-read the Google rows and the OpenAI Standard text list (pages named by the
-# rows). The 2026-11-03 pass covered only claude-opus-5-5, claude-fable-5-2,
+# against, for consumers (e.g. dashboards) to display. It is NOT a full
+# re-verification of every row. The 2026-12-22 pass re-read the Google rows and
+# the OpenAI Standard text list; claude-opus-5-6 and claude-sonnet-5-6 were read
+# on 2026-12-23. The 2026-11-03 pass covered claude-opus-5-5, claude-fable-5-2,
 # claude-mythos-5-2, the claude-mythos-5-1 cache read, claude-sonnet-5-5 and
 # claude-haiku-5-5 (plus the cache-write / batch multipliers). The other
 # Anthropic rows date from 2026-09-13; no pass covers gpt-5.
@@ -284,7 +284,7 @@ DEFAULT_PRICING: Final[Mapping[str, ModelPrice]] = {
     # billed 4x — on the term that dominates an agent loop, whose prefix is
     # cached by design, and on the number the tenant budget gate aborts
     # against (rate verified 2026-09-22). Fable 5.2 and Mythos 5.2 do the same
-    # at $0.20 against $8 (0.025x), Opus 5.5 at $0.20 against $4 (0.05x).
+    # at $0.20 against $8 (0.025x), Opus 5.5/5.6 at $0.20 against $4 (0.05x).
     "claude-fable-5-2": ModelPrice(8.0, 40.0, cache_read_usd_per_million=0.20),
     "claude-fable-5-1": ModelPrice(10.0, 50.0, cache_read_usd_per_million=0.25),
     "claude-fable-5": ModelPrice(10.0, 50.0),
@@ -293,15 +293,17 @@ DEFAULT_PRICING: Final[Mapping[str, ModelPrice]] = {
     # 0.025x; verified 2026-11-03). The row used the derived 0.1x until then.
     "claude-mythos-5-1": ModelPrice(10.0, 50.0, cache_read_usd_per_million=0.25),
     "claude-mythos-5": ModelPrice(10.0, 50.0),
+    "claude-opus-5-6": ModelPrice(4.0, 20.0, cache_read_usd_per_million=0.20),
     "claude-opus-5-5": ModelPrice(4.0, 20.0, cache_read_usd_per_million=0.20),
     "claude-opus-5": ModelPrice(5.0, 25.0),
     "claude-opus-4-8": ModelPrice(5.0, 25.0),
     "claude-opus-4-7": ModelPrice(5.0, 25.0),
     "claude-opus-4-6": ModelPrice(5.0, 25.0),
-    # Sonnet 5.5 keeps Sonnet 5's $2 / $10 but publishes $0.10 for a cache read
-    # (0.05x, half the derived 0.1x). Without this row the id is billed at
+    # Sonnet 5.5/5.6 keep Sonnet 5's $2 / $10 but publish $0.10 for a cache read
+    # (0.05x, half the derived 0.1x). Without a row the id is billed at
     # UNKNOWN_PRICE (100 $/M) and the first call of a Lith turn alone (a ~40k
     # token cache write, 4.95 $) exceeds the 0.50 $ per-run budget.
+    "claude-sonnet-5-6": ModelPrice(2.0, 10.0, cache_read_usd_per_million=0.10),
     "claude-sonnet-5-5": ModelPrice(2.0, 10.0, cache_read_usd_per_million=0.10),
     "claude-sonnet-5": ModelPrice(2.0, 10.0),
     "claude-sonnet-4-6": ModelPrice(3.0, 15.0),

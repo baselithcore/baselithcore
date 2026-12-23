@@ -138,10 +138,10 @@ against. Several rows now name their own cache-read rate:
 
 | Row | Input / output (USD per 1M) | Cache read |
 |---|---|---|
-| `claude-opus-5-5` | 4 / 20 | 0.20 (`0.05 ×`) |
+| `claude-opus-5-5`, `claude-opus-5-6` | 4 / 20 | 0.20 (`0.05 ×`) |
 | `claude-fable-5-2`, `claude-mythos-5-2` | 8 / 40 | 0.20 (`0.025 ×`) |
 | `claude-fable-5-1`, `claude-mythos-5-1` | 10 / 50 | 0.25 (`0.025 ×`) |
-| `claude-sonnet-5-5` | 2 / 10 | 0.10 (`0.05 ×`) |
+| `claude-sonnet-5-5`, `claude-sonnet-5-6` | 2 / 10 | 0.10 (`0.05 ×`) |
 
 Cache writes keep the derived `1.25 ×` input (5-minute cache) and batch the
 `0.5 ×` multiplier on every row.
@@ -299,7 +299,8 @@ cache_write_tokens=0, batch=False) -> float`. A negative token count raises
   `DEFAULT_PRICING` was checked against (ISO string, currently `2026-12-22`).
   Display this in dashboards/reports instead of hand-syncing a copy. It is
   **not** a re-verification of every row. The 2026-12-22 pass re-read the
-  Google rows and the OpenAI Standard text list. The 2026-11-03 pass covered
+  Google rows and the OpenAI Standard text list; `claude-opus-5-6` and
+  `claude-sonnet-5-6` were read on 2026-12-23. The 2026-11-03 pass covered
   `claude-opus-5-5`, `claude-fable-5-2`, `claude-mythos-5-2`, the
   `claude-mythos-5-1` cache-read rate, `claude-sonnet-5-5` and
   `claude-haiku-5-5`. The other Anthropic rows were last verified on

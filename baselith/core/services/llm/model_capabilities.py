@@ -131,8 +131,8 @@ class ModelCapabilities:
             may be sent at all (a 400 on the families that dropped them).
         supports_effort_levels: Accepted ``output_config.effort`` values.
         rejects_forced_tool_choice: True when ``tool_choice`` of ``any``/
-            ``tool`` returns 400 (Fable 5.1/5.2, Mythos 5.1/5.2, Opus 5.5,
-            Sonnet 5.5).
+            ``tool`` returns 400 (Fable 5.1/5.2, Mythos 5.1/5.2, Opus 5.5/5.6,
+            Sonnet 5.5/5.6).
         default_max_tokens: Output cap to send when the caller gave none.
         default_stream_max_tokens: Same, for a streaming request.
         max_output_tokens: The family's hard ceiling. Anything above it is
@@ -263,15 +263,17 @@ _TABLE: dict[str, ModelCapabilities] = {
     "claude-mythos-5-2": _MODERN_5_NO_FORCED_TOOLS,
     "claude-mythos-5-1": _MODERN_5_NO_FORCED_TOOLS,
     "claude-mythos-5": _MODERN_5,
-    # Opus 5.5 rejects a forced ``tool_choice`` (Opus 5 does not).
+    # Opus 5.5 and 5.6 reject a forced ``tool_choice`` (Opus 5 does not).
+    "claude-opus-5-6": _MODERN_5_NO_FORCED_TOOLS,
     "claude-opus-5-5": _MODERN_5_NO_FORCED_TOOLS,
     "claude-opus-5": _MODERN_5,
     # Opus 4.8 / 4.7: omitting ``thinking`` means no thinking.
     "claude-opus-4-8": _MODERN,
     "claude-opus-4-7": _MODERN,
     "claude-opus-4-6": _GEN_4_6,
-    # Sonnet 5.5 rejects a forced ``tool_choice`` (Sonnet 5 does not); the longer
-    # prefix keeps it off the ``claude-sonnet-5`` row below.
+    # Sonnet 5.5 and 5.6 reject a forced ``tool_choice`` (Sonnet 5 does not); the
+    # longer prefix keeps them off the ``claude-sonnet-5`` row below.
+    "claude-sonnet-5-6": _MODERN_5_NO_FORCED_TOOLS,
     "claude-sonnet-5-5": _MODERN_5_NO_FORCED_TOOLS,
     "claude-sonnet-5": _SONNET_5,
     "claude-sonnet-4-6": _GEN_4_6,

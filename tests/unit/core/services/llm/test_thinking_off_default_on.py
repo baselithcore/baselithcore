@@ -24,6 +24,8 @@ from baselith.core.services.llm.thinking import EffortLevel, resolve_thinking
 pytestmark = pytest.mark.unit
 
 THINK_BY_DEFAULT = [
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
     "claude-opus-5-5",
     "claude-opus-5",
     "claude-sonnet-5-5",
@@ -114,9 +116,15 @@ class TestUnsetKeepsTheProviderDefault:
 class TestNewRows:
     @pytest.mark.parametrize(
         "model",
-        ["claude-opus-5-5", "claude-fable-5-2", "claude-mythos-5-2"],
+        [
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
+            "claude-opus-5-5",
+            "claude-fable-5-2",
+            "claude-mythos-5-2",
+        ],
     )
-    def test_5_5_and_5_2_reject_a_forced_tool_choice(self, model):
+    def test_the_current_rows_reject_a_forced_tool_choice(self, model):
         assert rejects_forced_tool_choice(model) is True
 
     @pytest.mark.parametrize("model", ["claude-opus-5", "claude-fable-5"])
