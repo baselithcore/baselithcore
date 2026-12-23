@@ -816,6 +816,16 @@ exception, and a cancel is not counted against the caller's
 the run that used them. Each cancel, refused ones included, is audited as
 `run.cancel` with the user's id.
 
+**Eight feeds per user.** A user may hold 8 feeds of their own runs open at once
+on one replica (`MAX_OWNER_FEEDS`): an open feed keeps a subscription and reads
+the run's checkpoint again on every quiet interval, for as long as its client
+stays. One more `GET /agent/runs/{run_id}/events` answers `429`
+`application/problem+json` with code `too_many_feeds` and `Retry-After: 5`; a
+slot is free as soon as one of the user's feeds closes. The count is per process,
+so behind several replicas the total a user can reach is higher. The refusal
+comes after the ownership check, so a run that is not the caller's still answers
+`404`. The admin feed `GET /runs/{run_id}/events` is not limited this way.
+
 **After a dropped connection**, send the `id` of the last frame you hold and the
 feed resumes after it:
 

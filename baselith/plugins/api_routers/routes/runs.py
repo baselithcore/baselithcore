@@ -342,6 +342,7 @@ async def own_run_events(
         not_found,
         public_event,
         run_feed,
+        take_feed_slot,
     )
 
     caller = _caller(request, run_id)
@@ -349,6 +350,10 @@ async def own_run_events(
     checkpoint = await store.load(run_id)
     if checkpoint is None or not run_started_by(checkpoint, caller):
         raise not_found(run_id)
+    # After the ownership check, so that the 429 of a user with too many feeds
+    # open never answers for a run that is not theirs. No await may come between
+    # this and `run_feed`, which is what gives the slot back.
+    slot = take_feed_slot(caller.tenant_id, caller.user_id)
     return await run_feed(
         request,
         store,
@@ -357,6 +362,7 @@ async def own_run_events(
         heartbeat_seconds(),
         public_event,
         last_event_id,
+        slot,
     )
 
 

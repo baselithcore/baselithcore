@@ -64,7 +64,8 @@ ingress:
     # applies proxy-read-timeout, which defaults to 60s, so any stream idle
     # for a minute — an agent waiting on a slow LLM call — was cut by the
     # ingress even with buffering disabled. Covers every streaming path the
-    # app serves (/chat/stream and its /v1 alias, /runs/{id}/events, /mcp),
+    # app serves (/chat/stream and its /v1 alias, /runs/{id}/events,
+    # /agent/runs/{id}/events, /mcp),
     # since this Ingress routes them all under one `/` prefix rule.
     # Also covers the synchronous POST /chat, which answers only after the
     # whole LLM turn (LLM_REQUEST_TIMEOUT alone is 120s by default).

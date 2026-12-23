@@ -7,11 +7,13 @@ events are framed, and how a cancel outcome becomes an HTTP answer, is the same.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Callable
-from typing import Any
+import contextlib
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from typing import Any, Final
 
 from fastapi import HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
+from starlette.types import Receive, Scope, Send
 
 from baselith.core.api.events import AgentEvent, EventType
 from baselith.core.observability.logging import get_logger
@@ -34,6 +36,98 @@ _PUBLIC_ERRORS = frozenset(
     {"cancelled", "interrupted_by_shutdown", "checkpoint_conflict"}
 )
 _BUDGET_ERROR = "budget_exceeded"
+
+#: Feeds one user may hold open at once in this process. An open feed keeps a
+#: subscription and reads the run's checkpoint again on every quiet interval,
+#: and the feeds of a run that never ends stay open for as long as their clients
+#: do. Eight is a browser with a tab per run and room to reconnect.
+MAX_OWNER_FEEDS: Final = 8
+#: What a refused client is told to wait: a slot is free as soon as a feed closes.
+FEED_RETRY_AFTER_SECONDS: Final = 5
+
+_open_feeds: dict[tuple[str, str], int] = {}
+
+
+class FeedSlot:
+    """One of a user's open feeds, counted until :meth:`release`."""
+
+    __slots__ = ("_key",)
+
+    def __init__(self, key: tuple[str, str]) -> None:
+        self._key: tuple[str, str] | None = key
+
+    def release(self) -> None:
+        """Stop counting this feed. Every way a feed ends may call it; one counts."""
+        key, self._key = self._key, None
+        if key is None:
+            return
+        left = _open_feeds.get(key, 0) - 1
+        if left > 0:
+            _open_feeds[key] = left
+        else:
+            # Forgotten at zero, so the map holds only users with a feed open.
+            _open_feeds.pop(key, None)
+
+
+def take_feed_slot(tenant_id: str | None, user_id: str | None) -> FeedSlot:
+    """Count one more open feed for a user, or refuse the one past the cap.
+
+    Call it only once the run is known to be the caller's: the refusal says the
+    run exists, and a stranger must not be able to use up its owner's slots.
+
+    Args:
+        tenant_id: The caller's tenant, as the ownership check read it.
+        user_id: The caller's user id.
+
+    Raises:
+        HTTPException: 429 ``too_many_feeds`` with ``Retry-After``.
+    """
+    key = (tenant_id or "default", user_id or "")
+    held = _open_feeds.get(key, 0)
+    if held >= MAX_OWNER_FEEDS:
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "code": "too_many_feeds",
+                "message": f"{MAX_OWNER_FEEDS} run feeds are already open for this "
+                "user; close one and retry.",
+            },
+            headers={"Retry-After": str(FEED_RETRY_AFTER_SECONDS)},
+        )
+    _open_feeds[key] = held + 1
+    return FeedSlot(key)
+
+
+async def _counted(slot: FeedSlot, frames: AsyncGenerator[str]) -> AsyncIterator[str]:
+    """``frames``, giving ``slot`` back when they stop for any reason."""
+    try:
+        # Closed with this generator: a bare ``async for`` would leave the inner
+        # one, and the subscription it holds, to the garbage collector.
+        async with contextlib.aclosing(frames):
+            async for frame in frames:
+                yield frame
+    finally:
+        slot.release()
+
+
+class _CountedFeed(StreamingResponse):
+    """A feed that gives its slot back when the response ends, started or not.
+
+    The frames release the slot in their own ``finally``, but a generator that
+    is never started has none to run: a client gone before the first frame would
+    keep its slot for the life of the process.
+    """
+
+    def __init__(self, slot: FeedSlot, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._slot = slot
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """Send the feed, then release the slot however the sending ended."""
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._slot.release()
 
 
 def event_frame(event: AgentEvent) -> str:
@@ -73,7 +167,7 @@ async def _frames(
     interval: float,
     project: Callable[[AgentEvent], AgentEvent],
     replay: RunReplay,
-) -> AsyncIterator[str]:
+) -> AsyncGenerator[str]:
     """The feed's SSE frames: missed progress, then the outcome or the live tail."""
 
     async def catch_up() -> list[str]:
@@ -146,6 +240,7 @@ async def run_feed(
     interval: float,
     project: Callable[[AgentEvent], AgentEvent] = lambda event: event,
     last_event_id: str | None = None,
+    slot: FeedSlot | None = None,
 ) -> StreamingResponse:
     """The SSE response that attaches to ``checkpoint``'s run.
 
@@ -157,21 +252,35 @@ async def run_feed(
         interval: Seconds of silence before a keepalive.
         project: What each event looks like to this audience.
         last_event_id: The last event the client holds (``Last-Event-ID``).
+        slot: The caller's :func:`take_feed_slot`, when the feed is counted. It
+            is this function's from here on: released when the feed ends, or
+            now if the feed cannot be built.
     """
-    # Before the response starts: a snapshot that fails is a 500, not a 200 that
-    # breaks off.
-    finished = await snapshot_event(checkpoint)
-    run_id = checkpoint.run_id
-    replay = RunReplay(get_run_event_log(), run_id, last_event_id)
-    return StreamingResponse(
-        _frames(request, store, run_id, finished, stream, interval, project, replay),
-        media_type="text/event-stream",
-        # Same pair the chat stream sends: `no-cache` keeps intermediaries from
-        # storing a live feed, and `X-Accel-Buffering: no` makes nginx (and the
-        # app's own gzip middleware) pass frames through instead of buffering
-        # them until the stream ends — without it a run's events reached the
-        # subscriber in one burst at termination whenever a proxy sat between.
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    try:
+        # Before the response starts: a snapshot that fails is a 500, not a 200
+        # that breaks off.
+        finished = await snapshot_event(checkpoint)
+        run_id = checkpoint.run_id
+        replay = RunReplay(get_run_event_log(), run_id, last_event_id)
+    except BaseException:
+        if slot is not None:
+            slot.release()
+        raise
+    frames = _frames(
+        request, store, run_id, finished, stream, interval, project, replay
+    )
+    # Same pair the chat stream sends: `no-cache` keeps intermediaries from
+    # storing a live feed, and `X-Accel-Buffering: no` makes nginx (and the
+    # app's own gzip middleware) pass frames through instead of buffering
+    # them until the stream ends — without it a run's events reached the
+    # subscriber in one burst at termination whenever a proxy sat between.
+    headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+    if slot is None:
+        return StreamingResponse(
+            frames, media_type="text/event-stream", headers=headers
+        )
+    return _CountedFeed(
+        slot, _counted(slot, frames), media_type="text/event-stream", headers=headers
     )
 
 
@@ -306,10 +415,13 @@ def not_found(run_id: str) -> HTTPException:
 
 
 __all__ = [
+    "MAX_OWNER_FEEDS",
+    "FeedSlot",
     "cancel_over_http",
     "event_frame",
     "message_over_http",
     "not_found",
     "public_event",
     "run_feed",
+    "take_feed_slot",
 ]
