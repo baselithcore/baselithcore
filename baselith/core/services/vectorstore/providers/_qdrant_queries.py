@@ -41,6 +41,7 @@ def scope_filter_to_tenant(candidate: object, tenant_id: str) -> Filter:
     if not isinstance(candidate, Filter):
         return Filter(must=[tenant])
     must = candidate.must
+    merged: list[Any]
     if must is None:
         merged = [tenant]
     elif isinstance(must, list):

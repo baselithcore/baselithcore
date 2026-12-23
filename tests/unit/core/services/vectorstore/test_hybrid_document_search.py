@@ -39,7 +39,7 @@ class _Store(LexicalStore):
         super().__init__()
         self.dense = [_hit(i, 0.9) for i in dense]
         self.lexical: Any = [_hit(i, 0.1) for i in lexical]
-        self.ready: bool | None | Exception = True
+        self.ready: bool | Exception | None = True
         self.probes = 0
         self.searches: list[dict[str, Any]] = []
         self.cancelled = False

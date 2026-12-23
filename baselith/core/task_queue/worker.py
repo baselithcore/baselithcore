@@ -130,10 +130,10 @@ class TenantAwareWorker(Worker):
     tasks.
     """
 
-    def perform_job(self, job: Any, queue: Any) -> bool:
+    def perform_job(self, job: Any, queue: Any, *execution: Any) -> bool:
         """Wraps job execution with the context it was enqueued under.
 
-        Four things happen around ``super().perform_job``:
+        Four things happen around ``super().perform_job`` (rq 3 adds ``execution``):
 
         1. **Identity** — tenant, user, plugin and the plugin's pinned LLM
            policy are restored from the job's metadata; see :func:`_tenant_for`
@@ -176,7 +176,7 @@ class TenantAwareWorker(Worker):
                     collect_job_usage(getattr(self, "connection", None)),
                 ):
                     # RQ ships no py.typed, so the base method is `Any`.
-                    performed: bool = super().perform_job(job, queue)
+                    performed: bool = super().perform_job(job, queue, *execution)
                     return performed
         finally:
             if token is not None:

@@ -191,14 +191,6 @@ def test_an_ollama_deployment_loads_no_other_provider_sdk_at_startup() -> None:
     )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "sentry_sdk.init() auto-enables its OpenAI and Anthropic integrations, which "
-        "import both SDKs on a deployment that uses neither (~2 400 modules, ~90 MiB). "
-        "Disable the LLM-SDK integrations in baselith.core.observability.sentry."
-    ),
-)
 def test_configuring_sentry_does_not_pull_in_provider_sdks() -> None:
     """Error tracking must not decide which model providers are loaded."""
     result = _started_app(SENTRY_DSN="https://key@o0.ingest.sentry.io/1")

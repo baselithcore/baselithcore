@@ -274,6 +274,10 @@ processor stamps `trace_id`/`span_id` on every entry. What changes is that the
 backend receives those as structured fields it already understands, instead of
 having to re-parse them out of a scraped file through a second storage path.
 
+The handler comes from `opentelemetry-instrumentation-logging`, a dependency of the
+core: the SDK deprecated its own and dropped it in 1.46. Releases before and after
+that one both work.
+
 The exporter's handler maps a structlog record onto the OpenTelemetry log data
 model (`otel_log_records.py`) rather than shipping the event dict as one body:
 

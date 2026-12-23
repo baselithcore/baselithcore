@@ -591,14 +591,26 @@ SENTRY_TRACES_SAMPLE_RATE=0.1
 SENTRY_PROFILES_SAMPLE_RATE=0.0
 ```
 
-The SDK is initialized with `send_default_pii=False` and a `before_send`
-scrubber that redacts sensitive request headers (`Authorization`, `Cookie`,
+sentry-sdk 2 and 3 are both supported. The SDK is initialized without personal
+data (`send_default_pii=False` on 2, the equivalent `data_collection` switches on
+3: no user identity, cookies, query data, job arguments or model inputs and
+outputs) and with a `before_send` scrubber that redacts sensitive request headers (`Authorization`, `Cookie`,
 `X-API-Key`, …) and any keys whose name contains a credential keyword
 (`password`, `pwd`, `token`, `secret`, `api_key`, `private_key`, `jwt`,
 `session`, …) from request payloads, contexts, extras, and exception frame
 variables before transmission. It reads the same keyword list as log masking
 (see [Log masking](../core-modules/observability-module.md#log-masking)), so a
 name masked in the logs is masked in Sentry too.
+
+On sentry-sdk 3, `SENTRY_PROFILES_SAMPLE_RATE` is drawn once per process instead
+of once per transaction: with `0.1`, one worker process in ten profiles all of its
+traces.
+
+Sentry's integrations for the model SDKs and agent libraries (OpenAI, Anthropic,
+Google Gen AI, Cohere, Hugging Face, LangChain, LangGraph, Pydantic AI) are not
+enabled: turning one on imports the SDK it patches, about 90 MiB on a deployment
+that uses neither OpenAI nor Anthropic. Model calls are traced by the framework's
+own telemetry.
 
 In frame variables one rule is added: a local whose name contains `header`
 (`headers`, `extra_headers`, `auth_header`, …) is replaced whole. The headers a
@@ -623,7 +635,7 @@ async def risky_operation():
         await do_work()
     except Exception as e:
         # Extra context for Sentry
-        with sentry_sdk.configure_scope() as scope:
+        with sentry_sdk.new_scope() as scope:
             scope.set_tag("operation_type", "critical")
             sentry_sdk.capture_exception(e)
 

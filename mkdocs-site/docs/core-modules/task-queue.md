@@ -120,6 +120,7 @@ the current tenant id into the job metadata.
     `"default"` is another tenant's rows, so the worker instead binds
     [`system_tenant_scope()`](../advanced/multi-tenancy.md#system-tenant-scope)
     around the job — no tenant id is set at all.
+    rq 2 and rq 3 are both supported.
 
 ```python
 from baselith.core.task_queue import enqueue_task, schedule_task

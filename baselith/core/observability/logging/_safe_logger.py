@@ -65,7 +65,12 @@ class SafeLogger:
         self._logger.critical(self._format(msg, **kwargs), *args)
 
     def exception(self, msg: Any, *args: Any, **kwargs: Any) -> None:
-        self._logger.exception(self._format(msg, **kwargs), *args)
+        # The handler is the caller's: this method stands in for the logger's own.
+        self._logger.error(
+            self._format(msg, **kwargs),
+            *args,
+            exc_info=True,  # noqa: LOG014
+        )
 
 
 __all__ = ["SafeLogger"]

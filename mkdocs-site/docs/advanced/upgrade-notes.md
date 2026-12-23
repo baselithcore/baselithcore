@@ -46,6 +46,25 @@ What a running deployment can notice. Only item 2 may ask something of you.
 
 ---
 
+## New releases of rq, sentry-sdk and OpenTelemetry work again
+
+**Only for installations that resolve their own dependencies** (`pip install baselith-core`).
+The published image and `uv sync` use the lockfile and were not affected.
+
+1. **rq 3: every background job failed before it started.** Jobs that failed this way are in
+   rq's failed registry (`rq requeue --all --queue <name>`), not in the dead-letter queue.
+2. **sentry-sdk 3: error tracking stayed off**, with one `Failed to initialize Sentry SDK`
+   line in the log at start.
+3. **opentelemetry-sdk 1.46 with `TELEMETRY_LOGS_ENABLED=true`: telemetry stopped starting**,
+   traces and metrics included. The log handler now comes from
+   `opentelemetry-instrumentation-logging`, a new dependency. If you install with
+   `--no-deps`, add it.
+4. **Sentry no longer loads its integrations for model SDKs.** With `SENTRY_DSN` set, a
+   process saves about 90 MiB, and Sentry traces no longer hold spans for OpenAI, Anthropic
+   or agent-library calls. The framework's own telemetry still traces them.
+
+---
+
 ## Copy the FalkorDB data out before you recreate its container
 
 **Every Compose deployment that runs FalkorDB.** Do this before anything that recreates the

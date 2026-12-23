@@ -270,9 +270,10 @@ class GeminiProvider:
                     "google-genai is not installed — "
                     'install with: pip install "baselith-core[gemini]"'
                 ) from exc
+            http_options: Any = gemini_http_options(self._request_timeout)
             self._client = genai.Client(
                 api_key=self._api_key.get_secret_value(),
-                http_options=gemini_http_options(self._request_timeout),
+                http_options=http_options,
             )
         return self._client
 
