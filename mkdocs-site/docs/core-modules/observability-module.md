@@ -149,6 +149,28 @@ Sharing it is what lets a span opened under another tracer's span remain
 its child, and what lets an agents map attribute a model call to the agent
 that made it.
 
+### Database errors on a span
+
+A span that ends on an exception normally records the exception's message, and
+the bridged OTel span an `exception` event with the message and the stack trace.
+A database driver's message quotes the row it refused (`Key (email)=(…) already
+exists`), and a tracing backend is read, kept and erased on other terms than the
+database. So when the exception is a database error, or was raised from or
+while handling one (`baselith/core/observability/_span_errors.py`), the span
+carries the class and the SQLSTATE only:
+
+| | Any other exception | A database error in the chain |
+| --- | --- | --- |
+| Status description, `exception` event message | `str(exc)` | `UniqueViolation (SQLSTATE 23505)`: the class of the exception that reached the span and the code of the database error (`(database)` when the driver gave no code) |
+| OTel span | `record_exception(exc)`: message and stack trace | `error.type` set to the class name; no exception event |
+
+A database error is an exception with a string `sqlstate`, or one defined by
+`psycopg`, `psycopg2`, `psycopg_pool` or `asyncpg`; the chain is the one a
+printed traceback shows (`raise ... from`, or the exception being handled),
+followed for eight links. An exception of your own raised from a driver error
+is treated the same way: its message is not exported either. Logs are not affected: the message
+is logged as before, through [log masking](#log-masking).
+
 ### The OTel backbone (`otel.py`)
 
 `setup_telemetry()` installs, **idempotently**:
@@ -650,7 +672,9 @@ With several uvicorn workers (`PROMETHEUS_MULTIPROC_DIR` set) every process
 writes its metrics to mmap files in that directory and `/metrics` aggregates
 them. `metrics.py` creates the directory before the first metric exists, and
 `_multiproc.py` keeps it tidy: `clear_stale_multiprocess_files()` removes the
-previous run's files (main process only, never the caller's own),
+previous run's files (main process only, never the caller's own, and only files
+named the way `prometheus_client` names them, such as `counter_12.db` or
+`gauge_livesum_12.db`: any other file in the directory, `.db` or not, is left alone),
 `reap_dead_worker_gauges()` drops the `live*` gauge files of workers that no
 longer run (called by the lifespan of each starting worker), and counters and
 histograms of dead workers are deliberately kept. `http_requests_in_progress`

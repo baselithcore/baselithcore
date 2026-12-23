@@ -600,6 +600,14 @@ variables before transmission. It reads the same keyword list as log masking
 (see [Log masking](../core-modules/observability-module.md#log-masking)), so a
 name masked in the logs is masked in Sentry too.
 
+In frame variables one rule is added: a local whose name contains `header`
+(`headers`, `extra_headers`, `auth_header`, …) is replaced whole. The headers a
+request to a model gateway carries are named by whoever runs the gateway, so a
+header's name says nothing about whether its value is a credential, and the frame
+that builds a provider request is the one an upstream failure captures. The
+headers of the inbound request are not affected: they are still scrubbed name by
+name and stay readable.
+
 ### Advanced Usage
 
 For manual error capture within your plugins:
@@ -982,7 +990,10 @@ SENTRY_PROFILES_SAMPLE_RATE=0.0   # off by default; raise per investigation
     (`baselith.core.observability._multiproc`): it is **created when
     missing** (a fresh container used to die at import with a bare
     `FileNotFoundError` from `prometheus_client`); the **previous run's
-    `*.db` files are removed once, by the supervising process** — the image
+    metric files are removed once, by the supervising process** (only files
+    named as `prometheus_client` names them, `counter_<pid>.db`,
+    `histogram_<pid>.db`, `summary_<pid>.db`, `gauge_<mode>_<pid>.db`; another
+    `.db` file kept in that directory is not touched) — the image
     `CMD`, `python backend.py` and `baselith run` do it before any worker
     exists, a worker never does, because it would erase its siblings' files —
     so a restarted container does not resume the old counters; and a worker

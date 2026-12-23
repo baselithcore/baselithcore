@@ -92,6 +92,53 @@ def test_clear_removes_stale_files_but_keeps_this_process(
     assert _names(tmp_path) == {"counter_999.db", "gauge_all_999.db", "README"}
 
 
+def test_clear_leaves_every_file_that_is_not_a_metric_file(tmp_path: Path) -> None:
+    """The variable may point at a directory the operator keeps data in."""
+    kept = {
+        "app.db",
+        "users.sqlite.db",
+        "sessions_42.db",  # pid-shaped suffix, not a metric prefix
+        "mycounter_42.db",
+        "counter_42.db.bak",
+        "counter_abc.db",
+        "gauge_42.db",  # a gauge file always names its mode
+        "gauge_unknown_42.db",
+        "counter_42.db\n",
+        "histogram_999.db",  # this process
+    }
+    gone = {
+        "counter_123.db",
+        "gauge_livesum_456.db",
+        "summary_7.db",
+        "histogram_8.db",
+        "gauge_livemostrecent_9.db",
+    }
+    _touch(tmp_path, *kept, *gone)
+    (tmp_path / "nested").mkdir()
+    _touch(tmp_path / "nested", "counter_1.db")
+
+    removed = mp.clear_stale_multiprocess_files(_env(tmp_path), pid=999)
+
+    assert removed == len(gone)
+    assert _names(tmp_path) == kept | {"nested"}
+    assert _names(tmp_path / "nested") == {"counter_1.db"}
+
+
+def test_clear_removes_a_file_of_every_gauge_mode(tmp_path: Path) -> None:
+    names = [f"gauge_{mode}_11.db" for mode in mp._GAUGE_MODES]
+    _touch(tmp_path, *names)
+
+    assert mp.clear_stale_multiprocess_files(_env(tmp_path), pid=999) == len(names)
+    assert _names(tmp_path) == set()
+
+
+def test_the_gauge_modes_are_the_ones_the_installed_library_writes() -> None:
+    """A mode added upstream would otherwise survive every restart, unnoticed."""
+    from prometheus_client import Gauge
+
+    assert set(mp._GAUGE_MODES) == set(Gauge._MULTIPROC_MODES)
+
+
 def test_clear_does_nothing_in_a_child_process(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

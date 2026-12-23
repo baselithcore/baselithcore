@@ -39,6 +39,30 @@ def _scrub_mapping(payload: Any) -> None:
                 _scrub_mapping(item)
 
 
+def _scrub_locals(payload: Any) -> None:
+    """Scrub one frame's local variables, in place.
+
+    The key rule of :func:`_scrub_mapping`, plus one that only makes sense for
+    locals: a variable that holds outgoing headers is replaced whole. A header
+    is named by whoever runs the gateway in front of the model, so its name
+    says nothing about whether its value is a credential, and the frame that
+    builds a provider request is exactly the one an upstream failure captures.
+    Request headers of the inbound call are not touched by this: they are
+    scrubbed name by name, and stay readable.
+    """
+    if not isinstance(payload, dict):
+        return
+    for key, value in list(payload.items()):
+        if isinstance(key, str) and "header" in key.lower():
+            payload[key] = _REDACTED
+        elif isinstance(value, dict):
+            _scrub_locals(value)
+        elif isinstance(value, list):
+            for item in value:
+                _scrub_locals(item)
+    _scrub_mapping(payload)
+
+
 def _before_send(event: dict[str, Any], _hint: dict[str, Any]) -> dict[str, Any]:
     """Strip credentials/tokens from the event before transmission to Sentry."""
     request = event.get("request")
@@ -58,11 +82,11 @@ def _before_send(event: dict[str, Any], _hint: dict[str, Any]) -> dict[str, Any]
 
     for thread in event.get("threads", {}).get("values", []) or []:
         for frame in thread.get("stacktrace", {}).get("frames", []) or []:
-            _scrub_mapping(frame.get("vars"))
+            _scrub_locals(frame.get("vars"))
 
     for exc in event.get("exception", {}).get("values", []) or []:
         for frame in exc.get("stacktrace", {}).get("frames", []) or []:
-            _scrub_mapping(frame.get("vars"))
+            _scrub_locals(frame.get("vars"))
 
     return event
 

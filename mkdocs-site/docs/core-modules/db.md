@@ -118,12 +118,18 @@ sampler dropped, a background poll and a process without the OTel SDK add none.
 | span name, `db.query.summary` | `SELECT documents` |
 | `db.system.name` | `postgresql` |
 | `db.operation.name` | `SELECT` |
-| `db.collection.name` | `documents` (absent when the statement names no table plainly, such as a `WITH`) |
+| `db.collection.name` | `documents` (absent when the statement names no table plainly, such as a `WITH`, or names one that is not a plain identifier) |
 | `error.type`, `db.response.status_code` | `UniqueViolation`, `23505` (failures only) |
 
 The statement text, its parameters and PostgreSQL's error message are never
 exported: a plugin may inline a value, and an error message quotes the row that
-failed. The contributed `opentelemetry-instrumentation-psycopg` follows its own
+failed. A table name is exported only as `table` or `schema.table`, each part up
+to 63 letters, digits, underscores and spaces: a quoted name can hold any text,
+a caller's included, so one of any other shape is left out and the span is named
+by its operation alone. The spans around the statement (the agent step, the tool
+call, the request) follow the same rule for the error, see
+[Observability › Database errors on a span](observability-module.md#database-errors-on-a-span).
+The contributed `opentelemetry-instrumentation-psycopg` follows its own
 rules on statement text, so it is not installed while this flag is on. `COPY`
 and server-side cursors are not covered.
 

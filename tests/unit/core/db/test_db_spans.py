@@ -182,3 +182,24 @@ def test_the_contributed_instrumentor_steps_aside(monkeypatch, spans_on) -> None
     with override_config(ObservabilityConfig(db_spans_enabled=False)):
         wiring.instrument_libraries(False, False, False)
     assert asked == ["opentelemetry.instrumentation.psycopg"]
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        'SELECT 1 FROM "ada@example.com is a customer"',
+        f"INSERT INTO {'t' * 64} (a) VALUES (1)",
+        'UPDATE "we; drop" SET a = 1',
+    ],
+)
+def test_a_name_that_is_not_a_plain_identifier_is_not_exported(statement) -> None:
+    """A quoted name can hold any text, a caller's included; a span names only
+    ``schema.table`` of words and spaces at Postgres's own length."""
+    from baselith.core.db._spans import summarise
+
+    verb, table = summarise(statement)
+    assert verb in {"SELECT", "INSERT", "UPDATE"} and table is None
+    assert summarise('SELECT 1 FROM public."Documents"') == (
+        "SELECT",
+        "public.Documents",
+    )

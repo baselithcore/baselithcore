@@ -40,8 +40,27 @@ MULTIPROC_ENV = "PROMETHEUS_MULTIPROC_DIR"
 #: ``all``/``max``/``min``/``mostrecent`` modes are not matched on purpose:
 #: those keep a dead worker's last value by design.
 _LIVE_GAUGE_FILE = re.compile(r"^gauge_live[a-z]+_(\d+)\.db$")
-#: Any pid-suffixed metric file (``counter_12.db``, ``gauge_all_12.db``).
-_PID_FILE = re.compile(r"_(\d+)\.db$")
+#: Every gauge ``multiprocess_mode`` ``prometheus_client`` accepts; a test
+#: compares the tuple with the installed library, so a new mode cannot go unseen.
+_GAUGE_MODES = (
+    "all",
+    "liveall",
+    "livemax",
+    "livemin",
+    "livemostrecent",
+    "livesum",
+    "max",
+    "min",
+    "mostrecent",
+    "sum",
+)
+#: Exactly the names ``prometheus_client`` gives its per-process files
+#: (``counter_12.db``, ``gauge_all_12.db``), capturing the pid. Nothing else is
+#: ever deleted: the variable may point at a directory that also holds a SQLite
+#: database or any other ``.db`` file of the operator's.
+_METRIC_FILE = re.compile(
+    rf"(?:counter|histogram|summary|gauge_(?:{'|'.join(_GAUGE_MODES)}))_(\d+)\.db"
+)
 
 
 def multiprocess_dir(environ: Mapping[str, str] | None = None) -> Path | None:
@@ -81,6 +100,9 @@ def clear_stale_multiprocess_files(
     own files are kept: with one worker the "main" process *is* the server and
     may already have created metrics.
 
+    Only files named the way ``prometheus_client`` names them are removed; any
+    other file in the directory, ``.db`` or not, is left alone.
+
     Args:
         environ: Environment to read (the process environment by default).
         pid: The pid whose files are live (this process by default).
@@ -100,8 +122,8 @@ def clear_stale_multiprocess_files(
     own = os.getpid() if pid is None else pid
     removed = 0
     for entry in path.glob("*.db"):
-        match = _PID_FILE.search(entry.name)
-        if match is not None and int(match.group(1)) == own:
+        match = _METRIC_FILE.fullmatch(entry.name)
+        if match is None or int(match.group(1)) == own:
             continue
         entry.unlink(missing_ok=True)
         removed += 1

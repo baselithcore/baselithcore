@@ -37,6 +37,9 @@ _WRITE = re.compile(
 )
 _FROM = re.compile(rf"(?<!DISTINCT )\bFROM\s+(?:ONLY\s+)?{_NAME}", re.IGNORECASE)
 _VERB = re.compile(r"[A-Za-z]+")
+#: A table name a span may carry: ``schema.table``, each of words and spaces at
+#: Postgres's own length. A quoted name can hold anything, a caller's text included.
+_PLAIN_TABLE = re.compile(r"[\w ]{1,63}(?:\.[\w ]{1,63})?")
 
 
 @lru_cache(maxsize=512)
@@ -70,7 +73,10 @@ def summarise(statement: str) -> tuple[str, str | None]:
         # Quoting left over (a truncated literal, a backslash escape, ``$$``):
         # what follows may be data, so no table is better than a wrong one.
         found = None
-    return verb, found.group(1).replace('"', "") if found else None
+    table = found.group(1).replace('"', "") if found else None
+    if table is not None and not _PLAIN_TABLE.fullmatch(table):
+        table = None
+    return verb, table
 
 
 def _text(query: Any) -> str:
