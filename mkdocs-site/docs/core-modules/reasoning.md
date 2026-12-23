@@ -154,6 +154,11 @@ override it. The call is bounded (60 s, 1,500 output tokens), the question and
 each thought are cut to a fixed length, and the run's own budget is never
 swallowed: a `BudgetExceededError` propagates to the orchestrator.
 
+Version 2 of the prompt asks for the calculation *before* the result when the
+answer has to be calculated. A model that states the verdict first commits to it
+before doing the sums, and small models then contradicted themselves a few lines
+later. Keep that order in an override.
+
 !!! warning "LLM failures are errors, not answers"
     When no LLM service can be resolved (the failure is logged) or an LLM call
     raises, the loop stops and `ReActResult.error` is set to
