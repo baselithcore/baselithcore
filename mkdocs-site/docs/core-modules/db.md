@@ -877,6 +877,7 @@ Checked with `EXPLAIN (ANALYZE, BUFFERS)` against a seeded
 | Interactions by session | `idx_interactions_tenant_session_ts` |
 | Webhook deliveries per tenant | `ix_webhook_deliveries_tenant_created` |
 | Webhook outbox claim (due `pending` rows, oldest first) | `ix_webhook_outbox_due` (partial, migration 016) |
+| Webhook outbox depth gauge and retention of `dead` rows | `ix_webhook_outbox_dead` (partial on `created_at`, migration 022) |
 | Webhook retention sweep (`created_at < ?`, all tenants) | `ix_webhook_deliveries_created_at` (migration 012; before it the sweep read the whole composite index) |
 | Online-evaluation retention sweep (`created_at < ?`, all tenants) | `ix_online_eval_results_created_at` (migration 013) |
 | MCP task-handle prune (`tenant_id = ? AND expires_at <= ?`) | `ix_mcp_tasks_tenant_expires` (migration 015) |

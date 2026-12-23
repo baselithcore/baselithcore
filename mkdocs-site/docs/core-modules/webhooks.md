@@ -140,7 +140,9 @@ async with get_async_cursor() as cur:
 - **The backlog is a metric.** Each relay publishes
   `baselith_webhook_outbox_rows{state="pending"|"dead"}`, counted at most every
   30 s. Alert on a `pending` value that keeps growing and on any `dead` row.
-  With the `memory` store each process counts only its own queue.
+  With the `memory` store each process counts only its own queue. Counting the
+  `dead` rows and purging them use a partial index (migration
+  `022_outbox_dead_index`), so a long list of them does not slow the relay down.
 
 ## Enabling & registering
 

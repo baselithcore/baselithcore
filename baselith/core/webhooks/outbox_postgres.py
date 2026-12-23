@@ -80,6 +80,16 @@ DELETE FROM webhook_outbox WHERE id IN (
 )
 """
 
+# One literal per state: with ``status = %s`` the server may plan without the value
+# and then cannot use the partial index that covers it (``ix_webhook_outbox_due``,
+# ``ix_webhook_outbox_dead``), so the gauge would read the whole table.
+_COUNT = {
+    OutboxState.PENDING: (
+        "SELECT COUNT(*) FROM webhook_outbox WHERE status = 'pending'"
+    ),
+    OutboxState.DEAD: "SELECT COUNT(*) FROM webhook_outbox WHERE status = 'dead'",
+}
+
 
 class PostgresOutbox:
     """Durable outbox rows in ``webhook_outbox``."""
@@ -142,10 +152,7 @@ class PostgresOutbox:
 
     async def count(self, state: OutboxState = OutboxState.PENDING) -> int:
         async with get_async_cursor() as cur:
-            await cur.execute(
-                "SELECT COUNT(*) FROM webhook_outbox WHERE status = %s",
-                (state.value,),
-            )
+            await cur.execute(_COUNT[state])
             row = await cur.fetchone()
         return int(row[0]) if row else 0
 
