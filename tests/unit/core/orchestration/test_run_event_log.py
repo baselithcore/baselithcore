@@ -292,3 +292,51 @@ async def test_without_a_log_every_event_is_new() -> None:
     replay, event = RunReplay(None, "r", "x"), _event()
     assert await replay.missed() == []
     assert replay.fresh(event) and replay.fresh(event)
+
+
+class TestAppendReusesTheSerializedEvent:
+    """An event logged as it is published is serialized once."""
+
+    class _Pipe:
+        def __init__(self) -> None:
+            self.fields: list[str] = []
+
+        def xadd(self, _key, fields, **_kwargs) -> None:
+            self.fields.extend(fields.values())
+
+        def expire(self, *_args) -> None:
+            pass
+
+    def _event(self, event_type):
+        from baselith.core.api.events import AgentEvent
+
+        return AgentEvent(
+            type=event_type, content="words", data={"run_id": "r", "tool_name": "t"}
+        )
+
+    def test_a_progress_event_is_stored_as_given(self):
+        from baselith.core.api.events import EventType
+        from baselith.core.orchestration.run_event_log import RunEventLog
+
+        pipe = self._Pipe()
+        event = self._event(EventType.TOOL_CALL)
+        RunEventLog(client=None, ttl_seconds=60).append(
+            pipe, "r", event, wire="ALREADY-SERIALIZED"
+        )
+        assert pipe.fields == ["ALREADY-SERIALIZED"]
+
+    def test_a_terminal_event_is_still_stored_as_a_bare_marker(self):
+        import json
+
+        from baselith.core.orchestration.run_event_log import RunEventLog
+        from baselith.core.orchestration.run_events import TERMINAL_EVENT_TYPES
+
+        pipe = self._Pipe()
+        event = self._event(next(iter(TERMINAL_EVENT_TYPES)))
+        RunEventLog(client=None, ttl_seconds=60).append(
+            pipe, "r", event, wire=event.model_dump_json()
+        )
+        stored = json.loads(pipe.fields[0])
+        # The words of the answer are not kept in the log, whatever was sent.
+        assert stored["content"] is None
+        assert stored["data"] == {"run_id": "r"}

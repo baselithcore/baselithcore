@@ -118,3 +118,26 @@ class TestPrefilterEquivalence:
         for token in _TOKENS:
             assert any(p in token for p in redaction._TOKEN_PREFIXES)
             assert redaction._mask_text(f"x {token}") == f"x {redaction._REDACTED}"
+
+
+def test_contains_any_agrees_with_any():
+    from baselith.core.observability.redaction import (
+        _CREDENTIAL_NEEDLES,
+        _TOKEN_PREFIXES,
+        _contains_any,
+    )
+
+    samples = [
+        "",
+        "plain text with nothing in it",
+        "Authorization: Bearer abc",
+        "the PASSWORD is long",
+        "eyJhbGciOiJIUzI1NiJ9.e30.sig",
+        "ya29.token",
+        *_CREDENTIAL_NEEDLES,
+        *_TOKEN_PREFIXES,
+    ]
+    for sample in samples:
+        for needles in (_CREDENTIAL_NEEDLES, _TOKEN_PREFIXES):
+            for text in (sample, sample.lower()):
+                assert _contains_any(text, needles) == any(n in text for n in needles)

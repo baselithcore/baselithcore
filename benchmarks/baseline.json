@@ -48,7 +48,7 @@
     "http.chat_stream.audit_events": 0,
     "http.chat_stream.db_calls": 0,
     "http.chat_stream.llm_calls": 2,
-    "http.chat_stream.log_records": 4,
+    "http.chat_stream.log_records": 3,
     "http.chat_stream.modules_imported": 0,
     "http.chat_stream.redis_commands": 6,
     "http.chat_stream.redis_round_trips": 6,

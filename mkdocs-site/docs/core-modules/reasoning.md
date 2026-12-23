@@ -549,7 +549,15 @@ Both loop variants bound their resource use on long runs:
   transcript lines to head excerpts; the native loop calls
   `compact_message_history()`, its structural counterpart. Both keep the newest
   `keep_recent=4` entries intact, and the system prompt sits outside the
-  history either way.
+  history either way. A pass that only trims back to the budget trims a little
+  more on every following turn, which rewrites the conversation from that point
+  on each time and leaves a provider's prompt cache nothing to read back.
+  `BASELITH_REACT_HISTORY_LOW_WATER` (default `1.0`, today's behaviour) makes a
+  pass trim to that fraction of the budget instead, so the turns that follow
+  append to an unchanged prefix until the budget is reached again. At `0.6` the
+  model is shown between 60% and 100% of the budget rather than always close to
+  100%: older tool results are shortened sooner, which is why it is not the
+  default.
 - **Compacting a message history never drops a turn** — a provider rejects a
   conversation whose `tool_use` has no answering `tool_result`, so
   `compact_message_history()` shortens the *contents* of older blocks

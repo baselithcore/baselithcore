@@ -196,12 +196,11 @@ class RedisRunEventsBridge:
         try:
             async with publisher.pipeline(transaction=False) as pipe:
                 for run_id, event in batch:
+                    wire = event.model_dump_json()
                     if self.log is not None:
-                        self.log.append(pipe, run_id, event)
+                        self.log.append(pipe, run_id, event, wire=wire)
                     published_at.append(len(pipe))
-                    pipe.publish(
-                        f"{RUN_EVENTS_CHANNEL_PREFIX}{run_id}", event.model_dump_json()
-                    )
+                    pipe.publish(f"{RUN_EVENTS_CHANNEL_PREFIX}{run_id}", wire)
                 results = await pipe.execute(raise_on_error=False)
         except Exception as exc:  # silent-ok: the caller logs each failure
             return [(run_id, event, exc) for run_id, event in batch]
@@ -320,6 +319,12 @@ class RedisRunEventsBridge:
                     run_id = channel.removeprefix(RUN_EVENTS_CHANNEL_PREFIX)
                     if not run_id:
                         continue
+                    stream = get_run_event_stream()
+                    # Every replica hears every run. Only the ones a client is
+                    # following here are worth parsing; the rest would be
+                    # validated and then dropped for want of a subscriber.
+                    if not stream.has_subscribers(run_id):
+                        continue
                     try:
                         event = AgentEvent.model_validate_json(message["data"])
                     except Exception as exc:
@@ -328,7 +333,7 @@ class RedisRunEventsBridge:
                             extra={"channel": channel, "error": str(exc)},
                         )
                         continue
-                    get_run_event_stream().publish(run_id, event)
+                    stream.publish(run_id, event)
             except asyncio.CancelledError:
                 await close_pubsub(pubsub)
                 raise

@@ -105,6 +105,10 @@ class RunEventStream:
         if not queues:
             del self._subscribers[run_id]
 
+    def has_subscribers(self, run_id: str) -> bool:
+        """Whether anyone on this process is following ``run_id``."""
+        return run_id in self._subscribers
+
     def publish(self, run_id: str, event: AgentEvent) -> int:
         """Deliver an event to the run's subscribers; returns how many."""
         queues = self._subscribers.get(run_id)

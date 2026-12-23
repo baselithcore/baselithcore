@@ -255,6 +255,11 @@ async def drive(
     suggested = await suggested_tools(agent._tools, prompt)
     # What the run's user adds while it works, read between turns.
     inbox = TurnMessages(checkpoint)
+    # The tool definitions, rebuilt only when the set the model is shown
+    # changes: inferring every tool's schema again on each round trip was the
+    # largest share of the loop's own CPU on a large tool set.
+    shown: tuple[frozenset[str], tuple[int, ...]] | None = None
+    base_specs: list[LLMToolSpec] | None = None
 
     for iteration in range(1, agent.max_iterations + 1):
         # Charges the ambient request budget for this round trip (a no-op
@@ -262,7 +267,10 @@ async def drive(
         # A replayed turn ticks it too: the resumed pass walks the same loop.
         enforce_iteration(context)
         # Per round trip: a tool may reveal deferred tools for the next call.
-        specs = mark_suggested(agent._tool_specs(), suggested)
+        showing = (frozenset(agent._deferred), tuple(map(id, agent._tools.values())))
+        if showing != shown:
+            shown, base_specs = showing, agent._tool_specs()
+        specs = mark_suggested(base_specs, suggested)
         identity = partial(
             turn_identity,
             model=agent.model,

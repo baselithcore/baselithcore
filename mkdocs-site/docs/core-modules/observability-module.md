@@ -986,7 +986,9 @@ of 17 µs on an ordinary line, 20 µs instead of 320 µs on a traceback. The
 keyword test is a lowercase substring match, which equals the regexes'
 case-insensitive match only for ASCII text (`re.IGNORECASE` also folds `ſ`, `ı`
 and the Kelvin sign onto ASCII letters), so a string with any non-ASCII
-character always takes every pass.
+character always takes every pass. The keyword and prefix tests are a plain loop
+over the needles rather than `any()` over a generator expression: the result is
+the same, and a record that holds no secret spends less on the test itself.
 
 | Form in the message | Logged as |
 |---|---|
@@ -1049,6 +1051,13 @@ userinfo from a connection string, including a username-only token
 everything up to the authority's last `@`, for scheme-relative URLs
 (`//user:pw@host`) as well. Anything that is not a `str` comes back as
 `[REDACTED]`.
+
+Text that arrives from outside the process is escaped before it is logged by
+`sanitize_log_value` (`baselith/core/utils/logsafe.py`, see
+[Security › Log Injection](../advanced/security.md#log-injection-untrusted-values-in-log-lines)).
+A value whose characters are all printable once the newline family is escaped,
+which is nearly every value, is returned as it is; only a value that holds a
+non-printable character is rebuilt character by character.
 
 ## URL masking
 

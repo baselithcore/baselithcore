@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import ssl
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
@@ -139,6 +140,21 @@ def _check_destination(
         )
 
 
+_TLS_CONTEXT: ssl.SSLContext | None = None
+
+
+def _tls_context() -> ssl.SSLContext:
+    """The default TLS context, built once.
+
+    A client created without one loads the CA bundle again, on the event loop,
+    for every node execution; the context itself is immutable configuration.
+    """
+    global _TLS_CONTEXT
+    if _TLS_CONTEXT is None:
+        _TLS_CONTEXT = httpx.create_ssl_context()
+    return _TLS_CONTEXT
+
+
 def _policy() -> SsrfPolicy:
     from baselith.core.config.workflows import get_workflows_config
 
@@ -247,6 +263,7 @@ async def handle_http(
             timeout=timeout,
             follow_redirects=False,
             limits=httpx.Limits(max_keepalive_connections=0),
+            verify=_tls_context(),
         )
     try:
         async with client.stream(

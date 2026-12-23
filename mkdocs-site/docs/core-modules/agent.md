@@ -134,9 +134,15 @@ agent.reveal_tools(["stocks"])         # from inside a tool: advertised from the
   through the same chokepoint) but leaves them out of the tool specs; unknown
   names are ignored. `tool_names` still lists every tool.
 - `reveal_tools(names)` advertises deferred tools again and returns the names
-  it newly revealed. The loop rebuilds the specs on every round trip, so a tool
-  that reveals others (a "find tools" meta-tool) changes the very next model
+  it newly revealed. The loop checks the shown set before every round trip, so a
+  tool that reveals others (a "find tools" meta-tool) changes the very next model
   call of the same run.
+- **The specs are rebuilt only when the shown set changes**: the set of deferred
+  tools is different (a tool revealed by `reveal_tools` or by a tool search), or
+  a tool object was replaced. On every other round trip the loop sends the list
+  it built before, without inferring each tool's schema again, so the tool
+  definitions are byte-identical from one turn to the next. A provider's prompt
+  cache needs exactly that.
 - **Resume.** Under a [checkpoint](#how-a-tool-call-runs) the tools a call
   revealed are stored with the record of that call (a `revealed` list beside the
   observation; a call that revealed nothing stores exactly what it stored

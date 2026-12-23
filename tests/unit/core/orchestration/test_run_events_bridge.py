@@ -184,3 +184,32 @@ def test_no_broadcaster_keeps_existing_behavior():
     assert delivered == 1
     assert subscription._queue.qsize() == 1
     subscription.close()
+
+
+@pytest.mark.asyncio
+async def test_an_event_of_a_run_nobody_follows_here_is_not_parsed(monkeypatch):
+    """Every replica hears every run; only the followed ones are worth parsing."""
+    parsed: list[str] = []
+    original = AgentEvent.model_validate_json.__func__
+
+    def counting(cls, data, *args, **kwargs):
+        parsed.append(json.loads(data)["data"]["run_id"])
+        return original(cls, data, *args, **kwargs)
+
+    monkeypatch.setattr(AgentEvent, "model_validate_json", classmethod(counting))
+    fake = _FakeRedis()
+    bridge = RedisRunEventsBridge(publisher=fake, subscriber=fake)
+    await bridge.start()
+    try:
+        async with get_run_event_stream().subscribe("followed") as subscription:
+            publish_run_event("elsewhere", EventType.TOOL_CALL, {"tool_name": "a"})
+            publish_run_event("followed", EventType.TOOL_CALL, {"tool_name": "b"})
+
+            event = await asyncio.wait_for(subscription.__anext__(), timeout=2.0)
+
+        assert event.data["run_id"] == "followed"
+        # Both went over the channel; one was read.
+        assert len(fake.published) == 2
+        assert parsed == ["followed"]
+    finally:
+        await bridge.stop()

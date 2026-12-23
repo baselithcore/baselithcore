@@ -12,6 +12,13 @@ narrative continuity.
 
 Budget: ``BASELITH_REACT_HISTORY_MAX_TOKENS`` (default 8000; ``0`` disables
 compaction entirely).
+
+Low-water mark: ``BASELITH_REACT_HISTORY_LOW_WATER`` (default ``1.0``). A pass
+that only trims back to the budget trims a little more on every following
+turn, so the point where the history was rewritten moves each time, and with
+it everything a provider's prompt cache held beyond that point. Below ``1.0``
+a pass trims to that fraction of the budget instead, and the turns that follow
+append to an unchanged prefix until the budget is reached again.
 """
 
 from __future__ import annotations
@@ -41,6 +48,21 @@ def history_token_budget() -> int:
         return max(int(raw), 0)
     except ValueError:
         return _DEFAULT_MAX_TOKENS
+
+
+def history_low_water() -> float:
+    """Fraction of the budget a compaction pass trims down to (``1.0``: the budget)."""
+    try:
+        value = float(os.getenv("BASELITH_REACT_HISTORY_LOW_WATER", "1.0"))
+    except ValueError:
+        return 1.0
+    # NaN fails both comparisons; a mark above the budget would never trim.
+    return value if 0.0 < value <= 1.0 else 1.0
+
+
+def _trim_target(budget: int) -> int:
+    """Where a pass that found the history over ``budget`` stops trimming."""
+    return int(budget * history_low_water())
 
 
 def _compact_entry(text: str) -> str:
@@ -78,11 +100,12 @@ def compact_history(
     total = sum(estimate_tokens(entry) for entry in result)
     if total <= budget:
         return result
+    target = _trim_target(budget)
 
     compacted = 0
     cutoff = max(len(result) - keep_recent, 0)
     for index in range(cutoff):
-        if total <= budget:
+        if total <= target:
             break
         entry = result[index]
         if entry.startswith(_COMPACT_MARKER):
@@ -125,11 +148,12 @@ def compact_messages(
     total = sum(estimate_tokens(m.get("content", "")) for m in result)
     if total <= budget:
         return result
+    target = _trim_target(budget)
 
     first_user_seen = False
     cutoff = max(len(result) - keep_recent, 0)
     for index in range(cutoff):
-        if total <= budget:
+        if total <= target:
             break
         message = result[index]
         role = message.get("role", "user")
@@ -351,6 +375,7 @@ def compact_message_history(
     total = sum(message_token_size(message) for message in result)
     if total <= budget:
         return result
+    target = _trim_target(budget)
 
     compacted = 0
     first_changed: int | None = None
@@ -358,7 +383,7 @@ def compact_message_history(
     # model guessing at its own objective.
     cutoff = max(len(result) - keep_recent, 0)
     for index in range(max(protect_head, 1), cutoff):
-        if total <= budget:
+        if total <= target:
             break
         replacement, saved = _compact_blocks(result[index])
         if not saved:

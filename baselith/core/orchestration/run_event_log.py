@@ -96,15 +96,25 @@ class RunEventLog:
         self._client = client
         self._ttl = ttl_seconds
 
-    def append(self, pipe: Any, run_id: str, event: AgentEvent) -> None:
-        """Queue on ``pipe`` the commands that log ``event`` (none, or two)."""
+    def append(
+        self, pipe: Any, run_id: str, event: AgentEvent, *, wire: str | None = None
+    ) -> None:
+        """Queue on ``pipe`` the commands that log ``event`` (none, or two).
+
+        Args:
+            pipe: The pipeline to queue on.
+            run_id: The run the event belongs to.
+            event: The event.
+            wire: ``event`` already serialized, when the caller has it, so an
+                event logged as it is published is not serialized twice.
+        """
         stored = _stored_form(event)
         if stored is None:
             return
         key = f"{RUN_EVENT_LOG_PREFIX}{run_id}"
         pipe.xadd(
             key,
-            {_FIELD: stored.model_dump_json()},
+            {_FIELD: wire if wire and stored is event else stored.model_dump_json()},
             maxlen=MAX_LOGGED_EVENTS,
             approximate=True,
         )

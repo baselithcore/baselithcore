@@ -401,6 +401,12 @@ keep-alive, and a capped response. Loopback, private, link-local and reserved
 targets are refused unless `WORKFLOWS_HTTP_ALLOW_INTERNAL` is set (local
 development only).
 
+A client is created for each execution, so no connection is shared between two
+executions. The TLS context it verifies with is built once per process and
+reused: the default certificate store is no longer read again, on the event
+loop, for every node execution. A client supplied as the `http_client` service
+is used as it is.
+
 Credentials never live in a definition. A node names one
 (`credential: crm`) and the operator maps the name to the headers to send *and the
 hosts they are for*:

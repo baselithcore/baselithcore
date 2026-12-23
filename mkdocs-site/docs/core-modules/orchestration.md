@@ -941,7 +941,12 @@ filter's output for them too:
   its header until its `END` line: the body is dropped, not buffered, and the
   block is emitted as the guard's own placeholder. A block cut off by the end
   of the stream stays withheld. Skipped when the operator has disabled that
-  redaction pattern.
+  redaction pattern. Whether the guard redacts key blocks at all is found by
+  filtering a sample block, and the answer is remembered per guard and per
+  guardrail configuration: the guard is held by weak reference, and a
+  configuration that has changed (edited in place included) is probed again. The
+  probe used to run at the start of every stream, where it also made the guard
+  log a redaction for an answer that held no key.
 
 With `BASELITH_MODERATION_OUTPUT=true` (and a moderation provider configured),
 `process_stream` composes `moderate_stream(guard_stream(...))`: the
@@ -2643,6 +2648,10 @@ app lifespan at startup) starts `RedisRunEventsBridge`
   Redis that refuses the write still delivers the event; one that evicts keys may
   drop a log early, and the feed then replays what is left. Erasing a run removes
   its checkpoint, after which no route serves its log; the key itself expires.
+  An event the log keeps whole is serialized once, and the same bytes go to the
+  log and to the channel (`RunEventLog.append(pipe, run_id, event, wire=)` takes
+  the event already serialized); an event the log keeps in reduced form is
+  serialized again in that form.
 - **Listen** — one pattern subscription per process re-injects every received
   event into the local stream, **including on the publishing replica**: one
   Redis round trip of latency buys symmetry with no dedup machinery, and any
@@ -2651,7 +2660,10 @@ app lifespan at startup) starts `RedisRunEventsBridge`
   `pubsub.listen()`, so an idle gap can't trip the shared pool's
   `socket_timeout` and force a reconnect; each reconnect attempt also closes
   its old subscription (`close_pubsub`) so it returns its connection to the
-  bounded pool instead of leaking it.
+  bounded pool instead of leaking it. Every replica receives every run's events,
+  so the listener first asks the local stream whether anyone on this process is
+  following the run (`RunEventStream.has_subscribers(run_id)`) and, when nobody
+  is, drops the message without parsing it.
 - **Fail-open at both ends** — a broadcaster error falls back to local
   fan-out; a failed Redis publish re-injects the event locally so this
   replica's subscribers still see it; the listener reconnects with a 2 s

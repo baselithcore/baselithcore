@@ -277,3 +277,44 @@ async def test_a_secret_at_the_first_emission_point_is_never_emitted(size, offse
     assert out.startswith(prefix)
     assert "[EMAIL_REDACTED]" in out
     assert len(out) <= len(output_guard.filter(text).filtered_output) + 16
+
+
+class TestKeyBlockProbe:
+    """Whether the guard redacts key blocks is asked once, not once per stream."""
+
+    def _guard(self):
+        from baselith.core.guardrails.config import GuardrailsConfig
+        from baselith.core.guardrails.output_guard import OutputGuard
+
+        guard = OutputGuard(GuardrailsConfig())
+        calls: list[str] = []
+        original = guard.filter
+
+        def counting(text: str):
+            calls.append(text)
+            return original(text)
+
+        guard.filter = counting  # type: ignore[method-assign]
+        return guard, calls
+
+    def test_the_sample_block_is_filtered_once_per_guard(self):
+        from baselith.core.orchestration import stream_guard
+
+        guard, calls = self._guard()
+        first = stream_guard._guards_keys(guard)
+        second = stream_guard._guards_keys(guard)
+
+        assert first is second is True
+        assert calls == [stream_guard._KEY_STUB]
+
+    def test_a_configuration_edited_in_place_is_asked_again(self):
+        from baselith.core.orchestration import stream_guard
+
+        guard, calls = self._guard()
+        assert stream_guard._guards_keys(guard) is True
+
+        guard.config.filter_pii = False
+        guard.config.output_enabled = False
+
+        assert stream_guard._guards_keys(guard) is False
+        assert len(calls) == 2
