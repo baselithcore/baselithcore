@@ -19,7 +19,7 @@ Design notes:
   are never accumulated/cached at all — SSE endpoints are unaffected.
 - **Fail-open**: if Redis is unavailable or anything goes wrong on the storage
   path, the request proceeds normally (idempotency is best-effort, never a
-  hard dependency that can take the API down).
+  hard dependency). A dead Redis is asked only now and then (``StoreOutage``).
 - **Credential-scoped, verified, and inert without a credential**: the
   storage key binds the stored response to the caller's raw
   ``Authorization``/``X-API-Key`` header, and nothing is replayed or stored
@@ -76,6 +76,7 @@ from baselith.core.middleware._idempotency_replay import (
 from baselith.core.middleware._idempotency_store import (
     MAX_LOCK_TTL,
     REPLAY_OR_LOCK_LUA,
+    StoreOutage,
     jwt_exp,
     keep_lock_alive,
     replay_or_lock,
@@ -136,6 +137,7 @@ class IdempotencyMiddleware:
         self._token_lifetime: int | None = None
         self._redis: Any = None
         self._replay_or_lock_script: Any = None
+        self._outage = StoreOutage()
         if self.enabled:
             try:
                 self._redis = create_redis_client(cache_config.url)
@@ -234,11 +236,8 @@ class IdempotencyMiddleware:
         return self._token_lifetime
 
     def _storage_key(self, scope: Scope, idem_key: str) -> str | None:
-        # Best-effort tenant scoping. At the middleware layer the authenticated
-        # tenant is usually not resolved yet (auth runs in the route
-        # dependency), so this is defense-in-depth on top of the opaque,
-        # client-unique key — never a correctness dependency. Fail safe under
-        # strict tenant isolation rather than 500 the request.
+        # Best-effort: the authenticated tenant is usually not resolved yet (auth
+        # runs in the route dependency), so this is defense in depth.
         try:
             tenant = get_current_tenant_id() or "default"
         except Exception:
@@ -268,7 +267,7 @@ class IdempotencyMiddleware:
             return
 
         idem_key = self._header(scope, b"idempotency-key")
-        if not idem_key:
+        if not idem_key or self._outage.pausing:
             await self.app(scope, receive, send)
             return
         if len(idem_key) > _MAX_KEY_LENGTH:
@@ -306,9 +305,11 @@ class IdempotencyMiddleware:
                 lock_key,
                 self._lock_ttl,
             )
-        except Exception:
+        except Exception as exc:
+            self._outage.failed(exc)
             await self.app(scope, receive, send)
             return
+        self._outage.over()
 
         if stored is not None:
             await self._replay(scope, receive, send, stored)
