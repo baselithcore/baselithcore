@@ -130,7 +130,7 @@ def test_zero_removes_the_bound_as_before(monkeypatch: pytest.MonkeyPatch) -> No
 def test_with_no_skip_window_the_pools_own_probe_is_installed_unwrapped(
     monkeypatch: pytest.MonkeyPatch, factory_name: str
 ) -> None:
-    """The default leaves the check exactly as it was: nothing wraps or resets."""
+    """0 probes every checkout: nothing wraps the check or stamps hand-backs."""
     monkeypatch.setattr(connection, "DB_POOL_CHECK_SKIP_SECONDS", 0.0, raising=False)
     kwargs = _build_pool_kwargs(monkeypatch, factory_name, check_enabled=True)
     assert kwargs is not None
@@ -159,3 +159,12 @@ def test_disabling_the_check_disables_the_shortcut_too(
     monkeypatch.setattr(connection, "DB_POOL_CHECK_SKIP_SECONDS", 2.0, raising=False)
     kwargs = _build_pool_kwargs(monkeypatch, "_get_pool", check_enabled=False)
     assert kwargs is not None and kwargs["check"] is None and "reset" not in kwargs
+
+
+def test_the_default_trusts_a_connection_for_one_second(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from baselith.core.config.db_pool import DbPoolConfig
+
+    monkeypatch.delenv("DB_POOL_CHECK_SKIP_SECONDS", raising=False)
+    assert DbPoolConfig().check_skip_seconds == 1.0

@@ -992,10 +992,10 @@ bounds the queue for a connection (default `4 x DB_POOL_MAX_SIZE`): once that ma
 requests are waiting, the next is refused **immediately** with `503` and
 `Retry-After` instead of waiting out `DB_POOL_TIMEOUT` (30 s) to fail anyway, so an
 overload sheds load in milliseconds instead of stacking requests for half a minute
-each. `0` restores the unbounded queue. `DB_POOL_CHECK_SKIP_SECONDS` (default `0`)
+each. `0` restores the unbounded queue. `DB_POOL_CHECK_SKIP_SECONDS` (default `1`)
 skips the per-checkout liveness probe for a connection handed back that recently; it
-saves a round trip per checkout and costs a failover being noticed by the first query
-on each connection, so use one or two seconds at most. If a read replica
+saves a round trip per checkout. A failover inside that window is noticed by the first
+query on each connection, so do not go over two seconds; `0` probes every checkout. If a read replica
 (`DB_REPLICA_URL`) is configured, the operator run listing, feedback analytics,
 webhook-delivery and online-evaluation listings and the subject-access export are
 served from it; approvals, claims, recovery and erasure never are. See

@@ -250,7 +250,7 @@ Declared in `baselith.core.config.db_pool`.
 
 | Variable | Type | Default | Description |
 | --- | --- | --- | --- |
-| `DB_POOL_CHECK_SKIP_SECONDS` | `float` | `0.0` | With DB_POOL_CHECK on, skip the liveness probe (one round trip per checkout) for a connection handed back to the pool less than this many seconds ago. 0, the default, probes every checkout. Under load every pooled connection is 'recent', so a database failover is then noticed by the first query on each connection instead of by the probe: keep it small (1-2 s) and only where the probe is a measured cost. |
+| `DB_POOL_CHECK_SKIP_SECONDS` | `float` | `1.0` | With DB_POOL_CHECK on, skip the liveness probe (one round trip per checkout) for a connection handed back to the pool less than this many seconds ago. 0 probes every checkout. The first query on a connection that died within the window fails instead of the probe finding it, so a database failover costs at most one failed query per busy connection: keep it small (1-2 s). |
 | `DB_POOL_MAX_WAITING` | `int \| None` | *empty* | Requests allowed to queue for a pooled connection when all are in use; one more is refused at once (503 with Retry-After) instead of waiting out DB_POOL_TIMEOUT. Unset means 4 x DB_POOL_MAX_SIZE, which an ordinary burst never reaches; 0 removes the bound, so every request waits its full timeout however deep the queue. |
 
 ## Evaluation configuration (`EVAL_`)

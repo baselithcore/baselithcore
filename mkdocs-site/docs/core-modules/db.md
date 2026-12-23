@@ -146,14 +146,15 @@ included.
 
 With `DB_POOL_CHECK` on (the default), the pool probes a connection with a
 round trip every time it hands one out, so a failover is found by the pool and not
-by the first query of each connection. `DB_POOL_CHECK_SKIP_SECONDS` (default `0`:
-probe every checkout) trusts a connection that was **handed back less than that
+by the first query of each connection. `DB_POOL_CHECK_SKIP_SECONDS` (default `1`;
+`0` probes every checkout) trusts a connection that was **handed back less than that
 many seconds ago**: its hand-back is stamped by the pool's `reset` hook
 (`baselith.core.db._pool_check.RecentUseCheck`) and the probe is skipped inside the
 window. Under load every pooled connection is recent, so after a failover the
 first query on each of them fails instead of the probe; the damage is bounded by
-the window and by the pool size. Keep it at one or two seconds, and only where
-the probe is a measured cost. A connection the pool has never lent out is always
+the window and by the pool size. Without it every checkout costs two round trips
+instead of one, on a busy service almost always for a connection used milliseconds
+ago. Keep it at one or two seconds. A connection the pool has never lent out is always
 probed.
 
 ### Bounded deletes (`delete_in_batches`)

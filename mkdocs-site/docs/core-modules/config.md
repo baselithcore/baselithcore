@@ -884,7 +884,7 @@ has its own getter and is documented where it acts:
 | Class (getter) | Variables | Default | What it does |
 | --- | --- | --- | --- |
 | `DbPoolConfig` (`get_db_pool_config`, `db_pool.py`) | `DB_POOL_MAX_WAITING` | unset = `4 x DB_POOL_MAX_SIZE` | Requests allowed to queue for a pooled connection; the next is refused at once (`503`). `0` is unbounded. See [DB › saturation](db.md#saturation-and-the-liveness-probe) |
-| | `DB_POOL_CHECK_SKIP_SECONDS` | `0` (probe every checkout) | Trust a connection handed back less than this many seconds ago (max 60) |
+| | `DB_POOL_CHECK_SKIP_SECONDS` | `1` | Trust a connection handed back less than this many seconds ago (max 60); `0` probes every checkout |
 | `RetentionConfig` (`get_retention_config`, `retention.py`) | `RETENTION_CHECKPOINT_DAYS`, `RETENTION_TOOL_LEDGER_DAYS`, `RETENTION_WEBHOOK_DELIVERY_DAYS`, `RETENTION_A2A_TASK_DAYS`, `RETENTION_WEBHOOK_OUTBOX_DAYS` | `0` (keep forever) | Opt-in retention of finished runtime rows; a boot warning names the tables that grow without it. See [Privacy › runtime-state retention](privacy.md#runtime-state-retention-retention_days) |
 | | `RETENTION_DELETE_BATCH_ROWS` | `5000` | Rows per `DELETE` of every retention sweep (100 to 100,000) |
 | `AuditSinkConfig` (`get_audit_sink_config`, `audit_sink.py`) | `AUDIT_BATCH_SIZE` / `AUDIT_BATCH_LINGER_MS` / `AUDIT_QUEUE_SIZE` | `64` / `0` / `10000` | Group commit of the durable audit sink. See [Audit trail › group commit](audit-trail.md#group-commit) |

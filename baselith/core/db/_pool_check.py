@@ -10,8 +10,8 @@ ago and are overwhelmingly fine.
 ``reset`` hook, which runs as it is handed back) less than ``skip_seconds`` ago is
 trusted; anything older is probed as before. The cost of the shortcut is bounded
 by ``skip_seconds``: a connection that died in that window fails its first query
-instead of the probe. With ``skip_seconds == 0`` nothing here is installed and the
-pool is configured exactly as it was.
+instead of the probe. The default is one second; with ``skip_seconds == 0`` nothing
+here is installed and every checkout is probed.
 """
 
 from __future__ import annotations
