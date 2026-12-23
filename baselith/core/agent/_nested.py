@@ -174,7 +174,7 @@ def nested_checkpoint(name: str, arguments: Mapping[str, Any]) -> Iterator[Any |
 
 @contextmanager
 def published_gate(agent: Any, context: Mapping[str, Any]) -> Iterator[None]:
-    """Let nested agents inherit a standalone parent's own approval policy.
+    """Let nested agents inherit their parent's approval policy and contract.
 
     An agent built inside an orchestrated request is gated by the request's
     policy, approval channel and checkpoint, which the orchestrator publishes.
@@ -183,9 +183,14 @@ def published_gate(agent: Any, context: Mapping[str, Any]) -> Iterator[None]:
     and ignored it. For an agent that has agent tools, its own policy, channel
     and checkpoint are published for the duration of its tool calls.
 
-    Nothing is published when the agent has no agent tool, has no policy of its
-    own, or already runs under a request that published one: the request's
-    stays in force, as it always did.
+    The tool contract travels the same way, on its own terms: the contract this
+    agent answers to (its own, else the one it inherited) is the one the agents
+    it runs answer to, policy or no policy. Otherwise handing a task to a nested
+    agent would be a way around the list of tools the parent may call.
+
+    Nothing is published when the agent has no agent tool, or when what is
+    ambient already says the same: a request that published a policy keeps it,
+    as it always did.
 
     Args:
         agent: The agent about to run its tool calls.
@@ -197,20 +202,36 @@ def published_gate(agent: Any, context: Mapping[str, Any]) -> Iterator[None]:
         get_request_gate,
     )
 
+    if not any(is_agent_tool(t) for t in agent._tools.values()):
+        yield
+        return
     policy = getattr(agent, "_autonomy_policy", None)
-    if policy is None or not any(is_agent_tool(t) for t in agent._tools.values()):
-        yield
-        return
+    contract = context.get("contract_validator")
     ambient = get_request_gate()
-    if ambient is not None and ambient.autonomy_policy is not None:
+    governed = ambient is not None and ambient.autonomy_policy is not None
+    same_contract = contract is (ambient.contract_validator if ambient else None)
+    if (policy is None or governed) and same_contract:
         yield
         return
-    controls = {
-        key: context[key]
-        for key in ("autonomy_policy", "human_intervention", "checkpoint")
-        if context.get(key) is not None
-    }
-    token = activate_request_gate(controls, autonomy_policy=policy)
+    if governed and ambient is not None:
+        # The request's policy stays in force; only the contract is this
+        # agent's to hand down.
+        policy = ambient.autonomy_policy
+        controls: dict[str, Any] = {
+            "autonomy_policy": policy,
+            "human_intervention": ambient.human_intervention,
+            "checkpoint": ambient.checkpoint,
+        }
+    else:
+        controls = {
+            key: context.get(key)
+            for key in ("autonomy_policy", "human_intervention", "checkpoint")
+        }
+    controls["contract_validator"] = contract
+    token = activate_request_gate(
+        {key: value for key, value in controls.items() if value is not None},
+        autonomy_policy=policy,
+    )
     try:
         yield
     finally:

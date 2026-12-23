@@ -298,9 +298,13 @@ the tenant or the principal; the nested run inherits both.
   builds. For a *standalone* parent that carries its own `autonomy_policy` (and
   its own channel or checkpoint), the parent publishes them for the duration of
   its tool calls so the nested agent is gated by the same policy instead of
-  falling back to the destructive-tool guard. A parent with no policy of its own
-  publishes nothing, and an agent that nests by hand (calling `agent.run` inside
-  a tool body) is unchanged.
+  falling back to the destructive-tool guard. The tool contract the parent
+  answers to (its own, when a host gave it one, else the one it inherited) is
+  handed down the same way, with or without a policy, and also inside a
+  request: the nested agent answers to it unless it carries a contract of its
+  own. A parent with neither a policy nor a contract publishes nothing, and an
+  agent that nests by hand (calling `agent.run` inside a tool body) is
+  unchanged.
 
 The calling agent's `tool_timeout` (120 s by default) bounds one nested run
 from start to finish; raise it for a nested agent that takes several model turns.
@@ -430,7 +434,14 @@ runs inside it reads them, so a plugin handler that builds
   `_human_intervention` / `_checkpoint` win over the request's;
 - the destructive-tool guard above stays armed whenever the agent finds **no**
   policy, so a nested agent is never less guarded than the same agent
-  standalone.
+  standalone;
+- the request's **tool contract** (`contract_validator`: `allowed_tools`,
+  `must_not`) is inherited whatever policy the agent carries, its own, the
+  request's or an explicit `None`: a tool the request may not call is refused
+  for the nested agent too, or building an agent would be a way around the
+  list. An agent a host gave a contract of its own (`agent._contract_validator`)
+  answers to that one and not to the request's. A request with no contract
+  changes nothing.
 
 To restore the old behaviour for a deployment, run the orchestrator at a looser
 level (`AutonomyPolicy(level=AutonomyLevel.FULLY_AUTONOMOUS)`), or construct

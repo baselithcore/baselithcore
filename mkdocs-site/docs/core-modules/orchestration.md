@@ -1111,7 +1111,8 @@ The same module publishes what *approves* a request, next to what *bounds* it.
 (`stream_with_loop_controls`) call `activate_request_gate(context)`, which
 binds a read-only, **live** view of the request's context
 (`get_request_gate()` returns it): the autonomy policy, the approval channel
-(`human_intervention`) and the durable `checkpoint`. It is live because the
+(`human_intervention`), the durable `checkpoint` and the request's tool contract
+(`contract_validator`). It is live because the
 orchestrator adds those keys to the context while the request starts, after the
 gate is bound. A streamed request's context carries no policy, so the
 orchestrator's own is passed alongside (`activate_request_gate(context,
@@ -1122,6 +1123,13 @@ agent now reads them (`baselith.core.agent._safety.ambient_gate_for`), so its
 tools are gated by the policy the request runs under: see [Agent › Inside an
 orchestrated request](agent.md#inside-an-orchestrated-request). Outside a
 request nothing is bound, and an agent keeps the standalone safe defaults.
+
+The policy, channel and checkpoint fill only what an agent left at the default
+does not carry. The contract is different: `RequestGate.contract_validator` is
+read for **every** typed agent built inside the request, whatever autonomy
+policy it carries (its own, or an explicit `None`), so the request's
+`allowed_tools` and `must_not` also bind the agents a handler builds. Only an
+agent with a contract of its own answers to that one instead.
 
 #### Nested budgets: explicit caps under an ambient budget
 
@@ -1159,9 +1167,12 @@ everything above is inherited rather than re-created:
   policy, channel and checkpoint (above), so a nested agent's gate pauses the
   whole request durably: `ApprovalPendingError` is not absorbed by the tool call
   that contains it. A standalone calling agent that carries its own
-  `autonomy_policy` publishes it (with its channel and checkpoint) while its
-  tool calls run, but only when it has an agent tool and only when no request
-  policy is already in force.
+  `autonomy_policy` publishes it (with its channel, checkpoint and tool
+  contract) while its tool calls run, but only when it has an agent tool and
+  only when no request policy is already in force.
+- **Contract.** A nested agent answers to the tool contract of the agent that
+  runs it (that agent's own, else the request's), unless it has a contract of
+  its own. The calling agent hands it down whether or not it carries a policy.
 - **Checkpoint.** The nested agent runs under a child
   [scope](#durable-checkpointing--resume) of the call
   (`scope("agent_tool", {tool, arguments digest})`, drawn on every pass so a

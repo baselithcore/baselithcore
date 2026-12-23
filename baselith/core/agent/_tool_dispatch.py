@@ -117,8 +117,15 @@ def gate_context(agent: Agent) -> dict[str, Any]:
     manufacturing a default ``AutonomyPolicy()`` there would start demanding
     approval for every effectful tool of every standalone typed agent, with no
     channel to approve on — a fail-closed break, not a fix.
+
+    The request's tool contract is inherited whatever policy the agent carries,
+    or a nested agent would be a way around the list of tools the request may
+    call. An agent with a contract of its own answers to that one.
     """
-    from baselith.core.orchestration.budget_context import get_active_budget
+    from baselith.core.orchestration.budget_context import (
+        get_active_budget,
+        get_request_gate,
+    )
 
     context: dict[str, Any] = {"tenant_id": _ambient_tenant()}
     budget = get_active_budget()
@@ -144,6 +151,9 @@ def gate_context(agent: Agent) -> dict[str, Any]:
         ):
             if value is not None and key not in context:
                 context[key] = value
+    request = get_request_gate()
+    if request is not None and request.contract_validator is not None:
+        context.setdefault("contract_validator", request.contract_validator)
     # Who is calling, for the hook events (an explicit ``agent_id`` attribute,
     # else the contract's declared name). The run id is added by the loop,
     # which knows the run-level id.
