@@ -52,7 +52,7 @@ Read more: [Orchestration](../core-modules/orchestration.md) and [Security](../a
 
 > Untrusted input stays untrusted.
 
-A document returned by a tool carries a hidden instruction to send the contents of a `.env` file to an outside address. The prompt-injection guardrail flags it, strips it and raises an alert before the model reads it.
+A document returned by a tool carries a hidden instruction to send the contents of a `.env` file to an outside address. The prompt-injection guardrail flags it, strips it and raises an alert before the model reads it. Below it, the default limits of the code sandbox: no network, a read-only filesystem, half a CPU, 128 MB of memory and 30 seconds.
 
 - Injection and PII screening.
 - Sandboxed code execution.
@@ -64,7 +64,7 @@ Read more: [Guardrails](../core-modules/guardrails.md) and [Evaluation](../core-
 
 > See every step. Know what it cost.
 
-A trace of one crew run shows each agent, model call and tool call with the cost attached, next to a cost metric over time. Each step emits OpenTelemetry spans and Prometheus metrics with the real dollar cost attached, so a slow or expensive run is one query away.
+A trace of one crew run shows each agent, model call and tool call with the cost attached, next to the `gen_ai_client_cost_usd_total` metric over time. Each step emits OpenTelemetry spans and Prometheus metrics with the real dollar cost attached, so a slow or expensive run is one query away.
 
 - OpenTelemetry traces, Grafana-ready.
 - Per-request USD and token cost.
