@@ -57,8 +57,10 @@ class _ParkedStream:
 
 @contextlib.asynccontextmanager
 async def _served(app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
+    # ``log_config=None``: uvicorn's own setup is process-wide, and a level
+    # it leaves on ``uvicorn.access`` silences later log tests.
     config = uvicorn.Config(
-        app, host="127.0.0.1", port=0, log_level="error", lifespan="off"
+        app, host="127.0.0.1", port=0, log_config=None, lifespan="off"
     )
     server = uvicorn.Server(config)
     serving = asyncio.ensure_future(server.serve())

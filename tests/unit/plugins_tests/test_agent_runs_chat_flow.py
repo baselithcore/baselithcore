@@ -93,8 +93,10 @@ async def client(monkeypatch, answer) -> AsyncIterator[httpx.AsyncClient]:
     app.include_router(runs_module.owner_router)
     app.dependency_overrides[require_user] = as_user
 
+    # ``log_config=None``: uvicorn's own setup is process-wide, and a level
+    # it leaves on ``uvicorn.access`` silences later log tests.
     server = uvicorn.Server(
-        uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error", lifespan="off")
+        uvicorn.Config(app, host="127.0.0.1", port=0, log_config=None, lifespan="off")
     )
     serving = asyncio.ensure_future(server.serve())
     for _ in range(500):
