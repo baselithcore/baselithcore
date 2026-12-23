@@ -720,9 +720,15 @@ The workflow builds each platform on a runner of its own architecture
 index with `docker buildx imagetools create`. It previously built
 `linux/amd64,linux/arm64` on a single amd64 runner, which runs the arm64 half
 under QEMU emulation — torch, the apt set, Chromium and two model downloads,
-all interpreted. It also keeps a per-platform layer cache in the registry
-(`:buildcache-amd64` / `:buildcache-arm64`), so a release that only changes code
-reuses the dependency, model and browser layers instead of rebuilding them.
+all interpreted.
+
+A release build restores **no layer cache** (`no-cache: true`). The registry
+cache is a tag that any workflow run allowed to write packages can move, and
+BuildKit trusts the layers it restores, so a planted layer would ship inside an
+image the workflow then signs as built from the tagged source. Each release is
+therefore a cold build from the source and the pinned base images, well inside
+the job's timeout. The two build jobs also hold no signing identity: the
+Dockerfile runs there, and the signature is made by `publish`, which runs none.
 
 Signing and the provenance attestation run against the **index** digest, which
 is what a puller of the tag resolves. `cosign sign --recursive` signs the
@@ -750,9 +756,9 @@ Three things the pipeline gained once it was turned back on by default:
   `/app` from every working directory, no CUDA package is present, the spaCy
   pipeline loads with NER, and Playwright launches headless. Each of those
   assertions exists because the corresponding property had silently broken. A
-  main-branch run also refreshes the shared `:buildcache-amd64`, which used to
-  be written only by releases — so the first build after a quiet month started
-  cold.
+  main-branch run also refreshes `:buildcache-amd64`, the layer cache these
+  pull-request builds read. Nothing they build leaves the runner, which is why
+  they may use a cache and a release may not.
 
 ### Postgres image and the vector store
 

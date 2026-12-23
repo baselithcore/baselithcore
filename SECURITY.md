@@ -75,6 +75,18 @@ for their threat model. See the hardening guide at
 and the supply-chain posture (SBOM, Trivy, Semgrep, cosign keyless signing,
 SLSA provenance, signed plugins) documented there.
 
+Every published wheel and sdist carries a build-provenance attestation and an
+SBOM attestation, signed by the release workflow. To check that a file came
+from this repository's pipeline:
+
+```bash
+gh attestation verify baselith_core-<version>-py3-none-any.whl \
+  --repo baselithcore/baselithcore
+```
+
+Container images are verified with `cosign`; the commands are in
+[`mkdocs-site/docs/advanced/kubernetes.md`](mkdocs-site/docs/advanced/kubernetes.md).
+
 Operator hardening checklist:
 
 - [ ] `SECRET_KEY` set to a high-entropy value (≥ 32 chars); never the default.

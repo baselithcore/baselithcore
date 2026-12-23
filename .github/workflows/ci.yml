@@ -871,8 +871,10 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install build backend
+        # The same hash-pinned file the release build installs, so what is
+        # smoke-tested here is built by the tools that build the release.
         run: |
-          python -m pip install build==1.5.0 setuptools==83.0.0 wheel==0.47.0
+          python -m pip install --require-hashes -r scripts/release/build-requirements.txt
       - name: Build distributions
         # SOURCE_DATE_EPOCH makes the build reproducible. Without it, setuptools
         # stamps "now" into every zip/tar member, so the same commit built twice
@@ -1241,7 +1243,7 @@ jobs:
     if: needs.changes.outputs.image == 'true'
     permissions:
       contents: read
-      packages: write   # only used on main, to WRITE the shared buildcache
+      packages: write   # only used on main, to WRITE this job's buildcache
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
         with:
@@ -1323,12 +1325,13 @@ jobs:
           # round trip — nothing this job builds ever leaves the runner.
           load: true
           tags: baselithcore:ci
-          # Shares the release build's cache ref on purpose, in both
-          # directions: a PR READS the layers the last main build produced (so
-          # a Dockerfile-only change does not re-download torch and Chromium),
-          # and a main push WRITES them back. That write is what keeps the
-          # cache warm between releases — previously it was refreshed only when
-          # a release ran, so the first build after a quiet month started cold.
+          # A PR READS the layers the last main build produced (so a
+          # Dockerfile-only change does not re-download torch and Chromium),
+          # and a main push WRITES them back. The cache serves this job only:
+          # nothing built here leaves the runner, and the release build in
+          # release-image.yml restores no cache at all, because a tag any run
+          # with packages:write can move is not something a signed image may
+          # be assembled from.
           cache-from: type=registry,ref=ghcr.io/${{ github.repository }}:buildcache-amd64
           cache-to: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && format('type=registry,ref=ghcr.io/{0}:buildcache-amd64,mode=max', github.repository) || '' }}
 
@@ -1448,7 +1451,14 @@ jobs:
     # and python_test waited on them. Either way, nothing upstream may have
     # failed. integration_test runs beside python_test rather than below it,
     # so it is named here explicitly.
-    needs: [changes, python_test, integration_test]
+    #
+    # The gates python_test does not wait on are named too. Branch protection
+    # may or may not require them; the release must not depend on a setting to
+    # know that the tree leaks no secret, locks what it installs, publishes the
+    # API document it serves, and builds an image that passes its scan. Each is
+    # skipped when the plan says its inputs did not move, and a skip is not a
+    # failure here (see the `if:` below).
+    needs: [changes, python_test, integration_test, gitleaks, uv_lock_check, trivy_scan, openapi_drift, sdk, image_build]
     # `[no release]` in the pushed commit's message holds this job back and
     # nothing else. It replaces `[skip ci]`, which also skipped CodeQL and
     # Semgrep on that commit: OpenSSF Scorecard's SAST check then counted the
@@ -1456,12 +1466,16 @@ jobs:
     if: >-
       ${{ !cancelled() && !failure() && github.ref == 'refs/heads/main'
       && !contains(github.event.head_commit.message, '[no release]') }}
+    # This job decides the version and pushes the tag, and does nothing else.
+    # It runs semantic-release and its plugins, fetched from npm at run time,
+    # so it holds no signing identity: building is `build_dist`, which can
+    # write nowhere, and signing is `attest_dist`, which runs no code from the
+    # repository or from a package index. A plugin that went bad here can make
+    # a bad tag; it cannot produce an artifact that carries our provenance.
     permissions:
       contents: write
       issues: write
       pull-requests: write
-      id-token: write        # provenance attestation (Sigstore OIDC)
-      attestations: write    # actions/attest-build-provenance
     outputs:
       new_release_published: ${{ steps.semantic.outputs.new_release_published }}
       # Consumed by `release_image` below, which needs the version to tag the
@@ -1480,14 +1494,14 @@ jobs:
           # travel in the release-prep pull request instead. That tag push is
           # what zizmor's `artipacked` audit flags, and the suppression above is
           # the deliberate answer: this job cannot tag without the credential,
-          # and it uploads only dist/, never the .git directory.
+          # and it uploads no artifact at all, so the .git directory that holds
+          # it never leaves the runner.
       - name: Semantic Release
         id: semantic
         uses: cycjimmy/semantic-release-action@16ca923e6ccbb50770c415a0ccd43709a8c5f7a4  # v4
         with:
-          # Pinned: these run with contents:write + id-token:write *before*
-          # the package is built and attested, so an unpinned plugin resolved
-          # from npm at run time could rewrite dist/ and still get provenance.
+          # Pinned: these run with contents:write, so an unpinned plugin
+          # resolved from npm at run time could tag whatever it liked.
           # Bump deliberately (majors track the action's semantic-release 24).
           extra_plugins: |
             @semantic-release/github@12.0.9
@@ -1498,60 +1512,142 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+  build_dist:
+    # Builds the wheel and the sdist from the tag, in a job that can write
+    # nowhere and can mint no identity token.
+    #
+    # The tag, not the tree `release` left behind: semantic-release's prepare
+    # step rewrites the version files on the runner, and a build from that
+    # tree is a build of files no commit holds. `.releaserc` refuses a release
+    # whose computed version is not the one the tree already carries
+    # (verifyReleaseCmd), so the tag holds exactly what is built here and
+    # anyone can rebuild the same bytes from it.
+    name: Build Release Artifacts
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [release]
+    # `!cancelled() && !failure()`: see publish_pypi.
+    if: ${{ !cancelled() && !failure() && needs.release.outputs.new_release_published == 'true' }}
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout the release tag
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          ref: v${{ needs.release.outputs.new_release_version }}
+          persist-credentials: false
+
       - name: Set up Python
-        if: steps.semantic.outputs.new_release_published == 'true'
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
         with:
           python-version: '3.12'
 
-      - name: Install uv and build package
-        if: steps.semantic.outputs.new_release_published == 'true'
+      - name: Install build backend
+        run: |
+          python -m pip install --require-hashes -r scripts/release/build-requirements.txt
+
+      - name: Build package
         # SOURCE_DATE_EPOCH: same reasoning as `package_smoke` above, and it
         # matters more here — these are the artifacts that get a Sigstore
         # provenance attestation and go to PyPI. An attestation over a build
         # nobody can reproduce bit-for-bit proves only that OUR runner made it,
-        # not that the source produces it. `git log -1` is the commit the
-        # release was cut from — the merge of the release-prep pull request,
-        # which is where the version bump now lands.
+        # not that the source produces it. `git log -1` is the tagged commit —
+        # the merge of the release-prep pull request, which is where the
+        # version bump lands.
+        env:
+          VERSION: ${{ needs.release.outputs.new_release_version }}
         run: |
-          pip install uv==0.12.0
-          uv pip install --system build==1.5.0
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           export SOURCE_DATE_EPOCH
           echo "SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}"
-          python3 -m build
+          python -m build --no-isolation
+          # The files must carry the version that was tagged, or what reaches
+          # PyPI is not the release that was announced.
+          ls -l dist/*-"${VERSION}"-*.whl dist/*-"${VERSION}".tar.gz
 
-      - name: Generate release SBOM and attach to the GitHub Release
-        if: steps.semantic.outputs.new_release_published == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: v${{ steps.semantic.outputs.new_release_version }}
+      - name: Install uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78  # v7.6.0
+        with:
+          version: "0.12.0"
+          enable-cache: false
+
+      - name: Generate release SBOM
+        # After the build, so nothing this step installs can touch dist/.
         run: |
           uv pip install --system cyclonedx-bom==7.3.1
           # From the lock, not from this job's environment: the runner holds
-          # only uv, build and the SBOM tool itself, so `environment` listed
-          # the build tooling and none of the package's dependencies.
+          # only the build tooling and the SBOM tool itself, so `environment`
+          # listed those and none of the package's dependencies.
           uv export --frozen --no-default-groups --no-emit-project \
             --format requirements-txt -o /tmp/requirements-release.txt
           cyclonedx-py requirements /tmp/requirements-release.txt \
             --output-format JSON --output-file sbom.json
-          # The 90-day CI artifact is not a release asset; this one lives with
-          # the release for as long as the release exists.
-          gh release upload "$TAG" sbom.json --clobber
-
-      - name: Attest build provenance for the Python artifacts
-        if: steps.semantic.outputs.new_release_published == 'true'
-        uses: actions/attest-build-provenance@ef244123eb79f2f7a7e75d99086184180e6d0018  # v1
-        with:
-          subject-path: 'dist/*'
 
       - name: Upload artifacts
-        if: steps.semantic.outputs.new_release_published == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: python-package-dist
           path: dist/
           retention-days: 7
+
+      - name: Upload SBOM
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        with:
+          name: release-sbom
+          path: sbom.json
+          retention-days: 7
+
+  attest_dist:
+    # Signs what `build_dist` produced. The only job that holds both a signing
+    # identity and a write token, so it checks out nothing, installs nothing
+    # and runs no code from the repository: it downloads two artifacts, hands
+    # them to the attestation actions and attaches the SBOM to the release.
+    name: Attest Release Artifacts
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [release, build_dist]
+    if: ${{ !cancelled() && !failure() && needs.release.outputs.new_release_published == 'true' }}
+    permissions:
+      contents: write        # attach the SBOM to the GitHub Release
+      id-token: write        # provenance attestation (Sigstore OIDC)
+      attestations: write    # store the attestations
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
+        with:
+          name: python-package-dist
+          path: dist/
+
+      - name: Download SBOM
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
+        with:
+          name: release-sbom
+          path: .
+
+      - name: Attest build provenance for the Python artifacts
+        uses: actions/attest-build-provenance@ef244123eb79f2f7a7e75d99086184180e6d0018  # v1
+        with:
+          subject-path: 'dist/*'
+
+      - name: Attest the SBOM for the Python artifacts
+        # Attached to a release, an SBOM is a file anyone with write access can
+        # replace. Attested, it is bound to the digest of each artifact and to
+        # this workflow: `gh attestation verify <wheel> --predicate-type
+        # https://cyclonedx.org/bom` answers whether this is the list that was
+        # produced with the wheel.
+        uses: actions/attest@59d89421af93a897026c735860bf21b6eb4f7b26  # v4.1.0
+        with:
+          subject-path: 'dist/*'
+          sbom-path: sbom.json
+
+      - name: Attach the SBOM to the GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: v${{ needs.release.outputs.new_release_version }}
+        # The 90-day CI artifact is not a release asset; this one lives with
+        # the release for as long as the release exists.
+        run: gh release upload "$TAG" sbom.json --clobber
 
   # ============================================================
   # 📦 PUBLISH
@@ -1560,7 +1656,7 @@ jobs:
     name: Publish to PyPI
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    needs: [release]
+    needs: [release, attest_dist]
     # `!cancelled() && !failure()` is not decoration. Without a status
     # function GitHub prepends `success()`, which fails when ANY ancestor was
     # skipped — and in `release` mode python_test is skipped by design, so
