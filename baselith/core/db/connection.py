@@ -119,10 +119,9 @@ def _pool_policy(pool_class: Any, *, is_async: bool) -> dict[str, Any]:
     """The overload and liveness arguments every pool is built with.
 
     ``max_waiting`` bounds the queue for a connection. ``check`` is the pool's own
-    probe, wrapped in a :class:`~baselith.core.db._pool_check.RecentUseCheck` (with
-    the ``reset`` hook that stamps a hand-back) only when
-    ``DB_POOL_CHECK_SKIP_SECONDS`` asks to trust recently used connections; at
-    ``0`` the probe is installed exactly as before.
+    probe, wrapped in a :class:`~baselith.core.db._pool_check.RecentUseCheck` when
+    ``DB_POOL_CHECK_SKIP_SECONDS`` asks to trust recently probed connections. Never
+    pass ``reset``: it ties hand-backs to the loop that opened the pool.
     """
     policy: dict[str, Any] = {"max_waiting": DB_POOL_MAX_WAITING}
     if not DB_POOL_CHECK:
@@ -132,7 +131,6 @@ def _pool_policy(pool_class: Any, *, is_async: bool) -> dict[str, Any]:
     else:
         recent = RecentUseCheck(pool_class.check_connection, DB_POOL_CHECK_SKIP_SECONDS)
         policy["check"] = recent.acheck if is_async else recent.check
-        policy["reset"] = recent.astamp if is_async else recent.stamp
     return policy
 
 

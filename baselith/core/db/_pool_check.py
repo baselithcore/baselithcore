@@ -6,12 +6,17 @@ instead of by the first query of each pooled connection. On a busy service that 
 one extra round trip per checkout, for connections that were used milliseconds
 ago and are overwhelmingly fine.
 
-:class:`RecentUseCheck` wraps the probe: a connection stamped (by the pool's
-``reset`` hook, which runs as it is handed back) less than ``skip_seconds`` ago is
-trusted; anything older is probed as before. The cost of the shortcut is bounded
-by ``skip_seconds``: a connection that died in that window fails its first query
-instead of the probe. The default is one second; with ``skip_seconds == 0`` nothing
-here is installed and every checkout is probed.
+:class:`RecentUseCheck` wraps the probe: a connection that answered it less than
+``skip_seconds`` ago is trusted; anything older is probed again. A connection is so
+probed at most once per window, however many checkouts it serves. The cost of the
+shortcut is bounded by ``skip_seconds``: a connection that died in that window fails
+its first query instead of the probe. The default is one second; with
+``skip_seconds == 0`` nothing here is installed and every checkout is probed.
+
+The wrapper needs nothing from the pool but ``check``. In particular it installs no
+``reset`` hook: with one, psycopg returns a connection through a worker task of the
+event loop that opened the pool, and once that loop has ended (a job calling
+``asyncio.run`` twice) the connection never comes back.
 """
 
 from __future__ import annotations
@@ -25,12 +30,12 @@ __all__ = ["RecentUseCheck"]
 
 
 class RecentUseCheck:
-    """A liveness probe that trusts connections used within the last ``skip_seconds``.
+    """A liveness probe that trusts connections it verified within ``skip_seconds``.
 
     Args:
         probe: The pool's own probe (``ConnectionPool.check_connection`` or its
             async twin).
-        skip_seconds: How recent a hand-back must be to skip the probe.
+        skip_seconds: How recent the last successful probe must be to skip this one.
         clock: Monotonic clock (tests).
     """
 
@@ -44,30 +49,23 @@ class RecentUseCheck:
         self._probe = probe
         self._skip = skip_seconds
         self._clock = clock
-        self._returned: WeakKeyDictionary[Any, float] = WeakKeyDictionary()
+        self._verified: WeakKeyDictionary[Any, float] = WeakKeyDictionary()
         #: Probes skipped and run; read by tests and metrics.
         self.skipped = 0
         self.probed = 0
 
-    def stamp(self, connection: Any) -> None:
-        """Record that ``connection`` was just handed back (the pool's ``reset`` hook)."""
-        self._returned[connection] = self._clock()
-
-    async def astamp(self, connection: Any) -> None:
-        """Async form of :meth:`stamp` for ``AsyncConnectionPool``'s ``reset``."""
-        self.stamp(connection)
-
     def _recent(self, connection: Any) -> bool:
-        stamped = self._returned.get(connection)
-        return stamped is not None and (self._clock() - stamped) < self._skip
+        verified = self._verified.get(connection)
+        return verified is not None and (self._clock() - verified) < self._skip
 
     def check(self, connection: Any) -> None:
-        """Probe ``connection`` unless it was handed back moments ago."""
+        """Probe ``connection`` unless it answered a probe moments ago."""
         if self._recent(connection):
             self.skipped += 1
             return
         self.probed += 1
         self._probe(connection)
+        self._verified[connection] = self._clock()
 
     async def acheck(self, connection: Any) -> None:
         """Async form of :meth:`check`."""
@@ -78,3 +76,4 @@ class RecentUseCheck:
         result = self._probe(connection)
         if isinstance(result, Awaitable):
             await result
+        self._verified[connection] = self._clock()

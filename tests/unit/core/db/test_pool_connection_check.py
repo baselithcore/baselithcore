@@ -130,7 +130,7 @@ def test_zero_removes_the_bound_as_before(monkeypatch: pytest.MonkeyPatch) -> No
 def test_with_no_skip_window_the_pools_own_probe_is_installed_unwrapped(
     monkeypatch: pytest.MonkeyPatch, factory_name: str
 ) -> None:
-    """0 probes every checkout: nothing wraps the check or stamps hand-backs."""
+    """0 probes every checkout: nothing wraps the check."""
     monkeypatch.setattr(connection, "DB_POOL_CHECK_SKIP_SECONDS", 0.0, raising=False)
     kwargs = _build_pool_kwargs(monkeypatch, factory_name, check_enabled=True)
     assert kwargs is not None
@@ -142,15 +142,18 @@ def test_with_no_skip_window_the_pools_own_probe_is_installed_unwrapped(
     "factory_name, is_async",
     [("_get_pool", False), ("_get_async_pool", True)],
 )
-def test_a_skip_window_wraps_the_probe_and_stamps_hand_backs(
+def test_a_skip_window_wraps_the_probe_and_installs_no_reset_hook(
     monkeypatch: pytest.MonkeyPatch, factory_name: str, is_async: bool
 ) -> None:
     monkeypatch.setattr(connection, "DB_POOL_CHECK_SKIP_SECONDS", 2.0, raising=False)
     kwargs = _build_pool_kwargs(monkeypatch, factory_name, check_enabled=True)
     assert kwargs is not None
-    check, reset = kwargs["check"], kwargs["reset"]
-    assert callable(check) and callable(reset)
-    assert getattr(check, "__name__", "") == ("acheck" if is_async else "check")
+    # A ``reset`` hook makes psycopg return connections through a worker of the
+    # loop that opened the pool: they are lost when that loop ends.
+    assert "reset" not in kwargs
+    assert getattr(kwargs["check"], "__name__", "") == (
+        "acheck" if is_async else "check"
+    )
 
 
 def test_disabling_the_check_disables_the_shortcut_too(

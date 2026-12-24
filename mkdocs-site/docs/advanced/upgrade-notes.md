@@ -29,9 +29,9 @@ What a running deployment can notice. Only item 2 may ask something of you.
    plain generation, so an agent run ignored it. It is off by default. **If you set it,
    check that the number is right for agents too**; when it is too low, calls queue, and a
    request whose time runs out in the queue ends with `BudgetExceededError`.
-3. **A database connection used less than a second ago is not probed again**
+3. **A database connection probed less than a second ago is not probed again**
    (`DB_POOL_CHECK_SKIP_SECONDS`, was `0`, now `1`). That is one round trip less per
-   checkout on a busy service. After a failover, a connection used in the last second fails
+   checkout on a busy service. After a failover, a connection probed in the last second fails
    its first query instead of being replaced quietly. Set `0` for the earlier behaviour.
 4. **`values-production.yaml` sets `database.poolMaxSize: 10`** (was the default, 20): the
    overlay asked PostgreSQL for 440 connections at full scale-out and now asks for 220.

@@ -36,7 +36,7 @@ class DbPoolConfig(AliasedSettings):
         ge=0,
         le=60,
         description="With DB_POOL_CHECK on, skip the liveness probe (one round "
-        "trip per checkout) for a connection handed back to the pool less than "
+        "trip per checkout) for a connection that answered it less than "
         "this many seconds ago. 0 probes every checkout. The first query on a "
         "connection that died within the window fails instead of the probe "
         "finding it, so a database failover costs at most one failed query per "
