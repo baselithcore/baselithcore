@@ -58,6 +58,10 @@ def _build_schema():
         # schema is the object under test here, so force it on.
         "DOCS_ENABLED": "true",
     }
+    # This module reads the database flag once, at import. Imported by the app
+    # build below, it would keep "disabled" for every test of the process.
+    import baselith.core.db.connection  # noqa: F401
+
     saved = {key: os.environ.get(key) for key in overrides}
     for key, value in overrides.items():
         os.environ[key] = value

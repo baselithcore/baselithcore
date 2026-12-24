@@ -379,6 +379,13 @@ async def cleanup_global_state_between_tests():
     except (ImportError, Exception):
         pass
 
+    # A plugin that reviews MCP tools registers itself for the whole process. A
+    # test that loads the real plugins would leave every later MCP client asking
+    # it, and refusing the tools of a fake server that lists none.
+    tool_review = sys.modules.get("baselith.core.mcp.tool_review")
+    if tool_review is not None:
+        tool_review.reset_tool_list_reviewers()
+
     # Clear the process-global ThoughtCache. ToT evaluation now routes through
     # this shared LRU/TTL cache, so stale entries from a prior test could
     # otherwise satisfy a later test's evaluation and skew LLM call counts.
