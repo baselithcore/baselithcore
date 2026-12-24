@@ -34,6 +34,11 @@ before (or instead of) an RQ retry. The run carries a completion notifier
 :func:`notify_resumed_run`: the TaskTracker and the terminal webhook are
 updated exactly as a normal completion would. Delivery is at-least-once — a
 later RQ retry of the same job returns the recorded answer and notifies again.
+
+A failure is reported only when nothing will run the job again: neither RQ
+(:func:`_failure_is_final`) nor the recovery sweep. A job whose process was
+killed cannot say so itself, see
+:mod:`baselith.core.task_queue.jobs.agent_run_death`.
 """
 
 from __future__ import annotations
@@ -42,6 +47,8 @@ import asyncio
 from typing import Any
 
 from rq import get_current_job
+from rq.exceptions import NoSuchJobError
+from rq.job import Job, JobStatus
 
 from baselith.core.context import get_current_tenant_id
 from baselith.core.observability.logging import get_logger
@@ -84,8 +91,38 @@ def agent_job_run_id(job_id: str) -> str:
     return derive_run_id("agent-job", job_id)
 
 
+def _failure_is_final(tracker: Any, task_id: str) -> bool:
+    """Whether a failure found outside the job is the last word on it.
+
+    It is not when the task already ended (completed, cancelled), nor while RQ
+    holds another attempt: that attempt resumes the run and reports the outcome.
+    """
+    if tracker.is_over(task_id):
+        return False
+    from baselith.core.task_queue import get_queue_redis_connection
+
+    try:
+        job = Job.fetch(task_id, connection=get_queue_redis_connection())
+    except NoSuchJobError:
+        return True
+    # A tuple: older rq returns a plain string, equal to the member but not
+    # found in a set of them.
+    return job.get_status(refresh=False) not in (
+        JobStatus.QUEUED,
+        JobStatus.SCHEDULED,
+        JobStatus.DEFERRED,
+        JobStatus.STARTED,
+    )
+
+
+async def report_failed_run(tracker: Any, task_id: str, error: str) -> None:
+    """Mark the task failed and emit the terminal webhook."""
+    await asyncio.to_thread(tracker.mark_failed, task_id, error)
+    await _emit(AGENT_FAILED_EVENT, {"task_id": task_id, "error": error})
+
+
 async def notify_resumed_run(spec: dict[str, Any], result: dict[str, Any]) -> None:
-    """Report a run the recovery sweep finished on behalf of a dead job.
+    """Report a run the recovery sweep finished, or gave up on, for a dead job.
 
     Registered as the ``task_queue.agent_run`` completion notifier (see
     :mod:`baselith.core.orchestration.run_completion`).
@@ -106,9 +143,9 @@ async def notify_resumed_run(spec: dict[str, Any], result: dict[str, Any]) -> No
         await _emit(AGENT_AWAITING_APPROVAL_EVENT, {"task_id": task_id, **paused})
         return
     if result.get("error"):
-        error = str(result.get("response", "agent run failed"))
-        await asyncio.to_thread(tracker.mark_failed, task_id, error)
-        await _emit(AGENT_FAILED_EVENT, {"task_id": task_id, "error": error})
+        if await asyncio.to_thread(_failure_is_final, tracker, task_id):
+            error = str(result.get("response", "agent run failed"))
+            await report_failed_run(tracker, task_id, error)
         return
     payload = {
         "answer": result.get("response", ""),
@@ -284,5 +321,6 @@ __all__ = [
     "AGENT_FAILED_EVENT",
     "agent_job_run_id",
     "notify_resumed_run",
+    "report_failed_run",
     "run_agent_task",
 ]

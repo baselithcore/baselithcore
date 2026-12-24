@@ -17,6 +17,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
@@ -27,8 +28,13 @@ from rq import Queue
 from rq.job import Job, JobStatus
 from rq.registry import StartedJobRegistry
 
+from baselith.core import task_queue
 from baselith.core.context import get_current_tenant_id
+from baselith.core.orchestration.checkpoint_sqlite import SQLiteCheckpointStore
+from baselith.core.orchestration.recovery import sweep_stale_runs
+from baselith.core.task_queue import status
 from baselith.core.task_queue.dead_letter import DeadLetterQueue, DeadLetterRecord
+from baselith.core.task_queue.status import TaskStatus, TaskTracker
 
 pytestmark = [pytest.mark.integration]
 
@@ -66,15 +72,16 @@ def queue() -> Iterator[Queue]:
         connection.close()
 
 
-def _run_worker(queue: Queue) -> str:
+def _run_worker(queue: Queue, setup: str = "", **env: str) -> str:
     """Drain ``queue`` in a worker process and return what it logged."""
     worker = subprocess.run(
-        [sys.executable, "-c", _WORKER, REDIS_URL, queue.name],
+        [sys.executable, "-c", setup + _WORKER, REDIS_URL, queue.name],
         cwd=REPO_ROOT,
         env={
             **os.environ,
             "OBJC_DISABLE_INITIALIZE_FORK_SAFETY": "YES",
             "TASK_QUEUE_REDIS_URL": REDIS_URL,
+            **env,
         },
         capture_output=True,
         text=True,
@@ -140,3 +147,83 @@ def test_a_job_whose_worker_is_killed_is_dead_lettered(queue: Queue) -> None:
     assert job.get_status() == JobStatus.FAILED, log
     assert record is not None, log
     assert record.error == "AbandonedJobError"
+
+
+# An agent run that saves its checkpoint, as the orchestrator does, then is killed.
+_KILLED_RUN = """
+import os, signal
+from baselith.core.orchestration.checkpoint import Checkpoint
+from baselith.core.orchestration.checkpoint_factory import (
+    initialize_default_checkpoint_store,
+)
+from baselith.core.task_queue.jobs import agent_run
+
+async def _handle_chat(req, run_id=None, extra_context=None):
+    store = await initialize_default_checkpoint_store()
+    await store.save(
+        Checkpoint(run_id=run_id, tenant_id="acme", inputs=extra_context or {})
+    )
+    os.kill(os.getpid(), signal.SIGKILL)
+
+agent_run._handle_chat = _handle_chat
+"""
+
+
+@pytest.fixture
+def tracker(queue: Queue, monkeypatch: pytest.MonkeyPatch) -> TaskTracker:
+    """The task records, also where the code under test looks for them."""
+    tracker = TaskTracker(queue.connection)
+    monkeypatch.setattr(status, "_task_tracker", tracker)
+    monkeypatch.setattr(task_queue, "_redis_conn", queue.connection)
+    return tracker
+
+
+def _enqueue_agent_run(queue: Queue, tracker: TaskTracker) -> Job:
+    job: Job = queue.enqueue(
+        "baselith.core.task_queue.jobs.agent_run.run_agent_task",
+        "hello",
+        meta={"tenant_id": "acme"},
+    )
+    tracker.set_status(job.id, TaskStatus.QUEUED, tenant_id="acme")
+    return job
+
+
+def test_a_killed_agent_run_nobody_can_recover_is_failed(
+    queue: Queue, tracker: TaskTracker
+) -> None:
+    job = _enqueue_agent_run(queue, tracker)
+
+    log = _run_worker(queue, _KILLED_RUN, ORCHESTRATOR_CHECKPOINT_BACKEND="memory")
+
+    record = tracker.get_status_for_tenant(job.id, "acme") or {}
+    _take_dead_letter(queue, job)
+    queue.connection.delete(f"{tracker.PREFIX}{job.id}")
+    assert record["status"] == "failed", log
+    assert "SIGKILL" in record["error"]
+
+
+async def test_a_killed_agent_run_is_failed_only_when_recovery_gives_up(
+    queue: Queue, tracker: TaskTracker, tmp_path: Path
+) -> None:
+    path = tmp_path / "runs.db"
+    job = _enqueue_agent_run(queue, tracker)
+
+    log = _run_worker(
+        queue,
+        _KILLED_RUN,
+        ORCHESTRATOR_CHECKPOINT_BACKEND="sqlite",
+        ORCHESTRATOR_CHECKPOINT_SQLITE_PATH=str(path),
+    )
+    before = tracker.get_status(job.id) or {}
+
+    store = SQLiteCheckpointStore(str(path))
+    later = time.time() + 3600
+    report = await sweep_stale_runs(store, max_age_seconds=1800, now=later)
+
+    after = tracker.get_status(job.id) or {}
+    _take_dead_letter(queue, job)
+    queue.connection.delete(f"{tracker.PREFIX}{job.id}")
+    assert before["status"] == "running", log
+    assert len(report.stale) == 1
+    assert after["status"] == "failed"
+    assert "no progress" in after["error"]

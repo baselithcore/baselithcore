@@ -215,6 +215,11 @@ class TaskTracker:
             return None
         return status
 
+    def is_over(self, task_id: str) -> bool:
+        """Whether the task already has a final status."""
+        status = (self.get_status(task_id) or {}).get("status")
+        return any(status == final.value for final in _TERMINAL)
+
     def mark_started(self, task_id: str, message: str = "Task started") -> None:
         """Mark task as started."""
         self.set_status(task_id, TaskStatus.RUNNING, progress=0.0, message=message)

@@ -71,7 +71,7 @@ from baselith.core.task_queue.dead_letter_calls import (
 from baselith.core.task_queue.dead_letter_calls import (
     redact_call as _redact_call,
 )
-from baselith.core.task_queue.job_death import job_killed_error
+from baselith.core.task_queue.job_death import job_killed_error, settle_dead_job
 
 logger = get_logger(__name__)
 
@@ -459,6 +459,7 @@ def _capture(job: Any, exc: BaseException, tb: Any = None) -> None:
             text = "".join(traceback.format_exception(type(exc), exc, trace))
             error = str(exc) or type(exc).__name__
             get_dead_letter_queue().record(job, error, text)
+            settle_dead_job(job, exc)
     except Exception as err:
         logger.error(
             "Dead-letter handler failed for job %s: %s", getattr(job, "id", "?"), err

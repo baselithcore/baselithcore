@@ -57,6 +57,10 @@ once its retries are used up, with the reason in `error`.
 - **Check a killed job before you replay it.** One that ran out of memory will do so again.
 - **Jobs lost earlier are still in rq's failed registry** until `TASK_QUEUE_FAILURE_TTL`
   (7 days) runs out.
+- **A killed `POST /agent/async` run now ends as `failed`**, with the `agent.failed` webhook,
+  once neither the queue nor the recovery sweep will run it again. Its status used to stay
+  `running`. Give the worker and the API the same `ORCHESTRATOR_CHECKPOINT_*` and
+  `ORCHESTRATOR_RECOVERY_*` settings: the worker reads them to know whether a sweep exists.
 
 See [Task queue › Dead-Letter Queue](../core-modules/task-queue.md#dead-letter-queue-dlq).
 

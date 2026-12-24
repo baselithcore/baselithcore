@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import re
+from types import SimpleNamespace
 
 import pytest
+from rq.exceptions import NoSuchJobError
 
 from baselith.core.task_queue.jobs import agent_run as job_module
 from baselith.core.task_queue.status import TaskStatus, TaskTracker
@@ -28,6 +30,10 @@ class _Tracker(TaskTracker):
 
     def set_status(self, task_id, status, **kwargs):  # type: ignore[override]
         self.calls.append((task_id, status, kwargs))
+
+    def get_status(self, task_id):  # type: ignore[override]
+        last = [s for t, s, _ in self.calls if t == task_id][-1:]
+        return {"status": last[0].value} if last else None
 
     @property
     def started(self) -> list[str]:
@@ -78,7 +84,22 @@ def harness(monkeypatch):
     tracker, webhooks = _Tracker(), _Webhooks()
     monkeypatch.setattr(job_module, "_get_tracker", lambda: tracker)
     monkeypatch.setattr(job_module, "_get_webhooks", lambda: webhooks)
+    _rq_job_is(monkeypatch, None)
     return tracker, webhooks
+
+
+def _rq_job_is(monkeypatch, status):
+    """What RQ says of the job behind a task; ``None``: it is gone."""
+
+    def fetch(_task_id, connection):
+        if status is None:
+            raise NoSuchJobError
+        return SimpleNamespace(get_status=lambda refresh: status)
+
+    monkeypatch.setattr(
+        "baselith.core.task_queue.get_queue_redis_connection", lambda: None
+    )
+    monkeypatch.setattr(job_module, "Job", SimpleNamespace(fetch=fetch))
 
 
 class TestRunAgentTask:
@@ -217,6 +238,38 @@ class TestNotifyResumedRun:
         assert tracker.failed == [("job-9", "tool crashed")]
         assert [e for e, _ in webhooks.emitted] == ["agent.failed"]
 
+    @pytest.mark.parametrize("status", ["queued", "scheduled", "deferred", "started"])
+    async def test_a_failure_is_not_reported_while_rq_holds_an_attempt(
+        self, harness, monkeypatch, status
+    ):
+        tracker, webhooks = harness
+        _rq_job_is(monkeypatch, status)
+        await job_module.notify_resumed_run(
+            {"task_id": "job-9"}, {"error": True, "response": "stale"}
+        )
+        assert tracker.calls == [] and webhooks.emitted == []
+
+    async def test_a_failure_is_reported_once_rq_gave_up_too(
+        self, harness, monkeypatch
+    ):
+        tracker, webhooks = harness
+        _rq_job_is(monkeypatch, "failed")
+        for _ in range(2):
+            await job_module.notify_resumed_run(
+                {"task_id": "job-9"}, {"error": True, "response": "stale"}
+            )
+        assert tracker.failed == [("job-9", "stale")]
+        assert [e for e, _ in webhooks.emitted] == ["agent.failed"]
+
+    @pytest.mark.parametrize("ended", [TaskStatus.COMPLETED, TaskStatus.CANCELLED])
+    async def test_a_failure_does_not_overwrite_a_final_status(self, harness, ended):
+        tracker, webhooks = harness
+        tracker.set_status("job-9", ended)
+        await job_module.notify_resumed_run(
+            {"task_id": "job-9"}, {"error": True, "response": "stale"}
+        )
+        assert tracker.failed == [] and webhooks.emitted == []
+
     async def test_a_run_awaiting_approval_is_not_terminal(self, harness):
         tracker, webhooks = harness
         await job_module.notify_resumed_run(
@@ -269,8 +322,6 @@ class TestWebhookTenant:
         assert webhooks.tenants == ["acme"]
 
     async def test_sweep_notifier_is_rebound_to_the_checkpoint_tenant(self, harness):
-        from types import SimpleNamespace
-
         from baselith.core.context import get_current_tenant_id
         from baselith.core.orchestration.run_completion import (
             COMPLETION_NOTIFY_KEY,

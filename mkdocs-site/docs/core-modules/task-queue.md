@@ -56,7 +56,7 @@ baselith/core/task_queue/
 ├── status.py       # TaskTracker, TaskStatus, TaskInfo, get_task_tracker, helpers
 ├── monitor.py      # WorkerMonitor, WorkerInfo, QueueInfo, get_worker_monitor
 ├── dead_letter.py  # DeadLetterQueue, DeadLetterRecord, get_dead_letter_queue, dead_letter_handler, job_killed_handler
-├── job_death.py    # JobKilledError: how the process of a killed job ended
+├── job_death.py    # JobKilledError: how a killed job ended, and what to queue after it
 ├── trace_context.py # W3C traceparent propagation across the queue boundary
 ├── cron.py         # CronExpression — pure-stdlib 5-field cron parser
 ├── worker.py       # Worker process entry point
@@ -417,10 +417,9 @@ Lifecycle on the worker:
    [in-flight cap](#admission-control-task_queue_max_queue_depth-task_queue_max_tenant_inflight).
    Decide with `POST /approvals/{run_id}/decision` and resume with
    `POST /approvals/{run_id}/resume`; that route resumes the run in the
-   request and returns its result, but does not update the task record or
-   emit a webhook, so the task stays `awaiting_approval`. If that resume is
-   interrupted and the recovery sweep finishes the run, the sweep's notifier
-   marks the task `completed` / `failed` and emits the terminal webhook.
+   request, returns its result, and reports it on the task (`completed`,
+   `failed`, or paused again) with the matching webhook. If that resume is
+   interrupted, the recovery sweep finishes the run and reports it the same way.
 6. **Every attempt is the same durable run.** The run id is derived from the
    RQ job id (`agent_job_run_id(job_id)`), so a retry resumes the run's
    checkpoint — completed tool and LLM steps replay, the tool ledger matches
@@ -435,6 +434,20 @@ Lifecycle on the worker:
    terminal webhook.
    Delivery is at-least-once: a later RQ retry of the job returns the recorded
    answer and notifies again.
+8. **A killed run is `failed` only when nothing will run it again.** A job killed
+   from outside (out of memory, node lost) cannot mark its own task, which used
+   to stay `running` until its record expired. Until then the status does not
+   change; it becomes `failed`, with `agent.failed`, as soon as one of these is
+   true and RQ has no retry left:
+
+   | Situation | Who marks the task `failed` |
+   |---|---|
+   | The recovery sweep gave the run up: silent for `ORCHESTRATOR_RECOVERY_STALE_AFTER_SECONDS` (30 minutes) | The sweep, also with `ORCHESTRATOR_CHECKPOINT_RESUME_ON_STARTUP=false` |
+   | No sweep can see the run: checkpoints off or in memory, killed before the first checkpoint, or both sweeps off | A small follow-up job (`settle_dead_agent_run`) that the worker queues when it finds the job dead |
+
+   A task that already ended (completed, cancelled) is never changed. The
+   follow-up job reads the checkpoint settings of the **worker**, so give the
+   worker and the API the same ones.
 
 Both routes call the synchronous queue/tracker clients through
 `asyncio.to_thread`, so a slow Redis never blocks the event loop. Query length

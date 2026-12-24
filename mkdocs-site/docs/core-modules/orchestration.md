@@ -1396,6 +1396,12 @@ Kinds resolve through a registry (`register_completion_notifier`), never an
 import path read from the stored row. Delivery is at-least-once: a later RQ
 retry of the same job returns the recorded answer and notifies again.
 
+A run the recovery **gives up on** is reported through the same notifier, as a
+failure (`notify_given_up`). A run that only changed hands (its lease was taken by
+another executor, or a draining replica handed it back) is not reported: whoever
+runs it next does that. When a queued run counts as failed is in
+[Task queue › Async Agent Runs](task-queue.md#async-agent-runs-agentasync).
+
 #### Durable streams (`process_stream` with a run id)
 
 `process_stream(query, context, run_id=None, resume=False)` used to have no
@@ -2471,8 +2477,9 @@ by the [loop flow handler](loops.md) at the start of each attempt). A
 `running` run whose last progress is older than `max_age_seconds` is marked
 `failed` with an explanatory error
 (`stale: no progress for <n>s (threshold <t>s)`), so operators see a wedge
-instead of an eternally "running" ghost. Runs `awaiting_approval` are **never**
-swept — they are waiting on a human, not stuck.
+instead of an eternally "running" ghost, and whoever waits for a queued run is
+told. Runs `awaiting_approval` are **never** swept — they are waiting on a human,
+not stuck.
 
 ```python
 from baselith.core.orchestration.recovery import sweep_stale_runs
