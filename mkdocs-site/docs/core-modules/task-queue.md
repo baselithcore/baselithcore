@@ -55,7 +55,8 @@ baselith/core/task_queue/
 ├── scheduler.py    # TaskScheduler, get_task_scheduler, enqueue_task, schedule_task
 ├── status.py       # TaskTracker, TaskStatus, TaskInfo, get_task_tracker, helpers
 ├── monitor.py      # WorkerMonitor, WorkerInfo, QueueInfo, get_worker_monitor
-├── dead_letter.py  # DeadLetterQueue, DeadLetterRecord, get_dead_letter_queue, dead_letter_handler
+├── dead_letter.py  # DeadLetterQueue, DeadLetterRecord, get_dead_letter_queue, dead_letter_handler, job_killed_handler
+├── job_death.py    # JobKilledError: how the process of a killed job ended
 ├── trace_context.py # W3C traceparent propagation across the queue boundary
 ├── cron.py         # CronExpression — pure-stdlib 5-field cron parser
 ├── worker.py       # Worker process entry point
@@ -558,9 +559,18 @@ RQ keeps failed jobs in a per-queue `FailedJobRegistry` that expires after
 `failure_ttl` (7 days). The DLQ adds a **durable** store for jobs that exhaust
 their retries, with failure context and first-class replay.
 
-The worker wires it automatically: `start_worker()` registers
-`dead_letter_handler` as an RQ exception handler, so any job that fails with no
-retries left is recorded — RQ's normal handling still runs.
+The worker wires it automatically. A job with no retries left is recorded when:
+
+| What happened | Recorded by | `error` in the record |
+|---|---|---|
+| The job raised | `dead_letter_handler` | The exception's message, or its class name when it has none |
+| The job's process died (out of memory, a crash in native code, the time limit) | `job_killed_handler` | `The process running the job was killed by SIGKILL (often out of memory)`, the exit code, or that it ended without a result |
+| The whole worker died with the job in flight (node lost, container killed) | `dead_letter_handler`, called by the next worker's maintenance pass | `AbandonedJobError` |
+
+The third case is noticed late: RQ waits for the job's heartbeat to expire, and a running
+worker looks for such jobs about every ten minutes. It needs rq 2 or later: rq 1 only moves
+the job to its failed registry. RQ's normal handling still runs in all three. A job stopped
+on request is not recorded.
 
 ```python
 from baselith.core.task_queue import get_dead_letter_queue

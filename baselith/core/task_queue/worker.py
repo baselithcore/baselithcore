@@ -4,7 +4,7 @@ Task Queue Worker.
 Provides the background worker implementations that process enqueued tasks.
 Includes multi-tenant context restoration to ensure correct isolated execution.
 
-Two properties of this module are load-bearing and easy to lose:
+Four properties of this module are load-bearing and easy to lose:
 
 * **The scheduler must be on.** ``TaskScheduler.enqueue_in``/``enqueue_at``
   park jobs in RQ's ``ScheduledJobRegistry``; a plain ``worker.work()`` never
@@ -12,9 +12,8 @@ Two properties of this module are load-bearing and easy to lose:
   never run. Any producer that reschedules itself (a simulation tick chain,
   a retry-with-backoff) would execute exactly once and then stop. Every
   worker started here runs with ``with_scheduler=True``.
-* **Failures must be durable.** Workers are built with
-  ``dead_letter_handler`` so a terminally-failed job lands in the
-  dead-letter queue instead of only RQ's TTL-bounded failed registry.
+* **Failures must be durable.** A job that raised, or whose process or worker
+  was killed, lands in the dead-letter queue, not only in RQ's failed registry.
 * **A job keeps the identity it was enqueued with.** Tenant, user, owning
   plugin and the plugin's pinned LLM policy are restored from the job's
   metadata before it runs. A worker hosts no plugins, so without this a
@@ -207,14 +206,15 @@ def build_worker(queue_names: list[str], connection: Redis) -> TenantAwareWorker
     Returns:
         A worker ready to ``work()``.
     """
-    from baselith.core.task_queue.dead_letter import dead_letter_handler
+    from baselith.core.task_queue import dead_letter
 
     queues = [Queue(name, connection=connection) for name in queue_names]
     return TenantAwareWorker(
         queues,
         connection=connection,
         name=os.getenv("RQ_WORKER_NAME") or None,
-        exception_handlers=[dead_letter_handler],
+        exception_handlers=[dead_letter.dead_letter_handler],
+        work_horse_killed_handler=dead_letter.job_killed_handler,
     )
 
 

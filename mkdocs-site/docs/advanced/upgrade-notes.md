@@ -46,6 +46,22 @@ What a running deployment can notice. Only item 2 may ask something of you.
 
 ---
 
+## Killed background jobs reach the dead-letter queue
+
+A job whose process was killed (out of memory, a crash in native code) or whose worker died
+with it was marked failed in rq and never appeared in the dead-letter queue. Now it does,
+once its retries are used up, with the reason in `error`.
+
+- **The dead-letter count can go up after the upgrade.** Those jobs failed before too. An
+  alert on the count may need a new threshold.
+- **Check a killed job before you replay it.** One that ran out of memory will do so again.
+- **Jobs lost earlier are still in rq's failed registry** until `TASK_QUEUE_FAILURE_TTL`
+  (7 days) runs out.
+
+See [Task queue › Dead-Letter Queue](../core-modules/task-queue.md#dead-letter-queue-dlq).
+
+---
+
 ## New releases of rq, sentry-sdk and OpenTelemetry work again
 
 **Only for installations that resolve their own dependencies** (`pip install baselith-core`).

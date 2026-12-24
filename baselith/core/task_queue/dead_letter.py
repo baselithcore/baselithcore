@@ -46,7 +46,9 @@ from __future__ import annotations
 import json
 import re
 import time
+import traceback
 from dataclasses import asdict, dataclass
+from types import TracebackType
 from typing import Any
 
 from redis import Redis
@@ -69,6 +71,7 @@ from baselith.core.task_queue.dead_letter_calls import (
 from baselith.core.task_queue.dead_letter_calls import (
     redact_call as _redact_call,
 )
+from baselith.core.task_queue.job_death import job_killed_error
 
 logger = get_logger(__name__)
 
@@ -447,25 +450,40 @@ def get_dead_letter_queue() -> DeadLetterQueue:
     return _dlq
 
 
+def _capture(job: Any, exc: BaseException, tb: Any = None) -> None:
+    """Record ``job`` when no attempt is left. Never raises into the worker."""
+    try:
+        if getattr(job, "retries_left", None) in (None, 0):
+            # rq 2 hands over a list of frames, its own, for an abandoned job.
+            trace = tb if isinstance(tb, TracebackType) else None
+            text = "".join(traceback.format_exception(type(exc), exc, trace))
+            error = str(exc) or type(exc).__name__
+            get_dead_letter_queue().record(job, error, text)
+    except Exception as err:
+        logger.error(
+            "Dead-letter handler failed for job %s: %s", getattr(job, "id", "?"), err
+        )
+
+
 def dead_letter_handler(job: Any, exc_type: Any, exc_value: Any, tb: Any) -> bool:
     """RQ exception handler that records terminally-failed jobs to the DLQ.
 
-    Records only when the job has no retries left, so transient failures that
-    RQ will retry are not dead-lettered prematurely. Always returns ``True`` so
-    RQ's default handling (move to FailedJobRegistry) still runs.
+    Also called by RQ for a job whose whole worker died. Records only when the
+    job has no retries left. Always returns ``True`` so RQ's default handling
+    (move to FailedJobRegistry) still runs.
     """
-    try:
-        retries_left = getattr(job, "retries_left", None)
-        if retries_left in (None, 0):
-            import traceback as _tb
-
-            tb_text = "".join(_tb.format_exception(exc_type, exc_value, tb))
-            get_dead_letter_queue().record(job, str(exc_value), tb_text)
-    except Exception as exc:
-        logger.error(
-            "Dead-letter handler failed for job %s: %s", getattr(job, "id", "?"), exc
-        )
+    _capture(job, exc_value, tb)
     return True
+
+
+def job_killed_handler(
+    job: Any, _pid: Any, wait_status: int | None, _usage: Any
+) -> None:
+    """RQ ``work_horse_killed_handler``: the job's process died, the worker did not.
+
+    RQ calls no exception handler here, since nothing was raised.
+    """
+    _capture(job, job_killed_error(wait_status))
 
 
 __all__ = [
@@ -475,4 +493,5 @@ __all__ = [
     "DeadLetterRecord",
     "dead_letter_handler",
     "get_dead_letter_queue",
+    "job_killed_handler",
 ]
