@@ -203,6 +203,11 @@ ones included. [NOTICE](https://github.com/baselithcore/baselithcore/blob/main/N
 credit *"Based on BaselithCore by The BaselithCore Authors"* wherever a product
 shows legal notices.
 
+Evaluating it for a company? [Licensing in brief](https://docs.baselithcore.xyz/getting-started/licensing/)
+walks through the scenarios a legal review asks about, and
+[Compared to other frameworks](https://docs.baselithcore.xyz/getting-started/comparison/)
+says where BaselithCore differs and where another framework is the better fit.
+
 ---
 
 Copyright © 2026 The BaselithCore Authors.

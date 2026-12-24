@@ -43,6 +43,8 @@ nav = [
       { "First Plugin"         = "getting-started/first-plugin.md" },
       { "Docker Core"          = "getting-started/docker-core.md" },
       { "Framework Principles" = "getting-started/framework-principles.md" },
+      { "Compared to Other Frameworks" = "getting-started/comparison.md" },
+      { "Licensing in Brief"   = "getting-started/licensing.md" },
   ]},
 
   { "Architecture" = [

@@ -44,20 +44,20 @@ hide:
 
 ```python
 import asyncio
+from baselith import Agent, Crew, Task
 
-from baselith.core.orchestration import Orchestrator
+researcher = Agent(system_prompt="You are a meticulous researcher.")
+writer = Agent(system_prompt="You write crisp executive summaries.")
 
-# Initialize the core orchestrator
-orchestrator = Orchestrator()
+crew = Crew(agents=[researcher, writer], tasks=[
+    Task("Research {topic} and list the key facts.", agent=researcher),
+    Task("Write a summary from the research.", agent=writer),
+])
 
 
 async def main() -> None:
-    # Orchestrate multi-agent collaboration with a single call
-    result = await orchestrator.process(
-        "Analyze system architecture and propose optimizations",
-        intent="collaborative_task",
-    )
-    print(result["response"])
+    result = await crew.run(inputs={"topic": "vector databases"})
+    print(result.final)
 
 
 asyncio.run(main())
