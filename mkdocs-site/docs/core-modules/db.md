@@ -75,6 +75,11 @@ close_pool()
 await close_async_pool()
 ```
 
+The async pool must be closed on the event loop that opened it, before that loop ends;
+otherwise the process can hang on exit. The API does it at shutdown and the task queue's jobs
+do it through [`run_in_job_loop`](task-queue.md#running-async-code-in-a-job). A script of
+yours that calls `asyncio.run` awaits `close_async_pool()` as its last step.
+
 Both `get_cursor` and `get_async_cursor` accept an optional keyword-only
 `row_factory` (e.g. `psycopg.rows.dict_row`).
 

@@ -5,14 +5,13 @@ Defines the RQ workers operations specifically bound for orchestrating
 asynchronous document ingestion and vector indexing operations.
 """
 
-import asyncio
-
 from rq import get_current_job
 
 from baselith.core.observability.logging import get_logger
 from baselith.core.realtime.events import EventType, RealtimeEvent
 from baselith.core.realtime.pubsub import PubSubManager
 from baselith.core.services.indexing import get_indexing_service
+from baselith.core.task_queue.job_loop import run_in_job_loop
 
 logger = get_logger(__name__)
 
@@ -77,11 +76,11 @@ async def _run_indexing_logic(incremental: bool, job_id: str) -> int:
 def run_indexing_job(incremental: bool = True) -> int:
     """
     RQ Job wrapper for document indexing.
-    Runs the async _run_indexing_logic function using asyncio.run().
+    Runs the async _run_indexing_logic function on a loop of its own.
     """
     rq_job = get_current_job()
     job_id = rq_job.id if rq_job else "unknown"
 
     logger.info(f"[job] Starting indexing job (incremental={incremental}, id={job_id})")
 
-    return asyncio.run(_run_indexing_logic(incremental, job_id))
+    return run_in_job_loop(_run_indexing_logic(incremental, job_id))

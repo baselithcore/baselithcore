@@ -46,6 +46,21 @@ What a running deployment can notice. Only item 2 may ask something of you.
 
 ---
 
+## Short background jobs no longer hang after their work
+
+A document, indexing or agent job that finished while the database pool was still opening its
+connections stayed "running" until its timeout killed it, although its work was done. Such a job
+now closes its pool and returns.
+
+- Each job opens its own connections and closes them at the end; it no longer leaves them to
+  the exit of its process.
+- **If your own job calls `asyncio.run` and uses the database, replace it** with
+  `baselith.core.task_queue.job_loop.run_in_job_loop`, which has the same behaviour otherwise.
+
+See [Task queue › Running async code in a job](../core-modules/task-queue.md#running-async-code-in-a-job).
+
+---
+
 ## Killed background jobs reach the dead-letter queue
 
 A job whose process was killed (out of memory, a crash in native code) or whose worker died

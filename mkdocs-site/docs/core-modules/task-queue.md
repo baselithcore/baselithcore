@@ -57,6 +57,7 @@ baselith/core/task_queue/
 ├── monitor.py      # WorkerMonitor, WorkerInfo, QueueInfo, get_worker_monitor
 ├── dead_letter.py  # DeadLetterQueue, DeadLetterRecord, get_dead_letter_queue, dead_letter_handler, job_killed_handler
 ├── job_death.py    # JobKilledError: how a killed job ended, and what to queue after it
+├── job_loop.py     # run_in_job_loop, job_loop: the event loop a job runs its async code on
 ├── trace_context.py # W3C traceparent propagation across the queue boundary
 ├── cron.py         # CronExpression — pure-stdlib 5-field cron parser
 ├── worker.py       # Worker process entry point
@@ -333,6 +334,37 @@ def process_document(document_id: str) -> dict:
 
 # Combined RQ + tracker view (dict | None)
 full = get_job_status(job_id)
+```
+
+---
+
+### Running async code in a job
+
+A job is a plain function. To run a coroutine in it, use `run_in_job_loop`, not
+`asyncio.run`:
+
+```python
+from baselith.core.task_queue.job_loop import run_in_job_loop
+
+
+def rebuild_report(report_id: str) -> int:
+    return run_in_job_loop(_rebuild(report_id))
+```
+
+It closes the async database pools the job opened before the loop ends. With
+`asyncio.run` a job that finishes while the pool is still opening connections never
+returns: a pool worker takes the loop's cancellation for a failed connection and tries
+again, and the job stays "running" until its timeout kills it. A pool that was already
+open is left alone.
+
+Several coroutines that should share one loop, and so one pool, go through `job_loop()`:
+
+```python
+from baselith.core.task_queue.job_loop import job_loop
+
+with job_loop() as runner:
+    for path in paths:
+        runner.run(_ingest(path))
 ```
 
 ---

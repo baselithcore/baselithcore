@@ -12,10 +12,10 @@ the runs no sweep will ever report.
 
 from __future__ import annotations
 
-import asyncio
 from typing import Any
 
 from baselith.core.observability.logging import get_logger
+from baselith.core.task_queue.job_loop import run_in_job_loop
 from baselith.core.task_queue.jobs.agent_run import (
     agent_job_run_id,
     notify_resumed_run,
@@ -79,7 +79,7 @@ def settle_dead_agent_run(task_id: str, error: str) -> str:
     outcome = (
         "over"
         if tracker.is_over(task_id)
-        else asyncio.run(_settle(task_id, error, tracker))
+        else run_in_job_loop(_settle(task_id, error, tracker))
     )
     logger.info("dead_agent_run_settled task=%s outcome=%s", task_id, outcome)
     return outcome

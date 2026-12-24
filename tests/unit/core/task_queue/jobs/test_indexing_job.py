@@ -72,8 +72,10 @@ class TestIndexingJob:
     def test_run_indexing_job_wrapper(
         self, mock_rq_job, mock_indexing_service, mock_pubsub
     ):
-        # This tests the non-async wrapper that uses asyncio.run
-        with patch("baselith.core.task_queue.jobs.indexing.asyncio.run") as mock_run:
+        # This tests the non-async wrapper, not the loop it runs on
+        with patch(
+            "baselith.core.task_queue.jobs.indexing.run_in_job_loop"
+        ) as mock_run:
             mock_run.return_value = 10
             res = run_indexing_job(incremental=True)
             assert res == 10

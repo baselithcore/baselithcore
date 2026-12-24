@@ -53,6 +53,7 @@ from rq.job import Job, JobStatus
 from baselith.core.context import get_current_tenant_id
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.run_completion import COMPLETION_NOTIFY_KEY
+from baselith.core.task_queue.job_loop import job_loop
 
 logger = get_logger(__name__)
 
@@ -282,7 +283,7 @@ def run_agent_task(
         await _notify(event, {"task_id": job_id, **payload})
         return payload
 
-    with asyncio.Runner() as runner:
+    with job_loop() as runner:
         try:
             result = runner.run(_run_and_notify())
         except Exception as exc:

@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import asyncio
 import os
+import subprocess
+import sys
 
 import pytest
 
@@ -53,3 +55,30 @@ def test_every_loop_gets_a_connection(monkeypatch: pytest.MonkeyPatch) -> None:
     loops = connection.DB_POOL_MIN_SIZE + 3
     asyncio.run(fill())
     assert [asyncio.run(one()) for _ in range(loops)] == [1] * loops
+
+
+_SHORT_JOBS = """
+from baselith.core.db.connection import get_async_cursor
+from baselith.core.task_queue.job_loop import run_in_job_loop
+
+async def work():
+    async with get_async_cursor() as cur:
+        await cur.execute("SELECT 1")
+
+for _ in range(30):
+    run_in_job_loop(work())
+print("finished")
+"""
+
+
+def test_a_job_shorter_than_the_pool_warmup_ends() -> None:
+    # The query is over while the pool still opens its other connections. In a
+    # process of its own, because the failure is a loop that never ends.
+    done = subprocess.run(
+        [sys.executable, "-c", _SHORT_JOBS],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert done.stdout.strip().endswith("finished"), done.stderr[-2000:]
