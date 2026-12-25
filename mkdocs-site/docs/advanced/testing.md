@@ -1060,8 +1060,11 @@ chat-heavy workload; tune them in the locustfile. The streamed task also records
 so chat failures do not swamp the run. The scheduled smoke needs no provider: it
 points the real OpenAI provider path at the deterministic stub in
 `benchmarks/fake_llm.py` and serves with `python -m benchmarks.serve`
-(in-memory retrieval; see [Measuring](performance.md#measuring)). See
-`tests/load/README.md`.
+(in-memory retrieval; see [Measuring](performance.md#measuring)). That launcher
+needs the `qdrant` extra as well. All simulated users share one API key, so raise
+`RATE_LIMIT_USER_PER_MINUTE` (60 by default) on the instance under test, or the
+run measures `429` responses. A chat answered with an error message counts as a
+failure even when its status is 200. See `tests/load/README.md`.
 
 ### Performance budget
 

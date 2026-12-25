@@ -26,6 +26,12 @@ BASELITH_API_KEY=sk-... locust -f tests/load/locustfile.py \
   --host http://localhost:8000 --headless -u 50 -r 10 -t 30s
 ```
 
+Against the stub model (`benchmarks/fake_llm.py` behind `python -m
+benchmarks.serve`) install `.[load,qdrant]`, and start the backend with a high
+`RATE_LIMIT_USER_PER_MINUTE`: all simulated users share one API key, whose
+default limit is 60 requests a minute. A chat answered with an error message
+counts as a failure even though its status is 200.
+
 ## Environment
 
 | Variable             | Default | Purpose                                   |
