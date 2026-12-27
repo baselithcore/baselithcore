@@ -333,7 +333,7 @@ Set the following environment variables before starting the portal. Both are use
 
 ```bash
 export BASELITH_BASE_URL=http://localhost:8000
-export BASELITH_API_KEY=your-secret-admin-key
+export BASELITH_API_KEY=...   # one of API_KEYS_ADMIN / API_KEYS_JOB in BaselithCore
 ```
 
 These variables are consumed by `app-config.yaml` in two places:
@@ -344,14 +344,14 @@ proxy:
     '/baselith-api':
       target: ${BASELITH_BASE_URL:-http://localhost:8000}   # browser → BaselithCore
       headers:
-        Authorization: 'ApiKey ${BASELITH_API_KEY:-12345678}'
+        Authorization: 'ApiKey ${BASELITH_API_KEY}'
 
 baselith:
   baseUrl: ${BASELITH_BASE_URL:-http://localhost:8000}       # entity provider (server-side)
-  apiKey: ${BASELITH_API_KEY:-12345678}                      # entity provider auth
+  apiKey: ${BASELITH_API_KEY}                                # entity provider auth
 ```
 
-Both fall back to `http://localhost:8000` / `12345678` when the variables are not set, which is sufficient for local development against a default BaselithCore instance.
+`BASELITH_BASE_URL` falls back to `http://localhost:8000` when it is not set. `BASELITH_API_KEY` has no fallback, in development either: without it the backend stops at startup with an error that names the variable.
 
 #### 2. Dynamic Plugin Discovery (Recommended)
 
@@ -435,7 +435,7 @@ catalog:
 ```
 
 > [!WARNING]
-> Do not add fallback values for `BASELITH_BASE_URL`, `BASELITH_API_KEY` or the database credentials (e.g. `${BASELITH_API_KEY:-12345678}`) in `app-config.production.yaml`. A missing variable should cause a startup failure rather than silently use an insecure default.
+> Do not add fallback values for `BASELITH_BASE_URL`, `BASELITH_API_KEY` or the database credentials (e.g. `${BASELITH_API_KEY:-some-default}`) in `app-config.production.yaml`. A missing variable should cause a startup failure rather than silently use an insecure default.
 
 ---
 
