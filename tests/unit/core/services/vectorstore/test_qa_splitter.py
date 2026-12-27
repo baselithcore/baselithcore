@@ -1,5 +1,7 @@
 """Question/answer chunking."""
 
+import time
+
 import pytest
 
 from baselith.core.services.vectorstore import qa_splitter
@@ -129,3 +131,36 @@ def test_ingestion_chunks_embed_the_question_and_store_the_pair():
     assert chunk["embedding_text"] == "Why?"
     assert chunk["text"] == chunk["chunk_body"] == "Q: Why?\nA: Because."
     assert chunk["question"] == "Why?"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "question" + " " * 32_000 + "!",
+        "Q: a\nanswer" + " " * 32_000 + "!",
+        "# a" + " " * 32_000 + "x",
+        "# a" + "#" * 32_000 + "x",
+        "question,answer" + ',"' * 16_000,
+        "question,answer" + ",'a " * 8_000,
+    ],
+    ids=["question", "answer", "heading", "closing", "quotes", "single-quotes"],
+)
+def test_a_hostile_line_is_parsed_in_linear_time(line: str) -> None:
+    started = time.perf_counter()
+    parse_qa_pairs(line)
+    assert time.perf_counter() - started < 0.25
+
+
+@pytest.mark.parametrize(
+    "heading",
+    ["# Why?", "## Why? ##", "# Why?###", "#   Why?   #  ", "###### Why?"],
+)
+def test_a_heading_is_read_with_or_without_closing_marks(heading: str) -> None:
+    (pair,) = parse_qa_pairs(f"{heading}\nBecause.")
+    assert (pair.question, pair.answer) == ("Why?", "Because.")
+
+
+@pytest.mark.parametrize("label", ["Q1:", "Q 1 :", "question 12)", "Question  :"])
+def test_a_label_may_carry_a_number(label: str) -> None:
+    (pair,) = parse_qa_pairs(f"{label} Why?\nA: Because.")
+    assert pair.question == "Why?"

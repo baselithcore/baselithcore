@@ -2515,7 +2515,8 @@ Three input shapes are recognised, in this order:
 At most 5000 pairs are read from a document, a question over 1000 characters
 drops its pair, and an answer over 8000 characters is cut. A document with **no**
 recognisable pair yields no chunks and `ingest_document(chunking="qa")` refuses
-it, rather than quietly indexing a mis-formatted FAQ as prose.
+it, rather than quietly indexing a mis-formatted FAQ as prose. Parsing takes a time
+proportional to the length of the document, whatever its lines contain.
 
 `QASplitter` follows the splitter interface (`split_text`, `split`), and
 `qa_ingestion_chunks(text)` returns the pairs in the form the indexing pipeline

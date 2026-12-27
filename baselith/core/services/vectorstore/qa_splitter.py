@@ -47,15 +47,23 @@ MAX_PAIRS = 5000
 MAX_QUESTION_CHARS = 1000
 #: A longer answer is cut at this length.
 MAX_ANSWER_CHARS = 8000
+#: Part of a table's header read to find its delimiter: the detection takes a
+#: time that grows with the square of the length.
+_MAX_SNIFFED_CHARS = 2000
 
+# Anyone who can upload a document writes these lines, so no pattern puts two
+# optional runs of the same character next to each other (``\s*\d*\s*``): on a
+# long run that takes quadratic time or worse.
 _LABEL_PREFIX = r"^\s*(?:[-*+]\s+|\d+[.)]\s+|#{1,6}\s+)?(?:\*\*)?"
 _QUESTION_LABEL = re.compile(
-    _LABEL_PREFIX + r"(?:q|question)\s*\d*\s*[:.)\-]\s*(?:\*\*)?\s*(.*)$", re.IGNORECASE
+    _LABEL_PREFIX + r"(?:q|question)\s*(?:\d+\s*)?[:.)\-]\s*(?:\*\*)?\s*(.*)$",
+    re.IGNORECASE,
 )
 _ANSWER_LABEL = re.compile(
-    _LABEL_PREFIX + r"(?:a|answer)\s*\d*\s*[:.)\-]\s*(?:\*\*)?\s*(.*)$", re.IGNORECASE
+    _LABEL_PREFIX + r"(?:a|answer)\s*(?:\d+\s*)?[:.)\-]\s*(?:\*\*)?\s*(.*)$",
+    re.IGNORECASE,
 )
-_HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
+_HEADING = re.compile(r"^#{1,6}\s+(.+)$")
 _FENCE = re.compile(r"^\s*(```|~~~)")
 
 
@@ -90,7 +98,7 @@ def _parse_table(text: str) -> list[QAPair]:
     if "question" not in header or "answer" not in header:
         return []
     try:
-        dialect = csv.Sniffer().sniff(head[0], delimiters=",;\t")
+        dialect = csv.Sniffer().sniff(head[0][:_MAX_SNIFFED_CHARS], delimiters=",;\t")
     except csv.Error:
         dialect = csv.excel
     rows = csv.DictReader(io.StringIO(text.lstrip()), dialect=dialect)
@@ -164,7 +172,8 @@ def _parse_markdown_faq(text: str) -> list[QAPair]:
         heading = None if in_fence else _HEADING.match(line)
         if heading:
             flush()
-            title = heading.group(2).strip()
+            # A heading may be closed by a run of "#".
+            title = heading.group(1).rstrip().rstrip("#").strip()
             question = title if title.endswith("?") else None
             body = []
         elif question is not None:
