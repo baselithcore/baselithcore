@@ -27,6 +27,7 @@ process, to attach it anywhere else - or over plain ``http``::
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import ssl
 from dataclasses import dataclass
@@ -140,19 +141,15 @@ def _check_destination(
         )
 
 
-_TLS_CONTEXT: ssl.SSLContext | None = None
-
-
+@functools.cache
 def _tls_context() -> ssl.SSLContext:
     """The default TLS context, built once.
 
     A client created without one loads the CA bundle again, on the event loop,
     for every node execution; the context itself is immutable configuration.
     """
-    global _TLS_CONTEXT
-    if _TLS_CONTEXT is None:
-        _TLS_CONTEXT = httpx.create_ssl_context()
-    return _TLS_CONTEXT
+    context: ssl.SSLContext = httpx.create_ssl_context()
+    return context
 
 
 def _policy() -> SsrfPolicy:
