@@ -12,6 +12,7 @@ from collections.abc import Callable
 
 import redis.asyncio as redis
 
+from baselith.core.api._embedder_warmup import warm_memory_embedder
 from baselith.core.api._probe_group import run_in_precedence
 from baselith.core.api._redis_posture import evicting_policy, eviction_warning
 from baselith.core.api._regulatory_startup import (
@@ -176,27 +177,6 @@ _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "[::1]", "::1"})
 
 class UnvalidatedHostConfigError(RuntimeError):
     """Production refused to start without a validated Host perimeter."""
-
-
-async def warm_memory_embedder(resources: set[str]) -> None:
-    """Warm the sentence-transformer embedder off the event loop.
-
-    When a memory tier is in play, the embedder's lazy first-load is a
-    multi-second synchronous model load that would otherwise stall *every*
-    in-flight request the first time a recall/RAG path touches it after
-    boot. Best-effort: a failure keeps the lazy path as fallback.
-    """
-    if not {"memory", "hierarchical_memory"} & resources:
-        return
-    try:
-        import asyncio
-
-        from baselith.core.nlp.models import get_embedder
-
-        await asyncio.to_thread(get_embedder)
-        logger.info("🧠 Embedder warmed at startup")
-    except Exception as exc:
-        logger.warning("Embedder warmup skipped: %s", exc)
 
 
 def _warn_unbound_jwt_claims() -> None:

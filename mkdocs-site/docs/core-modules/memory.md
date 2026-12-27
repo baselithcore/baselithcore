@@ -794,7 +794,9 @@ again. The bootstrap logs a warning naming the consequence
 (`memory_persistence_disabled` when it is switched off,
 `memory_persistence_unavailable` when the provider could not be built — an
 unreachable backend does not fail startup) and the long-term tier degrades to
-the in-process deque, so every memory is lost on exit.
+the in-process deque, so every memory is lost on exit. The boot-time
+[embedder warm-up](../advanced/performance-optimizations.md#embedder-warmup-at-boot-2026-08)
+is skipped too, unless `hierarchical_memory` is also requested.
 
 !!! note "The provider is built off the event loop"
     Constructing the vector client runs a server compatibility check and the
