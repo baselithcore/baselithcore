@@ -474,7 +474,7 @@ reaches the model as data, not as runtime narration.
 
 **Reading what was cut** — with `tool_output_reader()` among its tools, the agent can read
 the middle of an output that was too long to show, by reference, for the length of the
-run. Each part is scanned and enveloped when it is read back, not when the output is kept: [Agent › Reading the part of an output that was cut](agent.md#reading-the-part-of-an-output-that-was-cut).
+run. The whole output is scanned at its first read, and each part again with its envelope: [Agent › Reading the part of an output that was cut](agent.md#reading-the-part-of-an-output-that-was-cut).
 
 **Early escalation on consecutive failures** — after
 `max_consecutive_tool_failures` failed tool observations in a row (default

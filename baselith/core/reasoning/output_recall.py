@@ -93,6 +93,7 @@ class ToolOutputStore:
 
     def __init__(self) -> None:
         self._texts: dict[str, str] = {}
+        self._unscanned: dict[str, str] = {}  # ref -> the tool it came from
         self._size = 0
 
     def keep(self, tool_name: str, text: str) -> str:
@@ -106,13 +107,29 @@ class ToolOutputStore:
         ref = digest.hexdigest()[:12]
         self._size += len(text) - len(self._texts.pop(ref, ""))
         self._texts[ref] = text
+        self._unscanned[ref] = tool_name
         while self._size > MAX_STORE_CHARS:
-            self._size -= len(self._texts.pop(next(iter(self._texts))))
+            oldest = next(iter(self._texts))
+            self._size -= len(self._texts.pop(oldest))
+            self._unscanned.pop(oldest, None)
         return ref
 
     def get(self, ref: str) -> str | None:
-        """The text kept under ``ref``, or ``None``."""
-        return self._texts.get(ref)
+        """The text kept under ``ref``, sanitised, or ``None``.
+
+        The whole text is scanned, once, at its first read: an excerpt that
+        starts inside a hidden comment does not show that it is one. Reads run
+        on the tool pool, so the scan does not hold the event loop.
+        """
+        text = self._texts.get(ref)
+        source = self._unscanned.get(ref)
+        if text is None or source is None:
+            return text
+        clean = tool_output.sanitize_tool_output(text, source=source)
+        self._size += len(clean) - len(text)
+        self._texts[ref] = clean
+        self._unscanned.pop(ref, None)
+        return clean
 
 
 _STORE: ContextVar[ToolOutputStore | None] = ContextVar(
@@ -158,8 +175,7 @@ def keep_cut_output(tool_name: str, text: str) -> str:
     store = _STORE.get()
     if store is None:
         return ""
-    # Kept as it came: every excerpt is scanned when it is read back, and a scan
-    # of the whole text here would hold the event loop.
+    # Not scanned here, on the event loop: the store does it at the first read.
     ref = store.keep(tool_name, text)
     return (
         f'[INCOMPLETE OUTPUT, ref "{ref}": you were shown only its start and its end '
