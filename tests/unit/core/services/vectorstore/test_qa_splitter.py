@@ -142,8 +142,19 @@ def test_ingestion_chunks_embed_the_question_and_store_the_pair():
         "# a" + "#" * 32_000 + "x",
         "question,answer" + ',"' * 16_000,
         "question,answer" + ",'a " * 8_000,
+        'question,answer,"a",' + '"' * 32_000 + "x",
+        "question,answer,'a'," + "'" * 32_000 + "x",
     ],
-    ids=["question", "answer", "heading", "closing", "quotes", "single-quotes"],
+    ids=[
+        "question",
+        "answer",
+        "heading",
+        "closing",
+        "quotes",
+        "single-quotes",
+        "quote-run",
+        "single-quote-run",
+    ],
 )
 def test_a_hostile_line_is_parsed_in_linear_time(line: str) -> None:
     started = time.perf_counter()
@@ -164,3 +175,25 @@ def test_a_heading_is_read_with_or_without_closing_marks(heading: str) -> None:
 def test_a_label_may_carry_a_number(label: str) -> None:
     (pair,) = parse_qa_pairs(f"{label} Why?\nA: Because.")
     assert pair.question == "Why?"
+
+
+@pytest.mark.parametrize(
+    ("header", "row"),
+    [
+        ('"Question, in full";Answer', "Why?;Because."),
+        ("question, answer", '"Why?", "Because."'),
+        ("'question','answer'", "'Why?','Because.'"),
+        ("question\tanswer", "Why?\tBecause."),
+        ('"question","answer"', '"Why?","Because."'),
+    ],
+)
+def test_the_way_a_table_is_written_is_read_from_its_header(
+    header: str, row: str
+) -> None:
+    (pair,) = parse_qa_pairs(f"{header}\n{row}")
+    assert (pair.question, pair.answer) == ("Why?", "Because.")
+
+
+def test_a_doubled_quote_in_a_table_is_one_quote() -> None:
+    (pair,) = parse_qa_pairs('question,answer\n"What is ""x""?",A letter.')
+    assert pair.question == 'What is "x"?'

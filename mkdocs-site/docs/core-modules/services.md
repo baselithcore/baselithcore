@@ -2508,7 +2508,7 @@ Three input shapes are recognised, in this order:
 
 | Shape | Example |
 | ----- | ------- |
-| Table (CSV or TSV) | a header naming a `question` and an `answer` column |
+| Table (CSV or TSV) | a header naming a `question` and an `answer` column; the header decides the delimiter (`,`, `;` or tab), and a doubled quote in a quoted cell is one quote |
 | Labelled lines | `Q:` / `Question:` then `A:` / `Answer:`, optionally numbered or bulleted; a value runs to the next label; labels inside a code fence are content |
 | Markdown FAQ | a heading ending in `?` is the question, the text under it the answer |
 
