@@ -1,7 +1,7 @@
 """The tool calls of one model turn overlap in a durable run when asked to.
 
-A provider emits every call of a multi-tool turn before seeing any result, so
-the calls are independent. Without a checkpoint they already ran together; with
+The calls that may overlap (read-only ones, and those declared ``concurrent``)
+do not depend on each other. Without a checkpoint they already ran together; with
 one they ran one at a time (3 turns of 4 calls took 636 ms against 194 ms).
 ``ORCHESTRATOR_DURABLE_PARALLEL`` lets them overlap under the checkpoint as
 well. Replay does not depend on the order they ran in.
@@ -50,7 +50,7 @@ class _Tools:
                 self.running -= 1
             return f"found {q}"
 
-        return [ToolDefinition(name="look", fn=look, description="d")]
+        return [ToolDefinition(name="look", fn=look, description="d", concurrent=True)]
 
 
 def _tool_steps(manager: CheckpointManager) -> list[str]:
@@ -161,7 +161,9 @@ async def test_a_step_is_keyed_the_same_whatever_order_the_calls_finished_in() -
                 finished[q].set()
                 return f"found {q}"
 
-            return [ToolDefinition(name="look", fn=look, description="d")]
+            return [
+                ToolDefinition(name="look", fn=look, description="d", concurrent=True)
+            ]
 
     _, _, manager = await _durable_run(_Staggered(), ["a", "b", "c"], parallel=True)
     trajectory = [t for t in manager.checkpoint.trajectory if t["tool"] == "look"]
@@ -197,7 +199,7 @@ async def test_the_overlapped_calls_run_on_the_tool_pool_with_their_context() ->
         return q
 
     agent = Agent(
-        tools=[ToolDefinition(name="look", fn=look, description="d")],
+        tools=[ToolDefinition(name="look", fn=look, description="d", concurrent=True)],
         llm_service=_mock_service([_turn("a", "b", "c"), LLMResult(text="done")]),
         tool_ledger=InMemoryToolLedger(),
     )
@@ -265,7 +267,7 @@ async def test_a_hard_failure_cancels_the_calls_still_running() -> None:
         return q
 
     agent = Agent(
-        tools=[ToolDefinition(name="look", fn=look, description="d")],
+        tools=[ToolDefinition(name="look", fn=look, description="d", concurrent=True)],
         llm_service=_mock_service([_turn("x", "a", "b"), LLMResult(text="done")]),
         tool_ledger=_FailingLedger(),
     )

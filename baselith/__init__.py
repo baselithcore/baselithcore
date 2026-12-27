@@ -59,6 +59,7 @@ if TYPE_CHECKING:  # pragma: no cover - import-time contract for type checkers
     from baselith.core.orchestration.contract import AgentContract
     from baselith.core.orchestration.limits import LoopBudget
     from baselith.core.plugins.result import SkillResult, fail, ok, partial
+    from baselith.core.reasoning.output_recall import tool_output_reader
     from baselith.core.reasoning.react_types import ToolDefinition
 
 #: ``exported name -> module that defines it``. The single source of truth
@@ -93,6 +94,7 @@ _EXPORTS: Final[dict[str, str]] = {
     "fail": "baselith.core.plugins.result",
     "ok": "baselith.core.plugins.result",
     "partial": "baselith.core.plugins.result",
+    "tool_output_reader": "baselith.core.reasoning.output_recall",
     # Runtime limits: what makes a loop terminate, what it may do
     # unattended, and what it promises its caller.
     "AgentContract": "baselith.core.orchestration.contract",
@@ -140,6 +142,7 @@ __all__ = [
     "get_core_config",
     "ok",
     "partial",
+    "tool_output_reader",
 ]
 
 

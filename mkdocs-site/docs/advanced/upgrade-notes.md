@@ -15,6 +15,28 @@ v0.4.0 module moves, see the [Migration Guide](migration-guide.md).
 
 ---
 
+## Tool calls that change something run in order
+
+What a running deployment can notice. Item 1 may make some turns slower.
+
+1. **In a turn with several tool calls, only read-only calls overlap.** A write and a read
+   asked for in the same turn used to run together, so the read could return the old value.
+   Now a call that can change something waits for the ones before it and holds back the
+   ones after it. **A tool that declares no `category`, such as a plain function in
+   `Agent(tools=[...])`, counts as one that can change something**, so several of them in one
+   turn now take the sum of their times. If they only read, declare
+   `category="read_only"`; if they are independent, `concurrent=True`.
+   `ORCHESTRATOR_ORDERED_TOOL_CALLS=false` restores the earlier behaviour.
+2. **A conversation too long for the model no longer ends the run.** The agent loops shorten
+   it and send it again, at most three times. The new `LLMContextOverflowError` is a
+   `LLMClientError`, so code that catches the latter keeps working.
+3. **An agent can read the part of a tool output that was cut**, if you give it
+   `tool_output_reader()`. Nothing changes without it.
+
+See [Agent › How a tool call runs](../core-modules/agent.md#how-a-tool-call-runs).
+
+---
+
 ## Long Anthropic answers are no longer cut off, the LLM cap covers agents
 
 What a running deployment can notice. Only item 2 may ask something of you.

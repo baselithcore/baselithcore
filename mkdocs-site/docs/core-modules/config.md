@@ -759,6 +759,10 @@ ORCHESTRATOR_CREW_HANDOFF=raw                     # 'raw' | 'protected' | 'stric
 # default; replay is unchanged either way (steps are keyed by content, not by when
 # they ran), so a run recorded under one setting resumes under the other.
 ORCHESTRATOR_DURABLE_PARALLEL=false
+# Within one model turn, overlap only read-only calls and tools declared
+# concurrent=True; a call that can change something runs alone, in order.
+# false overlaps every call of the turn.
+ORCHESTRATOR_ORDERED_TOOL_CALLS=true
 # Width of each of the two dedicated pools blocking work runs on (a synchronous tool
 # call; a blocking sandbox run). Unset = cpu_count + 4, at most 32, per pool: what the
 # interpreter's default executor had, which neither pool shares any more.

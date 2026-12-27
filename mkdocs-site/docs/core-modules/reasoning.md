@@ -287,10 +287,15 @@ apart, or one whose `tool_use` has no answering `tool_result` at all.
 
 #### Concurrent multi-tool turns
 
-When the model emits several tool calls in one turn, it produced all of them
-**before seeing any of their results** — they are independent by construction.
-`agent._execute_tool_calls()` (`baselith/core/reasoning/react_tools.py`) therefore runs
-them concurrently, so the turn costs the slowest call instead of the sum:
+When the model emits several tool calls in one turn,
+`agent._execute_tool_calls()` (`baselith/core/reasoning/react_tools.py`) overlaps the
+read-only ones, so a turn of lookups costs the slowest call instead of the sum. A call
+that can change something waits for the calls before it and holds back the ones after it:
+a write followed by a read in the same turn returns what was written. A tool that
+declares no category counts as one that can change something. `ToolDefinition(concurrent=...)`
+overrides this for one tool and `ORCHESTRATOR_ORDERED_TOOL_CALLS=false` for the
+deployment. The rule is the one of the typed agent:
+[Agent › Which calls overlap](agent.md#which-calls-overlap).
 
 ```python
 # baselith/core/reasoning/react_native.py — one turn, N calls
@@ -467,6 +472,10 @@ head and tail kept, the cut announced), with the `Error executing '<tool>':`
 prefix and the tool name left outside: an exception that carries an HTTP body
 reaches the model as data, not as runtime narration.
 
+**Reading what was cut** — with `tool_output_reader()` among its tools, the agent can read
+the middle of an output that was too long to show, by reference, for the length of the
+run: [Agent › Reading the part of an output that was cut](agent.md#reading-the-part-of-an-output-that-was-cut).
+
 **Early escalation on consecutive failures** — after
 `max_consecutive_tool_failures` failed tool observations in a row (default
 3; any success resets the streak; `None` disables), both loop variants stop
@@ -619,6 +628,13 @@ Both loop variants bound their resource use on long runs:
       pointed at a specific model with `ORCHESTRATOR_COMPACTION_SUMMARY_MODEL`.
   Disabled, the loop's behaviour is byte-identical to the deterministic path.
   The text-parsed loop does not summarise.
+- **Recovery when the provider says it is too long** — the budget above is an estimate,
+  and `BASELITH_REACT_HISTORY_MAX_TOKENS` may be larger than the model's window. When the
+  provider refuses the request with `LLMContextOverflowError`, the native loop shortens
+  the conversation and sends it again, at most three times
+  (`baselith/core/reasoning/overflow_recovery.py`). It never sends the same conversation
+  twice: when nothing more can be saved the error is raised. Details:
+  [Agent › A conversation too long for the model](agent.md#a-conversation-too-long-for-the-model).
 - **Budget-aware tool timeout** — inside an orchestrated request the
   effective per-tool timeout is `min(tool_timeout, LoopBudget remaining
   seconds)`, so a single tool call can never outlive the request's

@@ -32,7 +32,8 @@
       "get_app_config",
       "get_core_config",
       "ok",
-      "partial"
+      "partial",
+      "tool_output_reader"
     ],
     "baselith.core": [
       "__version__"
@@ -1383,7 +1384,8 @@
       "ToolDefinition",
       "TraceStep",
       "TreeOfThoughts",
-      "TreeOfThoughtsAsync"
+      "TreeOfThoughtsAsync",
+      "tool_output_reader"
     ],
     "baselith.core.reasoning.tot": [
       "ThoughtCache",
@@ -1510,6 +1512,7 @@
       "ImageBlock",
       "LLMClientError",
       "LLMConnectionError",
+      "LLMContextOverflowError",
       "LLMRateLimitError",
       "LLMRefusalError",
       "LLMResult",

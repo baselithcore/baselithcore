@@ -12,9 +12,10 @@ executor already had and the typed loop did not:
   tool that never returned pinned the agent forever. The cap is shrunk to the
   ambient :class:`~baselith.core.orchestration.limits.LoopBudget`'s remaining wall clock
   so a tool cannot outlive the request whose result it is computing.
-* **Overlapped.** A provider emits every call of a multi-tool turn before
-  seeing any result, so those calls are independent by construction. Running
-  them one at a time paid the sum of their latencies instead of the slowest.
+* **Overlapped, in order.** A provider emits every call of a multi-tool turn
+  before seeing any result. Calls that cannot disturb each other overlap, so the
+  turn pays the slowest and not the sum; a call with effects keeps its place in
+  the order (:mod:`baselith.core.reasoning.tool_ordering`).
 
 The gates stay strictly sequential ahead of execution: approval and budget
 refusals are fail-closed and abort the turn, so a tool later in the turn must
@@ -52,6 +53,7 @@ from baselith.core.orchestration.durable_fanout import (
     run_durable_fanout,
 )
 from baselith.core.reasoning.react_tools import MAX_PARALLEL_TOOL_CALLS
+from baselith.core.reasoning.tool_ordering import overlap_groups
 from baselith.core.utils.concurrency import run_tool_call
 from baselith.core.utils.fanout import Halt, run_fanout
 
@@ -201,30 +203,35 @@ async def execute_tool_calls(
                 checkpoint.next_occurrence(call.name, dict(call.arguments or {}))
                 for _, _, call, _ in runnable
             ]
-            overlapped = await run_durable_fanout(
-                checkpoint,
-                [
-                    partial(
-                        _checkpointed_unit,
-                        agent,
-                        checkpoint,
-                        definition,
-                        call,
-                        run_id=run_id,
-                        step=step_offset + position,
-                        tenant_id=tenant_id,
-                        run_arguments=run_arguments,
-                        hook_context=context,
-                        occurrence=occurrence,
-                        gate=gate,
-                    )
-                    for (position, definition, call, run_arguments), occurrence in zip(
-                        runnable, drawn, strict=True
-                    )
-                ],
-            )
-            for (position, *_), outcome in zip(runnable, overlapped, strict=True):
-                outcomes[position] = outcome
+            units = list(zip(runnable, drawn, strict=True))
+            for group in overlap_groups(units, lambda unit: unit[0][1]):
+                overlapped = await run_durable_fanout(
+                    checkpoint,
+                    [
+                        partial(
+                            _checkpointed_unit,
+                            agent,
+                            checkpoint,
+                            definition,
+                            call,
+                            run_id=run_id,
+                            step=step_offset + position,
+                            tenant_id=tenant_id,
+                            run_arguments=run_arguments,
+                            hook_context=context,
+                            occurrence=occurrence,
+                            gate=gate,
+                        )
+                        for (
+                            position,
+                            definition,
+                            call,
+                            run_arguments,
+                        ), occurrence in group
+                    ],
+                )
+                for (unit, _), outcome in zip(group, overlapped, strict=True):
+                    outcomes[unit[0]] = outcome
         else:
             for position, definition, call, run_arguments in runnable:
                 outcomes[position] = await _run_checkpointed(
@@ -267,23 +274,23 @@ async def execute_tool_calls(
             counter.next(call.name, call.arguments) for _, _, call, _ in runnable
         ]
         # A hard failure of one call cancels the others and waits for them.
-        results = await run_fanout(
-            [
-                partial(
-                    _one,
-                    definition,
-                    call,
-                    run_arguments,
-                    step_offset + position,
-                    occurrence,
-                )
-                for (position, definition, call, run_arguments), occurrence in zip(
-                    runnable, drawn_occurrences, strict=True
-                )
-            ]
-        )
-        for (position, *_), outcome in zip(runnable, results, strict=True):
-            outcomes[position] = outcome
+        plain = list(zip(runnable, drawn_occurrences, strict=True))
+        for group in overlap_groups(plain, lambda unit: unit[0][1]):
+            results = await run_fanout(
+                [
+                    partial(
+                        _one,
+                        definition,
+                        call,
+                        run_arguments,
+                        step_offset + position,
+                        occurrence,
+                    )
+                    for (position, definition, call, run_arguments), occurrence in group
+                ]
+            )
+            for (unit, _), outcome in zip(group, results, strict=True):
+                outcomes[unit[0]] = outcome
 
     return [outcome if outcome is not None else ("", True) for outcome in outcomes]
 

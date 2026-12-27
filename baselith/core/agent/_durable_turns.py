@@ -257,25 +257,37 @@ def turn_identity(
 async def durable_turn(
     checkpoint: Any,
     identity: dict[str, Any],
-    generate: Callable[[], Awaitable[LLMResult]],
+    generate: Callable[[], Awaitable[tuple[LLMResult, int]]],
     message_for: Callable[[LLMResult], Message],
+    on_replay: Callable[[int], None],
 ) -> LLMResult:
     """Run one model turn as a checkpoint step, or replay its record.
 
     Args:
         checkpoint: The run's manager or scope.
         identity: From :func:`turn_identity`.
-        generate: Zero-arg coroutine factory calling the model.
+        generate: Zero-arg coroutine factory calling the model; its result, and
+            how many times the conversation was shortened to fit.
         message_for: Builds the assistant turn for a live result
             (``message_from_result``).
+        on_replay: Called with that count when a turn that needed shortening
+            comes from its record.
 
     Returns:
         The turn's result: live, or rebuilt from the record.
     """
+    live = False
 
     async def _call() -> dict[str, Any]:
-        result = await generate()
-        return encode_result(result, message_for(result))
+        nonlocal live
+        live = True
+        result, shortened = await generate()
+        record = encode_result(result, message_for(result))
+        if shortened:
+            record["shortened"] = shortened
+        return record
 
     recorded = await checkpoint.run_step(LLM_TURN_STEP, identity, _call, category="llm")
+    if not live and recorded.get("shortened"):
+        on_replay(int(recorded["shortened"]))
     return decode_result(recorded)

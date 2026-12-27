@@ -41,8 +41,10 @@ from baselith.core.services.llm._message_types import (
 from baselith.core.services.llm.cost_control import estimate_tokens
 from baselith.core.services.llm.errors import (
     LLMClientError,
+    LLMContextOverflowError,
     LLMRateLimitError,
     LLMServerError,
+    is_context_overflow,
 )
 from baselith.core.services.llm.exceptions import LLMProviderError
 from baselith.core.services.llm.providers._openai_responses_input import carrier_payload
@@ -172,6 +174,8 @@ def failure_for_code(code: str, message: str = "") -> LLMProviderError:
         return LLMRateLimitError(text)
     if code in _SERVER_ERROR_CODES:
         return LLMServerError(text)
+    if is_context_overflow(None, f"{code} {message}"):
+        return LLMContextOverflowError(text)
     if code in _CLIENT_ERROR_CODES:
         return LLMClientError(text)
     return LLMProviderError(text)

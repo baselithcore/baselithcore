@@ -21,6 +21,7 @@ import json
 import types
 import typing
 from collections.abc import Iterable, Mapping, Sequence
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from baselith.core.observability.logging import get_logger
@@ -316,14 +317,14 @@ def _last_observation(trace: list[Any]) -> str:
     leaving the loop rather than re-entering a prompt.
     """
     from baselith.core.orchestration.tool_output import unwrap_untrusted
+    from baselith.core.reasoning.output_recall import without_cut_notes
     from baselith.core.reasoning.react import StepType
 
-    return unwrap_untrusted(
-        next(
-            (s.content for s in reversed(trace) if s.step_type is StepType.OBSERVATION),
-            "Unable to determine a final answer within the iteration budget.",
-        )
+    last = next(
+        (s.content for s in reversed(trace) if s.step_type is StepType.OBSERVATION),
+        "Unable to determine a final answer within the iteration budget.",
     )
+    return unwrap_untrusted(without_cut_notes(last))
 
 
 async def run_native_loop(agent: ReActAgent, query: str) -> ReActResult:
@@ -331,13 +332,13 @@ async def run_native_loop(agent: ReActAgent, query: str) -> ReActResult:
 
     Same contract as :meth:`ReActAgent.run`: bounded by ``max_iterations``,
     returns a :class:`ReActResult` with the familiar
-    Thought/Action/Observation trace. Tool calls within one model turn are
-    executed sequentially in emission order (observations may feed the next
-    reasoning turn), each through the agent's guarded executor.
+    Thought/Action/Observation trace. Tool calls within one model turn go
+    through the agent's guarded executor, which overlaps the read-only ones.
     """
     from baselith.core.orchestration.checkpoint_scope import resolve_checkpoint
     from baselith.core.orchestration.run_inbox import RunInbox
     from baselith.core.reasoning.history_summary import compact_history_for_loop
+    from baselith.core.reasoning.overflow_recovery import send_fitting
     from baselith.core.reasoning.react import (
         LLM_ERROR_ANSWER,
         LLM_UNAVAILABLE_ANSWER,
@@ -394,11 +395,11 @@ async def run_native_loop(agent: ReActAgent, query: str) -> ReActResult:
         history = await compact_history_for_loop(inbox.read_into(history), llm)
 
         try:
-            result = await generate_over_messages(
-                llm,
+            # A conversation the provider calls too long is shortened, for this
+            # turn and the ones after it, instead of ending the run.
+            result, history, _ = await send_fitting(
+                partial(generate_over_messages, llm, specs=specs, system=system_prompt),
                 history,
-                specs=specs,
-                system=system_prompt,
             )
         except Exception as exc:
             logger.error("ReAct native LLM call failed: %s", exc)
@@ -431,10 +432,9 @@ async def run_native_loop(agent: ReActAgent, query: str) -> ReActResult:
             )
 
         calls = list(result.tool_calls)
-        # The model emitted these without seeing any of their results, so they
-        # are independent: execute them concurrently and pay the slowest rather
-        # than the sum. Gating stays sequential inside _execute_tool_calls, and
-        # the trace below is still written in emission order.
+        # Calls that cannot disturb each other overlap; gating stays sequential
+        # inside _execute_tool_calls, and the trace below is still written in
+        # emission order.
         observations = await agent._execute_tool_calls(
             [(call.name, call.arguments) for call in calls]
         )

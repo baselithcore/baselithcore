@@ -294,6 +294,14 @@ class OrchestrationConfig(BaseSettings):
         """
         return value.strip().lower() if isinstance(value, str) else value
 
+    ordered_tool_calls: bool = Field(
+        default=True,
+        description="Within one model turn, overlap only the tool calls that "
+        "cannot disturb each other: read-only tools, and tools declared "
+        "concurrent=True. A call with effects (or of a tool that declares no "
+        "category) waits for the calls before it and holds back the ones after "
+        "it. Off, every call of a turn overlaps.",
+    )
     # == LLM-summarised history compaction (native agent loop) ==
     compaction_summarize: bool = Field(
         default=False,

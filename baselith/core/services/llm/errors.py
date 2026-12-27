@@ -27,6 +27,7 @@ would silently match nothing.
 
 from __future__ import annotations
 
+import re
 from typing import Any, ClassVar
 
 from baselith.core.observability.logging import get_logger
@@ -41,11 +42,13 @@ logger = get_logger(__name__)
 __all__ = [
     "LLMClientError",
     "LLMConnectionError",
+    "LLMContextOverflowError",
     "LLMRateLimitError",
     "LLMRefusalError",
     "LLMServerError",
     "LLMTimeoutError",
     "RETRYABLE_ERRORS",
+    "is_context_overflow",
     "is_retryable",
     "map_provider_exception",
     "safe_error_text",
@@ -56,6 +59,9 @@ __all__ = [
 # can answer with a window far longer than any request is willing to wait;
 # honouring it verbatim would pin a worker for minutes.
 MAX_HONOURED_RETRY_AFTER_SECONDS = 120.0
+
+# How much of an error body is read to classify it: a body can be megabytes.
+_MAX_CLASSIFIED_CHARS = 4096
 
 
 class LLMRateLimitError(RateLimitError):
@@ -125,6 +131,16 @@ class LLMClientError(LLMProviderError):
         self.status_code = status_code
 
 
+class LLMContextOverflowError(LLMClientError):
+    """The conversation does not fit the model's context window.
+
+    A client error like any other for retries, failover and the breaker (the
+    same request gets the same answer), and the one a caller can do something
+    about: a shorter conversation may fit
+    (:mod:`baselith.core.reasoning.overflow_recovery`).
+    """
+
+
 class LLMRefusalError(LLMProviderError):
     """The model declined to answer (``stop_reason == "refusal"``).
 
@@ -172,6 +188,41 @@ RETRYABLE_ERRORS: tuple[type[Exception], ...] = (
 #: not know. Kept narrow on purpose — this is the heuristic that used to be
 #: the *only* signal.
 _RATE_LIMIT_MARKERS = ("429", "rate limit", "too many")
+
+
+#: How providers say that a prompt is too long. Each pattern names the context
+#: or the prompt's token count, so a 400 about an output cap, an image or a
+#: string field does not match.
+_CONTEXT_OVERFLOW_RE = re.compile(
+    r"context[ _-](?:length|window|size)[ _-](?:is )?exceeded"
+    r"|(?:maximum|max|available) context (?:length|window|size|limit)"
+    r"|exceeds? (?:the )?(?:model'?s? )?context (?:length|window|limit)"
+    r"|longer than the (?:maximum model|(?:model's )?(?:maximum )?context) length"
+    r"|(?:prompt|input) (?:is )?too long"
+    r"|too many (?:input|prompt) tokens"
+    r"|input tokens exceed the configured limit"
+    r"|input token count .{0,40}exceeds the maximum number of tokens"
+    r"|maximum input length is .{0,20}tokens"
+    r"|`inputs` tokens \+ `max_new_tokens` must be",
+    re.IGNORECASE,
+)
+
+
+def is_context_overflow(status: int | None, text: str) -> bool:
+    """Whether a rejected request was rejected for its length.
+
+    Args:
+        status: The HTTP status, when there was one.
+        text: The provider's error code and message.
+
+    Returns:
+        True for a 413, and for a 400 or 422 whose text says so.
+    """
+    if status == 413:
+        return True
+    if status not in (None, 400, 422):
+        return False
+    return _CONTEXT_OVERFLOW_RE.search(text[:_MAX_CLASSIFIED_CHARS]) is not None
 
 
 def is_retryable(exc: BaseException) -> bool:
@@ -339,6 +390,8 @@ def map_provider_exception(
     if status is not None:
         if status >= 500:
             return LLMServerError(message, status_code=status)
+        if is_context_overflow(status, str(exc)):
+            return LLMContextOverflowError(message, status_code=status)
         if status >= 400:
             return LLMClientError(message, status_code=status)
     return LLMProviderError(message)

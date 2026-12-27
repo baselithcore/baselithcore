@@ -43,7 +43,7 @@ result.iterations        # LLM round-trips used
   `ToolDefinition`s are accepted too). The tool loop runs until the model
   answers without tool calls, bounded by `max_iterations`. A sync callable
   runs in a worker thread, every call is bounded by `tool_timeout`, and the
-  calls of one turn overlap — see
+  read-only calls of one turn overlap — see
   [How a tool call runs](#how-a-tool-call-runs).
 - **A real message history** — the loop keeps a
   [neutral `Message` history](messages.md) and only ever appends to it: the
@@ -270,6 +270,9 @@ the tenant or the principal; the nested run inherits both.
   a lowered wrapper skips approvals its own tools would need. An agent built
   with `autonomy_policy=None` (its tools run ungated) is refused unless
   `allow_ungated=True`.
+- **Several specialists at once.** Read-only ones asked for in the same turn work at the
+  same time. One that has effects, or tools of undeclared category, works alone unless
+  you pass `concurrent=True` ([Which calls overlap](#which-calls-overlap)).
 - **Depth and cycles are bounded.** An agent that is already running higher up
   the call chain is refused (`agent_cycle`; calling itself included), and so is
   a chain more than `max_depth` agents deep below the one that started the run
@@ -518,15 +521,46 @@ the [ReAct executor](reasoning.md#concurrent-multi-tool-turns) already had:
   a tool cannot outlive the request whose answer it is computing. An elapsed
   deadline comes back to the model as a failed `tool_result` and the loop
   continues: the call failed, not the run.
-- **Overlapped.** When one turn carries several tool calls, the model emitted
-  all of them before seeing any result, so they are independent by
-  construction. The approved ones run concurrently under a semaphore of
-  `MAX_PARALLEL_TOOL_CALLS = 8` (`baselith/core/reasoning/react_tools.py`), so the turn
-  costs the slowest call instead of the sum. Each result is written back at
+- **Overlapped where that is safe.** Read-only calls next to each other in a turn
+  run concurrently under a semaphore of `MAX_PARALLEL_TOOL_CALLS = 8`
+  (`baselith/core/reasoning/react_tools.py`), so a turn of lookups costs the slowest
+  call instead of the sum. A call that can change something runs alone, after the
+  calls before it and before the calls after it: see
+  [Which calls overlap](#which-calls-overlap). Each result is written back at
   the index of the call that produced it, so the `tool_result` blocks stay in
   the order the model asked regardless of completion order. The first call to
   fail hard (not a tool error, which is an observation, but a failure of the
   runtime around it) cancels the others and the turn waits for them to stop.
+
+### Which calls overlap
+
+A model that asks for `write_file` and then `read_file` in one turn means them in that
+order. Overlapped, the read returned the file as it was before the write.
+
+| The tool | In a turn with several calls |
+| --- | --- |
+| `category="read_only"` | Overlaps with the read-only calls next to it |
+| Any other category, or none declared | Runs alone, in the order the model asked |
+| `concurrent=True` | Overlaps, whatever its category |
+| `concurrent=False` | Runs alone, read-only or not |
+
+A plain function passed in `tools=[...]` declares no category, so it runs alone. If it only
+reads, say so:
+
+```python
+from baselith import Agent, ToolDefinition
+
+Agent(tools=[
+    ToolDefinition("get_order", get_order, "Read an order.", category="read_only"),
+    # Effectful, but two calls never touch the same thing:
+    ToolDefinition("send_email", send_email, "Send an email.", concurrent=True),
+])
+```
+
+`concurrent` changes only when a call runs. The approval, budget and ledger rules still
+follow `category`. `ORCHESTRATOR_ORDERED_TOOL_CALLS=false` brings back the earlier
+behaviour for the whole deployment: every call of a turn overlaps. The rule lives in
+`baselith/core/reasoning/tool_ordering.py` and is shared with the ReAct loop.
 
 !!! info "Under a checkpoint the calls overlap with `ORCHESTRATOR_DURABLE_PARALLEL`"
     A durable run executes the calls of a turn one at a time by default (3
@@ -572,6 +606,51 @@ the [ReAct executor](reasoning.md#concurrent-multi-tool-turns) already had:
     for it. The agent stops waiting and reports the timeout, and bounding the
     work itself — a client-side timeout on your HTTP call, say — stays the
     tool's job.
+
+### Reading the part of an output that was cut
+
+A tool output longer than `BASELITH_TOOL_OUTPUT_MAX_CHARS` (default `8000`) reaches the
+model as its start and its end. If the answer was in the middle, calling the tool again
+returns the same two pieces. Give the agent `tool_output_reader()` and the whole text is
+kept while the run lasts:
+
+```python
+from baselith import Agent, tool_output_reader
+
+Agent(tools=[fetch_report, tool_output_reader()])
+```
+
+A cut output then carries a note with a reference, and the model calls `read_tool_output`
+with that reference and either `find` (the passages containing a text) or `offset` (read on
+from a position). Without the tool nothing is kept and nothing changes.
+
+- **It belongs to one run.** The text stays in memory with the run that produced it.
+  Another run, a nested agent or another tenant cannot read it. After a restart, the
+  resumed run is told the text is gone and calls the original tool again.
+- **It is bounded**: 2 million characters for one output, 8 million for the run. The
+  oldest output is dropped first.
+- **It is still untrusted.** What is read back is scanned and put in the untrusted-output
+  envelope like any tool result.
+- An agent with a tool contract must list `read_tool_output` in `allowed_tools`.
+
+The model decides whether to look, and a small one often does not. On questions whose
+answer was in the part cut out, `qwen2.5:7b-instruct` found it in about one run in four;
+in the others it said the answer was not there. Without the tool it never found it. Test
+it with the model you deploy, and raise `BASELITH_TOOL_OUTPUT_MAX_CHARS` or make the tool
+return less when the answer must not be missed.
+
+### A conversation too long for the model
+
+When a provider refuses a request because the conversation does not fit the model, the
+client raises `LLMContextOverflowError`. The loop then shortens the conversation and sends
+it again, up to three times: older messages first, then the middle of the newest tool
+results. The prompt is never shortened. When nothing more can be saved, the error leaves
+`run()`.
+
+A durable run records how often a turn was shortened, so a resumed run rebuilds the same
+conversation. The ReAct native loop does the same; the text-parsed loop does not. See
+[Services › error taxonomy](services.md#a-conversation-that-does-not-fit) for which
+provider errors are recognised.
 
 ### Tool hooks on a typed agent
 

@@ -35,6 +35,8 @@ from baselith.core.agent.events import (
     ToolCallStarted,
 )
 from baselith.core.orchestration.call_keys import CallOccurrences
+from baselith.core.reasoning.output_recall import output_store_for, recall_scope
+from baselith.core.reasoning.overflow_recovery import SentHistory
 from baselith.core.reasoning.react_types import loaded_tools, suggested_tools
 from baselith.core.services.llm.deferred_tools import mark_suggested
 from baselith.core.services.llm.messages import (
@@ -122,6 +124,7 @@ def _turn_call(
     service: Any,
     messages: list[Message],
     *,
+    sent: SentHistory,
     checkpoint: Any | None,
     turn: int,
     specs: list[LLMToolSpec] | None,
@@ -132,24 +135,35 @@ def _turn_call(
     """The model call for one turn: direct, or a recorded checkpoint step.
 
     ``messages`` is a snapshot of the conversation sent for this turn; under
-    a checkpoint it is also what the step key digests. ``on_live`` is called
-    when the turn goes to the model, and not when it is replayed.
+    a checkpoint it is also what the step key digests. ``sent`` shortens what
+    actually goes out once the provider said it was too long. ``on_live`` is
+    called when the turn goes to the model, and not when it is replayed.
     """
 
-    def _generate(on_text: Callable[[str], None] | None) -> Awaitable[LLMResult]:
+    async def _generate(
+        on_text: Callable[[str], None] | None,
+    ) -> tuple[LLMResult, int]:
         if on_live is not None:
             on_live()
-        return agent._generate(
-            service,
+        extra = {"on_text": on_text} if on_text is not None else {}
+        return await sent.send(
+            lambda fitting: agent._generate(
+                service,
+                fitting,
+                specs=specs,
+                response_format=response_format,
+                system=system,
+                **extra,
+            ),
             messages,
-            specs=specs,
-            response_format=response_format,
-            system=system,
-            **({"on_text": on_text} if on_text is not None else {}),
         )
 
     if checkpoint is None:
-        return _generate
+
+        async def _direct(on_text: Callable[[str], None] | None) -> LLMResult:
+            return (await _generate(on_text))[0]
+
+        return _direct
     identity = turn_identity(
         turn,
         messages,
@@ -165,6 +179,7 @@ def _turn_call(
             identity,
             lambda: _generate(on_text),
             message_from_result,
+            lambda shortened: sent.replay(messages, shortened),
         )
 
     return _durable
@@ -248,6 +263,8 @@ async def drive(
         else None
     )
     messages: list[Message] = [*turns, Message.user(prompt)]
+    sent = SentHistory(protect=frozenset({len(turns)}))
+    outputs = output_store_for(agent._tools)
     tool_calls_made: list[str] = []
     retries_left = agent.max_retries
     last_error: Exception | None = None
@@ -285,6 +302,7 @@ async def drive(
             agent,
             service,
             list(messages),
+            sent=sent,
             checkpoint=checkpoint,
             turn=iteration - 1,
             specs=specs,
@@ -320,10 +338,8 @@ async def drive(
                     name=call.name,
                     arguments=dict(call.arguments or {}),
                 )
-            # Gated in order, then overlapped: the provider emitted every
-            # call of this turn before seeing any result, so they are
-            # independent and running them serially paid the sum of their
-            # latencies. Each call's occurrence in the run keeps a loop
+            # Gated in order, then run: calls that cannot disturb each other
+            # overlap. Each call's occurrence in the run keeps a loop
             # that legitimately calls one tool twice with identical
             # arguments from collapsing into one ledger entry.
             refused: dict[int, tuple[str, bool]] = {}
@@ -338,7 +354,7 @@ async def drive(
             runnable = [c for i, c in enumerate(calls) if i not in refused]
             # No yield inside: a ``ContextVar`` set here cannot leak into the
             # consumer between events.
-            with published_gate(agent, context):
+            with published_gate(agent, context), recall_scope(outputs):
                 executed = await execute_tool_calls(
                     agent,
                     runnable,

@@ -45,6 +45,7 @@ from baselith.core.loops.stall import StallGuard
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.checkpoint_scope import resolve_checkpoint
 from baselith.core.orchestration.run_inbox import RunInbox
+from baselith.core.reasoning.output_recall import output_store_for, recall_scope
 from baselith.core.reasoning.react_tools import ToolExecutionMixin
 from baselith.core.reasoning.react_types import (
     ReActResult,
@@ -235,7 +236,10 @@ class ReActAgent(ToolExecutionMixin):
             run_identity_scope,
         )
 
-        with run_identity_scope(self, run_id=run_id_of(self._checkpoint)):
+        with (
+            run_identity_scope(self, run_id=run_id_of(self._checkpoint)),
+            recall_scope(output_store_for(self._tools)),
+        ):
             return await self._run_loop(query)
 
     async def _run_loop(self, query: str) -> ReActResult:
@@ -475,15 +479,7 @@ class ReActAgent(ToolExecutionMixin):
     @staticmethod
     def format_trace(result: ReActResult) -> str:
         """Return a human-readable representation of a ReAct trace."""
-        lines = [f"=== ReAct Trace ({result.iterations_used} iterations) ==="]
-        for step in result.trace:
-            lines.append(str(step))
-        if result.hit_limit:
-            lines.append(
-                "[WARNING] Iteration limit reached — answer may be incomplete."
-            )
-        lines.append(f"\nFinal Answer: {result.final_answer}")
-        return "\n".join(lines)
+        return result.format_trace()
 
 
 __all__ = [

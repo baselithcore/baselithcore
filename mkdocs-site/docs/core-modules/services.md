@@ -428,6 +428,17 @@ local stage instead, successfully and indefinitely, with a warning as the only
 symptom. A 5xx, a timeout, a connection error and a rate limit still fail over,
 which is what a chain is for.
 
+<a id="a-conversation-that-does-not-fit"></a>
+**A conversation that does not fit.** A request refused because it is longer than the
+model's window raises `LLMContextOverflowError`, a `LLMClientError`: no retry, no
+fallback, no effect on the breaker. It is recognised from an HTTP 413, from the provider's
+error code, or from the wording of a 400 or 422, for every provider that goes through
+`map_provider_exception`, for Gemini and for the OpenAI Responses API. The agent loops
+catch it and send a shorter conversation
+([Agent](agent.md#a-conversation-too-long-for-the-model)). Wordings differ between
+providers and change: one that is not recognised stays a plain `LLMClientError`, as
+before. Ollama is not covered, because it shortens the input itself without an error.
+
 **A fallback that serves is an alertable event.** The request returns 200
 either way, so a log line is not enough: each fallback answer increments
 `mas_llm_fallback_served_total{primary,served_by,path}` (paths: `text`,

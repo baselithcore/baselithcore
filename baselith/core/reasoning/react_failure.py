@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Final
 
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.tool_output import (
+    escape_untrusted_markers,
     sanitize_tool_output,
     truncate_tool_output,
     wrap_untrusted,
@@ -36,6 +37,7 @@ __all__ = [
     "MAX_FAILURE_CHARS",
     "control_flow_errors",
     "failure_fragment",
+    "failure_observation",
     "release_claim",
 ]
 
@@ -69,6 +71,19 @@ def failure_fragment(tool_name: str, text: str, *, fallback: str = "") -> str:
     bounded = truncate_tool_output(stripped, max_chars=MAX_FAILURE_CHARS)
     return wrap_untrusted(
         sanitize_tool_output(bounded, source=tool_name), source=tool_name
+    )
+
+
+def failure_observation(name: str, exc: Exception) -> str:
+    """``Error executing '<tool>': <what it said>``, the tool's words sealed.
+
+    The prefix and the tool name are the runtime's and stay outside the
+    envelope; the exception message is the tool's (an HTTP tool may put the
+    remote response body in it), so it is bounded, scanned and enveloped.
+    """
+    return (
+        f"Error executing '{escape_untrusted_markers(name)}': "
+        f"{failure_fragment(name, str(exc), fallback=type(exc).__name__)}"
     )
 
 

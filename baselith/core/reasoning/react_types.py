@@ -83,6 +83,17 @@ class ReActResult:
     hit_limit: bool = False
     error: str | None = None
 
+    def format_trace(self) -> str:
+        """A human-readable representation of the run, for logs and display."""
+        lines = [f"=== ReAct Trace ({self.iterations_used} iterations) ==="]
+        lines += [str(step) for step in self.trace]
+        if self.hit_limit:
+            lines.append(
+                "[WARNING] Iteration limit reached — answer may be incomplete."
+            )
+        lines.append(f"\nFinal Answer: {self.final_answer}")
+        return "\n".join(lines)
+
 
 # The default category: "destructive", undeclared (see baselith.core.orchestration._categories).
 _UndeclaredCategory = UndeclaredCategory
@@ -125,6 +136,9 @@ class ToolDefinition:
         searchable: Leave the tool out of what the model is shown until a
             search loads it (:mod:`baselith.core.reasoning.tool_search`).
         finder: For the tool that finds the searchable ones, what it finds.
+        concurrent: Whether a call may run while other calls of the same turn
+            do. ``None`` (default) means only when the tool is ``read_only``
+            (:mod:`baselith.core.reasoning.tool_ordering`).
     """
 
     name: str
@@ -134,6 +148,7 @@ class ToolDefinition:
     category: str = _UNDECLARED_DESTRUCTIVE
     searchable: bool = False
     finder: ToolFinder | None = None
+    concurrent: bool | None = None
     #: ``(fn, declared parameters as text, validator)``: the compiled argument
     #: validator and what it was built from (see ``react_schema``). Not part of
     #: the tool's identity, so never compared, shown or passed to ``__init__``.

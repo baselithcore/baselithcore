@@ -41,10 +41,12 @@ from baselith.core.resilience.circuit_breaker import get_circuit_breaker
 from baselith.core.services.llm.errors import (
     LLMClientError,
     LLMConnectionError,
+    LLMContextOverflowError,
     LLMRateLimitError,
     LLMRefusalError,
     LLMServerError,
     LLMTimeoutError,
+    is_context_overflow,
     map_provider_exception,
     retry_after_from_exception,
 )
@@ -192,6 +194,8 @@ def map_gemini_exception(exc: BaseException, *, action: str = "") -> LLMProvider
             )
         if code >= 500:
             return LLMServerError(message, status_code=code)
+        if is_context_overflow(code, str(exc)):
+            return LLMContextOverflowError(message, status_code=code)
         if code >= 400:
             return LLMClientError(message, status_code=code)
     if names & _TIMEOUT_NAMES:

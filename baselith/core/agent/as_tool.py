@@ -167,6 +167,7 @@ def agent_tool(
     input_schema: dict[str, Any] | None = None,
     category: str | None = None,
     allow_lower_category: bool = False,
+    concurrent: bool | None = None,
     allow_ungated: bool = False,
     max_depth: int = 3,
 ) -> ToolDefinition:
@@ -188,6 +189,9 @@ def agent_tool(
             ``allow_lower_category``.
         allow_lower_category: Accept a ``category`` below the derived one,
             which exempts calls from approvals the nested tools would need.
+        concurrent: ``True`` when this agent may work at the same time as the
+            other calls of a turn, for specialists that do not touch the same
+            things. Left ``None``, only a ``read_only`` one does.
         allow_ungated: Accept an agent built with ``autonomy_policy=None``,
             which runs its tools with the approval gate switched off.
         max_depth: How deep a chain of nested agents may go below the agent
@@ -281,4 +285,5 @@ def agent_tool(
         description=description,
         parameters=copy.deepcopy(input_schema or _DEFAULT_SCHEMA),
         category=declared,
+        concurrent=concurrent,
     )

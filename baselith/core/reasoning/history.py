@@ -337,6 +337,7 @@ def compact_message_history(
     *,
     keep_recent: int = 4,
     protect_head: int = 1,
+    protect: frozenset[int] = frozenset(),
 ) -> list[Message]:
     """Bound a :class:`~baselith.core.services.llm.messages.Message` history.
 
@@ -363,6 +364,8 @@ def compact_message_history(
         protect_head: Number of oldest messages never compacted — ``1``
             keeps the task; the summarised path passes ``2`` so the summary
             turn after it is not cut down to an excerpt.
+        protect: Further positions never compacted: the task, when earlier
+            turns of the conversation come before it.
 
     Returns:
         A new list; the input and its messages are not mutated.
@@ -379,12 +382,14 @@ def compact_message_history(
 
     compacted = 0
     first_changed: int | None = None
-    # Index 0 is the task the loop was given; compacting it would leave the
-    # model guessing at its own objective.
+    # Index 0 is usually the task the loop was given; compacting it would leave
+    # the model guessing at its own objective, so ``protect_head`` starts at 1.
     cutoff = max(len(result) - keep_recent, 0)
-    for index in range(max(protect_head, 1), cutoff):
+    for index in range(max(protect_head, 0), cutoff):
         if total <= target:
             break
+        if index in protect:
+            continue
         replacement, saved = _compact_blocks(result[index])
         if not saved:
             continue

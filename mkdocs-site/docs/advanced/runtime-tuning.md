@@ -89,7 +89,9 @@ conversation that has filled its history window set `CHAT_HISTORY_TRIM_STEP` (se
 the context window, keeping a **head and a tail** (the payload framing and the
 trailing status/error) and replacing the middle with a `… [truncated N chars] …`
 marker. The cut is deterministic so replayed trajectories stay stable. Wired into
-the ReAct observation path; reusable for any handler that renders tool output.
+the ReAct observation path; reusable for any handler that renders tool output. An
+agent that needs the middle back can be given `tool_output_reader()`
+([Agent › Reading the part of an output that was cut](../core-modules/agent.md#reading-the-part-of-an-output-that-was-cut)).
 
 ## Hybrid memory recall
 
