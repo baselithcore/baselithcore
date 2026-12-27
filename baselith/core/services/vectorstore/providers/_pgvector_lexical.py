@@ -10,7 +10,9 @@ Postgres keeps no document frequencies, so a query counts them for its own
 words, among the rows of its own tenant (``tenant_id``): a word is judged rare
 among the tenant's own documents. A word in more than ``_COMMON_WORD`` chunks
 says little about any of them and is not searched, which is what bounds the cost
-of a query.
+of ranking. Counting is not bounded by its ``LIMIT``: a GIN index is read as a
+bitmap, a word's whole list of rows first. So a count that reached its limit is
+remembered for ``_FULL_TTL`` seconds and not asked again meanwhile.
 
 Terms are also salted with the tenant, so that one index lookup reads mostly the
 tenant's own rows. The salt separates nothing by itself: it moves every tenant's
@@ -26,10 +28,12 @@ import asyncio
 import math
 import zlib
 from collections.abc import AsyncIterator, Sequence
+from functools import cached_property
 from typing import Any, Final
 
 from psycopg.rows import dict_row
 
+from baselith.core.cache.local_cache import TTLCache
 from baselith.core.observability.logging import get_logger
 from baselith.core.services.vectorstore._lexical_store import (
     LexicalCoverage,
@@ -65,6 +69,11 @@ _MAX_CANDIDATES: Final = 5_000
 _CORPUS_CAP: Final = 10_000
 #: The term every chunk has (words start at 1): its count is the corpus size.
 _ANY: Final = 0
+#: Seconds a count that reached its limit is taken as still there. After a large
+#: deletion a word stays unsearched, or the corpus looks larger, for that long.
+_FULL_TTL: Final = 60.0
+#: Such counts remembered at most, over all collections and tenants.
+_FULL_MAX: Final = 20_000
 
 #: First release with ``sparsevec``.
 _SPARSEVEC_VERSION: Final = (0, 7)
@@ -157,6 +166,48 @@ def _searched(counts: dict[int, int], terms: dict[int, int]) -> dict[int, float]
 
 class PgVectorLexicalMixin(LexicalStore):
     """Keyword indexing and search for ``PgVectorProvider``."""
+
+    @cached_property
+    def _full_counts(self) -> TTLCache[tuple[str, str, int], bool]:
+        """``(keyword table, tenant, salted term)`` whose count reached its limit."""
+        return TTLCache(_FULL_MAX, _FULL_TTL, metrics_name="pgvector_full_counts")
+
+    async def _count_terms(
+        self, lexical: str, tenant: str, caps: dict[int, int]
+    ) -> dict[int, int]:
+        """The tenant's chunks holding each salted term, counted up to its cap."""
+        from baselith.core.services.vectorstore.providers import pgvector_provider as pg
+
+        keys = [(lexical, tenant, term) for term in caps]
+        full = await self._full_counts.get_many(keys)
+        known = {
+            term: cap
+            for (term, cap), is_full in zip(caps.items(), full, strict=True)
+            if is_full
+        }
+        asked = [term for term in caps if term not in known]
+        if not asked:
+            return known
+        async with pg.get_async_cursor() as cur:
+            rows = await fetch_in_transaction(
+                cur,
+                _USE_INDEX,
+                _COUNT_SQL.format(lexical=lexical),
+                {
+                    "terms": asked,
+                    "caps": [caps[term] for term in asked],
+                    "tenant": tenant,
+                },
+            )
+        counts = dict(rows)
+        await self._full_counts.set_many(
+            [
+                ((lexical, tenant, term), True)
+                for term, count in counts.items()
+                if count >= caps[term]
+            ]
+        )
+        return known | counts
 
     async def _probe_lexical(self, collection_name: str) -> bool | None:
         from baselith.core.services.vectorstore.providers import pgvector_provider as pg
@@ -321,17 +372,9 @@ class PgVectorLexicalMixin(LexicalStore):
         table = pg._table(collection_name)
         lexical = _lexical_table(table)
         terms = dict(zip(_salted(tenant, words), words, strict=True))
-        asked = [*terms, *_salted(tenant, [_ANY])]
-        caps = [_COMMON_WORD + 1] * len(terms) + [_CORPUS_CAP]
-
-        async with pg.get_async_cursor() as cur:
-            counts = await fetch_in_transaction(
-                cur,
-                _USE_INDEX,
-                _COUNT_SQL.format(lexical=lexical),
-                {"terms": asked, "caps": caps, "tenant": tenant},
-            )
-        weights = _searched(dict(counts), terms)
+        caps = dict.fromkeys(terms, _COMMON_WORD + 1)
+        caps[_salted(tenant, [_ANY])[0]] = _CORPUS_CAP
+        weights = _searched(await self._count_terms(lexical, tenant, caps), terms)
         if not weights:
             return []
 

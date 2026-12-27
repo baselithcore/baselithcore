@@ -2173,7 +2173,10 @@ chunk, and both the ranking query and the count of how many chunks hold a word
 filter on it. The terms are also salted per tenant, but the salt only spreads the
 tenants' words over one shared space so that a lookup reads mostly the tenant's own
 rows: it separates no one, and the column is what keeps another tenant's rows out
-of a search and out of a word's count. A keyword table that has no `tenant_id`
+of a search and out of a word's count. A count that reached its limit (1,000 chunks
+for a word, 10,000 for the tenant's corpus) is remembered in the process for 60
+seconds, because counting a frequent word reads its whole list of rows: after a large
+deletion, a word that has become rare is searched again within a minute. A keyword table that has no `tenant_id`
 column (one created by an earlier release) counts as no keyword index: the
 collection is searched by vector, `vectorstore status` reports `keyword_index:
 false`, and writes do not update the table. Run `baselith vectorstore

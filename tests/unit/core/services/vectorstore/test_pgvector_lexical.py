@@ -200,6 +200,50 @@ async def test_nothing_to_search(
     assert db.ran == []
 
 
+async def test_a_count_that_reached_its_limit_is_not_asked_again(
+    db: _Database, store: pg.PgVectorProvider
+) -> None:
+    """Counting a frequent word reads its whole list of rows, whatever the LIMIT."""
+    words = encode_query("gateway timeout")
+    rare, common = lexical._salted("t1", words)
+    [corpus] = lexical._salted("t1", [0])
+    db.rules["unnest"] = [(rare, 3), (common, 1_001), (corpus, 10_000)]
+    db.rules["best.distance"] = []
+
+    async def asked(tenant: str) -> tuple[Any, Any]:
+        db.ran.clear()
+        await store.lexical_search(
+            "docs", VECTOR, "gateway timeout", 5, tenant_id=tenant
+        )
+        count, search = db.ran
+        return count[1], search[1]
+
+    first, searched = await asked("t1")
+    assert first["terms"] == [rare, common, corpus]
+    assert first["caps"] == [1_001, 1_001, 10_000]
+    again, searched_again = await asked("t1")
+    assert again == {"terms": [rare], "caps": [1_001], "tenant": "t1"}
+    assert searched_again == searched  # same words, same rarity
+
+    [other] = lexical._salted("t2", [words[0]])
+    db.rules["unnest"] = [(other, 1)]
+    counted, _ = await asked("t2")
+    assert len(counted["terms"]) == 3  # what one tenant has says nothing of another
+
+
+async def test_a_question_of_common_words_only_asks_nothing(
+    db: _Database, store: pg.PgVectorProvider
+) -> None:
+    [term] = lexical._salted("t1", encode_query("gateway"))
+    [corpus] = lexical._salted("t1", [0])
+    db.rules["unnest"] = [(term, 1_001), (corpus, 10_000)]
+    for _ in range(2):
+        assert not await store.lexical_search(
+            "docs", VECTOR, "gateway", 5, tenant_id="t1"
+        )
+    assert len(db.ran) == 1
+
+
 async def test_unknown_words_end_the_search(
     db: _Database, store: pg.PgVectorProvider
 ) -> None:
