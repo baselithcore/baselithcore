@@ -74,7 +74,8 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 logger = get_logger(__name__)
 
 
-_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.MULTILINE)
+# The lookbehind starts a run of blanks once, not again at each of its characters.
+_FENCE_RE = re.compile(r"^```(?:json)?\s*|(?<!\s)\s+```$|```$", re.MULTILINE)
 
 #: Default per-tool-call deadline. Generous enough for a slow HTTP tool, short
 #: enough that a hung one fails the turn instead of the process.

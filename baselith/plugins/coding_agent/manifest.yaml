@@ -1,5 +1,5 @@
 name: coding-agent
-version: 1.4.3
+version: 1.4.4
 description: Coding agent that writes, fixes, tests and refactors code and proves it
   with pytest tests run in the sandbox, exposed as MCP tools
 author: Baselith
@@ -23,5 +23,5 @@ permissions:
   - '*'
   secrets: []
   filesystem: []
-integrity_sha256: 3142cb3c1339e9583adafcd68ac27a2ebe5e7c5196eb9a2c8f662fcd4524068f
+integrity_sha256: 84f348c6ee81c6bfed67fe66a1c6bb4e788266e70f2473996991ddf5c0dbc895
 hash_surface_version: 5

@@ -53,7 +53,8 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.MULTILINE)
+# The lookbehind starts a run of blanks once, not again at each of its characters.
+_FENCE_RE = re.compile(r"^```(?:json)?\s*|(?<!\s)\s+```$|```$", re.MULTILINE)
 
 
 class ReviewVerdict(str, Enum):
