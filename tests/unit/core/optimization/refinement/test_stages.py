@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from baselith.core.optimization.refinement import Lens, Probe, Stage, Surface
+from typing import Any
+
+import pytest
+
+from baselith.core.optimization.refinement import Lens, Probe, Stage, Surface, stages
 from baselith.core.optimization.refinement.stages import Author
 from baselith.core.services.llm.exceptions import LLMProviderError
 
@@ -424,3 +428,30 @@ async def test_a_later_round_shows_the_checkpoints_own_run_and_labels_the_origin
     original = prompt.index("## Runs of the original configuration `base`")
     assert own_run < original < prompt.index("Run `base1`")
     assert "not the one shown above" in prompt
+
+
+@pytest.mark.parametrize(
+    ("answer", "reason"),
+    [
+        (RuntimeError("input_value='the ACME ledger'"), "could_not_run:RuntimeError"),
+        (LLMProviderError("input_value='the ACME ledger'"), "unreadable_answer"),
+        ({"edits": [{"component": "memory", "text": "x", "why": "y"}]}, "rejected"),
+    ],
+)
+async def test_a_fallen_back_stage_is_logged_by_reason_not_by_its_text(
+    script: Script, monkeypatch: pytest.MonkeyPatch, answer: Any, reason: str
+):
+    lines: list[str] = []
+
+    class _Log:
+        def warning(self, message: str, *args: Any) -> None:
+            lines.append(message % args)
+
+    monkeypatch.setattr(stages, "logger", _Log())
+    script.on("Proposal", answer)
+
+    stage = await _propose(_author())
+
+    assert stage.fell_back and stage.error  # the detail stays on the stage
+    assert len(lines) == 1 and lines[0].endswith(f"reason={reason}")
+    assert "ACME" not in lines[0]

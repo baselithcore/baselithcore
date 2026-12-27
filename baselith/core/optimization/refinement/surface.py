@@ -157,7 +157,9 @@ def bundle_problems(
         try:
             problems.extend(str(problem) for problem in extra_check(bundle))
         except Exception as exc:  # caller code: a broken check rejects, never aborts
-            logger.warning("refinement_extra_check_failed error=%s", exc)
+            logger.warning(
+                "refinement_extra_check_failed error_type=%s", type(exc).__name__
+            )
             problems.append(
                 "the caller's own check could not be run on this configuration"
             )

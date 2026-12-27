@@ -334,6 +334,11 @@ and the reason is on the report:
 | The blind selection has no judge (`decided_by` is `fallback`) | The unchanged configuration is kept. An unjudged change is never adopted |
 | The reflector fails, or the pattern store refuses the lesson | The decision stands; `edit_verdicts` is empty, or the lesson stays on the report with `pattern_id=None` |
 
+The detail of a failure (`Stage.error`, `Probe.error`, `choice.error`) is on the
+report, for the caller. The logs carry a reason code and the exception type
+only: an error text can quote the task or a model's answer, and that does not
+belong in a log line.
+
 `refine` raises `ValueError` only before anything runs: an empty task, a `k`
 out of range, an unknown mode, or a base bundle that breaks its own surface.
 

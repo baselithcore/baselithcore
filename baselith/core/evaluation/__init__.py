@@ -16,17 +16,15 @@ running structured eval cases against system prompts — see §2.6 of
 "Building AI Agents: From Design Patterns to Production".
 """
 
+from typing import TYPE_CHECKING, Final
+
+from baselith.core._lazy import lazy_exports
 from baselith.core.evaluation.bake_off import (
     BakeOffResult,
     ModelRunReport,
     run_bake_off,
 )
 from baselith.core.evaluation.base import BaseLLMEvaluator
-from baselith.core.evaluation.blind_selection import (
-    BlindChoice,
-    DecidedBy,
-    select_blind,
-)
 from baselith.core.evaluation.consensus import ConsensusEvaluator
 from baselith.core.evaluation.fairness import (
     FairnessReport,
@@ -58,6 +56,30 @@ from baselith.core.evaluation.prompt_eval import (
 )
 from baselith.core.evaluation.protocols import EvaluationResult, Evaluator, QualityLevel
 from baselith.core.evaluation.service import EvaluationService
+
+if TYPE_CHECKING:  # pragma: no cover - the eager view, for type checkers
+    from baselith.core.evaluation.blind_selection import (
+        BlindChoice,
+        DecidedBy,
+        select_blind,
+    )
+
+#: Resolved on first access. An app imports this package at startup to sample
+#: flows; blind selection would bring the prompt catalog and the
+#: typed-generation stack along for a judge that process may never call.
+_LAZY_EXPORTS: Final[dict[str, str]] = {
+    "BlindChoice": "blind_selection",
+    "DecidedBy": "blind_selection",
+    "select_blind": "blind_selection",
+}
+
+__getattr__ = lazy_exports(__name__, _LAZY_EXPORTS)
+
+
+def __dir__() -> list[str]:
+    """Every name of the package, so ``dir()`` sees the ones not yet resolved."""
+    return sorted({*globals(), *_LAZY_EXPORTS})
+
 
 __all__ = [
     # LLM-as-a-Judge

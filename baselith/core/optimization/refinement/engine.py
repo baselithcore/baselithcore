@@ -365,7 +365,9 @@ class ContrastiveRefiner:
             try:
                 stored = await self._pattern_store.upsert(lesson_pattern(lesson))
             except Exception as exc:  # the lesson stays on the report either way
-                logger.warning("refinement_lesson_not_stored error=%s", exc)
+                logger.warning(
+                    "refinement_lesson_not_stored error_type=%s", type(exc).__name__
+                )
             else:
                 pattern_id = stored.id
         return tuple(reflection.edits), lesson, pattern_id

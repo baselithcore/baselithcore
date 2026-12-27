@@ -117,7 +117,7 @@ async def reflect(
         )
         reflection: Reflection = await author.ask(prompt, Reflection, retries=1)
     except Exception as exc:  # the record is an extra: the decision stands
-        logger.warning("refinement_reflection_failed error=%s", str(exc)[:200])
+        logger.warning("refinement_reflection_failed error_type=%s", type(exc).__name__)
         return None
     return reflection
 
@@ -227,7 +227,9 @@ async def prior_lessons(
             kind=PatternKind.REFINEMENT, status=PatternStatus.CANDIDATE, limit=limit
         )
     except Exception as exc:  # the store is optional context, not a dependency
-        logger.warning("refinement_prior_lessons_unavailable error=%s", exc)
+        logger.warning(
+            "refinement_prior_lessons_unavailable error_type=%s", type(exc).__name__
+        )
         return ""
     observed = [p for p in candidates if p.occurrences >= min_observations]
     return "\n\n".join(

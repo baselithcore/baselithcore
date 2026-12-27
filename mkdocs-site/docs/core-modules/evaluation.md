@@ -948,7 +948,8 @@ Design decisions worth knowing:
   spent budget, a broken prompt override — or an id that does not exist,
   delivers `fallback_label` (or the first candidate with content) and says so:
   `decided_by == "fallback"`, with the reason in `choice.error`. Check
-  `choice.ok` before treating the pick as a judgement.
+  `choice.ok` before treating the pick as a judgement. The log line names the
+  kind of failure only; what the judge or the provider said stays on the choice.
 - **No call when there is nothing to choose.** One candidate with content is
   returned as `single`; empty candidates are listed in `choice.dropped`.
 

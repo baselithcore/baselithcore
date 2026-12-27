@@ -38,11 +38,12 @@ free-form strings.
   [contrastive refinement](optimization.md#contrastive-refinement) stores each
   lesson its record supports as a pattern of its own kind, `refinement`
   (fingerprint prefix `refine-`), through the same store and under the same
-  tenant. That kind is read back only by later refinements: loop priming and
-  few-shot distillation take `failure_mode` and `strategy` patterns, so a
-  lesson about editing a configuration never becomes an answer example.
-- **`SkillProposer`** — selects recurring `candidate` patterns
-  (`min_occurrences`) and prompts an injected async `generate` callable
+  tenant. That kind is read back only by later refinements: loop priming,
+  few-shot distillation and the `SkillProposer` take `failure_mode` and
+  `strategy` patterns, so a lesson about editing a configuration never becomes
+  an answer example or a skill.
+- **`SkillProposer`** — selects recurring `candidate` patterns of the
+  `failure_mode` and `strategy` kinds (`min_occurrences`) and prompts an injected async `generate` callable
   for a complete `SKILL.md`. Malformed generations are dropped without
   side effects ("model proposes, code disposes"). So is a generation
   whose body lacks a **clarification**, a **rationalizations** or a

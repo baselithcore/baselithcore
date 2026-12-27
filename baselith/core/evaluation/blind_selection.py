@@ -153,14 +153,18 @@ def _fallback(
     dropped: tuple[str, ...],
     fallback_label: str | None,
     error: str,
+    reason: str,
 ) -> BlindChoice:
+    """The code's own choice. ``reason`` is what is logged; ``error`` may quote
+    the judge or an exception, so it is returned to the caller and not logged.
+    """
     label = (
         fallback_label
         if fallback_label is not None and fallback_label in pool
         else next(iter(pool))
     )
     anon = next(anon for anon, known in id_map.items() if known == label)
-    logger.warning("blind_selection_fallback label=%s error=%s", label, error[:200])
+    logger.warning("blind_selection_fallback label=%s reason=%s", label, reason)
     return BlindChoice(
         label=label,
         anon_id=anon,
@@ -269,7 +273,12 @@ async def select_blind(
         )
     except Exception as exc:  # a judge that cannot answer never costs the result
         return _fallback(
-            pool, id_map, dropped, fallback_label, f"{type(exc).__name__}: {exc}"
+            pool,
+            id_map,
+            dropped,
+            fallback_label,
+            f"{type(exc).__name__}: {exc}",
+            reason=f"judge_failed:{type(exc).__name__}",
         )
 
     anon = _read_choice(verdict.choice, id_map)
@@ -280,6 +289,7 @@ async def select_blind(
             dropped,
             fallback_label,
             f"the judge chose {verdict.choice[:40]!r}, which is not one of {ids}",
+            reason="unknown_id",
         )
     return BlindChoice(
         label=id_map[anon],

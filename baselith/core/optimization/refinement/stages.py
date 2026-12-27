@@ -335,6 +335,7 @@ class Author:
     ) -> Stage:
         rejection = ""
         error = ""
+        reason = "rejected"  # what the log may say; the text stays on the stage
         attempts = 0
         for _ in range(STAGE_ATTEMPTS):
             attempts += 1
@@ -346,9 +347,11 @@ class Author:
             except LLMProviderError as exc:
                 # An answer that would not parse is one more thing to fix.
                 error = f"the model gave no valid answer: {exc}"
+                reason = "unreadable_answer"
                 problems = [_UNREADABLE]
             except Exception as exc:  # budget stop, prompt override, transport
                 error = f"the stage could not run: {type(exc).__name__}: {exc}"
+                reason = f"could_not_run:{type(exc).__name__}"
                 break
             else:
                 bundle, notes, problems = materialise(answer)
@@ -360,6 +363,7 @@ class Author:
                     origin=self._origin,
                 )
                 error = " | ".join(problems)
+                reason = "rejected"
             if not problems:
                 return Stage(
                     label=label,
@@ -377,10 +381,10 @@ class Author:
                 "still a valid answer."
             )
         logger.warning(
-            "refinement_stage_fell_back label=%s attempts=%d error=%s",
+            "refinement_stage_fell_back label=%s attempts=%d reason=%s",
             label,
             attempts,
-            error[:200],
+            reason,
         )
         return Stage(
             label=label,

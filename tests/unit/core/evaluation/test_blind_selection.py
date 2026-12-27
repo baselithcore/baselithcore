@@ -237,3 +237,49 @@ async def test_a_wide_pool_shares_one_allowance(judge: _Judge):
     # Sixteen candidates at the default 24,000 characters each would be
     # 384,000; the pool is held to 96,000 plus framing.
     assert len(judge.prompts[0]) < 130_000
+
+
+class _Log:
+    """Stands in for the module logger: keeps every rendered line."""
+
+    def __init__(self) -> None:
+        self.lines: list[str] = []
+
+    def warning(self, message: str, *args: Any) -> None:
+        self.lines.append(message % args)
+
+
+async def test_a_failed_judge_is_logged_by_kind_not_by_what_it_said(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    async def broken(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("input_value='the customer ledger for ACME'")
+
+    log = _Log()
+    monkeypatch.setattr(blind_selection, "generate_typed", broken)
+    monkeypatch.setattr(blind_selection, "logger", log)
+
+    choice = await select_blind(
+        "q", {"a": "one", "b": "two"}, fallback_label="b", llm_service=object()
+    )
+
+    # The caller still gets the detail; the log gets the kind of failure only.
+    assert "ACME" in choice.error
+    assert log.lines == [
+        "blind_selection_fallback label=b reason=judge_failed:RuntimeError"
+    ]
+
+
+async def test_an_unknown_choice_is_logged_without_the_judges_words(
+    judge: _Judge, monkeypatch: pytest.MonkeyPatch
+):
+    log = _Log()
+    monkeypatch.setattr(blind_selection, "logger", log)
+    judge.choice = "the ACME ledger one"
+
+    choice = await select_blind(
+        "q", {"a": "one", "b": "two"}, fallback_label="a", llm_service=object()
+    )
+
+    assert "ACME" in choice.error
+    assert log.lines == ["blind_selection_fallback label=a reason=unknown_id"]
