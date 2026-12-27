@@ -952,7 +952,9 @@ Design decisions worth knowing:
 - **No call when there is nothing to choose.** One candidate with content is
   returned as `single`; empty candidates are listed in `choice.dropped`.
 
-It works wherever several answers to one request exist: best-of-N sampling,
+It is the selector behind
+[contrastive refinement](optimization.md#contrastive-refinement) and works on
+its own wherever several answers to one request exist: best-of-N sampling,
 retries, a comparison between two prompt versions. It picks the best of what
 was produced; it cannot make a wrong answer right, and a judge weaker than the
 authors of the candidates will miss what they missed.

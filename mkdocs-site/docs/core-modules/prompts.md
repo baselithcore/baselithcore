@@ -170,6 +170,10 @@ The framework prompts served from the catalog today:
 | `loop_goal_hardening` | `baselith/core/loops/goal.py` (`harden_goal`, pre-flight goal questionnaire) |
 | `user_memory_extraction` | `baselith/core/services/user_memory/extraction.py` ([User Memories](user-memories.md)) |
 | `blind_selection` | `baselith/core/evaluation/blind_selection.py` (`select_blind`, [Evaluation › Blind selection](evaluation.md#blind-selection)) |
+| `refinement_propose` | `baselith/core/optimization/refinement/stages.py` (`Author.propose`, [Optimization › Contrastive refinement](optimization.md#contrastive-refinement)) |
+| `refinement_lens_procedure`, `refinement_lens_domain` | the same call site: the lens a proposal is written through, rendered into `refinement_propose` |
+| `refinement_compose` | `baselith/core/optimization/refinement/stages.py` (`Author.compose`) |
+| `refinement_reflect` | `baselith/core/optimization/refinement/reflection.py` (`reflect`) |
 
 `react_system` and `react_native_system` both close with the same
 untrusted-tool-output handling sentence as

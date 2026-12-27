@@ -28,6 +28,10 @@ class PatternKind(StrEnum):
 
     FAILURE_MODE = "failure_mode"
     STRATEGY = "strategy"
+    #: A lesson about editing an agent's configuration, written by contrastive
+    #: refinement. Kept apart from ``STRATEGY``: it is read by the authors of a
+    #: later refinement, never primed into a loop or distilled into an example.
+    REFINEMENT = "refinement"
 
 
 class PatternStatus(StrEnum):

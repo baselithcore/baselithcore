@@ -34,6 +34,13 @@ free-form strings.
   An optional injected async `rca` callable (LLM root-cause analysis)
   refines failure summaries; errors fall back to the deterministic
   compaction.
+  The wiki has a second writer:
+  [contrastive refinement](optimization.md#contrastive-refinement) stores each
+  lesson its record supports as a pattern of its own kind, `refinement`
+  (fingerprint prefix `refine-`), through the same store and under the same
+  tenant. That kind is read back only by later refinements: loop priming and
+  few-shot distillation take `failure_mode` and `strategy` patterns, so a
+  lesson about editing a configuration never becomes an answer example.
 - **`SkillProposer`** — selects recurring `candidate` patterns
   (`min_occurrences`) and prompts an injected async `generate` callable
   for a complete `SKILL.md`. Malformed generations are dropped without
