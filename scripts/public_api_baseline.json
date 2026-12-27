@@ -558,6 +558,7 @@
     "baselith.core.evaluation": [
       "BakeOffResult",
       "BaseLLMEvaluator",
+      "BlindChoice",
       "CaseResult",
       "CompositeEvaluator",
       "ConsensusEvaluator",
@@ -585,7 +586,8 @@
       "make_standard_cases",
       "promote_run",
       "run_bake_off",
-      "scrub_text"
+      "scrub_text",
+      "select_blind"
     ],
     "baselith.core.events": [
       "AsyncHandler",

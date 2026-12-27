@@ -22,6 +22,7 @@ from baselith.core.evaluation.bake_off import (
     run_bake_off,
 )
 from baselith.core.evaluation.base import BaseLLMEvaluator
+from baselith.core.evaluation.blind_selection import BlindChoice, select_blind
 from baselith.core.evaluation.consensus import ConsensusEvaluator
 from baselith.core.evaluation.fairness import (
     FairnessReport,
@@ -64,6 +65,8 @@ __all__ = [
     "RelevanceEvaluator",
     "CompositeEvaluator",
     "ConsensusEvaluator",
+    "BlindChoice",
+    "select_blind",
     # Online evaluation of production traffic
     "QualityMonitor",
     "FleetQualityMonitor",

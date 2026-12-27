@@ -203,3 +203,26 @@ def test_prompt_render_emits_provenance_span():
         variables={"tool_descriptions": "x", "max_iterations": 1},
     )
     assert registry.list_versions("react_system"), "catalog prompt not registered"
+
+
+class TestSelectionCatalog:
+    """The selection prompt renders with exactly its variables."""
+
+    def test_every_packaged_prompt_declares_the_variables_its_body_uses(self):
+        from baselith.core.prompts.catalog import CATALOG_DIR
+        from baselith.core.prompts.loader import parse_prompt_file
+        from baselith.core.prompts.rendering import render_template
+
+        names = [
+            "blind_selection",
+        ]
+        for name in names:
+            version = parse_prompt_file(CATALOG_DIR / f"{name}.md")
+            assert version.name == name
+            assert "production" in version.labels
+            filled = {variable: f"<{variable}>" for variable in version.variables}
+            # Strict rendering fails on a placeholder the front matter omits.
+            text = render_template(version.template, filled, strict=True)
+            assert "{{" not in text
+            for variable in version.variables:
+                assert f"<{variable}>" in text, (name, variable)

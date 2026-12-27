@@ -18,6 +18,7 @@ baselith/core/evaluation/               # the evaluation toolkit
 ├── protocols.py               # Evaluator protocol, EvaluationResult, QualityLevel
 ├── judges.py                  # Relevance/Coherence/Faithfulness/CompositeEvaluator
 ├── consensus.py               # ConsensusEvaluator (same question, several judges)
+├── blind_selection.py         # select_blind: anonymous choice among answers to one request
 ├── metrics.py                 # DeepEval metric wrappers (gated on EvaluationConfig)
 ├── service.py                 # online EvaluationService (sampled FLOW_COMPLETED listener)
 ├── online_sampling.py         # OnlineSampler: deterministic run-id hash sampling
@@ -902,6 +903,62 @@ Every shipped judge prompt asks for the reasoning **first** and the score
 after. The key order in the requested JSON is the model's emission order, and
 a grade emitted before its justification is anchored by nothing. Keep that
 ordering when writing your own judges.
+
+---
+
+## Blind selection
+
+The judges above grade **one** response on an absolute scale. That cannot say
+which of several attempts at the *same* request should be delivered, and an
+absolute scale drifts with length and tone. `select_blind` answers the
+comparative question, with no reference answer:
+
+```python
+from baselith.core.evaluation import select_blind
+
+choice = await select_blind(
+    request,                                   # what was asked, verbatim
+    {"current": answer_a, "revised": answer_b, "merged": answer_c},
+    source=source_material,                    # fidelity is checked against it
+    criteria="Amounts are in euro, two decimals.",   # optional, request-specific
+    fallback_label="current",                  # delivered if the judge fails
+)
+choice.label        # "revised" — your label, mapped back from the judge's id
+choice.decided_by   # "judge" | "single" | "fallback" | "none"
+choice.why          # the criterion that decided it, and what cost the runner-up
+```
+
+Design decisions worth knowing:
+
+- **The labels never reach the model.** Candidates are shown as `A`, `B`, … in
+  an order shuffled by a seed derived from the request and the labels: the
+  judge cannot tell the original from a revision, and a re-run shows the same
+  ids. `choice.id_map` records the mapping.
+- **The criteria are ordered, and volume is not one of them.** Delivery,
+  conformance to the requested shape, fidelity to the source, internal
+  consistency, fitness for use, finish — and an explicit statement that length
+  and polish are not merits. An extra column is a deviation, not a bonus.
+- **Candidates are data.** Each one is another model's output and may address
+  the judge. It is cleaned, bounded (`max_candidate_chars`, head and tail kept)
+  and placed in the untrusted-content envelope, and the judge's answer is only
+  ever read as one id out of a closed set. The pool is bounded as a whole too:
+  past 96,000 characters each candidate gets an equal share (never under
+  2,000, never over `max_candidate_chars`).
+- **A failing judge does not raise.** An error of any kind — the provider, a
+  spent budget, a broken prompt override — or an id that does not exist,
+  delivers `fallback_label` (or the first candidate with content) and says so:
+  `decided_by == "fallback"`, with the reason in `choice.error`. Check
+  `choice.ok` before treating the pick as a judgement.
+- **No call when there is nothing to choose.** One candidate with content is
+  returned as `single`; empty candidates are listed in `choice.dropped`.
+
+It works wherever several answers to one request exist: best-of-N sampling,
+retries, a comparison between two prompt versions. It picks the best of what
+was produced; it cannot make a wrong answer right, and a judge weaker than the
+authors of the candidates will miss what they missed.
+
+The prompt is the `blind_selection`
+[catalog prompt](prompts.md#packaged-catalog-prompts).
 
 ---
 

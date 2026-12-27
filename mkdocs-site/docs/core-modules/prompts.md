@@ -158,7 +158,7 @@ fallback_template=None, label="production", subject=None)` works as follows:
 - **Provenance** — registry renders emit the `prompt.render` span, so LLM
   spans are attributable to the exact prompt name/version/checksum.
 
-Six framework prompts are catalog-served today:
+The framework prompts served from the catalog today:
 
 | Prompt name | Call site |
 |-------------|-----------|
@@ -166,8 +166,10 @@ Six framework prompts are catalog-served today:
 | `react_native_system` | `baselith/core/reasoning/react_native.py` (native tool-calling loop) |
 | `intent_classification` | `baselith/core/orchestration/intent_classifier.py` (`build_classification_prompt`) |
 | `swarm_decomposition` | `baselith/core/orchestration/handlers/swarm_agents.py` (`build_decomposition_prompt`) |
+| `tot_answer` | `baselith/core/reasoning/tot/answer.py` (final answer of a Tree-of-Thoughts search) |
 | `loop_goal_hardening` | `baselith/core/loops/goal.py` (`harden_goal`, pre-flight goal questionnaire) |
 | `user_memory_extraction` | `baselith/core/services/user_memory/extraction.py` ([User Memories](user-memories.md)) |
+| `blind_selection` | `baselith/core/evaluation/blind_selection.py` (`select_blind`, [Evaluation › Blind selection](evaluation.md#blind-selection)) |
 
 `react_system` and `react_native_system` both close with the same
 untrusted-tool-output handling sentence as
