@@ -222,3 +222,72 @@ async def test_trimming_an_older_version_invalidates() -> None:
     )
     await delete_stale_tails(store, None, {"doc": 3}, {"doc": 1})
     assert calls == ["kb"]
+
+
+class _BatchCache(_Cache):
+    """The search cache with its batch read; counts the round trips."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.trips = 0
+
+    async def get(self, key: str) -> Any:
+        self.trips += 1
+        return self.store.get(key)
+
+    async def get_many(self, keys: list[str]) -> list[Any]:
+        self.trips += 1
+        return [self.store.get(key) for key in keys]
+
+
+@pytest.mark.usefixtures("embeddings")
+async def test_the_generation_and_the_entry_take_one_round_trip() -> None:
+    provider, cache = _Provider(), _BatchCache()
+    reader, writer = _service(provider, cache), _service(provider, cache)
+    await writer.index([Document(id="d1", content="one")], embedder=_Embedder())
+
+    async def search(expected: list[str]) -> int:
+        cache.trips = 0
+        assert await _search_ids(reader) == expected
+        return cache.trips
+
+    assert await search(["d1"]) == 2  # the generation was not known yet
+    assert await search(["d1"]) == 1
+    assert provider.searches == 1
+
+    await writer.index([Document(id="d2", content="two")], embedder=_Embedder())
+    assert await search(["d1", "d2"]) == 2  # read under the old one, not used
+    assert await search(["d1", "d2"]) == 1
+    await reader.delete_document("d1")
+    assert await search(["d2"]) == 2
+    assert await search(["d2"]) == 1
+    assert provider.searches == 3
+
+
+async def test_an_entry_of_another_generation_is_never_served() -> None:
+    """Even when the batch read returns rows for the generation guessed."""
+    provider, cache = _Provider(), _BatchCache()
+    service = _service(provider, cache)
+    orch = service.orchestrator
+    row = {"document": {"id": "old", "content": "x"}, "score": 1.0}
+    cache.store[orch_module._generation_cache_key("kb", "default")] = "g-new"
+
+    async def get_many(keys: list[str]) -> list[Any]:
+        return ["g-new", [row]]
+
+    cache.get_many = get_many  # type: ignore[method-assign]
+    assert await _search_ids(service) == []
+    assert orch._seen_generations == {("default", "kb"): "0.g-new"}
+
+
+async def test_the_generations_remembered_are_bounded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(orch_module, "_MAX_SEEN_GENERATIONS", 2)
+    service = _service(_Provider(), _BatchCache())
+    for name in ("a", "b", "c"):
+        service.orchestrator.search_cache.store[
+            orch_module._generation_cache_key(name, "default")
+        ] = "g-1"
+        await service.search([0.1, 0.2], collection_name=name)
+    assert len(service.orchestrator._seen_generations) <= 2

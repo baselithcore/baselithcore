@@ -8,114 +8,21 @@ Handles the two-stage retrieval process:
 """
 
 import asyncio
-import hashlib
-import json
-import struct
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from functools import partial
 from typing import Any, Final
 
 from baselith.core.context import get_current_tenant_id
 from baselith.core.models.domain import Document, SearchResult
 from baselith.core.observability.logging import get_logger
+from baselith.core.services.vectorstore._search_cache_key import (
+    _generation_cache_key,
+    _search_cache_key,
+)
 from baselith.core.services.vectorstore.chunking import PARENT_ID
 
 logger = get_logger(__name__)
-
-
-def _canonical(value: Any) -> Any:
-    """Render ``value`` as something :func:`json.dumps` can order and compare.
-
-    Only shapes whose identity is genuinely captured are handled — Pydantic
-    models (every Qdrant filter is one) and sets. Anything else is left to
-    ``json.dumps``, which raises ``TypeError``; the caller turns that into a
-    cache *miss*. Falling back to ``repr`` here would be worse than useless:
-    the default ``repr`` carries a memory address, so equal filters would key
-    differently within one process, and an object that defines ``__repr__``
-    without covering every field could make different filters key the same.
-
-    Args:
-        value: Object encountered while canonicalizing the cache key.
-
-    Returns:
-        A JSON-encodable stand-in for ``value``.
-
-    Raises:
-        TypeError: When the object has no faithful representation.
-    """
-    dump = getattr(value, "model_dump", None)
-    if callable(dump):
-        return dump(mode="json")
-    if isinstance(value, (set, frozenset)):
-        return sorted(str(item) for item in value)
-    raise TypeError(f"no stable cache representation for {type(value).__name__}")
-
-
-def _search_cache_key(
-    *,
-    collection_name: str,
-    tenant_id: str | None,
-    retrieval_limit: int,
-    query_vector: Sequence[float],
-    rerank: bool,
-    query_text: str | None,
-    provider_kwargs: dict[str, Any],
-    generation: str = "",
-    hybrid: bool = False,
-) -> str | None:
-    """Key the search cache on every input that can change the result rows.
-
-    The previous key hashed the query vector's **first ten components** and
-    omitted the provider kwargs entirely, so two distinct embeddings sharing a
-    head collided, and one vector searched with and without a ``document_id``
-    restriction shared a single entry for the whole TTL. ``query_text`` matters
-    too, but only when ``rerank`` or ``hybrid`` is on: those are the paths where
-    it changes the rows, and folding it in unconditionally would split entries
-    that are genuinely identical.
-
-    Args:
-        collection_name: Collection being searched.
-        tenant_id: Ambient tenant, already enforced on the query itself.
-        retrieval_limit: Row count actually requested from the provider.
-        query_vector: The full query embedding.
-        rerank: Whether the cross-encoder stage will reorder the rows.
-        query_text: Question driving that re-ranking stage, if any.
-        provider_kwargs: Everything else forwarded to the provider, filters
-            included.
-        generation: The (tenant, collection) write generation (see
-            :meth:`SearchOrchestrator.invalidate`). An index or delete moves
-            it, so every entry cached before the write stops matching.
-        hybrid: Whether a keyword ranking is merged in.
-
-    Returns:
-        A stable cache key, or ``None`` when an argument has no faithful
-        representation — in which case the caller skips the cache rather than
-        risk serving another query's rows.
-    """
-    digest = hashlib.sha256()
-    try:
-        components = [float(component) for component in query_vector]
-        digest.update(struct.pack(f"<{len(components)}d", *components))
-        digest.update(
-            json.dumps(
-                provider_kwargs, sort_keys=True, default=_canonical, ensure_ascii=False
-            ).encode("utf-8")
-        )
-        if (rerank or hybrid) and query_text is not None:
-            digest.update(query_text.encode("utf-8"))
-    except (TypeError, ValueError, struct.error) as exc:
-        logger.debug(f"Search cache disabled for this call — unkeyable input: {exc}")
-        return None
-    fingerprint = digest.hexdigest()[:32]
-    return (
-        f"{collection_name}:{tenant_id}:{retrieval_limit}:{fingerprint}"
-        f":rr={rerank}:g={generation}" + (":hy" if hybrid else "")
-    )
-
-
-def _generation_cache_key(collection_name: str, tenant_id: str | None) -> str:
-    """Search-cache key of one (tenant, collection)'s shared write generation."""
-    return f"gen:{collection_name}:{tenant_id}"
 
 
 #: Shortest lifetime of a shared generation token. It must outlive every
@@ -132,6 +39,10 @@ CHUNKS_PER_PASSAGE: Final = 6
 #: Cache writes allowed in flight at once per orchestrator; beyond it a search
 #: awaits its own write rather than queueing another.
 _MAX_PENDING_CACHE_WRITES = 64
+
+#: (tenant, collection) pairs whose last generation is remembered; when full it
+#: starts over, which costs each pair one more round trip.
+_MAX_SEEN_GENERATIONS: Final = 10_000
 
 
 class SearchOrchestrator:
@@ -160,6 +71,9 @@ class SearchOrchestrator:
         # the shared cache is unreachable (the read-your-writes rows above
         # live in this process too).
         self._local_generations: dict[tuple[str | None, str], int] = {}
+        # The generation last read, per (tenant, collection): a guess that lets
+        # one round trip fetch the entry with the generation that proves it.
+        self._seen_generations: dict[tuple[str | None, str], str] = {}
         # Collections seen to hold hierarchical chunks: read deeper at once.
         self._passage_collections: set[str] = set()
 
@@ -170,7 +84,6 @@ class SearchOrchestrator:
         search cache, so a write on any worker invalidates every worker's
         entries. A cache that cannot be read counts as "no shared token".
         """
-        local = self._local_generations.get((tenant_id, collection_name), 0)
         shared: Any = None
         if self.search_cache is not None:
             try:
@@ -179,8 +92,59 @@ class SearchOrchestrator:
                 )
             except Exception as exc:
                 logger.debug(f"Search cache generation unreadable: {exc}")
-        token = shared if isinstance(shared, str) else ""
-        return f"{local}.{token}"
+        return self._combined(collection_name, tenant_id, shared)
+
+    def _combined(
+        self, collection_name: str, tenant_id: str | None, shared: Any
+    ) -> str:
+        """``<local>.<shared>`` from the shared token as the cache returned it."""
+        local = self._local_generations.get((tenant_id, collection_name), 0)
+        return f"{local}.{shared if isinstance(shared, str) else ''}"
+
+    async def _cached(
+        self,
+        key_for: Callable[..., str | None],
+        collection_name: str,
+        tenant_id: str | None,
+    ) -> tuple[str | None, Any]:
+        """The key of a search under the current generation, and what it holds.
+
+        The entry is read under the generation seen last time, together with the
+        current one. It is used only when the two agree; after a write they do
+        not, and the entry is read again under the right key.
+
+        Args:
+            key_for: Builds the key from ``generation``.
+            collection_name: Collection being searched.
+            tenant_id: Ambient tenant.
+        """
+        cache: Any = self.search_cache
+        slot = (tenant_id, collection_name)
+        get_many = getattr(cache, "get_many", None)
+        guess = self._seen_generations.get(slot) or self._combined(
+            collection_name, tenant_id, None
+        )
+        key = key_for(generation=guess)
+        if key is None:
+            return None, None
+        if get_many is None:
+            generation, rows = await self._generation(collection_name, tenant_id), None
+        else:
+            try:
+                shared, rows = await get_many(
+                    [_generation_cache_key(collection_name, tenant_id), key]
+                )
+            except Exception as exc:
+                logger.debug(f"Search cache unreadable: {exc}")
+                shared = rows = None
+            generation = self._combined(collection_name, tenant_id, shared)
+            if generation == guess:
+                return key, rows
+        if len(self._seen_generations) >= _MAX_SEEN_GENERATIONS:
+            self._seen_generations.clear()
+        self._seen_generations[slot] = generation
+        key = key_for(generation=generation)
+        return key, None if key is None else await cache.get(key)
 
     async def invalidate(self, collection_name: str | None = None) -> None:
         """Make every cached search of (current tenant, collection) stale.
@@ -251,7 +215,8 @@ class SearchOrchestrator:
 
         cache_key = None
         if use_cache and self.search_cache and self._search_cache_enabled:
-            cache_key = _search_cache_key(
+            key_for = partial(
+                _search_cache_key,
                 collection_name=collection_name,
                 tenant_id=tenant_id,
                 retrieval_limit=retrieval_limit,
@@ -259,15 +224,14 @@ class SearchOrchestrator:
                 rerank=rerank,
                 query_text=query_text,
                 provider_kwargs=kwargs,
-                generation=await self._generation(collection_name, tenant_id),
                 hybrid=lexical is not None,
             )
-
-        if cache_key is not None and self.search_cache is not None:
-            cached_results = await self.search_cache.get(cache_key)
-            if cached_results is None:
+            cache_key, cached_results = await self._cached(
+                key_for, collection_name, tenant_id
+            )
+            if cached_results is None and cache_key is not None:
                 cached_results = self._pending_entries.get(cache_key)
-            if cached_results is not None:
+            if cached_results is not None and cache_key is not None:
                 logger.debug(f"Search cache hit for key {cache_key[:20]}...")
                 return [
                     SearchResult(**res) if isinstance(res, dict) else res

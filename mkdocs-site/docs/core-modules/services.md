@@ -2386,7 +2386,10 @@ reads as "none" again, which is only safe once nothing cached under "none" can
 still be alive. The generation is read **before** the provider is searched, so
 a search that races a write stores its rows under the old generation, where
 nobody looks for them. Old entries are never deleted; they expire on their TTL.
-Reading the shared token costs one extra cache round trip per cached search.
+The shared token and the entry are read in one round trip: the entry is asked for
+under the generation this process saw last, and used only if the token that comes
+back with it says that generation is still the current one. The first search after a
+write on that collection costs a second round trip.
 
 The re-rank step itself (`baselith/core/services/retrieval/reranker.py`) scores pairs
 through `baselith.core.nlp.rerank.score_pairs` on the bounded inference pool
