@@ -455,18 +455,21 @@ class TestStoppingEarly:
         body = _Body([_text("a"), _text("b")], then=_HANG)
         server = _Server(body)
         seen: list[str] = []
+        both_seen = asyncio.Event()
 
         async def consume() -> None:
             async for text, _ in server.provider(kind).generate_stream(
                 "hi", "m", **_live(kind)
             ):
                 seen.append(text)
+                if len(seen) == 2:
+                    both_seen.set()
 
+        # Waited for, not counted in turns of the loop: the first request of a
+        # process does some of its work in a thread.
         task = asyncio.create_task(consume())
-        for _ in range(200):
-            if len(seen) == 2:
-                break
-            await asyncio.sleep(0)
+        async with asyncio.timeout(10):
+            await both_seen.wait()
         assert seen == ["a", "b"]
 
         task.cancel()
