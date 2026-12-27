@@ -96,6 +96,7 @@ async def test_a_code_among_its_neighbours(store: tuple[Any, str]) -> None:
     assert await found(provider, name, "what is error ERR-4007") == ["d7"]
 
 
+@pytest.mark.parametrize("store", ["pgvector"], indirect=True)
 async def test_another_tenants_rows_do_not_count_for_this_one(
     store: tuple[Any, str],
 ) -> None:
@@ -107,8 +108,6 @@ async def test_another_tenants_rows_do_not_count_for_this_one(
     in the query filter.
     """
     provider, name = store
-    if hasattr(provider, "client"):
-        pytest.skip("the shared term space is the pgvector side table's")
     from baselith.core.db.connection import get_async_cursor
     from baselith.core.services.vectorstore.lexical import encode_query
     from baselith.core.services.vectorstore.providers import _pgvector_lexical as lx

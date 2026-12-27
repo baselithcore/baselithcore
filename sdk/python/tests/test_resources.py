@@ -202,11 +202,9 @@ def test_run_events_are_typed_by_their_name():
     assert isinstance(call, ToolCallEvent)
     assert (call.tool_name, call.cursor, call.category) == ("search", 2, None)
     assert isinstance(result, ToolResultEvent) and result.replayed is True
-    match final:
-        case RunFinalEvent(response=answer):
-            assert answer == "done"
-        case _:
-            pytest.fail("a final event must match its class")
+    # What ``case RunFinalEvent(response="done")`` checks; the statement itself is
+    # a syntax error on 3.9, which these tests also run on.
+    assert isinstance(final, RunFinalEvent) and final.response == "done"
 
 
 def test_an_unknown_run_event_stays_a_plain_event():
