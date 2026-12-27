@@ -237,6 +237,32 @@ async def test_earlier_lessons_reach_the_next_refinement_as_data(
     assert "(none recorded yet)" not in later
 
 
+async def test_a_lesson_seen_once_is_withheld_when_the_refiner_asks_for_two(
+    script: Script, audits: list[dict[str, Any]]
+):
+    script.on("Proposal", proposals(PROCEDURE_EDIT, DOMAIN_EDIT))
+    script.on("Composition", MERGE)
+    script.on("_Verdict", choose("final1", ["base1", "final1"]))
+    script.on("Reflection", REFLECTION)
+    refiner = ContrastiveRefiner(
+        SURFACE,
+        ScriptedAgent(),
+        llm_service=object(),
+        pattern_store=InMemoryPatternStore(),
+        min_lesson_observations=2,
+    )
+
+    await refiner.refine(TASK, BASE)
+    second = len(script.prompts("Proposal"))
+    await refiner.refine(TASK, BASE)
+    third = len(script.prompts("Proposal"))
+    await refiner.refine(TASK, BASE)
+
+    # Learned once: still withheld. Learned again by the second run: shown.
+    assert "(none recorded yet)" in script.prompts("Proposal")[second]
+    assert "Lesson (observed 2x)" in script.prompts("Proposal")[third]
+
+
 async def test_finals_only_selection_leaves_the_unchanged_runs_out(
     script: Script, audits: list[dict[str, Any]]
 ):

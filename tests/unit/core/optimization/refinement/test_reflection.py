@@ -200,3 +200,36 @@ def test_a_lesson_is_never_distilled_into_an_answer_example():
     )
 
     assert patterns_to_few_shot([often], FewShotLibrary(), task="qa") == 0
+
+
+async def test_a_lesson_seen_once_waits_when_two_observations_are_asked_for():
+    store = InMemoryPatternStore()
+    await store.upsert(lesson_pattern(supported_lesson(_reflection("helped"))))  # type: ignore[arg-type]
+
+    assert await prior_lessons(store, min_observations=2) == ""
+
+    await store.upsert(lesson_pattern(supported_lesson(_reflection("helped"))))  # type: ignore[arg-type]
+
+    assert "Lesson (observed 2x)" in await prior_lessons(store, min_observations=2)
+
+
+async def test_a_promoted_lesson_is_shown_however_often_it_was_seen():
+    store = InMemoryPatternStore()
+    promoted = await store.upsert(
+        lesson_pattern(supported_lesson(_reflection("helped")))  # type: ignore[arg-type]
+    )
+    await store.set_status(promoted.id, PatternStatus.PROMOTED)
+    # Enough newer one-off lessons to fill any short listing ahead of it.
+    for index in range(12):
+        await store.upsert(
+            lesson_pattern(
+                supported_lesson(  # type: ignore[arg-type]
+                    _reflection("helped", {**_LESSON, "cue": f"one-off case {index}"})
+                )
+            )
+        )
+
+    shown = await prior_lessons(store, min_observations=2)
+
+    assert "When: a deliverable carries a total" in shown
+    assert "one-off case" not in shown

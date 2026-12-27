@@ -109,6 +109,11 @@ class ContrastiveRefiner:
         task_category: Routing category for those calls.
         pattern_store: Where a supported lesson is stored, and where earlier
             lessons are read from. ``None`` keeps the lesson on the report only.
+        min_lesson_observations: How many times a lesson must have been learned
+            before a later refinement is shown it. ``1`` (default) shows a
+            lesson learned once; raise it when the authors are small models
+            whose single lessons are weak. A lesson promoted in the store is
+            shown either way.
         extra_check: The caller's own invariants on a bundle
             (``bundle -> problems``), fed back to the author on a violation.
         select_from: ``mixed`` (default) lets the runs of the unchanged bundle
@@ -128,6 +133,7 @@ class ContrastiveRefiner:
         model: str | None = None,
         task_category: str | None = None,
         pattern_store: PatternStore | None = None,
+        min_lesson_observations: int = 1,
         extra_check: ExtraCheck | None = None,
         select_from: Literal["mixed", "finals"] = "mixed",
         max_concurrency: int = 4,
@@ -137,6 +143,8 @@ class ContrastiveRefiner:
             raise ValueError("max_concurrency must be >= 1")
         if max_evidence_chars < 1_000:
             raise ValueError("max_evidence_chars must be >= 1000")
+        if min_lesson_observations < 1:
+            raise ValueError("min_lesson_observations must be >= 1")
         if select_from not in ("mixed", "finals"):
             raise ValueError("select_from must be 'mixed' or 'finals'")
         self._surface = surface
@@ -145,6 +153,7 @@ class ContrastiveRefiner:
         self._model = model
         self._task_category = task_category
         self._pattern_store = pattern_store
+        self._min_lesson_observations = min_lesson_observations
         self._extra_check = extra_check
         self._select_from = select_from
         self._max_concurrency = max_concurrency
@@ -213,7 +222,9 @@ class ContrastiveRefiner:
                 *(run.execute(f"base{i}", base_bundle) for i in range(1, k + 1))
             )
         )
-        lessons = await prior_lessons(self._pattern_store)
+        lessons = await prior_lessons(
+            self._pattern_store, min_observations=self._min_lesson_observations
+        )
         if mode == "parallel":
             finals = await run_parallel(run, author, base_probes, lessons)
         else:

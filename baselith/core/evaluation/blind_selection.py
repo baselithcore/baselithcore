@@ -45,7 +45,7 @@ from baselith.core.services.llm.typed import generate_typed
 
 logger = get_logger(__name__)
 
-__all__ = ["BlindChoice", "anonymous_ids", "select_blind"]
+__all__ = ["BlindChoice", "DecidedBy", "anonymous_ids", "select_blind"]
 
 _PROMPT_NAME: Final = "blind_selection"
 #: Characters of one candidate (and of the source material) the judge sees.

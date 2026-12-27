@@ -133,6 +133,8 @@ def test_the_refiner_refuses_nonsense_limits():
         ContrastiveRefiner(SURFACE, ScriptedAgent(), max_concurrency=0)
     with pytest.raises(ValueError, match="max_evidence_chars"):
         ContrastiveRefiner(SURFACE, ScriptedAgent(), max_evidence_chars=10)
+    with pytest.raises(ValueError, match="min_lesson_observations"):
+        ContrastiveRefiner(SURFACE, ScriptedAgent(), min_lesson_observations=0)
 
 
 async def test_a_composed_bundle_equal_to_the_base_does_not_compete_twice(

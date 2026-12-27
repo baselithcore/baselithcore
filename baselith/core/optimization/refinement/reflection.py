@@ -205,24 +205,31 @@ def lesson_pattern(lesson: Lesson) -> Pattern:
     )
 
 
-async def prior_lessons(store: PatternStore | None, *, limit: int = 5) -> str:
+async def prior_lessons(
+    store: PatternStore | None, *, limit: int = 5, min_observations: int = 1
+) -> str:
     """Earlier refinement lessons, framed as data for a proposer; ``""`` if none.
 
     Only patterns of the ``refinement`` kind are read: the wiki's failure
     modes and answer strategies describe how to do a task, not how to edit a
-    configuration. Retired patterns are left out. A store that fails is logged and treated as
-    empty: lessons are an upgrade to a proposal, never a condition for one.
+    configuration. Promoted lessons come first, then the candidates learned at
+    least ``min_observations`` times, most-observed first; retired ones are
+    never shown. A store that fails is logged and treated as empty: lessons
+    are an upgrade to a proposal, never a condition for one.
     """
     if store is None:
         return ""
     try:
-        patterns = await store.list_patterns(
-            kind=PatternKind.REFINEMENT, limit=limit * 2
+        promoted = await store.list_patterns(
+            kind=PatternKind.REFINEMENT, status=PatternStatus.PROMOTED, limit=limit
+        )
+        candidates = await store.list_patterns(
+            kind=PatternKind.REFINEMENT, status=PatternStatus.CANDIDATE, limit=limit
         )
     except Exception as exc:  # the store is optional context, not a dependency
         logger.warning("refinement_prior_lessons_unavailable error=%s", exc)
         return ""
-    live = [p for p in patterns if p.status is not PatternStatus.RETIRED][:limit]
+    observed = [p for p in candidates if p.occurrences >= min_observations]
     return "\n\n".join(
         f"Lesson (observed {pattern.occurrences}x):\n"
         + frame(
@@ -230,5 +237,5 @@ async def prior_lessons(store: PatternStore | None, *, limit: int = 5) -> str:
             source=f"lesson:{pattern.id}",
             max_chars=_MAX_LESSON_CHARS,
         )
-        for pattern in live
+        for pattern in [*promoted, *observed][:limit]
     )

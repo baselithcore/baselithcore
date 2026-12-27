@@ -924,7 +924,7 @@ choice = await select_blind(
     fallback_label="current",                  # delivered if the judge fails
 )
 choice.label        # "revised" — your label, mapped back from the judge's id
-choice.decided_by   # "judge" | "single" | "fallback" | "none"
+choice.decided_by   # "judge" | "single" | "fallback" | "none" (the `DecidedBy` type)
 choice.why          # the criterion that decided it, and what cost the runner-up
 ```
 

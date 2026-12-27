@@ -308,14 +308,16 @@ and two for the record (each may spend one repair re-prompt). `report.llm_calls`
 counts the answers asked for, so it tops out at `6k + 2`. A bundle equal to the
 base is never re-run, and a composition that adopts a proposal whole reuses
 that proposal's run, so the real numbers are usually lower. `k` is capped at
-`MAX_K = 8`.
+`MAX_K = 8`. The two values of `mode` are the `Mode` type, exported next to
+the refiner.
 
-Two more constructor arguments shape a run:
+Three more constructor arguments shape a run:
 
 | Argument | Default | Effect |
 | --- | --- | --- |
 | `select_from` | `"mixed"` | `"mixed"` lets the runs of the unchanged bundle compete in the blind selection, so *no change* can win. `"finals"` chooses among the composed bundles only; with a single composed bundle that one is adopted without a judge. Any other value is refused |
 | `max_concurrency` | `4` | Task runs and model requests in flight at once |
+| `min_lesson_observations` | `1` | How many times a lesson must have been learned before a later refinement is shown it (see [Lessons carry over](#lessons-carry-over)) |
 
 ### When a part fails
 
@@ -384,9 +386,17 @@ pattern observed twice. The kind is its own on purpose: a lesson is about
 editing a configuration, so it is never primed into a loop nor distilled into
 a few-shot example, which is what the wiki's `failure_mode` and `strategy`
 patterns are for. The next refinement reads only `refinement` patterns and
-shows the most-observed live ones to its authors as hypotheses to re-check
-against the runs in front of them, never as facts. Without a store the lesson
-stays on the report.
+shows the live ones to its authors as hypotheses to re-check against the runs
+in front of them, never as facts. Without a store the lesson stays on the
+report.
+
+Which lessons are shown follows the wiki's own lifecycle: a lesson you
+promoted in the store is always shown, a retired one never, and a candidate
+once it has been learned `min_lesson_observations` times. The default of `1`
+shows a lesson learned once. Two refinements merge into one pattern only when
+they word the cue and the operation the same way, so a higher value keeps most
+one-off lessons out: use it when the authors are small models, whose single
+lessons are the weakest, and promote the lessons you have read and agree with.
 
 ### What it does not do
 

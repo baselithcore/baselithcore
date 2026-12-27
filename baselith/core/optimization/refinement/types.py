@@ -29,6 +29,7 @@ __all__ = [
     "Executor",
     "Lens",
     "Lesson",
+    "Mode",
     "Probe",
     "Proposal",
     "ProposedEdit",
@@ -46,6 +47,7 @@ Bundle = dict[str, str]
 #: so it is held to a plain identifier before it is accepted anywhere.
 _ON_DEMAND_NAME: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\-/]{0,79}")
 
+#: How a budget above one is spent: across independent attempts, or in rounds.
 Mode = Literal["parallel", "sequential"]
 
 
