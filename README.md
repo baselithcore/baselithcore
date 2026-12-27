@@ -35,7 +35,7 @@ Getting an agent to work in a demo is the easy part. Surviving a crash, staying 
          width="860">
   </a>
   <br>
-  <a href="https://docs.baselithcore.xyz/getting-started/overview-video/">Watch the 49-second overview</a> (no audio):
+  <a href="https://docs.baselithcore.xyz/getting-started/overview-video/">Watch the 49-second overview</a> (with sound and captions):
   durable execution, budgets and approvals, guardrails, observability, interoperability and compliance evidence.
 </p>
 
@@ -189,7 +189,7 @@ Start from a [good first issue](https://github.com/baselithcore/baselithcore/iss
 pick up a [help wanted](https://github.com/baselithcore/baselithcore/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22)
 or ask in [Discussions](https://github.com/baselithcore/baselithcore/discussions).
 [CONTRIBUTING.md](https://github.com/baselithcore/baselithcore/blob/main/CONTRIBUTING.md) covers setup and the quality gates every PR
-passes: 19,000+ tests behind an 85% branch-coverage floor, strict typing, and
+passes: 23,000+ tests behind an 85% branch-coverage floor, strict typing, and
 architecture and docs-consistency checks. See also
 [GOVERNANCE](https://github.com/baselithcore/baselithcore/blob/main/GOVERNANCE.md), [SUPPORT](https://github.com/baselithcore/baselithcore/blob/main/SUPPORT.md), [SECURITY](https://github.com/baselithcore/baselithcore/blob/main/SECURITY.md) and
 the [Code of Conduct](https://github.com/baselithcore/baselithcore/blob/main/CODE_OF_CONDUCT.md).

@@ -1,0 +1,41 @@
+WEBVTT
+Language: en
+
+00:00:00.350 --> 00:00:03.399
+Agents work in the demo. They break in production.
+
+00:00:03.450 --> 00:00:05.840
+BaselithCore is built to survive it.
+
+00:00:06.050 --> 00:00:09.691
+Kill a run halfway, and it resumes from its last checkpoint.
+
+00:00:09.691 --> 00:00:11.398
+No side effect repeats.
+
+00:00:11.650 --> 00:00:13.691
+Every request has a hard budget.
+
+00:00:13.691 --> 00:00:17.512
+Hit it, and the run stops. Risky actions need a person.
+
+00:00:17.950 --> 00:00:22.257
+Tool output is screened for injection. Code runs in a sandbox.
+
+00:00:22.850 --> 00:00:26.564
+Every step is traced, and you know what each model call costs.
+
+00:00:28.000 --> 00:00:32.039
+It plugs into the models, protocols and stores you already use.
+
+00:00:32.550 --> 00:00:36.683
+Turn on compliance, and the evidence is written while the system runs.
+
+00:00:37.000 --> 00:00:40.716
+A crew of two agents takes about a dozen lines of Python.
+
+00:00:43.050 --> 00:00:45.308
+Backed by twenty-three thousand tests.
+
+00:00:45.750 --> 00:00:48.752
+BaselithCore. Open source, and self-hosted.
