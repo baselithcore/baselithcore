@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import threading
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -92,9 +93,11 @@ class ToolOutputStore:
     """The full text of one run's cut tool outputs."""
 
     def __init__(self) -> None:
-        self._texts: dict[str, str] = {}
-        self._unscanned: dict[str, str] = {}  # ref -> the tool it came from
+        # ref -> the text, and the tool it came from until it has been scanned.
+        # One tuple, so a concurrent read never takes a raw text for a clean one.
+        self._entries: dict[str, tuple[str, str | None]] = {}
         self._size = 0
+        self._lock = threading.Lock()  # never held during a scan
 
     def keep(self, tool_name: str, text: str) -> str:
         """Keep ``text``; the reference to read it by.
@@ -105,13 +108,11 @@ class ToolOutputStore:
         text = text[:MAX_OUTPUT_CHARS]
         digest = hashlib.sha256(f"{tool_name}\0{text}".encode("utf-8", "replace"))
         ref = digest.hexdigest()[:12]
-        self._size += len(text) - len(self._texts.pop(ref, ""))
-        self._texts[ref] = text
-        self._unscanned[ref] = tool_name
-        while self._size > MAX_STORE_CHARS:
-            oldest = next(iter(self._texts))
-            self._size -= len(self._texts.pop(oldest))
-            self._unscanned.pop(oldest, None)
+        with self._lock:
+            self._size += len(text) - len(self._entries.pop(ref, ("", None))[0])
+            self._entries[ref] = (text, tool_name)
+            while self._size > MAX_STORE_CHARS:
+                self._size -= len(self._entries.pop(next(iter(self._entries)))[0])
         return ref
 
     def get(self, ref: str) -> str | None:
@@ -121,14 +122,17 @@ class ToolOutputStore:
         starts inside a hidden comment does not show that it is one. Reads run
         on the tool pool, so the scan does not hold the event loop.
         """
-        text = self._texts.get(ref)
-        source = self._unscanned.get(ref)
-        if text is None or source is None:
+        entry = self._entries.get(ref)
+        if entry is None:
+            return None
+        text, source = entry
+        if source is None:
             return text
         clean = tool_output.sanitize_tool_output(text, source=source)
-        self._size += len(clean) - len(text)
-        self._texts[ref] = clean
-        self._unscanned.pop(ref, None)
+        with self._lock:
+            if self._entries.get(ref) is entry:  # not dropped or replaced meanwhile
+                self._entries[ref] = (clean, None)
+                self._size += len(clean) - len(text)
         return clean
 
 

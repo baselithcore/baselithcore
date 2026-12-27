@@ -6,6 +6,7 @@ import asyncio
 import re
 import threading
 import tracemalloc
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import pytest
@@ -254,3 +255,37 @@ def test_a_word_found_everywhere_is_counted_not_collected() -> None:
     assert shown.startswith("300000 matches in 300000 characters.")
     assert shown.count("[at ") == output_recall._MAX_MATCHES
     assert peak < 5_000_000
+
+
+def test_two_reads_at_once_both_get_the_clean_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    together = threading.Barrier(2, timeout=10)
+
+    def scan(text: str, *, source: str) -> str:
+        together.wait()
+        return text.replace("bad", "")
+
+    monkeypatch.setattr(output_recall.tool_output, "sanitize_tool_output", scan)
+    store = ToolOutputStore()
+    ref = store.keep("t", "bad text")
+    with ThreadPoolExecutor(2) as pool:
+        assert list(pool.map(store.get, [ref, ref])) == [" text", " text"]
+    assert store._size == len(" text")
+
+
+def test_an_output_dropped_while_it_is_scanned_stays_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = ToolOutputStore()
+    monkeypatch.setattr(output_recall, "MAX_STORE_CHARS", 10)
+    ref = store.keep("t", "x" * 8)
+
+    def scan(text: str, *, source: str) -> str:
+        store.keep("other", "y" * 9)  # makes room by dropping the one being read
+        return text[:2]
+
+    monkeypatch.setattr(output_recall.tool_output, "sanitize_tool_output", scan)
+    assert store.get(ref) == "xx"
+    assert store.get(ref) is None
+    assert store._size == 9
