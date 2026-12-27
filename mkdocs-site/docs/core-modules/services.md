@@ -2508,14 +2508,16 @@ Three input shapes are recognised, in this order:
 
 | Shape | Example |
 | ----- | ------- |
-| Table (CSV or TSV) | a header naming a `question` and an `answer` column; the header decides the delimiter (`,`, `;` or tab), and a doubled quote in a quoted cell is one quote |
+| Table (CSV or TSV) | a header naming a `question` and an `answer` column, two separate ones (a title such as "Questions and answers" is not a table); the header decides the delimiter (`,`, `;` or tab), and a doubled quote in a quoted cell is one quote |
 | Labelled lines | `Q:` / `Question:` then `A:` / `Answer:`, optionally numbered or bulleted; a value runs to the next label; labels inside a code fence are content |
 | Markdown FAQ | a heading ending in `?` is the question, the text under it the answer |
 
 At most 5000 pairs are read from a document, a question over 1000 characters
 drops its pair, and an answer over 8000 characters is cut. A document with **no**
 recognisable pair yields no chunks and `ingest_document(chunking="qa")` refuses
-it, rather than quietly indexing a mis-formatted FAQ as prose. Parsing takes a time
+it, rather than quietly indexing a mis-formatted FAQ as prose. A table with a cell
+over 131072 characters, which is most often a quote that is never closed, is refused
+too, with the line its row starts at. Parsing takes a time
 proportional to the length of the document, whatever its lines contain.
 
 `QASplitter` follows the splitter interface (`split_text`, `split`), and

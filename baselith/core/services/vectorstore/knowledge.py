@@ -179,9 +179,15 @@ def _chunks_for(
         small = hierarchical_chunks(document_id, content, source_name)
         return small, len(small)
     if chunking == "qa":
-        from baselith.core.services.vectorstore.qa_splitter import qa_ingestion_chunks
+        from baselith.core.services.vectorstore.qa_splitter import (
+            UnreadableTableError,
+            qa_ingestion_chunks,
+        )
 
-        pairs = qa_ingestion_chunks(content)
+        try:
+            pairs = qa_ingestion_chunks(content)
+        except UnreadableTableError as exc:
+            raise IngestError(str(exc)) from exc
         if not pairs:
             raise IngestError(
                 "no question/answer pairs found: use 'Q:'/'A:' lines, a "
@@ -248,7 +254,7 @@ async def ingest_document(
 
     Raises:
         IngestError: Bad id, unknown mode, empty content, a ``qa`` document
-            with no pairs, or nothing was written.
+            with no pairs or an unreadable table, or nothing was written.
     """
     from baselith.core.services.vectorstore._stale_chunks import (
         delete_stale_tails,

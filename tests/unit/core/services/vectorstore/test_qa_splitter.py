@@ -197,3 +197,46 @@ def test_the_way_a_table_is_written_is_read_from_its_header(
 def test_a_doubled_quote_in_a_table_is_one_quote() -> None:
     (pair,) = parse_qa_pairs('question,answer\n"What is ""x""?",A letter.')
     assert pair.question == 'What is "x"?'
+
+
+@pytest.mark.parametrize(
+    "rows",
+    ["Why?," + "x" * 200_000, 'Why?,"' + "a line\n" * 30_000],
+    ids=["long-cell", "unclosed-quote"],
+)
+def test_a_table_with_an_unreadable_row_says_which_one(rows: str) -> None:
+    with pytest.raises(qa_splitter.UnreadableTableError, match="starts at line 5"):
+        parse_qa_pairs(f"\n\nquestion,answer\nHow?,So.\n{rows}")
+
+
+def test_labelled_lines_are_read_when_the_first_line_only_looks_like_a_table() -> None:
+    text = 'Question, answer\nQ: Why?\nA: Because.\n"' + "a line\n" * 30_000
+    (pair,) = parse_qa_pairs(text)
+    assert pair.question == "Why?"
+
+
+def test_a_table_with_old_mac_line_ends_is_read() -> None:
+    pairs = parse_qa_pairs("question,answer\rWhy?,Because.\rHow?,So.")
+    assert [(p.question, p.answer) for p in pairs] == [
+        ("Why?", "Because."),
+        ("How?", "So."),
+    ]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "# Questions and answers\n\n## Why?\nBecause.",
+        "Questions and answers\n\nQ: Why?\nA: Because.",
+        "Question & answer, 2026\nQ: Why?\nA: Because.",
+    ],
+    ids=["markdown", "labelled", "with-a-comma"],
+)
+def test_a_title_naming_both_is_not_a_table(text: str) -> None:
+    (pair,) = parse_qa_pairs(text)
+    assert (pair.question, pair.answer) == ("Why?", "Because.")
+
+
+def test_an_answer_column_may_mention_the_question() -> None:
+    (pair,) = parse_qa_pairs("Question,Answer to the question\nWhy?,Because.")
+    assert (pair.question, pair.answer) == ("Why?", "Because.")

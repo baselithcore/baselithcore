@@ -37,6 +37,7 @@ __all__ = [
     "MAX_QUESTION_CHARS",
     "QAPair",
     "QASplitter",
+    "UnreadableTableError",
     "parse_qa_pairs",
     "qa_ingestion_chunks",
 ]
@@ -87,6 +88,10 @@ def _keep(question: str, answer: str) -> QAPair | None:
     return QAPair(question, answer[:MAX_ANSWER_CHARS])
 
 
+class UnreadableTableError(ValueError):
+    """A question/answer table has a row that cannot be read."""
+
+
 def _dialect_of(header: str) -> dict[str, Any]:
     """How a table is written, read from its header, as ``csv.reader`` options.
 
@@ -110,20 +115,40 @@ def _parse_table(text: str) -> list[QAPair]:
     header = head[0].lower()
     if "question" not in header or "answer" not in header:
         return []
-    rows = csv.DictReader(io.StringIO(text.lstrip()), **_dialect_of(head[0]))
+    table = text.lstrip()
+    # ``newline=None``: ``csv`` refuses lines that end in a bare "\r".
+    rows = csv.DictReader(io.StringIO(table, newline=None), **_dialect_of(head[0]))
+    done = 0  # lines of the rows read so far
+    pairs: list[QAPair] = []
+    try:
+        q_key, a_key = _columns(rows)
+        done = rows.line_num
+        # One column named for both is a title: "Questions and answers".
+        if q_key is None or a_key is None or q_key == a_key:
+            return []
+        for row in rows:
+            done = rows.line_num
+            pair = _keep(row.get(q_key) or "", row.get(a_key) or "")
+            if pair is not None:
+                pairs.append(pair)
+            if len(pairs) >= MAX_PAIRS:
+                break
+    except csv.Error as exc:
+        above = len(text[: len(text) - len(table)].splitlines())
+        raise UnreadableTableError(
+            f"the table cannot be read: the row that starts at line {above + done + 1} "
+            f"has a cell over {csv.field_size_limit()} characters, or a quote that "
+            "is never closed"
+        ) from exc
+    return pairs
+
+
+def _columns(rows: csv.DictReader[str]) -> tuple[str | None, str | None]:
+    """The names of the question and the answer column, as the header has them."""
     fields = {(name or "").strip().lower(): name for name in rows.fieldnames or []}
     q_key = next((fields[n] for n in fields if "question" in n), None)
     a_key = next((fields[n] for n in fields if "answer" in n), None)
-    if q_key is None or a_key is None:
-        return []
-    pairs: list[QAPair] = []
-    for row in rows:
-        pair = _keep(row.get(q_key) or "", row.get(a_key) or "")
-        if pair is not None:
-            pairs.append(pair)
-        if len(pairs) >= MAX_PAIRS:
-            break
-    return pairs
+    return q_key, a_key
 
 
 def _parse_labelled(text: str) -> list[QAPair]:
@@ -202,11 +227,22 @@ def parse_qa_pairs(text: str) -> list[QAPair]:
     Returns:
         The pairs in document order, at most :data:`MAX_PAIRS`. Empty when no
         shape matches.
+
+    Raises:
+        UnreadableTableError: The text is a table with a row that cannot be
+            read, and no other shape matches.
     """
+    unreadable: UnreadableTableError | None = None
     for parser in (_parse_table, _parse_labelled, _parse_markdown_faq):
-        pairs = parser(text)
+        try:
+            pairs = parser(text)
+        except UnreadableTableError as exc:
+            unreadable = exc
+            continue
         if pairs:
             return pairs
+    if unreadable is not None:
+        raise unreadable
     return []
 
 
