@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import re
+import tracemalloc
 from typing import Any
 
 import pytest
 
 from baselith.core.agent import Agent
 from baselith.core.orchestration.tool_output import DEFAULT_TOOL_OUTPUT_MAX_CHARS
-from baselith.core.reasoning import output_recall
+from baselith.core.reasoning import output_recall, react_tool_gate
 from baselith.core.reasoning.history import _compact_entry
 from baselith.core.reasoning.output_recall import (
     READER_TOOL_NAME,
@@ -208,3 +209,34 @@ def test_the_oldest_output_makes_room(monkeypatch: pytest.MonkeyPatch) -> None:
     assert [store.get(ref) is None for ref in refs] == [True, False, False]
     assert store.keep("t", "c" * 10) == refs[2]  # the same text again: no growth
     assert store.get(refs[1]) is not None
+
+
+def test_keeping_an_output_does_not_scan_it_and_reading_it_back_does(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scanned: list[int] = []
+
+    def scan(text: str, *, source: str) -> str:
+        scanned.append(len(text))
+        return text
+
+    monkeypatch.setattr(react_tool_gate, "sanitize_tool_output", scan)
+    monkeypatch.setattr(output_recall.tool_output, "sanitize_tool_output", scan)
+    with recall_scope(ToolOutputStore()):
+        observation, _ = render_observation("report", "x" * 500_000)
+        ref = _REF.search(observation).group(1)  # type: ignore[union-attr]
+        render_observation(READER_TOOL_NAME, output_recall._read(ref))
+    assert len(scanned) == 2
+    assert max(scanned) <= DEFAULT_TOOL_OUTPUT_MAX_CHARS + 200
+
+
+def test_a_word_found_everywhere_is_counted_not_collected() -> None:
+    tracemalloc.start()
+    try:
+        shown = output_recall._passages("a" * 300_000, "a")
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert shown.startswith("300000 matches in 300000 characters.")
+    assert shown.count("[at ") == output_recall._MAX_MATCHES
+    assert peak < 5_000_000

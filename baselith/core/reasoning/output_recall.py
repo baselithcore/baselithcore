@@ -158,11 +158,12 @@ def keep_cut_output(tool_name: str, text: str) -> str:
     store = _STORE.get()
     if store is None:
         return ""
-    clean = tool_output.sanitize_tool_output(text, source=tool_name)
-    ref = store.keep(tool_name, clean)
+    # Kept as it came: every excerpt is scanned when it is read back, and a scan
+    # of the whole text here would hold the event loop.
+    ref = store.keep(tool_name, text)
     return (
         f'[INCOMPLETE OUTPUT, ref "{ref}": you were shown only its start and its end '
-        f"({len(clean[:MAX_OUTPUT_CHARS])} characters in full). What you are looking "
+        f"({min(len(text), MAX_OUTPUT_CHARS)} characters in full). What you are looking "
         f"for may be in the part left out. Before you say it is missing, call "
         f'{READER_TOOL_NAME} with ref "{ref}" and find set to a word to search for.]'
     )
@@ -180,20 +181,19 @@ def _excerpt_chars() -> int:
 
 def _passages(text: str, find: str) -> str:
     """The first places ``find`` occurs in ``text``, each with what surrounds it."""
-    found = list(re.finditer(re.escape(find), text, re.IGNORECASE))
-    if not found:
-        return f"No match in {len(text)} characters."
     around = max((_excerpt_chars() // _MAX_MATCHES - len(find)) // 2 - 20, 40)
     parts: list[str] = []
     end = -1
-    for match in found:
-        if match.start() < end:
-            continue  # already shown with the passage before it
-        if len(parts) == _MAX_MATCHES:
-            break
+    found = 0
+    for match in re.finditer(re.escape(find), text, re.IGNORECASE):
+        found += 1
+        if match.start() < end or len(parts) == _MAX_MATCHES:
+            continue  # shown with the passage before it, or only counted
         start, end = max(match.start() - around, 0), match.end() + around
         parts.append(f"[at {start}] {text[start:end]}")
-    return f"{len(found)} matches in {len(text)} characters.\n" + "\n".join(parts)
+    if not found:
+        return f"No match in {len(text)} characters."
+    return f"{found} matches in {len(text)} characters.\n" + "\n".join(parts)
 
 
 def _read(ref: str, find: str = "", offset: int = 0) -> str | SkillResult:

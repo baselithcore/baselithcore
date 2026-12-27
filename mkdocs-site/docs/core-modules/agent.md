@@ -630,7 +630,8 @@ from a position). Without the tool nothing is kept and nothing changes.
 - **It is bounded**: 2 million characters for one output, 8 million for the run. The
   oldest output is dropped first.
 - **It is still untrusted.** What is read back is scanned and put in the untrusted-output
-  envelope like any tool result.
+  envelope like any tool result. The full text is not scanned when it is kept, so a very
+  long output does not hold up other requests.
 - An agent with a tool contract must list `read_tool_output` in `allowed_tools`.
 
 The model decides whether to look, and a small one often does not. On questions whose
