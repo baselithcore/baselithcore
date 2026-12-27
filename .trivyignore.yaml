@@ -183,15 +183,18 @@ vulnerabilities:
       an unauthenticated client of that server can load any model. Fixed in
       5.25.0; the lock holds 4.57.6 (mineru) and 5.14.1 (huggingface).
       For 4.57.6 the block is the mineru cap (<5.0.0) argued above. For 5.14.1
-      a fix is reachable but not taken here: 5.25.0 requires
-      huggingface-hub>=2.4 (locked: 1.16.1), a major version of the client the
-      HuggingFace provider calls, and that move needs its own change and tests.
+      it is a cap in deepeval (the `evaluation` extra): transformers 5.25.0
+      requires huggingface-hub>=2.4, every 2.x of which requires click>=8.4.2,
+      while deepeval 4.3.7, the newest, still requires click<8.4.0. Forcing the
+      fix makes the lock resolve deepeval 2.9.3 and anthropic 0.49.0 whenever
+      the two extras are installed together (tried 2026-12-27).
       Reachability: the weakness is only in the server that command starts.
       Nothing in baselith/, scripts/, sdk/, deploy/, the Dockerfile or the
       compose files starts it or imports transformers.cli; the project uses
       transformers as a library, with model ids from deployment configuration.
-      At expiry: move the `huggingface` extra to transformers>=5.25.0 and
-      huggingface-hub 2.x, and keep this entry only for the mineru branch.
+      At expiry: if a deepeval release accepts click 8.4.2, move the
+      `huggingface` extra to transformers>=5.25.0 with huggingface-hub 2.x, and
+      keep this entry only for the mineru branch.
     expired_at: 2027-01-22
 
   # ----------------------------------------------------------------
