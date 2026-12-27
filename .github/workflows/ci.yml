@@ -324,17 +324,39 @@ jobs:
           # renders against ITS built-in default while kubeconform validates
           # against 1.29 — two different clusters, and a chart that renders a
           # deprecated apiVersion for the target would slip through.
+          # Every schema is fetched over the network, so a throttled or dropped
+          # request used to fail the job on a valid chart. Two guards: the cache
+          # is shared by both renders, so the second one reuses what the first
+          # fetched, and an attempt is repeated only when a schema could not be
+          # downloaded and nothing was found invalid. A real violation fails at
+          # once, and a download that keeps failing still fails the job.
+          mkdir -p /tmp/kubeconform-schemas
           validate() {
+            local attempt
             helm template baselithcore deploy/helm/baselithcore \
-              --kube-version 1.29.0 "$@" \
-              | /tmp/kubeconform \
+              --kube-version 1.29.0 "$@" > /tmp/rendered.yaml
+            for attempt in 1 2 3 4; do
+              if /tmp/kubeconform \
                   -strict \
                   -summary \
                   -ignore-missing-schemas \
+                  -cache /tmp/kubeconform-schemas \
                   -kubernetes-version 1.29.0 \
                   -schema-location default \
                   -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
-                  -
+                  /tmp/rendered.yaml > /tmp/kubeconform.log 2>&1; then
+                cat /tmp/kubeconform.log
+                return 0
+              fi
+              cat /tmp/kubeconform.log
+              grep -q 'failed downloading schema' /tmp/kubeconform.log || return 1
+              grep -q 'Invalid: 0,' /tmp/kubeconform.log || return 1
+              if [ "$attempt" -lt 4 ]; then
+                echo "Schema download failed (attempt $attempt of 4), retrying in $((attempt * 15))s"
+                sleep "$((attempt * 15))"
+              fi
+            done
+            return 1
           }
           validate
           validate -f deploy/helm/baselithcore/values-production.yaml
