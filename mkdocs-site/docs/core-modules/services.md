@@ -3569,6 +3569,11 @@ structure. The selection is controlled by `DOCUMENTS_PDF_READER`:
 - `pypdf`: force the previous reader path.
 - `docling`: require Docling for PDFs and skip files that cannot be parsed by it.
 
+On macOS the reader runs Docling's models on the CPU: its layout model does not
+work on Apple's GPU, which Docling would pick on its own. Set `DOCLING_DEVICE`
+(`auto`, `cpu`, `mps`, `cuda`, `cuda:N`) to choose the device yourself. On other
+systems the choice stays with Docling.
+
 When Docling is active, the reader sends structured chunks to the vector store
 instead of only raw full-document text. Each chunk keeps page numbers, headings,
 provenance, original text, and a compact same-page context window. The embedding

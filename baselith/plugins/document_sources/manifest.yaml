@@ -1,5 +1,5 @@
 name: document-sources
-version: 0.3.0
+version: 0.3.1
 description: Filesystem, web, Notion, OCR (MinerU/Tesseract) and document ingestion
   sources for indexing workflows
 author: Baselith
@@ -37,5 +37,5 @@ permissions:
   - NOTION_API_TOKEN
   filesystem:
   - '*'
-integrity_sha256: 3a9686afb1580c2929bcfd60e853b4030ea0e99541bfa11267e8ab6f04951e6d
+integrity_sha256: abe3f2eac92d4ef2d819d58322b6cfd0b07a6fdf75d86471920b1d74c202c9cd
 hash_surface_version: 5

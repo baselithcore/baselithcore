@@ -12,6 +12,9 @@ os.environ["SECRET_KEY"] = (
     "super-secret-key-for-testing-purpose-only-with-at-least-thirty-two-chars"
 )
 os.environ["ALLOW_ORIGINS"] = '["http://testserver"]'
+# Tokens are bound to this address when it is set, so one in the developer's
+# ``.env`` refuses every token a test signs without an issuer.
+os.environ["APP_BASE_URL"] = ""
 
 # === Deterministic LLM posture for the whole suite ===
 # The suite used to inherit the developer's own ``.env``: whichever provider,
