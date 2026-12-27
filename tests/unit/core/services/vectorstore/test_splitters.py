@@ -212,7 +212,7 @@ class TestPythonCodeSplitter:
             pytest.param("x = " + "[" * 5000 + "]" * 5000, id="nested-list"),
             pytest.param("x = a" + ".b" * 100_000, id="attribute-chain"),
             pytest.param("x = 1" + " + 1" * 100_000, id="operator-chain"),
-            pytest.param("f" + "()" * 50_000, id="call-chain"),
+            pytest.param("f" + "()" * 200_000, id="call-chain"),
             pytest.param("x = " + "-" * 200_000 + "1", id="unary-chain"),
             pytest.param("x = 1\x00\n", id="nul-byte"),
         ],
