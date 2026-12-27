@@ -172,6 +172,48 @@ vulnerabilities:
     expired_at: 2027-01-08
 
   # ----------------------------------------------------------------
+  # transformers' own model server — never started by this project
+  # ----------------------------------------------------------------
+  - id: CVE-2026-145808
+    paths:
+      - uv.lock
+      - "**/site-packages/transformers-*.dist-info/METADATA"
+    statement: >-
+      The `transformers serve` command does not enforce its force_model pin, so
+      an unauthenticated client of that server can load any model. Fixed in
+      5.25.0; the lock holds 4.57.6 (mineru) and 5.14.1 (huggingface).
+      For 4.57.6 the block is the mineru cap (<5.0.0) argued above. For 5.14.1
+      a fix is reachable but not taken here: 5.25.0 requires
+      huggingface-hub>=2.4 (locked: 1.16.1), a major version of the client the
+      HuggingFace provider calls, and that move needs its own change and tests.
+      Reachability: the weakness is only in the server that command starts.
+      Nothing in baselith/, scripts/, sdk/, deploy/, the Dockerfile or the
+      compose files starts it or imports transformers.cli; the project uses
+      transformers as a library, with model ids from deployment configuration.
+      At expiry: move the `huggingface` extra to transformers>=5.25.0 and
+      huggingface-hub 2.x, and keep this entry only for the mineru branch.
+    expired_at: 2027-01-22
+
+  # ----------------------------------------------------------------
+  # pillow 13.0.0 — the latest release, no patched version
+  # ----------------------------------------------------------------
+  - id: CVE-2026-137940
+    paths:
+      - uv.lock
+      - "**/site-packages/pillow-*.dist-info/METADATA"
+    statement: >-
+      Pillow's ImageMath divides INT32_MIN by -1 without a guard, which kills
+      the process. The structural block: 13.0.0 is the newest release and
+      GHSA-rr9w-vmjp-9cg9 names no patched version, so there is nothing to
+      re-lock to. Reachability: it takes a program that evaluates an ImageMath
+      division or modulo by -1 on a 32-bit integer image. Nothing in this
+      repository imports ImageMath, and no other package installed with the
+      extras does either (searched in site-packages); opening, converting and
+      resizing an image, which is what the OCR readers do, does not go through
+      it. At expiry: re-lock to the first patched release.
+    expired_at: 2027-01-22
+
+  # ----------------------------------------------------------------
   # accelerate 1.14.0 — present only with the `huggingface` extra installed
   # ----------------------------------------------------------------
   - id: CVE-2026-69112
