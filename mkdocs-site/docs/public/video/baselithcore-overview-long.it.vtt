@@ -1,0 +1,116 @@
+WEBVTT
+Language: it
+
+00:00:00.250 --> 00:00:02.825
+L'agente cade a metà ordine, riparte
+
+00:00:02.825 --> 00:00:04.916
+e il cliente paga due volte.
+
+00:00:05.350 --> 00:00:09.150
+BaselithCore è un framework open source per agenti AI.
+
+00:00:09.300 --> 00:00:12.550
+I tuoi plugin, un core e l'infrastruttura che hai già.
+
+00:00:12.550 --> 00:00:16.200
+Ogni esecuzione è controllata in ingresso e in uscita.
+
+00:00:16.350 --> 00:00:19.837
+Un plugin aggiunge agenti, rotte, tool e schermate.
+
+00:00:19.950 --> 00:00:22.685
+Modifica un plugin firmato, e non verrà caricato.
+
+00:00:22.950 --> 00:00:24.846
+E mantiene la sua licenza.
+
+00:00:25.350 --> 00:00:27.790
+Gli agenti usano i tool con MCP
+
+00:00:27.790 --> 00:00:29.751
+e si parlano tra loro con A2A.
+
+00:00:30.400 --> 00:00:33.374
+Un file di workflow, quattro modi per avviarlo.
+
+00:00:34.400 --> 00:00:37.777
+Oltre venti agentic pattern, pronti da importare.
+
+00:00:38.200 --> 00:00:41.500
+Questo valuta ogni opzione e segue la migliore.
+
+00:00:42.300 --> 00:00:44.790
+Descrivi gli agenti, dai a ognuno un compito
+
+00:00:44.790 --> 00:00:46.350
+e falli lavorare in squadra.
+
+00:00:47.350 --> 00:00:48.920
+La memoria ha tre livelli.
+
+00:00:48.920 --> 00:00:52.149
+Ciò che conta scende, e torna quando lo chiedi.
+
+00:00:52.350 --> 00:00:55.608
+Le risposte vengono dai tuoi documenti e citano la fonte.
+
+00:00:56.350 --> 00:00:58.657
+Grafo, cache e coda: un livello ciascuno.
+
+00:00:59.450 --> 00:01:01.844
+E i dati di ogni tenant restano separati.
+
+00:01:02.400 --> 00:01:05.244
+Ora interrompi il processo a metà di un ordine.
+
+00:01:05.750 --> 00:01:06.825
+Uno nuovo riprende.
+
+00:01:06.825 --> 00:01:08.780
+La carta è addebitata una volta.
+
+00:01:09.350 --> 00:01:12.236
+Riavvolgi un'esecuzione e prova un'altra strada.
+
+00:01:13.300 --> 00:01:16.246
+Se il modello non risponde, tocca al successivo.
+
+00:01:17.350 --> 00:01:20.034
+Se un'esecuzione supera il budget, si ferma.
+
+00:01:21.350 --> 00:01:23.623
+Un'azione rischiosa aspetta una persona.
+
+00:01:24.050 --> 00:01:26.102
+Dai l'ok, e prosegue.
+
+00:01:26.350 --> 00:01:28.965
+Un agente può pagare solo quanto hai firmato.
+
+00:01:30.400 --> 00:01:32.335
+L'output di un tool è solo un dato.
+
+00:01:32.335 --> 00:01:34.206
+Gli ordini nascosti si notano.
+
+00:01:34.350 --> 00:01:36.553
+Altera il registro, e si vede.
+
+00:01:37.050 --> 00:01:39.908
+Segue anche le scadenze di quattro leggi UE.
+
+00:01:40.350 --> 00:01:42.800
+Ogni passo è tracciato, con il suo costo.
+
+00:01:44.350 --> 00:01:47.326
+Un'esecuzione reale diventa un test per la prossima.
+
+00:01:48.200 --> 00:01:51.282
+Lo sostengono oltre ventitremila test.
+
+00:01:51.750 --> 00:01:52.680
+BaselithCore.
+
+00:01:52.680 --> 00:01:54.807
+Installalo, e prova a romperlo.

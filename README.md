@@ -31,12 +31,15 @@ Getting an agent to work in a demo is the easy part. Surviving a crash, staying 
 <p align="center">
   <a href="https://docs.baselithcore.xyz/getting-started/overview-video/">
     <img src="https://raw.githubusercontent.com/baselithcore/baselithcore/main/media/baselithcore-overview-poster.jpg"
-         alt="Play the BaselithCore overview video. Title card: Agents work in the demo. They break in production."
+         alt="Play the BaselithCore overview. One runtime. Many agents."
          width="860">
   </a>
   <br>
-  <a href="https://docs.baselithcore.xyz/getting-started/overview-video/">Watch the 49-second overview</a> (with sound and captions):
-  durable execution, budgets and approvals, guardrails, observability, interoperability and compliance evidence.
+  <a href="https://docs.baselithcore.xyz/getting-started/overview-video/"><strong>Watch the 90-second overview</strong></a> · English and Italian captions
+  <br>
+  Follow order A-7 as agents compete for the job, compare delivery plans and recover from a crash without charging twice.
+  <br>
+  <a href="https://docs.baselithcore.xyz/getting-started/overview-video/#try-the-overview-demo">Run the Python demo</a> without a model key.
 </p>
 
 > **Stable since 1.0.** The public `baselith` API follows Semantic Versioning:

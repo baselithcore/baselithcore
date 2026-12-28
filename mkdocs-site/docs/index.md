@@ -73,6 +73,8 @@ asyncio.run(main())
 
 ## What you get
 
+[Watch the 90-second overview](getting-started/overview-video.md) to follow one order through a self-hosted team of agents, from plugin setup and task assignment to crash recovery and human approval. [Run the examples](getting-started/overview-video.md#try-the-overview-demo) without a model key.
+
 Getting an agent to work in a demo is the easy part. Surviving a crash, staying inside a budget, treating tool output as untrusted and leaving evidence of what happened is what every team ends up writing again. BaselithCore builds those properties into the runtime:
 
 <div class="feature-grid" markdown>
