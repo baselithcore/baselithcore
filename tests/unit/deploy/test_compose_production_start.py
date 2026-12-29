@@ -100,6 +100,18 @@ def test_the_env_template_never_blanks_the_token_identity() -> None:
     assert "\n  APP_BASE_URL\n" in PREFLIGHT.read_text(encoding="utf-8")
 
 
+def test_the_api_looks_for_the_database_compose_creates() -> None:
+    """Unset, the app looks for `baselith` as `baselith`; compose creates another."""
+    lines = ENV_PRODUCTION.read_text(encoding="utf-8").splitlines()
+    created = dict(
+        item.split("=", 1)
+        for item in _service("postgres")["environment"]
+        if "=" in item
+    )
+    assert f"DB_NAME={created['POSTGRES_DB']}" in lines
+    assert f"DB_USER={created['POSTGRES_USER']}" in lines
+
+
 def test_the_append_only_file_is_opt_in() -> None:
     """On by default it would empty every volume that only holds a snapshot."""
     args = next(
