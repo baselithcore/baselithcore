@@ -52,19 +52,37 @@ class _SyncPool:
         self.closed = True
 
 
-async def test_close_open_pools_closes_plugin_pools_of_both_kinds() -> None:
-    a, s, done = _AsyncPool(), _SyncPool(), _AsyncPool()
+@pytest.fixture
+def pool_types() -> tuple[type[_AsyncPool], type[_SyncPool]]:
+    """Pool classes of this test alone.
+
+    The teardown finds pools by type across the whole process, so with shared
+    classes a pool another test left open would be counted here too.
+    """
+    return type("AsyncPool", (_AsyncPool,), {}), type("SyncPool", (_SyncPool,), {})
+
+
+async def test_close_open_pools_closes_plugin_pools_of_both_kinds(
+    pool_types: tuple[type[_AsyncPool], type[_SyncPool]],
+) -> None:
+    async_pool, sync_pool = pool_types
+    a, s, done = async_pool(), sync_pool(), async_pool()
     done.closed = True
-    n = await td.close_open_pools(1, async_type=_AsyncPool, sync_type=_SyncPool)
+    n = await td.close_open_pools(1, async_type=async_pool, sync_type=sync_pool)
     assert n == 2 and a.closed and s.closed
     assert s.thread != threading.current_thread().name  # never on the loop
 
 
-async def test_a_pool_that_will_not_close_does_not_hold_the_run() -> None:
-    stuck, fine = _AsyncPool(hangs=True), _AsyncPool()
-    started = time.monotonic()
-    await td.close_open_pools(0.1, async_type=_AsyncPool, sync_type=_SyncPool)
-    assert time.monotonic() - started < 5
+async def test_a_pool_that_will_not_close_does_not_hold_the_run(
+    pool_types: tuple[type[_AsyncPool], type[_SyncPool]],
+) -> None:
+    async_pool, sync_pool = pool_types
+    stuck, fine = async_pool(hangs=True), async_pool()
+    # The stuck pool holds for an hour. The bound is generous because it also
+    # covers two walks over every object of the test process, which take seconds
+    # on a loaded CI runner.
+    async with asyncio.timeout(30):
+        await td.close_open_pools(0.1, async_type=async_pool, sync_type=sync_pool)
     assert fine.closed and not stuck.closed
 
 
@@ -107,7 +125,9 @@ def test_a_stuck_executor_thread_is_not_waited_for_minutes() -> None:
     started = time.monotonic()
     try:
         assert td.run_bounded(main(), grace=0.2) == 0
-        assert time.monotonic() - started < 10  # asyncio.run: up to 300 s
+        # The thread waits 60 s, and asyncio.run would wait for it. Generous for
+        # the reason given above: the teardown walks every object first.
+        assert time.monotonic() - started < 30
     finally:
         release.set()
         _drain()
