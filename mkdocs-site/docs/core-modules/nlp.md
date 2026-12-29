@@ -18,7 +18,7 @@ baselith/core/nlp/
 
 ## spaCy Pipeline
 
-The spaCy integration uses a **lazy, cached loader** — the model is only loaded on first use and cached for the lifetime of the process.
+The spaCy integration uses a **lazy, cached loader** — the model is only loaded on first use and cached for the lifetime of the process. The library itself is imported at that moment too, because it brings torch with it: a process that reads no document pays for neither.
 
 ```python
 from baselith.core.nlp.spacy_utils import get_spacy_pipeline, is_spacy_available, extract_spacy_metadata
