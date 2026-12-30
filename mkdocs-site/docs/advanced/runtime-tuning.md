@@ -25,10 +25,11 @@ pass. All knobs are opt-out where a safe default exists.
 | `BASELITH_MEMORY_HYBRID_RECALL` | `true` | Memory | Fuse dense (cosine) recall with a BM25 keyword pass via RRF (see below). Set to `false` for the legacy pure-cosine path. |
 | `BASELITH_MEMORY_TTL_ENFORCE` | `true` | Memory | Enforce `TierConfig.ttl_seconds`: expired MTM/LTM items are swept during consolidation/compression and via `purge_expired()`. Set to `false` for legacy capacity-only eviction. |
 | `BASELITH_REACT_HISTORY_MAX_TOKENS` | `8000` | Agent loop | Token budget for ReAct loop history (`baselith/core/reasoning/history.py`): beyond it, the oldest thoughts/observations are deterministically collapsed to head-excerpts (newest turns stay intact) so long runs have bounded prompt cost and never overflow the context window. `0` disables compaction. With `ORCHESTRATOR_COMPACTION_SUMMARIZE=true` the native loop first condenses older complete turns into one untrusted summary turn (one LLM call, falls back to the deterministic pass on failure). |
+| `BASELITH_REACT_HISTORY_LOW_WATER` | `1.0` | Agent loop | Fraction of `BASELITH_REACT_HISTORY_MAX_TOKENS` a compaction pass trims down to. At `1.0` a pass stops at the budget, so once a run's history is full it is trimmed again on every turn and the prompt-cache prefix is rewritten each time. A value below `1.0` (for example `0.6`) trims further in one pass and leaves the prefix unchanged for the turns that follow, at the price of shortening older tool results sooner. Values outside `(0, 1]` read as `1.0`. |
 | `BASELITH_SCRATCHPAD_TTL_SECONDS` | `86400` | Memory | Sliding TTL for `RedisScratchpadBackend` threads (refreshed on write). `0` disables expiry. |
 | `BASELITH_MEMORY_DECAY_PRUNE` | `false` | Memory | Run relevance-decay pruning (`RelevanceCalculator`: exponential age decay × importance) during maintenance sweeps — items past `max_age_days` or under `pruning_threshold` are evicted from MTM/LTM. `prune_low_relevance()` stays callable directly either way. |
 | `BASELITH_MEMORY_RERANK` | `false` | Memory | Cross-encoder re-ordering of recalled top-k (reuses the chat reranker). Off by default: heavy optional dependency + hot-path latency. Fail-open; order-only (never changes which k items return). |
-| `BASELITH_CACHE_XFETCH_BETA` | `1.0` (on) | Cache | XFetch probabilistic early refresh on `RedisTTLCache`: as an entry nears expiry, one caller probabilistically recomputes it *before* the TTL lapses while everyone else keeps being served — no synchronized cold key. `1.0` is the canonical setting; higher = earlier refreshes, lower = later; `0` disables. |
+| `BASELITH_CACHE_XFETCH_BETA` | `1.0` (on) | Cache | XFetch probabilistic early refresh on `RedisTTLCache`: as an entry nears expiry, one caller probabilistically recomputes it *before* the TTL lapses while everyone else keeps being served — no synchronized cold key. `1.0` is the canonical setting; higher = earlier refreshes, lower = later; `0` disables. Does not apply to conversation history: that cache is always built with early refresh off, because a turn that reads an early miss has nothing to recompute the history from (see [Chat › Conversation History](../core-modules/chat.md#conversation-history)). |
 | `CACHE_CROSS_WORKER_SINGLE_FLIGHT` | `false` | Cache | Opt-in **cross-worker** coalescing of cache-miss fills: one worker per key computes via a Redis `SET NX EX` lock; the others read the winner's value back out of the shared cache. Only takes effect where the backing cache is genuinely shared (Redis); fail-open to in-process coalescing when Redis is unreachable (see below). |
 | `BASELITH_SWARM_MAX_SUBTASKS` | `4` | Swarm | Hard cap on model-emitted sub-tasks per decomposition — bounds the dynamic agents and parallel executions a single LLM completion can spawn (the "2-4" in the prompt is advisory only). Min 1. |
 | `INDEX_BATCH_SIZE` | `32` | Indexing | Documents accumulated before a single `vectorstore.index()` call during bulk ingestion — one embedding pass + one bulk upsert per batch instead of a round-trip per document. Min 1. |
@@ -88,7 +89,9 @@ conversation that has filled its history window set `CHAT_HISTORY_TRIM_STEP` (se
 the context window, keeping a **head and a tail** (the payload framing and the
 trailing status/error) and replacing the middle with a `… [truncated N chars] …`
 marker. The cut is deterministic so replayed trajectories stay stable. Wired into
-the ReAct observation path; reusable for any handler that renders tool output.
+the ReAct observation path; reusable for any handler that renders tool output. An
+agent that needs the middle back can be given `tool_output_reader()`
+([Agent › Reading the part of an output that was cut](../core-modules/agent.md#reading-the-part-of-an-output-that-was-cut)).
 
 ## Hybrid memory recall
 
@@ -117,9 +120,13 @@ validation errors add an `errors` array.
 
 ## Rate-limit response headers
 
-A `429 Too Many Requests` now carries the IETF `RateLimit-Limit`,
-`RateLimit-Remaining`, `RateLimit-Reset` and standard `Retry-After` headers
-(the reset seconds come from the same atomic Redis round trip). Rate-limit keys
+A `429 Too Many Requests` carries `RateLimit-Limit`, `RateLimit-Remaining`,
+`RateLimit-Reset` and the standard `Retry-After` header (the reset seconds come
+from the same atomic Redis round trip). `Retry-After` is the authoritative
+signal; the three `RateLimit-*` names are those of the early revisions of the
+IETF rate-limit header draft (not its current structured fields) and are sent
+on `429` only, never on a successful response. All four are CORS-exposed to
+browser clients. Rate-limit keys
 are **tenant-scoped** (`{tenant}:{role}:…`) so buckets never collide across
 tenants and per-tenant policies can be layered on later.
 
@@ -228,7 +235,8 @@ can no longer outlive the request deadline. An overrun cancels the underlying
 call and raises `BudgetExceededError("max_seconds")` — the same signal the
 loop's `tick()` raises. Outside an orchestrated request (no ambient budget or
 no `max_seconds`) nothing changes. The static SDK timeout
-(`LLM_REQUEST_TIMEOUT`, default 120 s) still applies as the outer bound, and
+(`LLM_REQUEST_TIMEOUT`, default 120 s) still applies as the outer bound (for
+Anthropic, whose replies are read as a stream, it bounds each silence), and
 now covers **all** providers: Ollama and HuggingFace clients previously had no
 deadline and could pin a worker on a hung local server.
 
@@ -367,8 +375,9 @@ platform on a runner of that architecture.
 
 The image precompiles the application tree (`python -m compileall
 --invalidation-mode checked-hash`) — pip already ships bytecode for
-site-packages, but `baselith/core/` and `plugins/` are copied as source and every
-worker recompiled them on boot. Hash-checked `.pyc` files stay valid
+site-packages, but the application itself (`backend.py` and the whole `baselith`
+package, its facade included) is copied as source and every worker recompiled it
+on boot. Hash-checked `.pyc` files stay valid
 regardless of mtimes and are re-validated against the source, so a bind-mounted
 edit in development is never served from a stale cache.
 

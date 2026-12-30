@@ -131,10 +131,20 @@ cache rates still prices correctly.
 A row may also **override** a derivation by naming the rate, and one in
 `DEFAULT_PRICING` does: `claude-fable-5-1` carries
 `cache_read_usd_per_million=0.25` against a `$10` input rate — `0.025 ×`, not
-the derived `0.1 ×`. The derivation is right for the Opus, Sonnet and Haiku
-families and wrong here, and it billed **four times** the published rate, on
-the term that dominates an agent loop (whose prefix is cached by design) and on
-the number the tenant budget gate aborts against.
+the derived `0.1 ×`. The derivation is wrong there, and it billed **four
+times** the published rate, on the term that dominates an agent loop (whose
+prefix is cached by design) and on the number the tenant budget gate aborts
+against. Several rows now name their own cache-read rate:
+
+| Row | Input / output (USD per 1M) | Cache read |
+|---|---|---|
+| `claude-opus-5-5`, `claude-opus-5-6` | 4 / 20 | 0.20 (`0.05 ×`) |
+| `claude-fable-5-2`, `claude-mythos-5-2` | 8 / 40 | 0.20 (`0.025 ×`) |
+| `claude-fable-5-1`, `claude-mythos-5-1` | 10 / 50 | 0.25 (`0.025 ×`) |
+| `claude-sonnet-5-5`, `claude-sonnet-5-6` | 2 / 10 | 0.10 (`0.05 ×`) |
+
+Cache writes keep the derived `1.25 ×` input (5-minute cache) and batch the
+`0.5 ×` multiplier on every row.
 
 A model missing from the table is priced at `UNKNOWN_PRICE`, deliberately
 high, so a tenant budget gate aborts an agent loop on it rather than under-charging.
@@ -149,6 +159,19 @@ same row: a longer id such as `claude-sonnet-5-5` otherwise inherits the
 settings of its shorter `claude-sonnet-5` prefix, including a forced
 `tool_choice` that the newer model rejects.
 
+Rows are keyed by the bare first-party id, and a decorated spelling of the
+same model prices as that row. `get_price` strips a vendor prefix the same way
+the capability table does (the two share `normalise_model_id`), so Bedrock's
+`us.anthropic.claude-opus-5-v1:0` and `anthropic.claude-sonnet-5-5-v1:0`
+resolve to their rows instead of `UNKNOWN_PRICE`, and so does the Gemini API's
+resource spelling (`models/gemini-3.8-flash`). After the row id it accepts
+only a release date (`-20251001`, or Vertex's `@20251001`) and a Bedrock
+version (`-v1:0`). A further version segment is a different model:
+`claude-sonnet-5-7` does not price as `claude-sonnet-5` and stays unpriced
+until it has a row. The rows are first-party list prices, and a partner
+platform (Bedrock, Vertex) can bill differently. To use its rates, pass a
+`table=` with a row for the decorated id; an exact key always wins.
+
 A row can carry a second rate card chosen by prompt length. `claude-haiku-5-5`
 bills 0.10 USD input and 0.50 USD output per million tokens for a prompt of up
 to 100,000 tokens, and 0.50 USD and 2.50 USD for the whole request when the
@@ -157,11 +180,109 @@ a mostly cached prompt is still a long one, and a prompt of exactly 100,000
 tokens still bills the cheap card. A reader that shows one flat rate, such as a
 price list, shows the cheap card; `estimate` and `estimate_cost` apply the tier.
 
-`claude-mythos-5-1` deliberately keeps the derived rate: its cache-read price
-was left open at launch and is not published. Over-charging closes a budget
-early, which an operator sees and can raise; under-charging overspends a cap
-silently. When a rate is unknown, the derivation is the safe direction to be
-wrong in.
+**OpenAI rows.** The table prices the OpenAI text models at their Standard-tier
+list rates (USD per 1M tokens), read from OpenAI's pricing page on 2026-12-22 by
+two independent readers that agreed on every row. A request over 272,000 input
+tokens (cached input counted) bills the whole request, output included, on the
+Long card; the families that publish none have a single card.
+
+| Row | Input / output | Cache read | Long card (over 272,000) |
+|---|---|---|---|
+| `gpt-6.3-astra`, `gpt-6.2-astra` | 8 / 40 | 0.40 | 16 / 60, cache 0.80 |
+| `gpt-6-astra` | 10 / 50 | 1.00 | 20 / 75, cache 2.00 |
+| `gpt-6.2-sol`, `gpt-6.1-sol` | 2 / 10 | 0.10 | 4 / 15, cache 0.20 |
+| `gpt-6-sol` | 2 / 10 | 0.20 | 4 / 15, cache 0.40 |
+| `gpt-6.1-terra` | 1 / 5 | 0.05 | 2 / 7.50, cache 0.10 |
+| `gpt-6-luna` | 0.10 / 0.50 | 0.01 | 0.20 / 0.75, cache 0.02 |
+| `gpt-5.6-sol`, `gpt-5.5` | 5 / 30 | 0.50 | 10 / 45, cache 1.00 |
+| `gpt-5.6-terra` | 2 / 12 | 0.20 | 4 / 18, cache 0.40 |
+| `gpt-5.6-luna` | 0.20 / 1.20 | 0.02 | 0.40 / 1.80, cache 0.04 |
+| `gpt-5.4` | 2.50 / 15 | 0.25 | 5 / 22.50, cache 0.50 |
+| `gpt-5.5-pro`, `gpt-5.4-pro` | 30 / 180 | derived | 60 / 270 |
+| `gpt-5.4-mini` | 0.75 / 4.50 | 0.075 | none |
+| `gpt-5.4-nano` | 0.20 / 1.25 | 0.02 | none |
+| `gpt-5.2` | 1.75 / 14 | 0.175 | none |
+| `gpt-5.2-pro` | 21 / 168 | derived | none |
+| `gpt-5.1` | 1.25 / 10 | 0.125 | none |
+| `gpt-4.1` | 2 / 8 | 0.50 | none |
+| `gpt-4.1-mini` | 0.40 / 1.60 | 0.10 | none |
+| `gpt-4o` | 2.50 / 10 | 1.25 | none |
+| `gpt-4o-mini` | 0.15 / 0.60 | 0.075 | none |
+
+The cache-read rate is not a tenth of input on every row, which is why each row
+names it: `gpt-4o` and `gpt-4o-mini` charge half the input rate and `gpt-4.1` a
+quarter, where the derived default under-charged the cached part of a prompt
+five- and 2.5-fold. The pro models show a dash for the cached-input rate on the
+vendor's page and keep the derived default. What is not modelled errs low: Fast
+and Ultrafast processing are dearer, and regional processing adds 10%; cache
+writes keep the derived `1.25 ×`, which no OpenAI provider path reports. Batch
+and Flex are half price on both cards, the default `0.5 ×` multiplier.
+`gpt-5` is not on the current list; its older row stays, on the dear side,
+until an operator shows the id is retired. The cyber, law, healthcare and
+rosalind configs, `chat-latest` and fine-tuned snapshots have no row, and an
+`ft:` id never prices from its base model. OpenAI's dated ids are exact rows,
+not a suffix rule: `gpt-4o-2024-08-06`, `gpt-4o-mini-2024-07-18`,
+`gpt-4.1-2025-04-14` and `gpt-4.1-mini-2025-04-14`, the four the vendor's
+fine-tuning list names, bill at their alias's card, and any other dated id
+(`gpt-4o-2024-11-20`, `gpt-5.5-2026-04-23`) stays unpriced until it has a row.
+Snapshots of one family have been priced apart (`gpt-4o-2024-05-13` charged
+twice the input rate of `gpt-4o-2024-08-06`), so pricing any dated id as its
+alias could under-estimate where a budget gate cannot see it.
+
+**Gemini rows.** The table prices the current Gemini text models at their
+Standard-tier list rates (USD per 1M tokens; the output rate already includes
+thinking tokens), read from Google's pricing page on 2026-12-20 and read again
+on 2026-12-22, when every row agreed:
+
+| Row | Input / output | Cache read |
+|---|---|---|
+| `gemini-4-carbon` | 4 / 20 | 0.20 (`0.05 ×`) |
+| `gemini-4-neon` | 3 / 15 | 0.15 (`0.05 ×`) |
+| `gemini-4-hydrogen`, `gemini-helium` | 1.50 / 7.50 | 0.075 (`0.05 ×`) |
+| `gemini-3.8-flash`, `gemini-3.6-flash` | 1.50 / 7.50 | 0.15 |
+| `gemini-3.5-flash-lite` | 0.30 / 2.50 | 0.03 |
+| `gemini-3.1-flash-lite` | 0.25 / 1.50 | 0.025 |
+| `gemini-3.1-pro-preview`, `gemini-3.1-pro-preview-customtools` | 2 / 12 up to 200,000 prompt tokens, 4 / 18 over | 0.20, then 0.40 |
+| `gemini-3-flash-preview` | 0.50 / 3 | 0.05 |
+| `gemini-2.5-flash-lite` | 0.10 / 0.40 | 0.01 |
+
+Every Gemini row names its cache-read rate. `gemini-3.1-pro-preview` is the
+second row with a long-prompt band (the whole request moves to the dearer card
+above 200,000 prompt tokens, cache reads counted). A few caveats are part of the
+rows, not hidden in them:
+
+- `gemini-3.8-flash` and `gemini-3.6-flash` are half price through 2026-12-31
+  (0.75 / 3.75). The rows carry the standing rate from 2027-01-01, so the last
+  days of 2026 are over-estimated, which is the safe side of a budget gate.
+- `gemini-3.1-flash-lite`, `gemini-3-flash-preview` and `gemini-2.5-flash-lite`
+  bill audio input higher. The rows carry the text, image and video rate, and
+  audio prompt tokens are not reported apart, so an audio-heavy prompt is
+  under-estimated.
+- Priority-tier rates are dearer and Batch and Flex half; only Standard is
+  priced, with the default `0.5 ×` batch multiplier. A Gemini call reports no
+  cache-write bucket, so the cache-write rate is never used.
+- `gemini-2.5-pro` and `gemini-2.5-flash` were shut down on 2026-12-01. Google
+  still answers them, routed to `gemini-3.8-flash` and `gemini-3.5-flash-lite`
+  at those models' rates, so the two ids now carry those rates (they used to
+  carry the 2.5 list prices). `gemini-4-argon` was shut down on 2026-12-15 and
+  is routed to `gemini-4-carbon` at its rates, so it carries them too. Retired
+  ids whose page states no routed rate (`gemini-2.0-*`, `gemini-3.7-flash`,
+  `gemini-3.5-flash`) have no row.
+
+An id with no row is not guessed from a neighbour: `gemini-2.0-flash`,
+`gemini-3.1-flash-lite-preview` and `gemini-3.8-flash-tts` are all unpriced, and
+bill at `UNKNOWN_PRICE` under the default unknown-model policy
+(`BASELITH_UNKNOWN_MODEL_COST_POLICY`: `charge`, `zero` or `reject`), with a
+once-per-id `unknown_model_cost` warning whatever the policy. Check
+`is_priced(model_id)` before pointing a deployment at a new Gemini id; the
+Gemini provider reports thinking and cached tokens in the buckets these rates
+price (see [Services](services.md)).
+
+`claude-mythos-5-1` used the derived `0.1 ×` rate until its cache-read price
+was published ($0.25, verified against the 2026-11-03 table). When a rate is
+unknown, the derivation is the safe direction to be wrong in: over-charging
+closes a budget early, which an operator sees and can raise, while
+under-charging overspends a cap silently.
 
 `estimate(prompt_tokens, completion_tokens, *, cache_read_tokens=0,
 cache_write_tokens=0, batch=False) -> float`. A negative token count raises
@@ -174,12 +295,17 @@ cache_write_tokens=0, batch=False) -> float`. A negative token count raises
   default. There is no configuration hook yet: the framework's own call
   sites read it, and your own code can pass `table=` to `estimate_cost` or
   `get_price` to price with negotiated rates.
-- `PRICING_AS_OF` — the snapshot date of `DEFAULT_PRICING` (ISO string).
-  Display this in dashboards/reports instead of hand-syncing a copy; refresh it
-  together with the table. It marks a **full re-verification pass**, not the
-  last edit: the Fable 5.1 cache-read correction above (that one rate
-  re-verified on 2026-09-22) intentionally left the date where it was, since
-  moving it would assert that every other vendor's row had been checked too.
+- `PRICING_AS_OF` — the date of the most recent vendor price table that
+  `DEFAULT_PRICING` was checked against (ISO string, currently `2026-12-22`).
+  Display this in dashboards/reports instead of hand-syncing a copy. It is
+  **not** a re-verification of every row. The 2026-12-22 pass re-read the
+  Google rows and the OpenAI Standard text list; `claude-opus-5-6` and
+  `claude-sonnet-5-6` were read on 2026-12-23. The 2026-11-03 pass covered
+  `claude-opus-5-5`, `claude-fable-5-2`, `claude-mythos-5-2`, the
+  `claude-mythos-5-1` cache-read rate, `claude-sonnet-5-5` and
+  `claude-haiku-5-5`. The other Anthropic rows were last verified on
+  2026-09-13, and `gpt-5` is covered by no pass. The comment beside the constant in
+  `pricing.py` lists the coverage of each pass.
 - `UNKNOWN_PRICE` — a deliberately high fallback so missing entries are visible.
 - `LOCAL_PROVIDERS` / `LOCAL_PRICE` / `qualified_model_id(provider, model)` —
   self-hosted inference is capacity-bound, not price-bound, so any
@@ -196,8 +322,11 @@ cache_write_tokens=0, batch=False) -> float`. A negative token count raises
   by a real rate (a row, or a local model's known zero). What is left is a
   hosted model with no row, which is the case the unknown-model policy and its
   warning exist for.
-- `get_price(model_id, *, table=DEFAULT_PRICING)` — a table row, else
-  `LOCAL_PRICE` for a local id, else `UNKNOWN_PRICE`.
+- `get_price(model_id, *, table=DEFAULT_PRICING)` — an exact table row, else
+  the row a decorated id names (see above), else `LOCAL_PRICE` for a local id,
+  else `UNKNOWN_PRICE`. `is_priced` resolves the same way.
+- `normalise_model_id(model)` — lowercases an id and strips any vendor prefix
+  before `claude-`; shared with the capability table.
 - `estimate_cost(model_id, input_tokens, output_tokens, *, cache_read_tokens=0,
   cache_write_tokens=0, batch=False, table=...)` — one-call USD estimate.
 

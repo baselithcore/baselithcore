@@ -35,6 +35,7 @@ from baselith.core.services.llm._message_mapping import (
     from_openai_message,
     message_from_result,
     render_as_prompt,
+    render_for_completion,
     to_anthropic,
     to_openai,
 )
@@ -63,6 +64,7 @@ __all__ = [
     "from_openai_message",
     "message_from_result",
     "render_as_prompt",
+    "render_for_completion",
     "to_anthropic",
     "to_openai",
 ]

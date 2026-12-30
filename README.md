@@ -31,12 +31,15 @@ Getting an agent to work in a demo is the easy part. Surviving a crash, staying 
 <p align="center">
   <a href="https://docs.baselithcore.xyz/getting-started/overview-video/">
     <img src="https://raw.githubusercontent.com/baselithcore/baselithcore/main/media/baselithcore-overview-poster.jpg"
-         alt="Play the BaselithCore overview video. Title card: Agents work in the demo. They break in production."
+         alt="Play the BaselithCore overview. One runtime. Many agents."
          width="860">
   </a>
   <br>
-  <a href="https://docs.baselithcore.xyz/getting-started/overview-video/">Watch the 49-second overview</a> (no audio):
-  durable execution, budgets and approvals, guardrails, observability, interoperability and compliance evidence.
+  <a href="https://docs.baselithcore.xyz/getting-started/overview-video/"><strong>Watch the 90-second overview</strong></a> · English and Italian captions
+  <br>
+  Follow order A-7 as agents compete for the job, compare delivery plans and recover from a crash without charging twice.
+  <br>
+  <a href="https://docs.baselithcore.xyz/getting-started/overview-video/#try-the-overview-demo">Run the Python demo</a> without a model key.
 </p>
 
 > **Stable since 1.0.** The public `baselith` API follows Semantic Versioning:
@@ -189,7 +192,7 @@ Start from a [good first issue](https://github.com/baselithcore/baselithcore/iss
 pick up a [help wanted](https://github.com/baselithcore/baselithcore/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22)
 or ask in [Discussions](https://github.com/baselithcore/baselithcore/discussions).
 [CONTRIBUTING.md](https://github.com/baselithcore/baselithcore/blob/main/CONTRIBUTING.md) covers setup and the quality gates every PR
-passes: 19,000+ tests behind an 85% branch-coverage floor, strict typing, and
+passes: 23,000+ tests behind an 85% branch-coverage floor, strict typing, and
 architecture and docs-consistency checks. See also
 [GOVERNANCE](https://github.com/baselithcore/baselithcore/blob/main/GOVERNANCE.md), [SUPPORT](https://github.com/baselithcore/baselithcore/blob/main/SUPPORT.md), [SECURITY](https://github.com/baselithcore/baselithcore/blob/main/SECURITY.md) and
 the [Code of Conduct](https://github.com/baselithcore/baselithcore/blob/main/CODE_OF_CONDUCT.md).
@@ -202,6 +205,11 @@ library, rather than patching `baselith/core/`, may carry any licence, closed
 ones included. [NOTICE](https://github.com/baselithcore/baselithcore/blob/main/NOTICE) adds an attribution term: keep the file, and
 credit *"Based on BaselithCore by The BaselithCore Authors"* wherever a product
 shows legal notices.
+
+Evaluating it for a company? [Licensing in brief](https://docs.baselithcore.xyz/getting-started/licensing/)
+walks through the scenarios a legal review asks about, and
+[Compared to other frameworks](https://docs.baselithcore.xyz/getting-started/comparison/)
+says where BaselithCore differs and where another framework is the better fit.
 
 ---
 

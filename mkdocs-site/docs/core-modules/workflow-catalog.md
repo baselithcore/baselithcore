@@ -23,7 +23,7 @@ in `baselith/plugins/api_routers/routes/workflows.py`.
 WORKFLOWS_ENABLED=true
 WORKFLOWS_DIR=./workflows                 # definitions load from, and save to, here
 WORKFLOWS_TRIGGER_SECRET=<long random>    # only if you use the inbound trigger
-WORKFLOWS_SCHEDULER_ENABLED=true          # only on ONE replica, if you use cron schedules
+WORKFLOWS_SCHEDULER_ENABLED=true          # if you use cron schedules (see Scheduling for replicas)
 ```
 
 Every variable, its default and its type is in the
@@ -131,6 +131,8 @@ curl -u "$ADMIN_USER:$ADMIN_PASSWORD" -X POST http://localhost:8000/v1/workflows
 - At most `WORKFLOWS_MAX_CONCURRENT_RUNS` runs are in flight in a process. The
   next one is **refused with 429** and `Retry-After`, not queued without bound.
 - Each run is cut off after `WORKFLOWS_RUN_TIMEOUT_SECONDS` (`timed_out`).
+- Each run is charged against its own loop budget (see [Run budget](#run-budget)):
+  LLM calls past the dollar or token cap fail the run.
 - Run history is **process-local** and bounded by `WORKFLOWS_RUN_HISTORY_SIZE`.
   Behind several replicas, ask the replica that ran it; the checkpoint store is
   the durable record for runs that pause.
@@ -205,6 +207,40 @@ a direct executor run. Only workflows that contain a `HUMAN` node (including
 inside a `SUBGRAPH` or `ITERATION`) run under a checkpoint; every other
 workflow skips that cost.
 
+### Crash recovery
+
+A checkpointed run (intent `workflow:<id>`) that a crash or restart left
+`running` is picked up by the orchestration recovery sweep once its lease has
+expired, and handed to `WorkflowRuntime.resume(run_id)` of the process's
+workflow service — never to the chat orchestrator. Finished nodes replay from
+the checkpoint. The sweep fails the run, with the reason on the checkpoint,
+when its workflow left the catalog or when `WORKFLOWS_ENABLED` is off in the
+process that sweeps; it leaves the run for the next sweep while the workflow
+service is still starting or every run slot is taken. See
+[Orchestration › Crash recovery](orchestration.md#crash-recovery-orchestrator_checkpoint_resume_on_startup).
+
+## Run budget
+
+Every run started through the API, a trigger, the scheduler or an MCP tool binds
+a per-run `LoopBudget` for its duration
+(`baselith/core/workflows/runtime_executor.py`, `run_budget`), the way
+`Orchestrator.process` does for a chat request. Every LLM call of its `LLM`,
+`CLASSIFIER` and `AGENT` nodes is charged through `charge_llm_cost`, so the
+orchestrator's default cost caps apply: `budget_usd` (0.50 USD), the token cap
+`ORCHESTRATOR_LOOP_MAX_TOKENS` and the wall-clock cap
+`ORCHESTRATOR_LOOP_MAX_SECONDS` (the run timeout is usually the shorter one).
+Going over a cap fails the node, and with it the run, with
+`Loop budget exceeded: …`. The iteration and tool-call counters are lifted, as
+for a group chat or a swarm batch: summed across every `AGENT` node of the
+graph they would end a long `ITERATION` early, and each agent keeps its own
+`max_iterations` while the graph keeps `max_steps` and the run timeout. There
+is no per-workflow override.
+
+A run started inside an orchestrated request (a workflow reached from a chat
+handler or a tool call) charges that request's budget instead of opening a
+second one. For a checkpointed run the budget counters are saved with the
+checkpoint and a resume continues them instead of starting from zero.
+
 ## Scheduling
 
 A definition with a cron `schedule` fires from the catalog when
@@ -221,8 +257,22 @@ pass**, not recorded as a failure, and no `on_failure` event is emitted for it;
 a workflow whose previous scheduled run is still going is not started again
 (see [Workflows › Scheduled workflows](workflows.md#scheduled-workflows-workflowscheduler)).
 
-Enable the scheduler on **one** replica. Each process that has it enabled fires
-every schedule; there is no leader election.
+With `CACHE_BACKEND=redis` the scheduler may be on in **every** replica and
+worker process: each fire runs on one of them, and a workflow still running on
+one is not started on another. What to know:
+
+- **At most once.** A fire whose replica dies in the middle of the run is not
+  repeated elsewhere; the next fire time is served as usual.
+- **Redis down means late, not twice.** While Redis cannot be reached no
+  scheduled run starts (`scheduled_fire_unclaimable` in the log). The workflow
+  stays due and runs once when Redis is back.
+- **A shared `CACHE_REDIS_PREFIX`.** The replicas of one deployment have to use
+  the same prefix, and two deployments on one Redis different ones.
+
+Without a shared Redis (`CACHE_BACKEND=local`) nothing coordinates the
+processes: each one that has the scheduler on fires every schedule, so turn it
+on in **one process only**. The start-up log says so
+(`workflow_scheduler_uncoordinated`).
 
 ## MCP tools
 

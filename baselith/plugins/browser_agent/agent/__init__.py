@@ -20,6 +20,8 @@ from urllib.parse import urlparse
 
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.checkpoint_errors import CheckpointConflictError
+from baselith.core.orchestration.checkpoint_scope import current_checkpoint
+from baselith.core.orchestration.run_inbox import RunInbox
 from baselith.core.services.vision.models import (
     ImageContent,
     VisionCapability,
@@ -397,6 +399,7 @@ Respond ONLY with valid JSON matching one of the schemas above."""
         screenshots: list[str] = []
         extracted_data: dict[str, Any] = {}
         steps = 0
+        inbox = RunInbox(current_checkpoint())
 
         try:
             while steps < self.max_steps:
@@ -406,6 +409,8 @@ Respond ONLY with valid JSON matching one of the schemas above."""
                 # base64 PNG held max_steps screenshots in memory at once.
                 screenshots = [*screenshots[-2:], state.screenshot_base64]
 
+                # What the run's user added since the last step joins the task.
+                task = "\n\n".join([task, *inbox.take()])
                 action = await self.decide_next_action(task, state, history)
                 history.append(f"{action.action_type.value}: {action.reasoning}")
 
@@ -416,6 +421,12 @@ Respond ONLY with valid JSON matching one of the schemas above."""
                     reasoning=action.reasoning[:100],
                 )
 
+                ends = action.action_type in (
+                    BrowserActionType.DONE,
+                    BrowserActionType.FAIL,
+                )
+                if ends and inbox.wants_another_turn(self.max_steps - steps, None):
+                    continue
                 if action.action_type == BrowserActionType.DONE:
                     return BrowserAgentResult(
                         success=True,

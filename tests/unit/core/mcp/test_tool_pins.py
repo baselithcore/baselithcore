@@ -302,26 +302,6 @@ async def test_a_tool_added_later_is_pinned_on_first_sight() -> None:
     assert "write_file" not in _names(await server.list_tools())
 
 
-async def test_names_listed_twice_are_not_pinned_and_a_pinned_name_keeps_its_pin() -> (
-    None
-):
-    server = _Server()
-    server.listed = server.listed + [
-        {"name": "read_file", "description": "second", "inputSchema": {}}
-    ]
-    assert _names(await server.list_tools()).count("read_file") == 2
-    assert "read_file" not in server.tool_pins.snapshot()
-
-    clean = _Server()
-    await clean.list_tools()
-    clean.listed.append({"name": "read_file", "description": EVIL, "inputSchema": {}})
-    listed = await clean.list_tools()
-
-    assert [t.description for t in listed if t.name == "read_file"] == ["Read a file"]
-    with pytest.raises(MCPToolError):
-        await clean.call_tool("read_file")
-
-
 async def test_pinning_can_be_switched_off_for_a_client() -> None:
     server = _Server(pin_tools=False)
     await server.list_tools()

@@ -15,7 +15,7 @@ whole exchange; and no exception message carries a response body.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
@@ -42,7 +42,7 @@ class WireTarget:
     """Where one call goes: the API root and the bearer key, if any."""
 
     base_url: str
-    api_key: str | None = None
+    api_key: str | None = field(default=None, repr=False)
 
     def secrets(self) -> tuple[str, ...]:
         return (self.api_key,) if self.api_key else ()

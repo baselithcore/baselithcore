@@ -9,11 +9,22 @@ export interface ChatRequest {
   max_response_tokens?: number;
 }
 
+/**
+ * The agent's answer (`POST /chat`).
+ *
+ * A run paused for human approval is an outcome of its own, not an answer:
+ * `awaiting_approval` is true, `run_id` names the run to decide and resume
+ * (`decideApproval`, `resumeRun`), `pending_approval` carries the gated
+ * `tool_name` and `category`, and `answer` is only the pause notice.
+ */
 export interface ChatResponse {
   answer: string;
   metadata?: Record<string, unknown>;
   sources?: Array<Record<string, unknown>>;
   conversation_id?: string;
+  run_id?: string | null;
+  awaiting_approval?: boolean;
+  pending_approval?: Record<string, unknown> | null;
 }
 
 export interface FeedbackRequest {
@@ -70,8 +81,13 @@ export interface AgentRunStatus {
 // --- Runs (`/runs/{run_id}/...`) ---
 
 /** One structured agent event from `GET /runs/{run_id}/events`. */
-export interface RunEvent {
-  /** `run_started`, `thought`, `tool_call`, `tool_result`, `memory`, `human`, `chunk`, `final`, `error`. */
+export interface RunEvent extends RunEventFields {
+  [key: string]: unknown;
+}
+
+/** The declared fields of a {@link RunEvent}. */
+export interface RunEventFields {
+  /** `run_started`, `thought`, `tool_call`, `tool_result`, `memory`, `user_message`, `human`, `chunk`, `final`, `error`. */
   type: string;
   /** The SSE `id:` (the `AgentEvent` id). */
   id?: string;
@@ -79,14 +95,68 @@ export interface RunEvent {
   data: Record<string, unknown>;
   agent_id?: string;
   timestamp?: string;
-  [key: string]: unknown;
 }
+
+/**
+ * Payload of each event the server emits, by `type`. The values are optional:
+ * a field an older server does not send reads `undefined`.
+ */
+export type RunEventData = {
+  run_started: { intent?: string | null };
+  thought: { loop_attempt?: number };
+  tool_call: { tool_name?: string; category?: string | null; cursor?: number };
+  tool_result: {
+    tool_name?: string;
+    category?: string | null;
+    cursor?: number;
+    /** The result came from the checkpoint instead of a new call. */
+    replayed?: boolean;
+  };
+  /** The agent read a message sent with `messageRun`. The text is never sent. */
+  user_message: { message_id?: string };
+  human: { tool_name?: string | null; category?: string | null };
+  final: { intent?: string | null; response?: string };
+  /** `error` is `cancelled` for a run an operator stopped. */
+  error: { error?: string };
+};
+
+/**
+ * A {@link RunEvent} whose `type` this SDK knows, discriminated on `type`:
+ * after `isKnownRunEvent(event)`, `event.type === 'tool_call'` narrows `data`.
+ */
+export type KnownRunEvent = {
+  [K in keyof RunEventData]: Omit<RunEventFields, 'type' | 'data'> & {
+    type: K;
+    data: RunEventData[K] & { run_id?: string; replayed_from_checkpoint?: boolean };
+  };
+}[keyof RunEventData];
 
 /** Common shape of every cursor-paginated list response. */
 export interface Page {
   count: number;
   next_cursor: string | null;
   has_more: boolean;
+}
+
+/** What `POST /agent/runs/{run_id}/cancel` did to the run. */
+export interface RunCancelResult {
+  run_id: string;
+  /** `cancelled`: over now. `cancel_requested`: told to stop, the feed ends the run. */
+  status: 'cancelled' | 'cancel_requested' | 'already_finished';
+  delivered?: 'local' | 'broadcast' | null;
+}
+
+/**
+ * What `POST /agent/runs/{run_id}/messages` stored with the run.
+ *
+ * `message_id` comes back in a `user_message` event when the agent reads the
+ * message; a run that ends without it did not.
+ */
+export interface RunMessageResult {
+  run_id: string;
+  message_id: string;
+  /** `awaiting_approval`: read once the run is resumed. */
+  run_status: 'running' | 'awaiting_approval';
 }
 
 /** Version-ascending snapshot summaries (`GET /runs/{run_id}/history`). */

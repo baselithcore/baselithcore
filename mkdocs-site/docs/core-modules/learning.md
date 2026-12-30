@@ -172,8 +172,19 @@ by the lazy registry, `shutdown_all()` calls `stop()` for you (see
 
 Behavior on each `EVALUATION_COMPLETED` event (when a `memory_manager` is set):
 
-- `score < 0.4` → stores a "Lesson Learned" memory entry.
-- `score > 0.9` → stores a "Best Practice" memory entry.
+- `score < 0.4` → stores a "Lesson Learned" memory entry (the judge's feedback).
+- `score > 0.9` → stores a "Best Practice" memory entry (the first 200
+  characters of the answer).
+
+Both quote the exchange they came from, so each is stamped with its owner under
+the `memory_scope` metadata key, resolved the way chat memory resolves it: the
+user bound to the event (the bus runs the handler under the tenant and user that
+emitted it), else the event's `conversation_id`. Recall and prompt context are
+filtered by that key, so a lesson never reaches another user of the tenant; the
+tenant boundary itself is the memory layer's (one working buffer per tenant).
+With no known owner — a deployment without user identities, or an emitter that
+binds only a tenant, as the online evaluation worker does — the entry stays
+shared tenant knowledge, exactly as before.
 
 Public API: `start()`, `stop()`, `get_evolution_stats()`,
 `trigger_manual_finetuning()` (async), and the lazy `auto_finetuning_service`

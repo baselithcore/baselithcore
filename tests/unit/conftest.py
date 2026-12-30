@@ -39,3 +39,20 @@ def reset_circuit_breakers():
         cb._state = CircuitState.CLOSED
         cb._stats = CircuitStats()
         cb._half_open_attempts = 0
+
+
+@pytest.fixture(autouse=True)
+def reset_cost_context_between_tests():
+    """Clear the per-request cost counters around every test.
+
+    ``cost_controller`` counts tokens in a ContextVar that a test initializes
+    with ``cost_controller.initialize()`` and nothing restores. In a single
+    process (no ``-n``) every later test that reports tokens adds to it until
+    the 10 000-token agent cap trips in an unrelated test. Cleared with ``set``
+    rather than reset with a token, which an async test's own context refuses.
+    """
+    from baselith.core.middleware.cost_control import _cost_context
+
+    _cost_context.set(None)
+    yield
+    _cost_context.set(None)

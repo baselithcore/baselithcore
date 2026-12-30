@@ -101,7 +101,9 @@ services:
     ports:
       - '127.0.0.1:6379:6379'
     volumes:
-      - redis_data:/data
+      # Not /data: the image starts Redis with `--dir /var/lib/falkordb/data`, so
+      # a volume on /data stays empty and the data dies with the container.
+      - redis_data:/var/lib/falkordb/data
 
   qdrant:
     image: qdrant/qdrant:v1.19.1

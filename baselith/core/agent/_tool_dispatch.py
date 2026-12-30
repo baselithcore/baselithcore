@@ -50,7 +50,11 @@ from baselith.core.orchestration.idempotency import (
     claim_call,
 )
 from baselith.core.orchestration.tool_output import escape_untrusted_markers
-from baselith.core.reasoning.react_failure import failure_fragment
+from baselith.core.reasoning.react_failure import (
+    control_flow_errors,
+    failure_fragment,
+    release_claim,
+)
 from baselith.core.reasoning.react_tool_gate import (
     dispatch_post_hook,
     gate_denial,
@@ -113,8 +117,15 @@ def gate_context(agent: Agent) -> dict[str, Any]:
     manufacturing a default ``AutonomyPolicy()`` there would start demanding
     approval for every effectful tool of every standalone typed agent, with no
     channel to approve on — a fail-closed break, not a fix.
+
+    The request's tool contract is inherited whatever policy the agent carries,
+    or a nested agent would be a way around the list of tools the request may
+    call. An agent with a contract of its own answers to that one.
     """
-    from baselith.core.orchestration.budget_context import get_active_budget
+    from baselith.core.orchestration.budget_context import (
+        get_active_budget,
+        get_request_gate,
+    )
 
     context: dict[str, Any] = {"tenant_id": _ambient_tenant()}
     budget = get_active_budget()
@@ -140,6 +151,9 @@ def gate_context(agent: Agent) -> dict[str, Any]:
         ):
             if value is not None and key not in context:
                 context[key] = value
+    request = get_request_gate()
+    if request is not None and request.contract_validator is not None:
+        context.setdefault("contract_validator", request.contract_validator)
     # Who is calling, for the hook events (an explicit ``agent_id`` attribute,
     # else the contract's declared name). The run id is added by the loop,
     # which knows the run-level id.
@@ -447,6 +461,13 @@ async def _dispatch(
         from baselith.core.agent._tool_runtime import invoke_tool
 
         raw = await invoke_tool(agent, definition, call)
+    except control_flow_errors() as exc:
+        # Run control, not a tool failure (a nested agent that paused for
+        # approval, a cap that was hit): the run stops here, so the model is
+        # told nothing and the claim is released for the resume.
+        if key is not None and ledger is not None:
+            await release_claim(ledger, key, exc)
+        raise
     except Exception as exc:
         logger.warning(f"agent tool {call.name} failed: {exc}")
         if key is not None and ledger is not None:

@@ -19,6 +19,7 @@ from typing import Any
 
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.call_keys import CallOccurrences
+from baselith.core.reasoning.react_failure import control_flow_errors, release_claim
 from baselith.core.reasoning.react_tool_gate import (
     claim_ledger_entry,
     new_ledger,
@@ -283,9 +284,15 @@ class ToolLedgerMixin:
         )
         if replayed is not None:
             return replayed
-        observation = await self._invoke_tool_uncheckpointed(
-            tool, exec_args, exec_kwargs
-        )
+        try:
+            observation = await self._invoke_tool_uncheckpointed(
+                tool, exec_args, exec_kwargs
+            )
+        except control_flow_errors() as exc:
+            # The run stops or pauses here: free the claim for the resume.
+            if key is not None:
+                await release_claim(self._ledger(), key, exc)
+            raise
         if key is not None:
             try:
                 if observation_is_error(observation):

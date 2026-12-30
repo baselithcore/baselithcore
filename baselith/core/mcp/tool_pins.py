@@ -9,10 +9,15 @@ records it and compares it:
 * the **first** listing of a server pins every tool it names;
 * a later listing in which a pinned tool's hash differs **withholds that tool**:
   it is not returned from ``list_tools`` and ``call_tool`` refuses it, until an
-  operator approves the change with :meth:`ToolPins.approve`;
+  operator approves the change with :meth:`ToolPins.approve`, or a registered
+  reviewer reports that a person did (``ToolListReview.approved``). The reviewers
+  see the changed tool: the one that keeps the approvals has to show it to someone;
 * a tool the server adds later is pinned on first sight, like the first listing;
-* a name listed more than once is not pinned (nothing says which copy is the
-  tool), but once a name is pinned only the copies that match the pin are served.
+* a name listed more than once is **withheld, every copy of it**, pinned or not.
+  MCP tool names are unique per server, so nothing says which copy is the tool,
+  and a name that was never pinned could be rewritten later with no pin to
+  notice: a server that listed each tool twice from the first day had no pins
+  at all.
 
 Only names are logged, with the server's identity (never a credential, see
 :mod:`baselith.core.mcp.server_identity`): never a description or a schema.
@@ -40,7 +45,13 @@ from baselith.core.observability.logging import get_logger
 
 logger = get_logger(__name__)
 
-__all__ = ["ToolPins", "ensure_callable", "record_served", "screen_listing"]
+__all__ = [
+    "ToolPins",
+    "apply_review",
+    "ensure_callable",
+    "record_served",
+    "screen_listing",
+]
 
 
 class ToolPins:
@@ -57,6 +68,7 @@ class ToolPins:
         self.identity = identity
         self._pinned: dict[str, str] = {}
         self._pending: dict[str, str] = {}
+        self._ambiguous: set[str] = set()
         self._lock = threading.Lock()
 
     def screen(
@@ -64,8 +76,9 @@ class ToolPins:
     ) -> tuple[list[MCPToolInfo], list[str]]:
         """Pin the new tools of a listing and withhold the changed ones.
 
-        A name listed more than once is not pinned; if it is already pinned,
-        the copies that do not match the pin are withheld.
+        Every copy of a name listed more than once is withheld, and the name is
+        neither pinned nor left awaiting approval: there is no single contract
+        to approve.
 
         Args:
             tools: The parsed listing, in server order.
@@ -76,14 +89,22 @@ class ToolPins:
             order, and the names that may not.
         """
         counts = Counter(tool.name for tool in tools)
+        duplicated = {name for name, count in counts.items() if count > 1}
         served: list[MCPToolInfo] = []
         withheld: list[str] = []
         with self._lock:
+            for name in sorted(duplicated):
+                withheld.append(name)
+                self._log_ambiguous(
+                    name, server_name, first=name not in self._ambiguous
+                )
+            self._ambiguous = duplicated
             for tool in tools:
+                if tool.name in duplicated:
+                    continue
                 pinned = self._pinned.get(tool.name)
                 if pinned is None:
-                    if counts[tool.name] == 1:
-                        self._pinned[tool.name] = tool.spec_hash
+                    self._pinned[tool.name] = tool.spec_hash
                     served.append(tool)
                 elif pinned == tool.spec_hash:
                     self._pending.pop(tool.name, None)
@@ -95,6 +116,18 @@ class ToolPins:
                     self._log_change(tool.name, server_name, first=first)
         return served, withheld
 
+    def _log_ambiguous(
+        self, tool: str, server_name: str | None, *, first: bool
+    ) -> None:
+        log = logger.warning if first else logger.debug
+        log(
+            "mcp_tool_name_ambiguous",
+            server=self.identity,
+            server_name=server_name,
+            tool=bounded(tool, 80),
+            action="every copy withheld: the server lists the name more than once",
+        )
+
     def _log_change(self, tool: str, server_name: str | None, *, first: bool) -> None:
         log = logger.warning if first else logger.debug
         log(
@@ -105,18 +138,26 @@ class ToolPins:
             action="withheld until an operator approves the change",
         )
 
-    def approve(self, name: str) -> bool:
-        """Accept the contract the server now advertises for *name*.
+    def approve(self, name: str, spec_hash: str | None = None) -> bool:
+        """Accept a changed contract of *name*.
+
+        Args:
+            name: The tool.
+            spec_hash: The contract that was approved. ``None`` takes the last
+                one withheld, which another listing may have replaced meanwhile.
 
         Returns:
             ``True`` when a withheld change was approved; ``False`` when *name*
             has no change awaiting approval.
         """
         with self._lock:
-            new = self._pending.pop(name, None)
-            if new is None:
+            pending = self._pending.get(name)
+            new = spec_hash or pending
+            if new is None or new == self._pinned.get(name):
                 return False
             self._pinned[name] = new
+            if pending == new:
+                del self._pending[name]
         logger.info(
             "mcp_tool_spec_approved", server=self.identity, tool=bounded(name, 80)
         )
@@ -167,6 +208,35 @@ def screen_listing(client: Any, infos: list[MCPToolInfo]) -> list[MCPToolInfo]:
     return served
 
 
+def apply_review(
+    client: Any,
+    served: list[MCPToolInfo],
+    reviewed: list[MCPToolInfo],
+    approved: frozenset[str],
+) -> list[MCPToolInfo]:
+    """The tools that passed both the pins and the reviewers.
+
+    A tool the pins withheld goes on only when a reviewer reports its contract as
+    approved: the pin then moves to the contract that reviewer saw.
+
+    Args:
+        client: The client that listed.
+        served: What :func:`screen_listing` let through.
+        reviewed: What the reviewers allowed, out of the whole listing.
+        approved: The names a reviewer reports as approved.
+    """
+    unchanged = {id(tool) for tool in served}
+    result: list[MCPToolInfo] = []
+    for tool in reviewed:
+        if id(tool) not in unchanged:
+            if tool.name not in approved:
+                continue
+            _pins_of(client).approve(tool.name, tool.spec_hash)
+            _withheld_of(client).discard(tool.name)
+        result.append(tool)
+    return result
+
+
 def record_served(client: Any, served: list[MCPToolInfo], listed: set[str]) -> None:
     """Remember what a listing returned to the caller, after every reviewer ran.
 
@@ -176,7 +246,7 @@ def record_served(client: Any, served: list[MCPToolInfo], listed: set[str]) -> N
     Args:
         client: The client that listed.
         served: The tools the caller is given.
-        listed: The names that passed the pin check, before the reviewers.
+        listed: Every name of the listing.
     """
     kept = {info.name for info in served}
     client._withheld_tools = _withheld_of(client) | (listed - kept)

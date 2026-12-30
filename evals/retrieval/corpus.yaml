@@ -1,0 +1,95 @@
+# Golden corpus for the deterministic retrieval gate (scripts/run_retrieval_evals.py).
+# Synthetic, short, English and Italian. No real data. Several passages are
+# near-duplicates on purpose: error codes, part numbers and versions that differ
+# by one digit, which is where a keyword leg and a fuzzy leg disagree.
+- doc_id: err-4417
+  text: >-
+    Error ERR-4417: upstream certificate rejected. The gateway refuses a backend
+    whose TLS certificate chain is expired or signed by an unknown authority.
+    Renew the certificate and restart the listener to fix it.
+- doc_id: err-4471
+  text: >-
+    Error ERR-4471: upstream timeout. The gateway gave up waiting for a backend
+    response after the configured deadline. Raise the deadline or investigate
+    the slow backend.
+- doc_id: err-4147
+  text: >-
+    Error ERR-4147: request body too large. The gateway rejects a request whose
+    body exceeds the configured size limit. Increase the limit or split the
+    upload.
+- doc_id: part-7731b
+  text: >-
+    Replacement fan module PN-7731-B fits the 2U chassis. PN-7731-A is the older
+    revision for the 1U chassis and is not interchangeable with it.
+- doc_id: part-7713
+  text: >-
+    Power supply PN-7713-B delivers 650 watts and is hot-swappable in the 2U
+    chassis. Order PN-7713-C for the 800 watt variant.
+- doc_id: release-rc4
+  text: >-
+    Release v3.2.1-rc4 fixes the websocket reconnect loop. The earlier candidate
+    v3.2.1-rc3 shipped with a regression in session resumption and should not be
+    deployed.
+- doc_id: cfg-pool
+  text: >-
+    The setting max_idle_conn controls how many idle upstream connections the
+    pool keeps open; the default is 64. The companion setting max_idle_timeout
+    closes idle connections after 90 seconds.
+- doc_id: it-e5203
+  text: >-
+    Errore E-5203: licenza scaduta. Il gateway passa in modalità ridotta quando
+    la licenza non viene rinnovata entro il periodo di tolleranza. Rinnovare la
+    licenza dal portale clienti per risolvere il problema.
+- doc_id: it-e5230
+  text: >-
+    Errore E-5230: spazio su disco insufficiente. Il gateway smette di scrivere
+    i registri quando il volume supera il novanta per cento. Liberare spazio o
+    estendere il volume.
+- doc_id: it-backup
+  text: >-
+    Il backup notturno della configurazione viene copiato nel bucket di
+    archiviazione. Per ripristinare una copia precedente selezionare la data
+    desiderata e confermare il ripristino.
+- doc_id: refund-policy
+  text: >-
+    Customers may request a refund within thirty days of purchase. Refunded
+    orders are credited to the original payment method within five business
+    days.
+- doc_id: it-rimborsi
+  text: >-
+    I clienti possono richiedere il rimborso entro trenta giorni dall'acquisto.
+    Gli ordini rimborsati vengono accreditati sul metodo di pagamento originale
+    entro cinque giorni lavorativi.
+- doc_id: shipping
+  text: >-
+    Orders ship within two business days. Express delivery reaches most European
+    cities the next morning, and tracking links are emailed once the parcel
+    leaves the warehouse.
+- doc_id: it-spedizioni
+  text: >-
+    Gli ordini vengono spediti entro due giorni lavorativi. La consegna express
+    raggiunge la maggior parte delle città europee il mattino successivo.
+- doc_id: password-reset
+  text: >-
+    To reset a forgotten password, open the sign-in page and choose the recovery
+    link. A message with a single-use link is sent to the registered address and
+    expires after one hour.
+- doc_id: two-factor
+  text: >-
+    Two-factor authentication adds a second step at sign-in. Enrol an
+    authenticator application, store the recovery codes safely, and remove old
+    devices from the security page if one is lost.
+- doc_id: guest-network
+  text: >-
+    The gateway separates traffic into virtual networks. The management network
+    carries administrator sessions and is reachable only from the office
+    subnet. The guest network is isolated from the management network. Guest
+    clients receive a lease of twelve hours and cannot reach internal
+    addresses. Bandwidth for each guest client is capped at ten megabits per
+    second.
+- doc_id: sso-setup
+  text: >-
+    Single sign-on setup: register the gateway as a service provider in your
+    identity provider and upload its metadata. Map the email attribute to the
+    username. Assertions are valid for five minutes, so keep the clocks of both
+    systems synchronised.

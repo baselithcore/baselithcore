@@ -115,10 +115,14 @@ class ApiRoutersPlugin(Plugin):
             from baselith.plugins.api_routers.routes.approvals import (
                 router as approvals_router,
             )
+            from baselith.plugins.api_routers.routes.runs import (
+                owner_router as owner_runs_router,
+            )
             from baselith.plugins.api_routers.routes.runs import router as runs_router
 
             routers.append(approvals_router)
             routers.append(runs_router)
+            routers.append(owner_runs_router)
 
         from baselith.core.config.knowledge import get_knowledge_config
 
@@ -128,6 +132,19 @@ class ApiRoutersPlugin(Plugin):
             )
 
             routers.append(knowledge_router)
+
+        from baselith.core.config.memory import get_user_memory_config
+
+        if get_user_memory_config().enabled:
+            from baselith.plugins.api_routers.routes.user_memories import (
+                admin_router as user_memory_admin_router,
+            )
+            from baselith.plugins.api_routers.routes.user_memories import (
+                router as user_memories_router,
+            )
+
+            routers.append(user_memories_router)
+            routers.append(user_memory_admin_router)
 
         from baselith.core.config.workflows import get_workflows_config
 

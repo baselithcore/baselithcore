@@ -65,6 +65,7 @@ description: Core modules of the BaselithCore Framework
 | ----------------------- | ----------------------------------------------- | ---------------------------------------------------- |
 | **Memory System**       | Multi-tier memory (Context, Graph, Vector)      | [`baselith/core/memory/`](memory.md)                          |
 | **Hierarchical Memory** | Efficient STM/MTM/LTM context management        | [`baselith/core/memory/hierarchy.py`](hierarchical-memory.md) |
+| **User Memories**       | Facts people state about themselves, opt-in per tenant, theirs to see and delete | [`baselith/core/services/user_memory/`](user-memories.md) |
 | **Knowledge Graph**     | L2 Structured entity relationships via FalkorDB | [`baselith/core/graph/`](graph.md)                            |
 | **Services**            | LLM, VectorStore, Vision, Indexing, HITL        | [`baselith/core/services/`](services.md)                      |
 | **Neutral Message API** | Provider-independent conversation history: tool-call correlation, `is_error`, verbatim thinking, stable cache prefix | [`baselith/core/services/llm/messages.py`](messages.md) |

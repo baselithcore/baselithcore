@@ -104,8 +104,19 @@ handshake has no response a client reliably reads `Deprecation`/`Link`
 headers from, so the deprecation is announced here only. Move WebSocket
 clients to `/v1/chat/ws`.
 
-Set `API_V1_ENABLED=false` to disable the `/v1` copies; the unprefixed paths
-are then the only ones and are not marked deprecated.
+Each `/v1` operation has a short, version-free OpenAPI `operationId`,
+`{tag}_{handler}` — `webhooks_create_webhook`, `approvals_decide`, `chat` (an
+untagged router is grouped by its first path segment) — so a client generated
+from the schema gets readable method names and a future `/v2` does not rename
+them. The deprecated unprefixed copies keep the id FastAPI derives from the
+path (`create_webhook_webhooks_post`), unchanged, and the operational surface
+(probes, `/admin/*`, discovery, MCP) keeps its ids too. The ids are still
+distinct, so a schema never carries a duplicate.
+
+Set `API_V1_ENABLED=false` (or `0`/`no`/`off`) to disable the `/v1` copies;
+the unprefixed paths are then the only ones and are not marked deprecated.
+Any other value keeps `/v1` mounted: `on` and `1`/`true`/`yes` mean enabled,
+and an unrecognised value keeps the default and logs a warning.
 
 ---
 
@@ -133,14 +144,17 @@ credential that authenticates and that match a route are stored; `404`, `405`,
 `5xx` and retryable statuses never are. See
 [IdempotencyMiddleware](../core-modules/middleware.md#idempotencymiddleware).
 
-Seven response headers are **exposed** to the calling script, since a browser
+Eleven response headers are **exposed** to the calling script, since a browser
 cannot read any other: `X-Request-ID` (the correlation id to quote in a bug
 report), `traceresponse` (the W3C trace of the call, present when the request
 was traced — see
 [RequestIdMiddleware](../core-modules/middleware.md#requestidmiddleware)),
 `Idempotency-Replayed`, `Retry-After`, `Mcp-Session-Id` (how an
-MCP browser client learns its session id from the `initialize` response), and
-`Deprecation` / `Link` (the [deprecated-path signal](#api-versioning)).
+MCP browser client learns its session id from the `initialize` response),
+`Deprecation` / `Link` (the [deprecated-path signal](#api-versioning)), and
+`RateLimit-Limit` / `RateLimit-Remaining` / `RateLimit-Reset` (the
+[429 field set](#rate-limiting)), and `X-Baselith-Run-Id` (the run behind a
+streamed answer, see [below](#stop-or-follow-your-own-run)).
 
 A preflight answer stays cacheable in the browser for **7200 seconds**. The
 framework default is Starlette's 600s, at which a dashboard making
@@ -305,8 +319,12 @@ GET /v1/webhooks/deliveries?limit=50&cursor=eyJvZmZzZXQiOjUwfQ
 | `GET /approvals` | `pending` | newest first; keyset cursor on `(updated_at, run_id)` |
 
 `GET /approvals` lists only runs whose status is `awaiting_approval` (crash
-recovery rows are never scanned) and loads only the page's checkpoints,
-concurrently. Its cursor is a keyset, so a decision landing between two page
+recovery rows are never scanned) and loads only the page's checkpoints. It reads
+them through `load_checkpoints`
+(`baselith/core/orchestration/checkpoint_projection.py`): one
+`run_id = ANY(...)` statement on a store that implements `load_many` (the
+Postgres store), instead of one statement and one pooled connection per run. A
+run that cannot be read is left out of the page rather than failing it. Its cursor is a keyset, so a decision landing between two page
 fetches — which removes that run from the listing — never makes the next page
 skip or repeat an entry. The listing covers the 500 most recent pending runs;
 a fuller backlog logs `approvals_listing_window_full`.
@@ -387,7 +405,9 @@ caller's role (`user`, `admin`, `job` — a `service` identity is treated as
 `job` — or `scoped` for least-privilege keys, which only `require_user`
 admits) — a `scoped` identity is then held to the route's capability: `chat:write`
 for `POST /chat`, `POST /chat/stream`, the chat WebSocket and
-`POST /agent/async`, `chat:read` for `GET /agent/status/{task_id}`,
+`POST /agent/async`, `POST /agent/runs/{run_id}/cancel` and
+`POST /agent/runs/{run_id}/messages`, `chat:read` for
+`GET /agent/status/{task_id}` and `GET /agent/runs/{run_id}/events`,
 `feedback:write` for `POST /feedback`; without it the answer is `403`
 `insufficient_scope` (close code `4403` on the WebSocket) — and applies per-role rate limits through the sliding-window
 [`RateLimiter`](../core-modules/middleware.md#ratelimiter) — the only limiter
@@ -480,9 +500,18 @@ curl -X POST http://localhost:8000/chat \
   "answer": "The capital of France is Paris.",
   "conversation_id": "user123-session",
   "metadata": {},
-  "sources": []
+  "sources": [],
+  "awaiting_approval": false,
+  "run_id": null,
+  "pending_approval": null
 }
 ```
+
+A run that paused for human approval answers `200` with
+`"awaiting_approval": true`, the `run_id` to decide and resume
+(`POST /approvals/{run_id}/decision`, then `POST /approvals/{run_id}/resume`)
+and `pending_approval` (`tool_name`, `category`); `answer` then holds only the
+pause notice, and it is not recorded in the conversation history.
 
 ---
 
@@ -569,6 +598,36 @@ The payload is deliberately fixed — the exception text can carry provider
 detail, prompt fragments or credentials, and it is already in the server log
 under `chat_stream_failed`, keyed by that `request_id`. Servers before this
 change sent the bare text `stream failed`; both SDKs accept either form.
+
+**Citations (opt-in).** `POST /chat` returns `sources`; the stream can carry the
+same list. Send `X-Baselith-Stream-Events: sources` (a comma-separated list of
+the optional events the client understands) and, when the answer cited
+documents, one `event: sources` frame arrives after the last text chunk and
+before `event: done`:
+
+```text
+id: 3
+event: sources
+data: {"sources":[{"source":"manual.pdf","document_id":"d1","score":0.91,"page":3}]}
+
+id: 4
+event: done
+data: [DONE]
+
+```
+
+The entries are the ones `ChatResponse.sources` documents (`source`,
+`document_id`, `score`, plus `title`, `chunk_index`, `page` when known). Nothing
+is sent when no document was cited, when the stream ended early (client gone,
+`CHAT_STREAM_TIMEOUT_SECONDS`, an `event: error`), or for a replayed run (the
+recorded answer holds no citations). The event is opt-in because a client
+released before the SDKs and the bundled web UI learned to skip a named event it
+does not handle treats every frame other than `done` and `error` as answer text.
+The current SDKs and web UI skip such an event (`reset`, `sources`, any name
+added later) and send no such header, so their streams are unchanged; only a
+frame with no `event:` field, or `event: message`, is answer text to them. A
+cross-origin browser client must also list the header in the server's CORS
+allow-list.
 
 ---
 
@@ -717,6 +776,116 @@ id, `503` when the tracker is unreachable. The job itself emits terminal
 outbox when `WEBHOOK_OUTBOX_ENABLED`, so a crash does not lose them), so
 subscribers need not poll —
 see [Task Queue › Async Agent Runs](../core-modules/task-queue.md#async-agent-runs-agentasync).
+
+### Stop or follow your own run
+
+`GET /agent/runs/{run_id}/events`, `POST /agent/runs/{run_id}/cancel` and
+[`POST /agent/runs/{run_id}/messages`](#correct-a-run-while-it-works) let the user
+who started a run attach to it, stop it and correct it, with the credentials they chat
+with (`ORCHESTRATOR_CHECKPOINT_ENABLED=true`, the default). The admin `/runs`
+routes are unchanged.
+
+`POST /chat/stream` names its run in the `X-Baselith-Run-Id` response header:
+
+```bash
+curl -N -i -X POST http://localhost:8000/v1/chat/stream \
+  -H "X-API-Key: $KEY" -H "Content-Type: application/json" \
+  -d '{"query": "Write a long report"}'
+# X-Baselith-Run-Id: chat-5f0c…
+
+curl -X POST http://localhost:8000/v1/agent/runs/chat-5f0c…/cancel -H "X-API-Key: $KEY"
+# 202 {"run_id": "chat-5f0c…", "status": "cancel_requested", "delivered": "local"}
+
+curl -N http://localhost:8000/v1/agent/runs/chat-5f0c…/events -H "X-API-Key: $KEY"
+```
+
+**Only who started the run.** Ownership is the identity the server recorded when
+the run started (user *and* tenant), never something the request says. Anyone
+else gets the `404` of an unknown run: another user, another tenant, an
+administrator (who has `/runs`), an anonymous caller, and an agent acting for the
+user on a run it did not start itself. A run started without authentication
+belongs to nobody. Two people sharing one API key are one identity and share its
+runs.
+
+**Answers.** The feed and the cancel behave as their
+[operator counterparts](#feature-gated-routers) do, with two differences: an
+`error` event carries a code (`cancelled`, `budget_exceeded`,
+`interrupted_by_shutdown`, `checkpoint_conflict` or `failed`), never the text of an
+exception, and a cancel is not counted against the caller's
+[quota](../core-modules/quotas.md), so a user with no units left can still stop
+the run that used them. Each cancel, refused ones included, is audited as
+`run.cancel` with the user's id.
+
+**Eight feeds per user.** A user may hold 8 feeds of their own runs open at once
+on one replica (`MAX_OWNER_FEEDS`): an open feed keeps a subscription and reads
+the run's checkpoint again on every quiet interval, for as long as its client
+stays. One more `GET /agent/runs/{run_id}/events` answers `429`
+`application/problem+json` with code `too_many_feeds` and `Retry-After: 5`; a
+slot is free as soon as one of the user's feeds closes. The count is per process,
+so behind several replicas the total a user can reach is higher. The refusal
+comes after the ownership check, so a run that is not the caller's still answers
+`404`. The admin feed `GET /runs/{run_id}/events` is not limited this way.
+
+**After a dropped connection**, send the `id` of the last frame you hold and the
+feed resumes after it:
+
+```bash
+curl -N http://localhost:8000/v1/agent/runs/chat-5f0c…/events \
+  -H "X-API-Key: $KEY" -H "Last-Event-ID: 1b9e…"
+```
+
+This needs the Redis run-events bridge (`BASELITH_RUN_EVENTS_BRIDGE=redis`), which
+keeps a run's progress for 24 hours after its last event. Without the header the
+feed opens with everything kept; without the bridge it starts at the moment you
+attach. The frames are the run's steps and its outcome, not the words of the answer
+as they were streamed: the complete answer is in the `final` frame. An event may
+arrive twice under the same `id`.
+
+**What it does not cover.** Closing the connection of `POST /chat/stream` still
+cancels its run, so attaching afterwards shows `error: cancelled`; re-send the
+request with its `Idempotency-Key` to resume it. A plain `POST /chat` learns no id
+until it has answered. A run executing in a queue worker (`POST /agent/async`) is
+not reached by a cancel or a message.
+
+### Correct a run while it works
+
+`POST /agent/runs/{run_id}/messages` tells a run its user started something more,
+without stopping it. The agent keeps what it has done and takes the message into
+account from its next step.
+
+```bash
+curl -X POST http://localhost:8000/v1/agent/runs/chat-5f0c…/messages \
+  -H "X-API-Key: $KEY" -H "Content-Type: application/json" \
+  -d '{"message": "Only the 2025 figures, and answer in Italian"}'
+# 202 {"run_id": "chat-5f0c…", "message_id": "42eb…", "run_status": "running"}
+```
+
+`message` is 1 to 8000 characters, trimmed; a run takes 20 messages.
+
+| Answer | Meaning |
+| --- | --- |
+| `202`, `run_status: running` | stored with the run; read before the agent's next model call, or before it answers |
+| `202`, `run_status: awaiting_approval` | stored with the run; read once the run is resumed |
+| `404` | no such run, or not one you started ([the rule above](#stop-or-follow-your-own-run)) |
+| `409` `run_finished` | the run has ended or is being cancelled |
+| `409` `too_many_messages` | the run already holds 20 |
+| `409` `run_executing_elsewhere` | another replica executes the run and did not confirm the message within about three seconds. It may still arrive: look for its event before sending it again |
+| `409` `run_changed` | the run kept changing while the message was being stored; send it again |
+| `422` `message_blocked` | the input guardrails, the ones a chat query passes, refused it |
+| `503` | the server is shutting down; send it again |
+
+**Stored is not read.** The run's event feed carries `user_message` with the same
+`message_id` when the agent reads the message. A run that ends without that event
+did not read it: it had made its last model call, had no step left, or does not read
+messages at all ([which agents do](../core-modules/orchestration.md#a-message-from-the-user)).
+Send the text as a new request then.
+
+**What it is not.** The step in progress is not interrupted: a tool that is running
+finishes first. Text already streamed is not taken back. The message belongs to the
+run, not to the conversation, so a later chat turn does not see it in the history.
+The route counts against the caller's [quota](../core-modules/quotas.md) like a chat
+request. Each message, refused ones included, is audited as `run.message` with the
+user's id, the message id and its length, never its text.
 
 ---
 
@@ -1169,12 +1338,15 @@ provides a streaming chat client (`/chat/stream` with `/chat` fallback), a live
 
 Each plugin can register its own routers. Custom plugins typically expose their
 endpoints under a plugin-specific prefix; consult each plugin's documentation
-for the exact routes.
+for the exact routes. Files a plugin serves with a content digest in their name are
+cached by the browser for a year, see
+[Browser caching](../plugins/frontend-integration.md#browser-caching).
 
 The framework's own `api_routers` plugin also mounts, at application startup,
 the [prompt-catalog admin API](#prompt-catalog-administration) (`/prompts`),
 the [WebSocket chat channel](#websocket-chat-ws-v1chatws) (`/v1/chat/ws`), the
-async agent runs (`POST /agent/async`, `GET /agent/status/{task_id}`) and the
+async agent runs (`POST /agent/async`, `GET /agent/status/{task_id}`), the
+[owner's run routes](#stop-or-follow-your-own-run) (`/agent/runs/{run_id}`) and the
 feature-gated routers below, each under `/v1` and, deprecated, unprefixed. They are
 registered at lifespan, so `baselith docs generate` misses them;
 `scripts/export_openapi.py` mounts them explicitly and the committed
@@ -1196,17 +1368,40 @@ omits it leaves these routers unmounted (the table rows marked "mounted by
 | `POST`/`GET /webhooks`, `DELETE /webhooks/{endpoint_id}`, `GET /webhooks/deliveries`, `POST /webhooks/deliveries/{delivery_id}/replay` — [Webhooks › Management API](../core-modules/webhooks.md#management-api) | API key / Bearer (`require_user`) + `webhooks:read` / `webhooks:write` scope | `WEBHOOKS_ENABLED=true` |
 | `GET /privacy/providers`, `POST /privacy/export`, `POST /privacy/erase`, `POST /privacy/retention/sweep` (`202`) — [Privacy › Admin API](../core-modules/privacy.md#admin-api) | API key / Bearer (`require_user`) + `privacy:manage` scope | `PRIVACY_ENABLED=true` |
 | `/compliance/*` — systems, summary, pending registration, automated decisions, profile, audit — [Compliance › Admin API](../core-modules/compliance.md#admin-api) | API key / Bearer (`require_user`) + `compliance:manage` scope, on a credential of the platform tenant (`default`): the registers are deployment-wide, so one bound to another tenant gets `403` whatever its scopes | `COMPLIANCE_ENABLED=true` |
-| `GET /runs/{run_id}/history`, `GET /runs/{run_id}/history/{version}`, `GET /runs/{run_id}/events` (SSE), `POST /runs/{run_id}/fork` — [Orchestration › Durable checkpointing](../core-modules/orchestration.md#durable-checkpointing-resume) | HTTP Basic (`verify_credentials`) | `ORCHESTRATOR_CHECKPOINT_ENABLED=true` (default) |
+| `GET /runs/{run_id}/history`, `GET /runs/{run_id}/history/{version}`, `GET /runs/{run_id}/events` (SSE), `POST /runs/{run_id}/fork`, `POST /runs/{run_id}/cancel` — [Orchestration › Durable checkpointing](../core-modules/orchestration.md#durable-checkpointing-resume) | HTTP Basic (`verify_credentials`) | `ORCHESTRATOR_CHECKPOINT_ENABLED=true` (default) |
+| `GET /agent/runs/{run_id}/events` (SSE), `POST /agent/runs/{run_id}/cancel`, `POST /agent/runs/{run_id}/messages` — [Stop or follow your own run](#stop-or-follow-your-own-run), [Correct a run while it works](#correct-a-run-while-it-works) | API key / Bearer (`require_user`), scope `chat:read` / `chat:write`, only for a run the caller started | `ORCHESTRATOR_CHECKPOINT_ENABLED=true` (default) |
 | `GET /approvals`, `POST /approvals/{run_id}/decision`, `POST /approvals/{run_id}/resume` — [Orchestration › Durable approvals](../core-modules/orchestration.md#durable-human-in-the-loop-approvals-pause-decide-resume) | HTTP Basic (`verify_credentials`) | `ORCHESTRATOR_CHECKPOINT_ENABLED=true` (default) |
 | `GET /workflows`, `POST /workflows/validate`, `POST /workflows/generate`, `GET`/`PUT`/`DELETE /workflows/{id}`, `POST /workflows/{id}/run`, `GET /workflows/runs`, `GET /workflows/runs/{run_id}`, `POST /workflows/runs/{run_id}/resume` — [Workflow Catalog & API](../core-modules/workflow-catalog.md#http-api) | HTTP Basic (`verify_credentials`) | `WORKFLOWS_ENABLED=true` |
 | `POST /workflows/{id}/trigger` — signed inbound webhook, `X-Baselith-Signature` with a per-workflow derived key — [Workflow Catalog & API › Inbound trigger](../core-modules/workflow-catalog.md#inbound-trigger) | HMAC signature (no Basic Auth); answers `503` without `WORKFLOWS_TRIGGER_SECRET` | `WORKFLOWS_ENABLED=true` |
 | `POST /knowledge/documents`, `POST /knowledge/documents/upload`, `DELETE /knowledge/documents/{document_id}`, `POST /knowledge/search` — [Knowledge API](../core-modules/knowledge-api.md) | API key / Bearer (`require_user`) + `knowledge:read` / `knowledge:write` scope | `KNOWLEDGE_API_ENABLED=true` |
+| `GET /memories`, `DELETE /memories`, `DELETE /memories/{id}`, `PUT /memories/settings` — [User Memories](../core-modules/user-memories.md#what-the-user-can-do) | API key / Bearer (`require_user`) + `memory:read` / `memory:write` scope; the caller must be a person, an API key gets `403` | `USER_MEMORY_ENABLED=true` |
+| `GET`/`PUT /admin/tenants/{tenant_id}/user-memory` — [User Memories › Turning it on](../core-modules/user-memories.md#turning-it-on) | HTTP Basic (`verify_credentials`) | `USER_MEMORY_ENABLED=true` |
 | `POST /mcp` (JSON-RPC), `DELETE /mcp` (end session), `GET /mcp` (answers `405`) — path from `MCP_HTTP_PATH` (default `/mcp`) — [MCP › Over Streamable HTTP](../core-modules/mcp.md#over-streamable-http) | `Authorization` header (Bearer or `ApiKey`) + `mcp:invoke` scope while `MCP_HTTP_REQUIRE_AUTH=true` (default) | `MCP_HTTP_TRANSPORT_ENABLED=true`; mounted by `create_app()` |
 
 Ops note: when running more than one replica, set
 `BASELITH_RUN_EVENTS_BRIDGE=redis` so the `GET /runs/{run_id}/events` SSE feed
 can be served by **any** replica, not only the one executing the run — see
 [cross-replica delivery](../core-modules/orchestration.md#cross-replica-delivery-the-redis-bridge).
+The same bridge carries `POST /runs/{run_id}/cancel` and
+`POST /agent/runs/{run_id}/messages` to the replica that executes the run; without it a run executing elsewhere answers `409`.
+
+**Run events and cancel.** `GET /runs/{run_id}/events` can be opened at any
+time: an unknown run answers `404`; a run that already completed, failed
+(a cancelled one reads `error: cancelled`) or paused for approval answers with
+its outcome as one frame (`final`, `error` or `human`, id
+`synthetic:<run_id>:<status>`, `replayed_from_checkpoint: true`) and the stream
+ends; a running one is tailed live. With the bridge on, the feed opens with the
+progress frames that follow `Last-Event-ID`, or with all those kept (24 hours
+after the run's last event, `BASELITH_RUN_EVENTS_LOG_TTL_SECONDS`) when the header
+is absent or names an unknown event; without it the header is accepted and
+ignored. See
+[Catching up](../core-modules/orchestration.md#structured-run-event-streaming-astream-events-equivalent).
+`POST /runs/{run_id}/cancel` takes an optional `{"reason": "…"}` and answers
+`200` `{"run_id", "status": "cancelled" | "already_finished", "delivered": null}`,
+`202` `{"status": "cancel_requested", "delivered": "local" | "broadcast"}`,
+`404`, `409` (`run_executing_elsewhere`, `run_changed`) or `503` while the
+server is draining. It is idempotent and audited as `run.cancel` — see
+[Cancelling a live run](../core-modules/orchestration.md#cancelling-a-live-run).
 
 ---
 
@@ -1216,7 +1411,7 @@ can be served by **any** replica, not only the one executing the run — see
 | ----- | --------------------- | ----------------------------------- |
 | `200` | OK                    | Request completed successfully      |
 | `201` | Created               | Resource created (`POST /admin/tenants`, `POST /prompts/{name}/versions`, `POST /webhooks`) |
-| `202` | Accepted              | Work enqueued (`POST /agent/async`, `POST /privacy/retention/sweep`) |
+| `202` | Accepted              | Work enqueued (`POST /agent/async`, `POST /privacy/retention/sweep`) a stop signalled to a live run (`POST /runs/{run_id}/cancel`, `POST /agent/runs/{run_id}/cancel`) or a message stored with a run (`POST /agent/runs/{run_id}/messages`) |
 | `400` | Bad Request           | Invalid parameters                  |
 | `401` | Unauthorized          | Missing or invalid API Key          |
 | `403` | Forbidden             | Insufficient permissions            |
@@ -1277,9 +1472,10 @@ by its /64, so rotating through one prefix buys no extra budget.
 There is no hourly budget; persistent per-window budgets are the separate
 [usage quotas](#usage-quotas) feature.
 
-A throttled request gets **429** with code `rate_limited` and the IETF
-`RateLimit` headers plus `Retry-After`. Successful responses carry no
-rate-limit headers:
+A throttled request gets **429** with code `rate_limited`, `Retry-After` and
+the `RateLimit-Limit` / `RateLimit-Remaining` / `RateLimit-Reset` trio.
+Successful responses carry no rate-limit headers, so there is no way to read
+the remaining budget ahead of a `429`:
 
 ```http
 HTTP/1.1 429 Too Many Requests
@@ -1289,6 +1485,15 @@ RateLimit-Limit: 60
 RateLimit-Remaining: 0
 RateLimit-Reset: 42
 ```
+
+`Retry-After` is the authoritative signal: it is the number of seconds until
+one more request fits, and the one both SDKs honour. The `RateLimit-*` trio
+uses the field names of the early revisions of the IETF *RateLimit header
+fields for HTTP* draft (`draft-ietf-httpapi-ratelimit-headers`, before
+revision 07). Later revisions replaced them with the structured `RateLimit`
+and `RateLimit-Policy` fields, which are not sent, so a client should not
+parse `RateLimit-*` as the current draft's syntax. They are CORS-exposed (see
+[Browser clients](#browser-clients-cors)), so a browser client can read them on the `429`.
 
 All limits live in `SecurityConfig` (`baselith/core/config/security.py`).
 
@@ -1380,9 +1585,9 @@ them, so they keep their pre-model spelling (`Decimal` as a number, a UTC
 `datetime` as `+00:00`, an arbitrary object as its attribute dict) instead of
 pydantic's (`"1.5"`, `Z`, or a 500 on an unserializable object). The same operations document their
 error statuses as `ProblemDetails` under `application/problem+json` (see
-[Error Envelope](#error-envelope)). Operation ids are unchanged: every API
-route is mounted twice (`/v1` and unprefixed), so a `<tag>_<function>`
-scheme would collide.
+[Error Envelope](#error-envelope)). Operation ids follow the
+[versioning rule](#api-versioning): `{tag}_{handler}` under `/v1`, the
+path-derived id on the deprecated unprefixed copy, so the two never collide.
 
 !!! warning "Disabled in production — and when the environment is undeclared"
     `create_app()` turns all three endpoints **off** when the runtime

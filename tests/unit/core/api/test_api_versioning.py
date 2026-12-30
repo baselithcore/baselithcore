@@ -23,7 +23,11 @@ import pytest
 from fastapi import APIRouter, FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
-from baselith.core.api.versioning import DEPRECATION_HEADER_VALUE, versioned_routers
+from baselith.core.api.versioning import (
+    DEPRECATION_HEADER_VALUE,
+    api_v1_enabled,
+    versioned_routers,
+)
 from baselith.core.middleware.api_deprecation import APIDeprecationMiddleware
 
 _REPO_ROOT = str(pathlib.Path(__file__).resolve().parents[4])
@@ -99,6 +103,24 @@ class TestVersionedRouters:
         monkeypatch.setenv("API_V1_ENABLED", "false")
         router = APIRouter(prefix="/x")
         assert versioned_routers([router]) == [router]
+
+    @pytest.mark.parametrize("raw", ["on", "ON", " true ", "1", "yes", "", "bogus"])
+    def test_v1_stays_mounted_for_every_truthy_or_unknown_value(
+        self, monkeypatch: pytest.MonkeyPatch, raw: str
+    ) -> None:
+        # ``on`` used to read as false and unmount /v1 — the opposite of what
+        # every other flag in the framework does with it. Unknown values keep
+        # the default (mounted) instead of switching it off.
+        monkeypatch.setenv("API_V1_ENABLED", raw)
+        assert api_v1_enabled() is True
+        assert len(versioned_routers([APIRouter(prefix="/x")])) == 2
+
+    @pytest.mark.parametrize("raw", ["off", "0", "no", "FALSE"])
+    def test_v1_unmounts_for_every_falsy_value(
+        self, monkeypatch: pytest.MonkeyPatch, raw: str
+    ) -> None:
+        monkeypatch.setenv("API_V1_ENABLED", raw)
+        assert api_v1_enabled() is False
 
 
 class TestApiRoutersPlugin:

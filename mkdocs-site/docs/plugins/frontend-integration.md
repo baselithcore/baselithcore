@@ -131,6 +131,16 @@ client-side router can take over; a missing real asset (`/my-plugin/assets/app.j
 returns 404. `index.html` is served with `Cache-Control: no-cache` so a redeploy never
 leaves browsers pointing at deleted hashed bundles.
 
+### Browser caching
+
+On both mounts, a script, style or font whose name carries a digest of its content
+(`assets/index-Bx3kQ9_a.js`, `assets/main.0c1f2a3b.css`, anything under
+`_next/static/`) is served with `Cache-Control: public, max-age=31536000, immutable`:
+a page load no longer asks for each bundle again. This is what Vite and Next.js write by
+default. Every other file keeps its `ETag` and is revalidated, so a file you replace
+under the same name reaches the browser at the next load. Do not give a hand-written
+file under `assets/` a name that looks like a digest.
+
 !!! warning "Served assets are part of the integrity hash"
     `*.js`, `*.css`, `*.html`, `*.svg` and the other served asset types under `static/`
     and `ui/{dist,out,build}/` are hashed by `baselith plugin sign`, and since hash

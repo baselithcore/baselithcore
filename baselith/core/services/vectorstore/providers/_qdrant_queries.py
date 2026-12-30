@@ -1,9 +1,9 @@
 """Raw and grouped Qdrant queries with tenant-filter enforcement.
 
 Bodies of ``QdrantProvider.query_points`` / ``query_points_groups``,
-extracted for the module size cap. The tenant-isolation merge (append the
-``tenant_id`` condition into any caller-supplied filter, never replace it)
-is shared by both and unchanged in behavior; resilience decorators stay on
+extracted for the module size cap. The tenant-isolation merge (add the
+``tenant_id`` condition to a copy of any caller-supplied filter, never
+replace or edit it) is shared by both; resilience decorators stay on
 the provider's thin delegating methods.
 """
 
@@ -28,29 +28,41 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 
+def scope_filter_to_tenant(candidate: object, tenant_id: str) -> Filter:
+    """Return *candidate* narrowed to *tenant_id*, leaving *candidate* untouched.
+
+    The caller's own conditions are kept and the ``tenant_id`` condition is
+    added to ``must``. The caller's ``Filter`` is copied, never edited: a
+    filter reused across pages, calls or retries would otherwise collect one
+    more tenant condition each time. Anything that is not a ``Filter``
+    (``None`` included) is replaced by a tenant-only filter.
+    """
+    tenant = FieldCondition(key="tenant_id", match=MatchValue(value=tenant_id))
+    if not isinstance(candidate, Filter):
+        return Filter(must=[tenant])
+    must = candidate.must
+    merged: list[Any]
+    if must is None:
+        merged = [tenant]
+    elif isinstance(must, list):
+        merged = [*must, tenant]
+    else:
+        merged = [must, tenant]
+    return candidate.model_copy(update={"must": merged})
+
+
 def merge_tenant_filter(kwargs: dict[str, Any]) -> dict[str, Any]:
     """Fold ``tenant_id`` into ``query_filter`` (isolation is never optional).
 
     Mutates and returns *kwargs*: pops ``tenant_id``/``filter`` aliases and
-    installs the merged ``query_filter``.
+    installs the merged ``query_filter``. A ``Filter`` the caller passed in is
+    not modified.
     """
     tenant_id = kwargs.pop("tenant_id", None)
     query_filter = kwargs.pop("query_filter", kwargs.pop("filter", None))
 
     if tenant_id:
-        tenant_condition = FieldCondition(
-            key="tenant_id", match=MatchValue(value=tenant_id)
-        )
-        if query_filter and isinstance(query_filter, Filter):
-            if query_filter.must:
-                if isinstance(query_filter.must, list):
-                    query_filter.must.append(tenant_condition)
-                else:
-                    query_filter.must = [query_filter.must, tenant_condition]
-            else:
-                query_filter.must = [tenant_condition]
-        else:
-            query_filter = Filter(must=[tenant_condition])
+        query_filter = scope_filter_to_tenant(query_filter, tenant_id)
 
     if query_filter:
         kwargs["query_filter"] = query_filter
@@ -155,7 +167,12 @@ def is_missing_collection(exc: Exception) -> bool:
     if getattr(exc, "status_code", None) == 404:
         return True
     text = str(exc).lower()
-    return "doesn't exist" in text or "not found: collection" in text
+    return (
+        "doesn't exist" in text
+        or "not found: collection" in text
+        # The in-process engine: ``Collection docs not found``.
+        or (text.startswith("collection ") and text.endswith(" not found"))
+    )
 
 
 __all__ = [
@@ -164,4 +181,5 @@ __all__ = [
     "merge_tenant_filter",
     "query_points_groups_impl",
     "query_points_impl",
+    "scope_filter_to_tenant",
 ]

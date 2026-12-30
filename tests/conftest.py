@@ -12,6 +12,9 @@ os.environ["SECRET_KEY"] = (
     "super-secret-key-for-testing-purpose-only-with-at-least-thirty-two-chars"
 )
 os.environ["ALLOW_ORIGINS"] = '["http://testserver"]'
+# Tokens are bound to this address when it is set, so one in the developer's
+# ``.env`` refuses every token a test signs without an issuer.
+os.environ["APP_BASE_URL"] = ""
 
 # === Deterministic LLM posture for the whole suite ===
 # The suite used to inherit the developer's own ``.env``: whichever provider,
@@ -378,6 +381,13 @@ async def cleanup_global_state_between_tests():
         reset_lazy_registry()
     except (ImportError, Exception):
         pass
+
+    # A plugin that reviews MCP tools registers itself for the whole process. A
+    # test that loads the real plugins would leave every later MCP client asking
+    # it, and refusing the tools of a fake server that lists none.
+    tool_review = sys.modules.get("baselith.core.mcp.tool_review")
+    if tool_review is not None:
+        tool_review.reset_tool_list_reviewers()
 
     # Clear the process-global ThoughtCache. ToT evaluation now routes through
     # this shared LRU/TTL cache, so stale entries from a prior test could

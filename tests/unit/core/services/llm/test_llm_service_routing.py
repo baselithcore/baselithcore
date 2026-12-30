@@ -139,11 +139,23 @@ class TestThinkingEffortPropagation:
 
     @pytest.mark.asyncio
     @patch("baselith.core.services.llm.service.get_llm_config")
-    async def test_off_category_adds_no_kwarg(self, mock_config):
+    async def test_off_category_reaches_the_provider_as_off(self, mock_config):
+        # Dropping the kwarg would leave the provider default in charge, which
+        # on the 5.x Claude families is adaptive thinking at medium/high —
+        # classification would think harder than summarization ("low").
         service, provider = self._service_with_mock_provider(
             mock_config, thinking_enabled=True
         )
         await service.generate_response("p", task_category="classification")
+        assert provider.generate.call_args.kwargs.get("effort") == "off"
+
+    @pytest.mark.asyncio
+    @patch("baselith.core.services.llm.service.get_llm_config")
+    async def test_unknown_category_adds_no_kwarg(self, mock_config):
+        service, provider = self._service_with_mock_provider(
+            mock_config, thinking_enabled=True
+        )
+        await service.generate_response("p", task_category="no-such-category")
         assert "effort" not in provider.generate.call_args.kwargs
 
     @pytest.mark.asyncio

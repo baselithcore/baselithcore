@@ -11,6 +11,7 @@ Provides advanced reasoning capabilities:
 """
 
 from .cot import ChainOfThought, ReasoningStep
+from .output_recall import tool_output_reader
 from .patterns import (
     AgentPattern,
     ComplexityAssessment,
@@ -40,6 +41,7 @@ __all__ = [
     "TraceStep",
     "ToolDefinition",
     "StepType",
+    "tool_output_reader",
     # Pattern registry & complexity classifier
     "AgentPattern",
     "PatternInfo",

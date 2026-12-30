@@ -31,6 +31,7 @@ from baselith.core.auth.principal import acting_as, bound_stream
 from .agent_card import AgentCard
 from .guards import (
     A2A_ERROR_PAYLOAD_TOO_LARGE,
+    A2A_ERROR_UNAUTHORIZED,
     A2ARateLimitGuard,
     CodecResponse,
     a2a_max_body_bytes,
@@ -318,7 +319,7 @@ def create_a2a_router(
             )
             return jsonrpc_error_response(
                 401,
-                -32001,
+                A2A_ERROR_UNAUTHORIZED,
                 "Unauthorized: A2A request signing is required "
                 "(set BASELITH_A2A_SHARED_SECRET)",
             )

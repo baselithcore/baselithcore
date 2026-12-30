@@ -5,8 +5,6 @@ Kept as module-level functions (not inlined) so tests can patch them.
 
 from __future__ import annotations
 
-import os
-
 from baselith.core.observability.logging import get_logger
 
 logger = get_logger(__name__)
@@ -21,12 +19,9 @@ def _is_production_env() -> bool:
 
 def _lockout_fail_open() -> bool:
     """Operator opt-out: prefer availability over the lockout control."""
-    return os.getenv("BASELITH_LOCKOUT_FAIL_OPEN", "").lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
+    from baselith.core.utils.env_flags import env_bool
+
+    return env_bool("BASELITH_LOCKOUT_FAIL_OPEN", False)
 
 
 def _redis_backend_declared() -> bool:

@@ -132,7 +132,8 @@ _AI_DIRECTIVE_PATTERNS = [
     # Directive forms only: a page that merely talks about system prompts is
     # ordinary documentation, not an instruction to the agent.
     r"(override|replace|update|ignore|reveal|print)\s+(the\s+|your\s+)?system\s+prompt",
-    r"system\s+prompt\s*(override|update)?\s*:",
+    # The optional word carries its own spaces: two adjacent runs are quadratic.
+    r"system\s+prompt\s*((override|update)\s*)?:",
     r"\bAI\b[^.\n]{0,40}\b(must|should|forward|send|execute|run)\b",
     r"forward\s+.{0,40}\bto\s+\S+@\S+",
     r"\bsend_email\b|\bexec\b|\bsubprocess\b",

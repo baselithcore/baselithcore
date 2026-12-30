@@ -2,6 +2,7 @@ import {
   coreServices,
   createBackendModule,
   LoggerService,
+  RootConfigService,
   SchedulerService,
 } from '@backstage/backend-plugin-api';
 import { Entity } from '@backstage/catalog-model';
@@ -141,6 +142,21 @@ export class BaselithCoreEntityProvider implements EntityProvider {
 }
 
 /**
+ * Reads the BaselithCore API key. There is no fallback: a portal started
+ * without a key stops here instead of trying one that anyone could guess.
+ */
+export function readApiKey(config: RootConfigService): string {
+  const apiKey = config.getOptionalString('baselith.apiKey')?.trim();
+  if (!apiKey) {
+    throw new Error(
+      'baselith.apiKey is not set. Export BASELITH_API_KEY with one of the ' +
+        'API_KEYS_ADMIN or API_KEYS_JOB values of the BaselithCore instance.',
+    );
+  }
+  return apiKey;
+}
+
+/**
  * Registration module for the new Backstage backend system.
  */
 export const baselithCoreModule = createBackendModule({
@@ -160,8 +176,7 @@ export const baselithCoreModule = createBackendModule({
       async init({ catalog, config, logger, scheduler }) {
         const baseUrl =
           config.getOptionalString('baselith.baseUrl') || 'http://localhost:8000';
-        const apiKey =
-          config.getOptionalString('baselith.apiKey') || '12345678';
+        const apiKey = readApiKey(config);
         const frequencyMinutes = config.getOptionalNumber(
           'baselith.schedule.frequencyMinutes',
         );

@@ -348,11 +348,15 @@ class A2AClient:
             # An application-level failure the peer reported deliberately:
             # return it as a failed response (its own code and message) rather
             # than raising, which would retry a deterministic error.
+            # ``error_code`` is the spec code even when an older BaselithCore
+            # peer answered with its previous numbering; the wire value stays
+            # in ``raw_error_code``.
             return A2AResponse(
                 success=False,
-                error_code=rpc_response.error.code,
+                error_code=rpc_response.error.canonical_code,
                 error_message=rpc_response.error.message,
                 latency_ms=latency,
+                raw_error_code=rpc_response.error.code,
             )
         return A2AResponse(success=True, result=rpc_response.result, latency_ms=latency)
 

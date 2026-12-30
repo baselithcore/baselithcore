@@ -171,13 +171,20 @@ WHERE run_id = %s AND owner = %s
 # psycopg prepares the statement (5th execution) Postgres may switch to a
 # generic plan, and a generic plan cannot use an index for a predicate that
 # might be ``NULL`` — EXPLAIN showed a seq scan over every tenant's runs.
+#
+# A third: the page is chosen first, in a subquery that carries the document
+# untouched, and only its rows are projected. Written as one flat statement,
+# Postgres evaluates the select list *below* the sort, so it read and decoded
+# the whole document of every run the filters matched in order to keep the
+# newest fifty (5,000 runs of 63 kB: 165,182 buffers, against 1,705 this way).
 _RUN_LIST_SELECT = (
     "SELECT data - 'steps' - 'trajectory' - 'plugin_data' - 'answer' "
     "- 'inputs' AS data, "
     "CASE WHEN jsonb_typeof(data->'trajectory') = 'array' "
     "THEN jsonb_array_length(data->'trajectory') ELSE 0 END AS trajectory_length "
-    "FROM agent_checkpoints"
+    "FROM ("
 )
+_RUN_LIST_PAGE = "SELECT data, updated_at FROM agent_checkpoints"
 
 
 def _run_list_query(
@@ -192,11 +199,12 @@ def _run_list_query(
     if status is not None:
         where.append("status = %s")
         params.append(status)
-    sql = _RUN_LIST_SELECT
+    page = _RUN_LIST_PAGE
     if where:
-        sql += " WHERE " + " AND ".join(where)
+        page += " WHERE " + " AND ".join(where)
     params.append(limit)
-    return sql + " ORDER BY updated_at DESC LIMIT %s", params
+    page += " ORDER BY updated_at DESC LIMIT %s"
+    return _RUN_LIST_SELECT + page + ") AS page ORDER BY updated_at DESC", params
 
 
 # The runs crash recovery and the approvals surface look for. The predicate is

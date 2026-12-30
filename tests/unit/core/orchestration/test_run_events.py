@@ -238,7 +238,9 @@ class TestGuardedAnswerIsWhatLeaves:
         orch = _orchestrator(store=None, handler=_LeakyHandler())
         written = []
         orch.memory_manager = object()
-        orch._schedule_memory_write = lambda q, text, intent: written.append(text)
+        orch._schedule_memory_write = lambda q, text, intent, context=None: (
+            written.append(text)
+        )
         await orch.process("hello", run_id="r-mem")
         assert written and "mario.rossi@example.com" not in written[0]
 

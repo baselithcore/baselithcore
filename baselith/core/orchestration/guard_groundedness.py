@@ -1,8 +1,9 @@
 """Synchronous groundedness rail for the outbound guard pipeline.
 
 Opt-in via ``BASELITH_OUTPUT_GROUNDEDNESS`` (``off`` default | ``annotate`` |
-``block``). When a result dict carries retrieved source material (``sources``
-or ``context``, non-empty), the response is judged against it by
+``block``). When a result dict carries retrieved source material
+(``_grounding_context``, ``sources`` or ``context``, non-empty), the response
+is judged against it by
 :class:`baselith.core.evaluation.judges.FaithfulnessEvaluator` before it leaves the
 orchestrator — one extra LLM call per sourced response, which is why the
 default is off.
@@ -37,8 +38,11 @@ _THRESHOLD_ENV = "BASELITH_OUTPUT_GROUNDEDNESS_THRESHOLD"
 _THRESHOLD_DEFAULT = 0.6
 #: Result keys that may carry retrieved source material, in lookup order.
 #: ``_grounding_context`` is the private key handlers use for retrieved text
-#: that must reach the judge but never the caller (see guard_pipeline).
-_SOURCE_KEYS = ("sources", "context", "_grounding_context")
+#: that must reach the judge but never the caller (see guard_pipeline). It
+#: comes first: a handler that sets it has said exactly what the answer was
+#: generated from, while ``sources`` is usually citation descriptors (file
+#: names, ids, scores) that would make the judge score against file names.
+_SOURCE_KEYS = ("_grounding_context", "sources", "context")
 _REFUSAL = (
     "I could not verify this response against the retrieved sources, so I am "
     "not asserting it. Please rephrase the question or provide more context."
@@ -62,12 +66,13 @@ def _threshold() -> float:
 def _sources_text(result: dict[str, Any]) -> str | None:
     """Flatten the result's retrieved source material into judge context.
 
-    ``sources`` entries may be plain strings or retrieval dicts (``content`` /
-    ``text`` / ``snippet``); ``context`` is typically the raw RAG context
-    string. A ``sources`` list of descriptors with no text (title, URL, score)
-    is not source material when the result also carries ``context``: the
-    context wins, and the descriptors are used only as a last resort. Returns
-    None when the result carries no source material.
+    ``_grounding_context`` (the handler's retrieved text) wins whenever it is
+    set. ``sources`` entries may be plain strings or retrieval dicts
+    (``content`` / ``text`` / ``snippet``); ``context`` is typically the raw
+    RAG context string. A ``sources`` list of descriptors with no text
+    (title, URL, score) is not source material when the result also carries
+    ``context``: the context wins, and the descriptors are used only as a
+    last resort. Returns None when the result carries no source material.
     """
     fallback: str | None = None
     for key in _SOURCE_KEYS:

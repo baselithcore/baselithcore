@@ -9,7 +9,8 @@ tracker at ``started`` and the webhook unsent, so the client polled forever.
 A run declares its originator in its inputs under :data:`COMPLETION_NOTIFY_KEY`
 (``{"kind": ..., ...}``; captured into ``Checkpoint.inputs`` with the rest of
 the request context). After a sweep-resumed run returns, the sweep calls the
-notifier registered for that kind. Kinds are resolved through a registry, never
+notifier registered for that kind. A run the recovery gives up on is reported
+the same way, as a failure (:func:`notify_given_up`). Kinds are resolved through a registry, never
 an import path read from the checkpoint, so a stored row cannot name code to
 run.
 """
@@ -26,6 +27,7 @@ logger = get_logger(__name__)
 __all__ = [
     "COMPLETION_NOTIFY_KEY",
     "CompletionNotifier",
+    "notify_given_up",
     "notify_resumed_completion",
     "register_completion_notifier",
 ]
@@ -36,6 +38,10 @@ COMPLETION_NOTIFY_KEY = "completion_notify"
 #: ``notifier(spec, result)``: ``spec`` is the stored dict, ``result`` what
 #: ``process`` returned.
 CompletionNotifier = Callable[[dict[str, Any], dict[str, Any]], Awaitable[None]]
+
+#: Error results that leave the run alive: another executor owns it, or a draining
+#: replica handed it back. Whoever runs it next reports how it ended.
+_STILL_ALIVE = ("checkpoint_conflict", "interrupted_by_shutdown")
 
 _notifiers: dict[str, CompletionNotifier] = {}
 
@@ -66,6 +72,8 @@ async def notify_resumed_completion(checkpoint: Any, result: Any) -> bool:
     spec = inputs.get(COMPLETION_NOTIFY_KEY)
     if not isinstance(spec, dict) or not isinstance(result, dict):
         return False
+    if any(result.get(key) for key in _STILL_ALIVE):
+        return False
     kind = str(spec.get("kind", ""))
     try:
         notifier = _notifiers.get(kind) or _builtin(kind)
@@ -93,3 +101,18 @@ async def notify_resumed_completion(checkpoint: Any, result: Any) -> bool:
         if token is not None:
             reset_tenant_context(token)
     return True
+
+
+async def notify_given_up(checkpoint: Any) -> bool:
+    """Tell a run's originator that recovery failed it and will not try again.
+
+    Args:
+        checkpoint: The run as recovery saved it, ``failed`` with its ``error``.
+
+    Returns:
+        True when a notifier ran.
+    """
+    reason = str(getattr(checkpoint, "error", None) or "the run was given up")
+    return await notify_resumed_completion(
+        checkpoint, {"error": True, "response": reason}
+    )

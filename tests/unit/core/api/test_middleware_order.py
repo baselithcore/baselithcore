@@ -48,14 +48,25 @@ async def _preflight():
                 # one missing from allow_headers turns the preflight into 400.
                 "Access-Control-Request-Headers": (
                     "Content-Type, X-API-Key, Mcp-Session-Id, "
-                    "Mcp-Protocol-Version, Mcp-Method, Mcp-Name, Last-Event-ID"
+                    "Mcp-Protocol-Version, Mcp-Method, Mcp-Name, Last-Event-ID, "
+                    "X-Baselith-Stream-Events"
                 ),
             },
         )
     return res.status_code, {k.lower(): v for k, v in res.headers.items()}
 
 
+async def _cross_origin_get():
+    # A real (non-preflight) cross-origin response: this is where the browser
+    # reads Access-Control-Expose-Headers to decide which headers a script sees.
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://example.com") as c:
+        res = await c.get("/no-such-route", headers={"Origin": "https://app.example.com"})
+    return {k.lower(): v for k, v in res.headers.items()}
+
+
 preflight_status, preflight_headers = asyncio.run(_preflight())
+response_headers = asyncio.run(_cross_origin_get())
 
 import json
 print("===ORDER_BEGIN===")
@@ -67,6 +78,7 @@ print(
             "static_dir": str(static.app.directory),
             "preflight_status": preflight_status,
             "preflight_headers": preflight_headers,
+            "response_headers": response_headers,
         }
     )
 )
@@ -210,6 +222,29 @@ def test_a_preflight_response_carries_the_security_headers():
 def test_request_id_is_exposed_to_browsers():
     """``X-Request-ID`` is useless to a browser client unless CORS exposes it."""
     assert "X-Request-ID" in _app_snapshot()["cors_expose"]
+
+
+def test_rate_limit_headers_are_exposed_to_browsers():
+    """A browser client can only read the 429 field set if CORS exposes it.
+
+    The limiter sends ``RateLimit-Limit/-Remaining/-Reset`` (on 429 only)
+    next to ``Retry-After``; none of them is a CORS-safelisted response
+    header, so each one has to be named, in the configuration and on a real
+    cross-origin response.
+    """
+    snapshot = _app_snapshot()
+    wire = {
+        h.strip().lower()
+        for h in snapshot["response_headers"]["access-control-expose-headers"].split(
+            ","
+        )
+    }
+
+    for header in ("RateLimit-Limit", "RateLimit-Remaining", "RateLimit-Reset"):
+        assert header in snapshot["cors_expose"], header
+        assert header.lower() in wire, (header, sorted(wire))
+    # Retry-After is the authoritative signal and stays exposed.
+    assert "retry-after" in wire
 
 
 def test_client_headers_pass_the_preflight():

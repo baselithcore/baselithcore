@@ -361,6 +361,12 @@ sentence-transformer embedder via `asyncio.to_thread` at startup
 multi-second **synchronous** model load that previously stalled the entire
 event loop on the first recall/RAG request after each deploy.
 
+The model is not loaded for a process that will never embed: when `memory` is
+the only memory resource requested and `MEMORY_PERSISTENCE_ENABLED=false`, the
+long-term tier is an in-process deque searched by substring, so the warm-up is
+skipped, and with it the resident memory of the model and of `torch`.
+`hierarchical_memory` embeds in-process and is warmed either way.
+
 ### True HuggingFace Streaming (2026-08)
 
 `HuggingFaceProvider.generate_stream` bridges its sync generators through a

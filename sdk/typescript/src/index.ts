@@ -4,7 +4,7 @@ export { BaselithClient, ChatStreamError } from './client.js';
 export type { BaselithClientOptions } from './client.js';
 export { iterPages, TERMINAL_RUN_STATUSES } from './pagination.js';
 export type { PageOptions } from './pagination.js';
-export { TERMINAL_EVENT_TYPES } from './sse.js';
+export { TERMINAL_EVENT_TYPES, isKnownRunEvent } from './sse.js';
 export type {
   AgentRunRequest,
   AgentRunState,
@@ -17,11 +17,15 @@ export type {
   ChatResponse,
   FeedbackRequest,
   HealthStatus,
+  KnownRunEvent,
   Page,
   PendingApproval,
   ReadinessStatus,
+  RunCancelResult,
   RunEvent,
+  RunEventData,
   RunHistoryPage,
+  RunMessageResult,
   RunResumeResult,
   WebhookCreated,
   WebhookCreateRequest,

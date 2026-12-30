@@ -51,7 +51,7 @@ message carry thinking, text and several tool calls at once.
 | `TextBlock` | `text` | Plain text from either side. |
 | `ImageBlock` | `data`, `media_type` (`"image/png"`), `url` | Exactly one of `data` (base64, no data-URI prefix) or `url` carries the image; `data` wins when both are set. |
 | `ToolUseBlock` | `id`, `name`, `input` | A call the model asked for. `input` is parsed JSON, never a raw string. |
-| `ToolResultBlock` | `tool_use_id`, `content`, `is_error` | What a tool returned, addressed back to the `ToolUseBlock.id` it answers. |
+| `ToolResultBlock` | `tool_use_id`, `content`, `is_error`, `loaded_tools` | What a tool returned, addressed back to the `ToolUseBlock.id` it answers. `loaded_tools` names the deferred tools it made available; Claude receives them as `tool_reference` blocks in place of the text. |
 | `ThinkingBlock` | `payload` | An extended-thinking block, **opaque**. |
 
 `ContentBlock` is the union of the five.
@@ -61,6 +61,15 @@ message carry thinking, text and several tool calls at once.
     block is sent back. Reordering keys is fine; rewriting the text is a `400` on
     the next turn. Replay it exactly as received. Providers without a thinking
     surface drop it entirely.
+
+    A thinking block belongs to the provider that produced it. Anthropic's
+    payloads have the type `thinking` or `redacted_thinking`; with
+    `LLM_OPENAI_API=responses` the OpenAI provider stores the complete `output`
+    of a response in a block of type `responses_output`, replayed verbatim to
+    the same model on the next request. `to_anthropic` sends only the two
+    Anthropic types, so a history that crosses a fallback stage or a model
+    switch never hands one provider's block to another; `to_openai` (Chat
+    Completions) and `render_as_prompt` ignore thinking blocks altogether.
 
 ### Constructors and views
 
@@ -125,7 +134,7 @@ This is a **degradation**, not an equivalent: a provider on this path cannot
 honour `is_error` (a failure becomes a `tool_error` label in text) and cannot
 replay thinking.
 
-`CONVERGENCE_NUDGE` is a constant every transcript caller appends explicitly
+`CONVERGENCE_NUDGE` is what `render_for_completion(history)` adds to the transcript
 once the conversation contains tool results:
 
 > Continue. Use the tool results above; when you have enough information, answer
@@ -136,6 +145,11 @@ back, and without the instruction it keeps re-requesting calls it has already
 been answered until the iteration cap. It is deliberately kept **out** of
 `render_as_prompt`, which also feeds the input-token estimate — an instruction is
 not part of the conversation being measured.
+
+The instruction is left out when the turn being sent carries a message the user
+[sent while the run was working](orchestration.md#a-message-from-the-user). "Answer from
+the results above" contradicts a user who has just said those results are about the
+wrong thing.
 
 ---
 

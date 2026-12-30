@@ -1,0 +1,51 @@
+# Parameters and metric floors of the deterministic retrieval gate
+# (scripts/run_retrieval_evals.py). The dense leg is a stand-in embedder, so
+# these numbers pin the retrieval LOGIC (chunker, keyword encoding, rank
+# fusion, relevance floor, query condensation), not the quality of any real embedding model or
+# re-ranker. They are not comparable with a run under `--embedder real`.
+#
+# A floor sits about 0.01 under the value measured when it was written. Lower
+# one only on purpose and say why in the same commit; the ratchet
+# (scripts/check_eval_baseline.py) fails until the baseline is re-stamped, so
+# the change is visible in the diff.
+#
+# Pipelines: dense = vector ranking alone; hybrid = keywords and vector fused with
+# reciprocal rank fusion; hybrid_concat = hybrid with CHAT_QUERY_CONDENSATION=concat;
+# recommended = hybrid_concat with the relevance floor below applied to the
+# vector similarity. condensation_gain = hybrid_concat minus hybrid.
+settings:
+  chunk_size: 200
+  chunk_overlap: 40
+  relevance_floor: 0.12
+  condensation_max_words: 12
+floors:
+  dense:
+    all.recall_at_5: 0.88
+    all.mrr: 0.83
+    lexical.mrr: 0.90
+    semantic.recall_at_5: 1.0
+    semantic.mrr: 0.88
+  hybrid:
+    all.recall_at_5: 0.92
+    all.mrr: 0.92
+    all.ndcg_at_5: 0.92
+    lexical.recall_at_5: 1.0
+    lexical.mrr: 0.99
+    semantic.recall_at_5: 1.0
+    semantic.mrr: 0.99
+  hybrid_concat:
+    all.recall_at_5: 1.0
+    all.mrr: 0.97
+    all.ndcg_at_5: 0.97
+    followup.recall_at_5: 1.0
+    followup.mrr: 0.91
+    lexical.mrr: 0.99
+    semantic.mrr: 0.99
+  recommended:
+    all.recall_at_5: 0.88
+    all.mrr: 0.87
+    followup.recall_at_5: 0.87
+    offtopic.abstain_rate: 0.75
+  condensation_gain:
+    followup.recall_at_5: 0.24
+    followup.mrr: 0.16

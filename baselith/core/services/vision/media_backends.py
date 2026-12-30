@@ -15,6 +15,10 @@ Ollama       unsupported     unsupported
 
 Unsupported combinations raise
 :class:`~baselith.core.services.vision.media_models.UnsupportedContentError`.
+Answers go through the same readers as the image backends: text is selected
+by block type, a refusal raises
+:class:`~baselith.core.services.llm.errors.LLMRefusalError` and a truncated
+answer raises :class:`~baselith.core.services.vision.backends.VisionTruncatedError`.
 """
 
 from __future__ import annotations
@@ -23,6 +27,15 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 from baselith.core.observability.logging import get_logger
+from baselith.core.services.vision._anthropic import output_limits
+from baselith.core.services.vision._keys import reveal_key
+from baselith.core.services.vision.backends import (
+    GEMINI_URL,
+    anthropic_answer,
+    gemini_answer,
+    gemini_headers,
+    openai_answer,
+)
 from baselith.core.services.vision.media_models import (
     AudioContent,
     DocumentContent,
@@ -55,13 +68,13 @@ async def analyze_document_anthropic(
     response = await client.post(
         "https://api.anthropic.com/v1/messages",
         headers={
-            "x-api-key": service._anthropic_key,
+            "x-api-key": reveal_key(service._anthropic_key),
             "anthropic-version": "2023-06-01",
             "content-type": "application/json",
         },
         json={
             "model": model,
-            "max_tokens": _MAX_TOKENS,
+            **output_limits(model, _MAX_TOKENS),
             "messages": [{"role": "user", "content": content}],
         },
         timeout=120.0,
@@ -71,7 +84,7 @@ async def analyze_document_anthropic(
 
     return VisionResponse(
         success=True,
-        content=data["content"][0]["text"],
+        content=anthropic_answer(data, model=model),
         provider="anthropic",
         model=model,
         tokens_used=data.get("usage", {}).get("input_tokens", 0)
@@ -134,7 +147,7 @@ async def analyze_audio_openai(
 
     return VisionResponse(
         success=True,
-        content=response.choices[0].message.content or "",
+        content=openai_answer(response, model=model),
         provider="openai",
         model=model,
         tokens_used=response.usage.total_tokens if response.usage else 0,
@@ -174,9 +187,8 @@ async def _google_generate(
     model = service.models[VisionProvider.GOOGLE]
     client = service._get_http_client()
     response = await client.post(
-        f"https://generativelanguage.googleapis.com/v1/models/{model}:generateContent",
-        headers={"Content-Type": "application/json"},
-        params={"key": service._google_key},
+        GEMINI_URL.format(model=model),
+        headers=gemini_headers(service._google_key),
         json={
             "contents": [{"parts": parts}],
             "generationConfig": {"maxOutputTokens": _MAX_TOKENS},
@@ -188,7 +200,7 @@ async def _google_generate(
 
     return VisionResponse(
         success=True,
-        content=data["candidates"][0]["content"]["parts"][0]["text"],
+        content=gemini_answer(data, model=model),
         provider="google",
         model=model,
         tokens_used=data.get("usageMetadata", {}).get("totalTokenCount", 0),

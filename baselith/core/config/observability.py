@@ -1,9 +1,9 @@
-"""Observability configuration (metric cardinality and trace exemplars).
+"""Observability configuration (metric cardinality, exemplars, DB spans).
 
 Kept apart from :class:`~baselith.core.config.app.AppConfig` — which owns the telemetry
 *transport* settings (``TELEMETRY_ENABLED``, the OTLP endpoint, the sample
-rate) — because these two knobs govern what the Prometheus **registry** looks
-like, not whether a collector is attached:
+rate) — because these knobs govern what the metrics and the traces *contain*,
+not whether a collector is attached:
 
 * ``METRICS_TENANT_LABEL_ALLOWLIST`` bounds the cardinality of the ``tenant``
   label. Per-tenant cost attribution is only useful for the handful of tenants
@@ -14,6 +14,8 @@ like, not whether a collector is attached:
 * ``METRICS_EXEMPLARS_ENABLED`` attaches the current ``trace_id`` to histogram
   observations (OpenMetrics exemplars), which is what turns a latency spike in
   Grafana into one click through to the trace that caused it.
+* ``TELEMETRY_DB_SPANS_ENABLED`` adds a client span per SQL statement to a
+  sampled trace (see :mod:`baselith.core.db._spans`).
 """
 
 from __future__ import annotations
@@ -31,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 
 class ObservabilityConfig(BaseSettings):
-    """Configuration for Prometheus metric enrichment."""
+    """What the exported metrics and traces contain."""
 
     model_config = SettingsConfigDict(
         env_prefix="OBSERVABILITY_",
@@ -63,6 +65,16 @@ class ObservabilityConfig(BaseSettings):
         description=(
             "Attach the current trace_id to histogram observations as an "
             "OpenMetrics exemplar, linking a latency bucket to its trace."
+        ),
+    )
+
+    db_spans_enabled: bool = Field(
+        default=False,
+        alias="TELEMETRY_DB_SPANS_ENABLED",
+        description=(
+            "Record a client span per SQL statement of a sampled request: the "
+            "operation, the table and the SQLSTATE, never the statement text, "
+            "its parameters or the error message."
         ),
     )
 

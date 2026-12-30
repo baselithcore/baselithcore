@@ -305,6 +305,14 @@ def cmd_queue(args: argparse.Namespace) -> int:
     return run_queue(getattr(args, "queue_command", "status") or "status", vars(args))
 
 
+def cmd_vectorstore(args: argparse.Namespace) -> int:
+    """Execute the 'vectorstore' command (keyword index of a collection)."""
+    from baselith.core.cli.commands.vectorstore import run_vectorstore
+
+    command = getattr(args, "vectorstore_command", None) or "status"
+    return run_vectorstore(command, vars(args), json_output=_wants_json(args))
+
+
 def cmd_plugin_updater(args: argparse.Namespace) -> int:
     """Execute the 'plugin-updater' command (the one-click plugin updater)."""
     from baselith.core.cli.commands.plugin_updater import run_plugin_updater
@@ -383,6 +391,7 @@ COMMAND_HANDLERS_MAP = {
     "db": cmd_db,
     "cache": cmd_cache,
     "queue": cmd_queue,
+    "vectorstore": cmd_vectorstore,
     "workflow": cmd_workflow,
     "plugin-updater": cmd_plugin_updater,
     "update": cmd_update,

@@ -1,131 +1,103 @@
 """
 Persistence layer for the Example Plugin.
 
-This module demonstrates how to manage database connections and schemas
-within a plugin using the core configuration.
+This module demonstrates how a plugin stores rows of its own: a table created at
+deploy time, reached through the framework's shared connection pool and isolated
+per tenant twice, by the queries and by the database.
+
+A plugin does not open a pool. The shared one is sized for the whole process, and
+it tells PostgreSQL which tenant each connection works for; on a private pool the
+row-level-security policy below would hide every row from its own tenant.
 """
 
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import AsyncIterator
-from urllib.parse import quote_plus
+from typing import Any
 
-from psycopg import AsyncConnection
-from psycopg_pool import AsyncConnectionPool
+from psycopg.types.json import Jsonb
 
 from baselith.core.config import get_storage_config
+from baselith.core.context import resolve_plugin_tenant_key
+from baselith.core.db.connection import get_async_cursor
+from baselith.core.db.rls_policy import row_tenant_scope, tenant_isolation_ddl
 from baselith.core.observability.logging import get_logger
 
 logger = get_logger(__name__)
 
-# Reusing core storage config but targeting a custom database or existing one
-# For this example, we'll use the default core DB but create a separate table.
-_storage_config = get_storage_config()
+#: The manifest ``name``: the key a per-plugin tenancy override is stored under.
+PLUGIN_NAME = "example-plugin"
 
-_POOL: AsyncConnectionPool | None = None
+#: Every table with a ``tenant_id``. A new one goes here too, or it gets no policy.
+TENANT_TABLES = ("example_items",)
 
-
-def get_conninfo() -> str:
-    """Build connection string reusing core credentials."""
-    user = quote_plus(_storage_config.db_user or "")
-    _pw = (
-        _storage_config.db_password.get_secret_value()
-        if _storage_config.db_password
-        else ""
+#: Idempotent, and additive only: a rollback of the plugin does not undo it. The
+#: ``ALTER`` upgrades a table created before the column existed; its rows go to
+#: the ``default`` tenant.
+SCHEMA = (
+    """
+    CREATE TABLE IF NOT EXISTS example_items (
+        id SERIAL PRIMARY KEY,
+        tenant_id TEXT NOT NULL DEFAULT 'default',
+        name TEXT NOT NULL,
+        created_at TIMESTAMPTZ DEFAULT NOW(),
+        data JSONB
     )
-    password = quote_plus(_pw) if _pw else ""
-    password_fragment = f":{password}" if password else ""
-    host = _storage_config.db_host or "localhost"
-    port = _storage_config.db_port or 5432
-    dbname = _storage_config.db_name  # Using core DB for example simplicity
-
-    return f"postgresql://{user}{password_fragment}@{host}:{port}/{dbname}"
-
-
-async def init_pool():
-    """Initialize the database connection pool."""
-    global _POOL
-    if _POOL is None:
-        try:
-            if _storage_config.postgres_enabled:
-                _POOL = AsyncConnectionPool(
-                    conninfo=get_conninfo(),
-                    min_size=1,
-                    max_size=5,
-                    timeout=30.0,
-                    kwargs={"autocommit": True},
-                    open=False,
-                )
-                await _POOL.open()
-                logger.info("Example Plugin: DB pool initialized")
-            else:
-                logger.warning("PostgreSQL disabled, persistence will not work.")
-        except Exception as e:
-            logger.error(f"Failed to initialize example pool: {e}")
-            raise
+    """,
+    "ALTER TABLE example_items "
+    "ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'default'",
+    "CREATE INDEX IF NOT EXISTS idx_example_items_tenant ON example_items (tenant_id)",
+    tenant_isolation_ddl(TENANT_TABLES),
+)
 
 
-async def close_pool():
-    """Close the database connection pool."""
-    global _POOL
-    if _POOL is not None:
-        await _POOL.close()
-        _POOL = None
-        logger.info("Example Plugin: DB pool closed")
+async def ensure_schema() -> None:
+    """Create the example tables; a failure reaches ``baselith plugin schema-init``."""
+    if not get_storage_config().postgres_enabled:
+        logger.warning("PostgreSQL disabled, the example tables are not created.")
+        return
+
+    # The pool is autocommit: the transaction makes the statements all or nothing.
+    async with get_async_cursor() as cur, cur.connection.transaction():
+        for statement in SCHEMA:
+            await cur.execute(statement)
+    logger.info("Example Plugin: Schema ensured")
 
 
 @asynccontextmanager
-async def get_connection() -> AsyncIterator[AsyncConnection[object]]:
-    """Yields a connection from the pool."""
-    if _POOL is None:
-        await init_pool()
+async def _tenant_cursor() -> AsyncIterator[tuple[Any, str]]:
+    """A cursor bound to the caller's tenant, and the key their rows carry.
 
-    if _POOL is None:
-        raise RuntimeError("Failed to initialize database pool")
-
-    async with _POOL.connection() as conn:
-        yield conn
-
-
-async def ensure_schema():
-    """Create example tables."""
-    if not _storage_config.postgres_enabled:
-        return
-
-    try:
-        async with get_connection() as conn:
-            async with conn.cursor() as cur:
-                await cur.execute("""
-                    CREATE TABLE IF NOT EXISTS example_items (
-                        id SERIAL PRIMARY KEY,
-                        name TEXT NOT NULL,
-                        created_at TIMESTAMPTZ DEFAULT NOW(),
-                        data JSONB
-                    );
-                """)
-        logger.info("Example Plugin: Schema ensured")
-    except Exception as e:
-        logger.error(f"Example Plugin: Schema initialization failed: {e}")
+    With the plugin's tenancy set to ``personal`` the key is the user's, not the
+    tenant's; ``row_tenant_scope`` tells the database so.
+    """
+    tenant = resolve_plugin_tenant_key(PLUGIN_NAME)
+    with row_tenant_scope(tenant):
+        async with get_async_cursor() as cur:
+            yield cur, tenant
 
 
 class ExampleDAO:
     """Data Access Object for example items."""
 
     @staticmethod
-    async def create_item(name: str, data: dict) -> int:
-        """Create a new item."""
-        async with get_connection() as conn:
-            async with conn.cursor() as cur:
-                await cur.execute(
-                    "INSERT INTO example_items (name, data) VALUES (%s, %s) RETURNING id",
-                    (name, data),
-                )
-                row = await cur.fetchone()
-                return row[0] if row else -1
+    async def create_item(name: str, data: dict[str, Any]) -> int:
+        """Create a new item for the current tenant."""
+        async with _tenant_cursor() as (cur, tenant):
+            await cur.execute(
+                "INSERT INTO example_items (tenant_id, name, data) "
+                "VALUES (%s, %s, %s) RETURNING id",
+                # psycopg does not adapt a plain dict: ``Jsonb`` says how.
+                (tenant, name, Jsonb(data)),
+            )
+            row = await cur.fetchone()
+            return row[0] if row else -1
 
     @staticmethod
-    async def get_items() -> list:
-        """Get all items."""
-        async with get_connection() as conn:
-            async with conn.cursor() as cur:
-                await cur.execute("SELECT id, name, data FROM example_items")
-                return await cur.fetchall()
+    async def get_items() -> list[Any]:
+        """Get the items of the current tenant."""
+        async with _tenant_cursor() as (cur, tenant):
+            await cur.execute(
+                "SELECT id, name, data FROM example_items WHERE tenant_id = %s",
+                (tenant,),
+            )
+            return await cur.fetchall()

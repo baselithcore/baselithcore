@@ -188,7 +188,7 @@ def _split_unquoted(expression: str, separator: str) -> list[str]:
     return parts
 
 
-_FILTER = re.compile(r"^\s*(?P<name>[a-z_]+)\s*(?:\((?P<arg>.*)\))?\s*$", re.DOTALL)
+_FILTER = re.compile(r"(?P<name>[a-z_]+)\s*(?:\((?P<arg>.*)\))?", re.DOTALL)
 
 
 def _parse_arg(raw: str | None) -> Any:
@@ -287,7 +287,7 @@ def _evaluate(expression: str, scope: Mapping[str, Any]) -> Any:
             raise
         value = _MISSING
     for raw in filters:
-        match = _FILTER.match(raw)
+        match = _FILTER.fullmatch(raw.strip())
         if match is None or match.group("name") not in _FILTERS:
             raise TemplateError(f"unknown filter {raw.strip()!r}")
         value = _FILTERS[match.group("name")](value, _parse_arg(match.group("arg")))
@@ -310,8 +310,15 @@ def render_template(text: str, scope: Mapping[str, Any]) -> str:
         TemplateError: On a malformed or unresolved placeholder, or when the
             result exceeds :data:`MAX_RENDERED_CHARS`.
     """
-    rendered = _PLACEHOLDER.sub(
-        lambda m: _stringify(_evaluate(m.group(1), scope)), text
+    # Past the last "}}" nothing can match, and trying costs a scan to the end
+    # of the text for every "{{" there.
+    last = text.rfind("}}")
+    closed = 0 if last < 0 else last + 2
+    rendered = (
+        _PLACEHOLDER.sub(
+            lambda m: _stringify(_evaluate(m.group(1), scope)), text[:closed]
+        )
+        + text[closed:]
     )
     if len(rendered) > MAX_RENDERED_CHARS:
         raise TemplateError(f"rendered text exceeds {MAX_RENDERED_CHARS} characters")

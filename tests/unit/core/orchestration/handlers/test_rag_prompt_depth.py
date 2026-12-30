@@ -100,4 +100,5 @@ async def test_the_best_ranked_chunks_are_the_ones_kept() -> None:
     results, _, sources = await handler.retrieve("q", {})
 
     assert [r.document.id for r in results] == ["d0", "d1", "d2"]
-    assert sources == ["s0", "s1", "s2"]
+    assert [s["source"] for s in sources] == ["s0", "s1", "s2"]
+    assert [s["document_id"] for s in sources] == ["d0", "d1", "d2"]

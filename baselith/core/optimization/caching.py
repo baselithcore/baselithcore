@@ -341,7 +341,8 @@ class SemanticCacheVectorBacked(SemanticCache):
             try:
                 # We need to await this
                 await self.vector_service.create_collection(
-                    collection_name=self.collection_name
+                    collection_name=self.collection_name,
+                    lexical=False,  # prompts are matched by vector only
                 )
             except Exception:
                 # Usually benign: the collection already exists.

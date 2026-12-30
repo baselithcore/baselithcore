@@ -1,15 +1,25 @@
 """Background memory-write scheduling for the execution mixin.
 
-Extracted from ``execution.py`` for the module size cap. Each remember() call
-costs an embedding pass plus a vector upsert; running them post-response in a
-tracked background task removes that latency from the caller without losing
-failures (logged via the done callback).
+Extracted from ``execution.py`` for the module size cap. Each exchange is one
+``remember()`` call of type ``EPISODIC``: with a persistent provider that is an
+embedding pass plus a vector upsert, without one an append to the in-process
+working buffer. Running it post-response in a tracked background task removes
+that latency from the caller without losing failures (logged via the done
+callback).
+
+Every write is owned: it carries the caller's scope (see
+:func:`~baselith.core.orchestration.mixins._context_assembly.resolve_memory_scope`)
+under the ``memory_scope`` metadata key, which recall filters on, so one
+user's exchanges are never injected into another user's prompt. A request with
+no known caller and no conversation id has no scope and is not written.
 """
 
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
+from collections.abc import Mapping
 from typing import Any
 
 from baselith.core.observability.logging import get_logger
@@ -61,14 +71,42 @@ def _record_dropped_write(owner: Any) -> None:
     )
 
 
+def _accepts_memory_type(remember: Any) -> bool:
+    """Whether ``remember`` takes ``memory_type`` (older managers do not)."""
+    try:
+        return "memory_type" in inspect.signature(remember).parameters
+    except (TypeError, ValueError):  # builtins, C callables, mocks
+        return False
+
+
+def exchange_text(query: str, response_text: str) -> str:
+    """The text stored for one exchange: the query, then the answer if any."""
+    if not response_text:
+        return f"User Query: {query}"
+    return f"User Query: {query}\nAgent Response: {response_text}"
+
+
 def schedule_memory_write(
-    owner: Any, query: str, response_text: str, intent: str | None
+    owner: Any,
+    query: str,
+    response_text: str,
+    intent: str | None,
+    context: Mapping[str, Any] | None = None,
 ) -> None:
     """Persist the interaction to memory off the request path.
 
     ``owner`` is the orchestrator (execution mixin): its ``memory_manager``
-    performs the writes; task references and the concurrency semaphore are
+    performs the write; task references and the concurrency semaphore are
     kept on the owner so lifetimes follow the orchestrator instance.
+
+    Args:
+        owner: The orchestrator.
+        query: The user's request.
+        response_text: The guarded answer the user received (may be empty).
+        intent: The intent the request was routed to.
+        context: The orchestration context. Supplies ``conversation_id``,
+            which is stamped on the item and is the scope of a caller with no
+            known identity. Without it an anonymous exchange is not written.
     """
     memory_manager = owner.memory_manager
     if memory_manager is None:
@@ -76,6 +114,19 @@ def schedule_memory_write(
     if getattr(owner, "_memory_writes_closed", False):
         # After aclose() nothing may start a write the drain will never see.
         logger.debug("memory_write_skipped_after_close")
+        return
+    from baselith.core.orchestration.mixins._context_assembly import (
+        resolve_memory_scope,
+    )
+
+    # Resolved now, in the request's context: the identity contextvars are
+    # what decide the owner, and the write must not depend on what is bound
+    # when the background task happens to run.
+    scope = resolve_memory_scope(context)
+    if scope.key is None:
+        # No caller and no conversation: the only place left to put it is the
+        # tenant-wide pool, which is exactly what scoping exists to prevent.
+        logger.debug("memory_write_skipped_no_scope")
         return
     if not hasattr(owner, "_memory_write_tasks"):
         owner._memory_write_tasks = set()
@@ -90,24 +141,29 @@ def schedule_memory_write(
         _record_dropped_write(owner)
         return
 
+    from baselith.core.memory.mixins.search import SCOPE_METADATA_KEY
+    from baselith.core.memory.types import MemoryType
+
+    metadata: dict[str, Any] = {
+        "kind": "exchange",
+        "intent": intent,
+        SCOPE_METADATA_KEY: scope.key,
+    }
+    conversation_id = context.get("conversation_id") if context else None
+    if conversation_id:
+        metadata["conversation_id"] = str(conversation_id)
+    remember = memory_manager.remember
+    # EPISODIC, not the SHORT_TERM default: only a non-short-term item reaches
+    # the persistent provider; a short-term one stays in the in-process buffer.
+    kwargs: dict[str, Any] = (
+        {"memory_type": MemoryType.EPISODIC} if _accepts_memory_type(remember) else {}
+    )
+    content = exchange_text(query, response_text)
+
     async def _write() -> None:
         async with sem:
-            # The query and response writes are independent, so persist them
-            # concurrently instead of paying two embed+upsert passes in series.
-            writes = [
-                memory_manager.remember(
-                    f"User Query: {query}",
-                    metadata={"type": "query", "intent": intent},
-                )
-            ]
-            if response_text:
-                writes.append(
-                    memory_manager.remember(
-                        f"Agent Response: {response_text}",
-                        metadata={"type": "response", "intent": intent},
-                    )
-                )
-            await asyncio.gather(*writes)
+            # One item per exchange: one embedding pass and one upsert.
+            await remember(content, metadata=metadata, **kwargs)
 
     task = asyncio.create_task(_write())
     owner._memory_write_tasks.add(task)
@@ -148,4 +204,4 @@ async def drain_memory_writes(owner: Any, timeout: float) -> None:
     await asyncio.gather(*still_running, return_exceptions=True)
 
 
-__all__ = ["drain_memory_writes", "schedule_memory_write"]
+__all__ = ["drain_memory_writes", "exchange_text", "schedule_memory_write"]

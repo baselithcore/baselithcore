@@ -219,7 +219,7 @@ def test_model_cache_keeps_one_copy_of_the_weights() -> None:
         0
     ]
     assert "symlink_to(" in precache and '"model.safetensors"' in precache
-    assert "pickled.unlink()" in precache and "blob.unlink()" in precache
+    assert "pickled.unlink()" in precache and "blob.unlink(" in precache
     # Without dropping the marker, offline resolution trusts "absent on main".
     assert '".no_exist"' in precache
     assert "HF_HUB_OFFLINE=1" in text

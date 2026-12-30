@@ -23,6 +23,8 @@ import contextvars
 from collections.abc import AsyncIterator
 from typing import Any, Final
 
+from fastapi import HTTPException
+
 from baselith.core.config import get_app_config
 from baselith.core.observability.logging import get_logger
 
@@ -34,6 +36,29 @@ KEEPALIVE_FRAME: Final = ": keepalive\n\n"
 #: Fallback when the app config predates ``SSE_HEARTBEAT_SECONDS`` (legacy
 #: test doubles stub the config with a partial namespace).
 DEFAULT_HEARTBEAT_SECONDS: Final = 15.0
+
+
+#: Names the durable run behind a chat answer, so the user who started it can
+#: stop it or attach to it (``/agent/runs/{run_id}``).
+RUN_ID_HEADER: Final = "X-Baselith-Run-Id"
+
+
+def run_id_header(run_id: object) -> dict[str, str]:
+    """The header naming ``run_id``; empty when nobody could address the run."""
+    from baselith.core.config.orchestration import get_orchestration_config
+
+    if not isinstance(run_id, str) or not get_orchestration_config().checkpoint_enabled:
+        return {}
+    return {RUN_ID_HEADER: run_id}
+
+
+def still_running(run_id: str) -> HTTPException:
+    """The 409 of a retry whose first attempt still executes; names its run."""
+    return HTTPException(
+        status_code=409,
+        detail="This request is still being processed; retry later.",
+        headers=run_id_header(run_id),
+    )
 
 
 class _Heartbeat:
@@ -168,6 +193,9 @@ __all__ = [
     "DEFAULT_HEARTBEAT_SECONDS",
     "HEARTBEAT",
     "KEEPALIVE_FRAME",
+    "RUN_ID_HEADER",
     "HeartbeatSource",
     "heartbeat_seconds",
+    "run_id_header",
+    "still_running",
 ]

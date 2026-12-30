@@ -1,7 +1,8 @@
 {
   "cases": 30,
-  "dataset_sha256": "cfbc63ef0d41a90dd8272882a009257f316104afbe4b31536a115644e657ae07",
-  "dataset_version": 10,
+  "dataset_sha256": "ef84fbd0fb906c9c29428ed3db141bf128509d2551ac5e3d91400946a624a7b5",
+  "dataset_version": 12,
   "red_team": 345,
+  "retrieval": 49,
   "runs": 30
 }

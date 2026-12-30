@@ -1,5 +1,7 @@
 """Tests for the webhook management router (scope-gated CRUD)."""
 
+import base64
+
 import httpx
 import pytest
 from fastapi import FastAPI, Request
@@ -74,6 +76,8 @@ def test_create_returns_secret_once(service):
     assert r.status_code == 201
     body = r.json()
     assert body["secret"].startswith("whsec_")
+    # Native Standard Webhooks form: base64 of 32 random bytes.
+    assert len(base64.b64decode(body["secret"][len("whsec_") :], validate=True)) == 32
     assert "secret" not in body["endpoint"]  # redacted
     assert body["endpoint"]["has_secret"] is True
 

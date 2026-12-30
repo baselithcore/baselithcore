@@ -31,6 +31,7 @@ from baselith.core.config.plugin_update_apply import (
 from baselith.core.config.plugin_updates import get_plugin_update_config
 from baselith.core.plugin_updates._core_state import (
     default_fetcher,
+    installed_core_pin,
     verified_core_state,
 )
 from baselith.core.plugin_updates.apply.drivers._fetch import DistributionFetcher
@@ -164,15 +165,20 @@ def run_rollback_core(
     if last is None or not last.previous_target:
         print("refused: the core has no successful one-click update to roll back")
         return 1
-    try:
-        live = head_sha(subprocess_git, checkout_root())
-    except GitError:  # an unreadable checkout: let the updater refuse it
-        live = None
+    compose = config.core_driver == "compose"
+    if compose:  # the run whose rollback anchor the stack runs
+        live = installed_core_pin(config)
+    else:
+        try:
+            live = head_sha(subprocess_git, checkout_root())
+        except GitError:  # an unreadable checkout: let the updater refuse it
+            live = None
     if live == last.previous_target:
-        print("the core already runs its pre-update commit; nothing to roll back")
+        print("the core already runs its pre-update version; nothing to roll back")
         return 0
     target = last.previous_target
-    question = f"Roll the core back to {last.from_version} (commit {target[:12]})?"
+    pinned = f"images from before {target}" if compose else f"commit {target[:12]}"
+    question = f"Roll the core back to {last.from_version} ({pinned})?"
     if not _confirmed(question, yes, prompt):
         print("nothing requested")
         return 1

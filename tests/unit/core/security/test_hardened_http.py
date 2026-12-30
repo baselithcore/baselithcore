@@ -162,3 +162,31 @@ async def test_context_manager_protocol():
     ) as client:
         # If __aenter__/__aexit__ are not implemented, this would fail
         assert client is not None
+
+
+# The Host header names the authority the URL names, port included
+@pytest.mark.parametrize(
+    "url, authority",
+    [
+        ("https://ok.example:8443/path", "ok.example:8443"),
+        ("http://ok.example:8080/path", "ok.example:8080"),
+        # A scheme's own port is not part of the authority a client sends.
+        ("https://ok.example:443/path", "ok.example"),
+        ("https://ok.example/path", "ok.example"),
+    ],
+)
+async def test_pinned_request_keeps_the_port_in_the_host_header(
+    monkeypatch, url, authority
+):
+    """A server that builds its own URLs from ``Host`` (an OIDC issuer, a
+    redirect) answers for the wrong origin when the port is dropped."""
+    _dns(monkeypatch, {"ok.example": ["93.184.216.34"]})
+    recorder = _Recorder({})
+    client = create_hardened_async_client(transport=httpx.MockTransport(recorder))
+    await client.get(url)
+    sent = recorder.requests[0]
+    assert sent.url.host == "93.184.216.34"
+    assert sent.headers["Host"] == authority
+    # The TLS name is a host name: it never carries a port.
+    assert sent.extensions.get("sni_hostname") == "ok.example"
+    await client.aclose()

@@ -117,7 +117,7 @@ class ExamplePlugin(AgentPlugin, RouterPlugin, GraphPlugin):
     async def initialize(self, config: dict[str, Any]) -> None:
         """Initialize the plugin.
 
-        No database work here: the persistence pool opens lazily on the first
+        No database work here: the shared pool opens lazily on the first
         query, so a PostgreSQL outage degrades this plugin's routes instead of
         stalling the whole boot.
         """
@@ -130,11 +130,7 @@ class ExamplePlugin(AgentPlugin, RouterPlugin, GraphPlugin):
         """Shutdown the plugin."""
         print("👋 Example plugin shutting down")
 
-        # Close persistence
-        from .persistence import close_pool
-
-        await close_pool()
-
+        # The database pool is the framework's: it is not this plugin's to close.
         await super().shutdown()
 
     def get_static_paths(self) -> list[str]:

@@ -17,16 +17,11 @@ always a no-op, so existing plugins are unaffected.
 
 from __future__ import annotations
 
-import os
 from typing import Any
 
 from baselith.core.observability.logging import get_logger
 
 logger = get_logger(__name__)
-
-
-#: Values that explicitly downgrade the fail-closed config gate to warn-only.
-_FALSEY = ("0", "false", "no", "off")
 
 
 def is_config_enforcement_enabled() -> bool:
@@ -46,8 +41,9 @@ def is_config_enforcement_enabled() -> bool:
     Returns:
         True unless the environment explicitly disables enforcement.
     """
-    raw = os.environ.get("BASELITH_ENFORCE_PLUGIN_CONFIG", "").strip().lower()
-    return raw not in _FALSEY
+    from baselith.core.utils.env_flags import env_bool
+
+    return env_bool("BASELITH_ENFORCE_PLUGIN_CONFIG", True)
 
 
 def validate_plugin_config(

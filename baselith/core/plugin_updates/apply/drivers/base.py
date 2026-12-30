@@ -17,6 +17,8 @@ from ..models import ApplyRun
 PLUGIN_OVERLAY_DRIVER: Final = "plugin-overlay"
 #: Registry name of the driver that installs the core in place on a host.
 CORE_HOST_DRIVER: Final = "core-host"
+#: Registry name of the driver that switches a Docker Compose stack's image.
+CORE_COMPOSE_DRIVER: Final = "core-compose"
 
 
 class ApplyDriver(Protocol):
@@ -44,4 +46,9 @@ class ApplyDriver(Protocol):
         ...
 
 
-__all__ = ["CORE_HOST_DRIVER", "PLUGIN_OVERLAY_DRIVER", "ApplyDriver"]
+__all__ = [
+    "CORE_COMPOSE_DRIVER",
+    "CORE_HOST_DRIVER",
+    "PLUGIN_OVERLAY_DRIVER",
+    "ApplyDriver",
+]

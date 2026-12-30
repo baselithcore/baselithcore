@@ -29,11 +29,14 @@ from __future__ import annotations
 
 import logging
 import threading
-import warnings
+from importlib import import_module
 from typing import Any, Final
 
 from baselith.core.observability.logging import get_logger
-from baselith.core.observability.otel_exporters import build_log_exporter
+from baselith.core.observability.otel_exporters import (
+    build_log_exporter,
+    import_promoted,
+)
 
 logger = get_logger(__name__)
 
@@ -61,33 +64,6 @@ class _SuppressExporterLoops(logging.Filter):
 def is_active() -> bool:
     """True once a LoggerProvider has been installed by this module."""
     return _logger_provider is not None
-
-
-def _resolve_logging_handler() -> Any:
-    """Return the stdlib-logging → OTel handler class.
-
-    ``opentelemetry.sdk._logs.LoggingHandler`` emits a ``DeprecationWarning``
-    from SDK 1.44 pointing at ``opentelemetry-instrumentation-logging``. That
-    package is not a dependency here and its handler is not universally
-    published yet, so the SDK class stays the implementation — preferred from
-    the new location the moment it is importable, and with the warning silenced
-    in the fallback path so an intentional choice does not surface as noise on
-    every boot. Delete this helper once the new home is a hard dependency.
-    """
-    try:  # pragma: no cover - exercised only where the package is installed
-        from opentelemetry.instrumentation.logging import (  # type: ignore[attr-defined]
-            LoggingHandler as InstrumentationLoggingHandler,
-        )
-
-        return InstrumentationLoggingHandler
-    except ImportError:
-        pass
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        from opentelemetry.sdk._logs import LoggingHandler as SDKLoggingHandler
-
-    return SDKLoggingHandler
 
 
 def setup_log_export(
@@ -120,17 +96,14 @@ def setup_log_export(
     """
     global _logger_provider, _handler
 
-    from opentelemetry._logs import set_logger_provider
-    from opentelemetry.sdk._logs import LoggerProvider
-    from opentelemetry.sdk._logs.export import (
-        BatchLogRecordProcessor,
-        ConsoleLogExporter,
-        SimpleLogRecordProcessor,
-    )
+    # The handler left the SDK in 1.46; the instrumentation package is its home.
+    from opentelemetry.instrumentation.logging.handler import LoggingHandler
 
     from baselith.core.observability.otel_log_records import structured_handler_class
 
-    LoggingHandler = structured_handler_class(_resolve_logging_handler())
+    sdk_logs = import_promoted("opentelemetry.sdk", "logs")
+    sdk_export = import_module(f"{sdk_logs.__name__}.export")
+    handler_class = structured_handler_class(LoggingHandler)
 
     with _lock:
         if _logger_provider is not None:
@@ -140,20 +113,27 @@ def setup_log_export(
             logger.info("[OTEL] Log export skipped (no OTLP endpoint, no console)")
             return None
 
-        provider = LoggerProvider(resource=resource)
+        provider = sdk_logs.LoggerProvider(resource=resource)
 
         if endpoint is not None:
             provider.add_log_record_processor(
-                BatchLogRecordProcessor(build_log_exporter(endpoint, protocol))
+                sdk_export.BatchLogRecordProcessor(
+                    build_log_exporter(endpoint, protocol)
+                )
             )
         if console_export:
             provider.add_log_record_processor(
-                SimpleLogRecordProcessor(ConsoleLogExporter())
+                sdk_export.SimpleLogRecordProcessor(
+                    sdk_export.ConsoleLogRecordExporter()
+                )
             )
 
-        set_logger_provider(provider)
+        import_promoted("opentelemetry", "logs").set_logger_provider(provider)
 
-        handler = LoggingHandler(level=level, logger_provider=provider)
+        # ``code.*`` attributes are opt-in in this handler; the SDK's always sent them.
+        handler = handler_class(
+            level=level, logger_provider=provider, log_code_attributes=True
+        )
         handler.addFilter(_SuppressExporterLoops())
         logging.getLogger().addHandler(handler)
 

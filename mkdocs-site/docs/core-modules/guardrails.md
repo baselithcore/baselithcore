@@ -824,6 +824,8 @@ The scanner reads text an outside party wrote, on the caller's thread, and a reg
 
 Each character is visited a bounded number of times. The scans return the matches of the expressions they replace, in the same order; `tests/unit/core/guardrails/test_markup_scan.py` compares them with those expressions on random token strings. The code reviewer's secret-assignment pattern got the same treatment (see [Code Security Review](#code-security-review)).
 
+The agent-directive rules stay regular expressions, and none of them puts two runs of spaces next to each other (`\s*/?\s*`): after a `<`, 32,000 spaces took more than 4 s to scan, and the time grew with the square of the length. `tests/unit/core/guardrails/test_guardrail_regex_linear.py` scans an opening followed by 64 KB of spaces within a time limit.
+
 **An unclosed `<!--` is a comment to the end of the text.** A browser hides everything after a `<!--` that is never closed, and the scanner reads it the same way, in `scan()` and in `sanitize()`:
 
 - `scan()` takes the text after the stray `<!--` as the body of a comment, so a directive hidden there is reported as `html_comment`. The old expression needed a closing `-->` and reported nothing.

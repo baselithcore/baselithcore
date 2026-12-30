@@ -12,12 +12,16 @@ Three behaviours matter enough to pin:
 from __future__ import annotations
 
 import logging
+from importlib import import_module
 
 import pytest
 from opentelemetry.sdk.resources import Resource
 
 from baselith.core.observability import otel_logs
-from baselith.core.observability.otel_exporters import PROTOCOL_GRPC
+from baselith.core.observability.otel_exporters import (
+    PROTOCOL_GRPC,
+    import_promoted,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -34,7 +38,7 @@ def resource():
 
 
 def _root_otel_handlers():
-    from opentelemetry.sdk._logs import LoggingHandler
+    from opentelemetry.instrumentation.logging.handler import LoggingHandler
 
     return [h for h in logging.getLogger().handlers if isinstance(h, LoggingHandler)]
 
@@ -77,6 +81,26 @@ class TestSetupLogExport:
         )
         assert first is second
         assert len(_root_otel_handlers()) == 1
+
+
+class TestExportedRecord:
+    def test_a_log_line_reaches_the_exporter(self, resource):
+        export = import_module(
+            import_promoted("opentelemetry.sdk", "logs").__name__ + ".export"
+        )
+        exporter = export.InMemoryLogRecordExporter()
+        provider = otel_logs.setup_log_export(
+            resource, None, PROTOCOL_GRPC, console_export=True
+        )
+        provider.add_log_record_processor(export.SimpleLogRecordProcessor(exporter))
+
+        logging.getLogger("baselith.test.export").error("disk %s", "full")
+
+        (exported,) = exporter.get_finished_logs()
+        assert exported.log_record.body == "disk full"
+        assert exported.resource.attributes["service.name"] == "test-service"
+        # Opt-in in the instrumentation package's handler, always on before it.
+        assert exported.log_record.attributes["code.file.path"] == __file__
 
 
 class TestShutdown:

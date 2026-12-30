@@ -32,7 +32,8 @@
       "get_app_config",
       "get_core_config",
       "ok",
-      "partial"
+      "partial",
+      "tool_output_reader"
     ],
     "baselith.core": [
       "__version__"
@@ -301,6 +302,7 @@
       "run",
       "shell",
       "test",
+      "vectorstore",
       "verify",
       "workflow"
     ],
@@ -432,6 +434,7 @@
       "TaskQueueConfig",
       "TeamConfig",
       "UpdateApplyConfig",
+      "UserMemoryConfig",
       "VectorStoreConfig",
       "VisionConfig",
       "VoiceConfig",
@@ -466,6 +469,7 @@
       "get_supermemory_config",
       "get_swarm_config",
       "get_update_apply_config",
+      "get_user_memory_config",
       "get_vectorstore_config",
       "get_vision_config",
       "get_voice_config",
@@ -555,9 +559,11 @@
     "baselith.core.evaluation": [
       "BakeOffResult",
       "BaseLLMEvaluator",
+      "BlindChoice",
       "CaseResult",
       "CompositeEvaluator",
       "ConsensusEvaluator",
+      "DecidedBy",
       "EvalCase",
       "EvalReport",
       "EvaluationResult",
@@ -582,7 +588,8 @@
       "make_standard_cases",
       "promote_run",
       "run_bake_off",
-      "scrub_text"
+      "scrub_text",
+      "select_blind"
     ],
     "baselith.core.events": [
       "AsyncHandler",
@@ -944,6 +951,7 @@
       "Candidate",
       "CandidateArchive",
       "CompiledPrompt",
+      "ContrastiveRefiner",
       "EvaluatorFactory",
       "EvolutionBudget",
       "EvolutionEngine",
@@ -952,6 +960,7 @@
       "OptimizationSuggestion",
       "PromptOptimizer",
       "RedisCache",
+      "RefinementReport",
       "ReflectiveMutator",
       "SemanticCache",
       "SupportsEvalRun",
@@ -972,6 +981,25 @@
       "EvolutionReport",
       "Mutator",
       "ReflectiveMutator"
+    ],
+    "baselith.core.optimization.refinement": [
+      "Bundle",
+      "Confidence",
+      "ContrastiveRefiner",
+      "EditVerdict",
+      "Execution",
+      "Executor",
+      "ExtraCheck",
+      "Lens",
+      "Lesson",
+      "MAX_K",
+      "Mode",
+      "Probe",
+      "RefinementReport",
+      "Stage",
+      "Surface",
+      "Verdict",
+      "agent_executor"
     ],
     "baselith.core.orchestration": [
       "AdaptiveConfig",
@@ -1114,8 +1142,10 @@
     ],
     "baselith.core.plugin_updates.apply.drivers": [
       "ApplyDriver",
+      "CORE_COMPOSE_DRIVER",
       "CORE_DRIVER_UNAVAILABLE",
       "CORE_HOST_DRIVER",
+      "CoreComposeDriver",
       "CoreHostDriver",
       "DriverRegistry",
       "DriverRouter",
@@ -1354,7 +1384,8 @@
       "ToolDefinition",
       "TraceStep",
       "TreeOfThoughts",
-      "TreeOfThoughtsAsync"
+      "TreeOfThoughtsAsync",
+      "tool_output_reader"
     ],
     "baselith.core.reasoning.tot": [
       "ThoughtCache",
@@ -1481,6 +1512,7 @@
       "ImageBlock",
       "LLMClientError",
       "LLMConnectionError",
+      "LLMContextOverflowError",
       "LLMRateLimitError",
       "LLMRefusalError",
       "LLMResult",
@@ -1559,6 +1591,7 @@
       "purge_tenant_stores",
       "tenant_scoped_tables"
     ],
+    "baselith.core.services.user_memory": [],
     "baselith.core.services.vectorstore": [
       "ChildChunk",
       "ExpandedParent",
@@ -1751,10 +1784,14 @@
       "WebhookService",
       "WebhookStore",
       "build_signature_header",
+      "build_standard_headers",
+      "generate_signing_secret",
       "get_webhook_service",
       "resolve_pinned_target",
+      "standard_webhooks_secret",
       "validate_webhook_url",
-      "verify_signature"
+      "verify_signature",
+      "verify_standard_webhook"
     ],
     "baselith.core.workflows": [
       "ColonyNodeAdapter",

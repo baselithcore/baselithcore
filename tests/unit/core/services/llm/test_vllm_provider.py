@@ -188,14 +188,17 @@ class TestCalls:
 
     async def test_stream_counts_against_its_own_breaker(self):
         async def _chunks():
-            yield SimpleNamespace(
-                choices=[SimpleNamespace(delta=SimpleNamespace(content="a"))],
-                usage=None,
-            )
+            yield {"choices": [{"delta": {"content": "a"}}], "usage": None}
             raise RuntimeError("stream cut")
 
+        # The SDK seam of the text stream: ``with_streaming_response.create``
+        # is a context manager whose response ``parse``s into the chunks.
+        response = MagicMock()
+        response.parse = AsyncMock(return_value=_chunks())
+        create = MagicMock()
+        create.return_value.__aenter__.return_value = response
         client = AsyncMock()
-        client.chat.completions.create.return_value = _chunks()
+        client.chat.completions.with_streaming_response.create = create
         with patch(_SDK) as mock_openai:
             mock_openai.AsyncOpenAI.return_value = client
             from baselith.core.services.llm.providers.vllm_provider import VLLMProvider

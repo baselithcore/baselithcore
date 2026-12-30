@@ -10,6 +10,7 @@ statistics tracking for observability.
 from __future__ import annotations
 
 import asyncio
+import inspect
 from collections import defaultdict, deque
 from collections.abc import Callable
 from typing import Any, cast
@@ -283,7 +284,7 @@ class EventBus:
         # Create tasks for all handlers
         tasks = []
         for handler in handlers:
-            if asyncio.iscoroutinefunction(handler):
+            if inspect.iscoroutinefunction(handler):
                 tasks.append(
                     call_async_handler(
                         handler,

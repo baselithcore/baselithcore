@@ -9,8 +9,105 @@ import inspect
 from typing import Any, Protocol, runtime_checkable
 
 from baselith.core.observability.logging import get_logger
+from baselith.core.optimization.caching import RedisCache
 
 logger = get_logger(__name__)
+
+#: Key namespace of the binary entries. The JSON entries an earlier release
+#: wrote live under ``embedding`` and are simply never read again (they expire
+#: with their TTL); a replica still on that release never reads these.
+EMBEDDING_CACHE_PREFIX = "embedding:v2"
+
+
+class EmbeddingVectorCache(RedisCache):
+    """The index-time embedding cache, vectors stored as raw ``float32``.
+
+    The generic :class:`RedisCache` writes a value as JSON. For a vector that
+    is ~20 kB of decimal text per 1,024 dimensions, built and parsed on the
+    event loop: a 2,000-chunk indexing batch held the loop for about half a
+    second on the write and a third of a second on a warm read. Here a vector
+    is the 4 bytes per dimension the model produced
+    (:func:`baselith.core.cache.redis_vector.encode_vector`), a quarter of the
+    Redis memory as well.
+
+    Everything else is :class:`RedisCache`: the tenant-scoped key, the TTL, and
+    a Redis error that is logged and read as a miss, never raised.
+    A hit comes back as a list of floats, the type a miss produces; the values
+    are the ``float32`` the vector store keeps anyway.
+    """
+
+    #: The batch writer may hand over array rows as the model returned them.
+    accepts_arrays = True
+
+    def __init__(self, default_ttl: int | None = None) -> None:
+        super().__init__(prefix=EMBEDDING_CACHE_PREFIX, default_ttl=default_ttl)
+        if not self._enabled:
+            return
+        try:
+            from baselith.core.cache.redis_cache import create_redis_client
+
+            # A bytes client: the entries are not text.
+            self._client = create_redis_client(self.config.cache_redis_url)
+        except Exception as e:
+            logger.warning(f"Failed to connect to Redis: {e}. RedisCache disabled.")
+            self._client, self._enabled = None, False
+
+    @staticmethod
+    def _decode(data: Any) -> Any | None:
+        from baselith.core.cache.redis_vector import decode_vector
+
+        if not data:
+            return None
+        raw = data.encode() if isinstance(data, str) else bytes(data)
+        try:
+            vector = decode_vector(raw)
+        except ValueError:
+            return None  # an unreadable entry is a miss, and is overwritten
+        return vector.tolist() if hasattr(vector, "tolist") else vector
+
+    async def get(self, key: str) -> Any | None:
+        """The cached vector for ``key``, or ``None``."""
+        found = await self.get_many([key])
+        return found[0] if found else None
+
+    async def set(self, key: str, value: Any, ttl: int | None = None) -> None:
+        """Store one vector."""
+        await self.set_many([(key, value)], ttl=ttl)
+
+    async def get_many(self, keys: list[str]) -> list[Any | None]:
+        """One ``MGET``; a missing or unreadable entry is ``None``."""
+        if not keys:
+            return []
+        if not self._enabled or not self._client:
+            return [None] * len(keys)
+        try:
+            values = await self._client.mget([self._make_key(key) for key in keys])
+            return [self._decode(data) for data in values]
+        except Exception as e:
+            logger.warning(f"Redis mget error for {len(keys)} keys: {e}")
+            return [None] * len(keys)
+
+    async def set_many(
+        self,
+        mapping: "dict[str, Any] | list[tuple[str, Any]]",
+        ttl: int | None = None,
+    ) -> None:
+        """One pipeline of ``SET ... EX``."""
+        from baselith.core.cache.redis_vector import encode_vector
+
+        if not self._enabled or not self._client:
+            return
+        items = list(mapping.items() if isinstance(mapping, dict) else mapping)
+        if not items:
+            return
+        try:
+            effective_ttl = ttl if ttl is not None else self.default_ttl
+            pipe = self._client.pipeline(transaction=False)
+            for key, value in items:
+                pipe.set(self._make_key(key), encode_vector(value), ex=effective_ttl)
+            await pipe.execute()
+        except Exception as e:
+            logger.warning(f"Redis set_many error for {len(items)} keys: {e}")
 
 
 def _supports_batch_get(cache: Any) -> bool:
@@ -21,15 +118,24 @@ def _supports_batch_set(cache: Any) -> bool:
     return callable(getattr(type(cache), "set_many", None))
 
 
-async def _encode_texts(embedder: "EmbedderProtocol", texts: list[str]) -> list[Any]:
+async def _encode_raw(embedder: "EmbedderProtocol", texts: list[str]) -> Any:
+    """The vectors as the embedder returned them (an array, or a list)."""
     vectors = embedder.encode(texts, convert_to_numpy=True)
     if inspect.isawaitable(vectors):
         vectors = await vectors
+    return vectors
+
+
+def _as_lists(vectors: Any) -> list[Any]:
     if hasattr(vectors, "tolist"):
         listed: list[Any] = vectors.tolist()
         return listed
     encoded: list[Any] = vectors
     return encoded
+
+
+async def _encode_texts(embedder: "EmbedderProtocol", texts: list[str]) -> list[Any]:
+    return _as_lists(await _encode_raw(embedder, texts))
 
 
 @runtime_checkable
@@ -150,12 +256,16 @@ async def get_embeddings_cached(
 
     # Encode missing
     if missing_texts:
-        new_vectors = await _encode_texts(embedder, missing_texts)
+        raw_vectors = await _encode_raw(embedder, missing_texts)
+        new_vectors = _as_lists(raw_vectors)
+        # A cache that stores arrays is given the model's own rows: turning the
+        # floats just listed back into an array would cost more than the write.
+        stored = raw_vectors if getattr(cache, "accepts_arrays", False) else new_vectors
 
         # Update cache and map
         cache_updates: list[tuple[str, Any]] = []
-        for i, vector in zip(missing_indices, new_vectors, strict=True):
-            cache_updates.append((cache_keys[i], vector))
+        for i, vector, row in zip(missing_indices, new_vectors, stored, strict=True):
+            cache_updates.append((cache_keys[i], row))
             vectors_map[i] = vector
 
         if cache_updates:

@@ -136,8 +136,9 @@ class TestAdaptiveKwargs:
         assert "output_config" not in kwargs
 
     def test_disabled_plan_sends_no_thinking_key(self):
+        # Opus 4.8: omitting ``thinking`` means no thinking, so off sends none.
         kwargs = resolve_thinking(effort="off", max_tokens=2048).to_kwargs(
-            "claude-opus-5"
+            "claude-opus-4-8"
         )
         assert kwargs == {"max_tokens": 2048}
 

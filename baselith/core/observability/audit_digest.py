@@ -12,7 +12,6 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-import os
 from typing import Any
 
 from pydantic import SecretStr
@@ -23,8 +22,6 @@ GENESIS_HASH = "0" * 64
 #: Environment variable behind ``AuditConfig.chain_require_key``.
 REQUIRE_KEY_ENV = "AUDIT_CHAIN_REQUIRE_KEY"
 
-_TRUTHY = frozenset({"1", "true", "yes", "on"})
-
 
 def require_chain_key_from_env() -> bool:
     """Read ``AUDIT_CHAIN_REQUIRE_KEY`` without going through pydantic.
@@ -33,7 +30,9 @@ def require_chain_key_from_env() -> bool:
     set and the key is not, so the guard cannot depend on it. This is the
     last-resort read that keeps a broken configuration fail-closed.
     """
-    return (os.getenv(REQUIRE_KEY_ENV) or "").strip().lower() in _TRUTHY
+    from baselith.core.utils.env_flags import env_bool
+
+    return env_bool(REQUIRE_KEY_ENV, False)
 
 
 class AuditChainKeyError(RuntimeError):

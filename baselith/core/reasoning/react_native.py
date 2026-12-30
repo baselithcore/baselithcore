@@ -21,6 +21,7 @@ import json
 import types
 import typing
 from collections.abc import Iterable, Mapping, Sequence
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from baselith.core.observability.logging import get_logger
@@ -236,20 +237,14 @@ def build_tool_specs(tools: Iterable[ToolDefinition]) -> list[LLMToolSpec]:
             name=tool.name,
             description=tool.description,
             parameters=infer_tool_parameters(tool),
+            deferred=tool.searchable,
         )
         for tool in tools
     ]
 
 
 def _carries_tool_calls(llm: Any) -> bool:
-    """Whether a service can carry structured tool calls, on either transport.
-
-    Args:
-        llm: The LLM service.
-
-    Returns:
-        True when the native loop has a transport to run on.
-    """
+    """Whether a service can carry structured tool calls, on either transport."""
     from baselith.core.services.llm.message_transport import service_supports_messages
 
     return service_supports_messages(llm) or callable(getattr(llm, "generate", None))
@@ -322,14 +317,14 @@ def _last_observation(trace: list[Any]) -> str:
     leaving the loop rather than re-entering a prompt.
     """
     from baselith.core.orchestration.tool_output import unwrap_untrusted
+    from baselith.core.reasoning.output_recall import without_cut_notes
     from baselith.core.reasoning.react import StepType
 
-    return unwrap_untrusted(
-        next(
-            (s.content for s in reversed(trace) if s.step_type is StepType.OBSERVATION),
-            "Unable to determine a final answer within the iteration budget.",
-        )
+    last = next(
+        (s.content for s in reversed(trace) if s.step_type is StepType.OBSERVATION),
+        "Unable to determine a final answer within the iteration budget.",
     )
+    return unwrap_untrusted(without_cut_notes(last))
 
 
 async def run_native_loop(agent: ReActAgent, query: str) -> ReActResult:
@@ -337,11 +332,13 @@ async def run_native_loop(agent: ReActAgent, query: str) -> ReActResult:
 
     Same contract as :meth:`ReActAgent.run`: bounded by ``max_iterations``,
     returns a :class:`ReActResult` with the familiar
-    Thought/Action/Observation trace. Tool calls within one model turn are
-    executed sequentially in emission order (observations may feed the next
-    reasoning turn), each through the agent's guarded executor.
+    Thought/Action/Observation trace. Tool calls within one model turn go
+    through the agent's guarded executor, which overlaps the read-only ones.
     """
+    from baselith.core.orchestration.checkpoint_scope import resolve_checkpoint
+    from baselith.core.orchestration.run_inbox import RunInbox
     from baselith.core.reasoning.history_summary import compact_history_for_loop
+    from baselith.core.reasoning.overflow_recovery import send_fitting
     from baselith.core.reasoning.react import (
         LLM_ERROR_ANSWER,
         LLM_UNAVAILABLE_ANSWER,
@@ -350,6 +347,9 @@ async def run_native_loop(agent: ReActAgent, query: str) -> ReActResult:
         TraceStep,
     )
     from baselith.core.reasoning.react_tools import observation_is_error
+    from baselith.core.reasoning.react_types import loaded_tools, suggested_tools
+    from baselith.core.reasoning.tool_search import with_tool_search
+    from baselith.core.services.llm.deferred_tools import mark_suggested
     from baselith.core.services.llm.message_transport import generate_over_messages
     from baselith.core.services.llm.messages import (
         Message,
@@ -368,16 +368,17 @@ async def run_native_loop(agent: ReActAgent, query: str) -> ReActResult:
             error="llm_unavailable",
         )
 
-    specs = build_tool_specs(agent._tools.values())
+    agent._tools = with_tool_search(agent._tools)
+    specs = mark_suggested(
+        build_tool_specs(agent._tools.values()),
+        await suggested_tools(agent._tools, query),
+    )
     system_prompt = _build_system_prompt(agent)
-    # A real message history, not a transcript rebuilt each turn. The loop
-    # only ever appends to it: the assistant turn goes back verbatim (thinking
-    # blocks included, which the API requires replayed unchanged), and every
-    # tool result of a turn returns in one message as a ``tool_result`` block
-    # carrying the ``tool_use_id`` it answers and an ``is_error`` flag. The old
-    # flattened prompt lost all three, and changed the prefix on every
-    # iteration so nothing could ever be served from the provider's cache.
+    # A real message history the loop only appends to: the assistant turn goes
+    # back verbatim (thinking blocks included, which the API requires), and every
+    # tool result of a turn returns in one message, tied to the call it answers.
     history: list[Message] = [Message.user(query)]
+    inbox = RunInbox(resolve_checkpoint(agent._checkpoint))
 
     for iteration in range(1, agent.max_iterations + 1):
         # Same per-pass budget tick as the text-parsed loop (react.py): a
@@ -391,14 +392,14 @@ async def run_native_loop(agent: ReActAgent, query: str) -> ReActResult:
         # runs. It shortens the *contents* of older blocks and never drops a
         # message: a provider rejects a conversation whose ``tool_use`` has no
         # answering ``tool_result``. Opt-in: ORCHESTRATOR_COMPACTION_SUMMARIZE.
-        history = await compact_history_for_loop(history, llm)
+        history = await compact_history_for_loop(inbox.read_into(history), llm)
 
         try:
-            result = await generate_over_messages(
-                llm,
+            # A conversation the provider calls too long is shortened, for this
+            # turn and the ones after it, instead of ending the run.
+            result, history, _ = await send_fitting(
+                partial(generate_over_messages, llm, specs=specs, system=system_prompt),
                 history,
-                specs=specs,
-                system=system_prompt,
             )
         except Exception as exc:
             logger.error("ReAct native LLM call failed: %s", exc)
@@ -414,7 +415,13 @@ async def run_native_loop(agent: ReActAgent, query: str) -> ReActResult:
         if text:
             trace.append(TraceStep(StepType.THOUGHT, iteration, text))
 
+        # Verbatim, before anything else: the API requires the turn that
+        # requested the tools to come back unchanged alongside their results.
+        history.append(message_from_result(result))
+
         if not result.tool_calls:
+            if inbox.wants_another_turn(agent.max_iterations - iteration, budget):
+                continue
             answer = text or _last_observation(trace)
             trace.append(TraceStep(StepType.FINAL_ANSWER, iteration, answer))
             return ReActResult(
@@ -424,15 +431,10 @@ async def run_native_loop(agent: ReActAgent, query: str) -> ReActResult:
                 hit_limit=False,
             )
 
-        # Verbatim, before anything else: the API requires the turn that
-        # requested the tools to come back unchanged alongside their results.
-        history.append(message_from_result(result))
-
         calls = list(result.tool_calls)
-        # The model emitted these without seeing any of their results, so they
-        # are independent: execute them concurrently and pay the slowest rather
-        # than the sum. Gating stays sequential inside _execute_tool_calls, and
-        # the trace below is still written in emission order.
+        # Calls that cannot disturb each other overlap; gating stays sequential
+        # inside _execute_tool_calls, and the trace below is still written in
+        # emission order.
         observations = await agent._execute_tool_calls(
             [(call.name, call.arguments) for call in calls]
         )
@@ -456,6 +458,7 @@ async def run_native_loop(agent: ReActAgent, query: str) -> ReActResult:
                     tool_use_id=call.id,
                     content=observation,
                     is_error=observation_is_error(observation),
+                    loaded_tools=loaded_tools(agent._tools, call, observation),
                 )
             )
 

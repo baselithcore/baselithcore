@@ -7,6 +7,8 @@ active context window (working memory) and historical logs (long-term).
 """
 
 import asyncio
+from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import Any
 
 from baselith.core.memory.types import MemoryItem, MemoryType
@@ -14,6 +16,44 @@ from baselith.core.observability.logging import get_logger
 from baselith.core.utils.similarity import cosine_similarity_many
 
 logger = get_logger(__name__)
+
+#: Metadata key naming the owner of a scoped memory (``"user:<id>"`` or
+#: ``"conversation:<id>"``). A memory without it is shared tenant knowledge.
+SCOPE_METADATA_KEY = "memory_scope"
+
+#: A scoped provider search asks for this many times ``limit`` candidates and
+#: drops the ones the scope does not admit, so other owners' neighbours do not
+#: crowd the caller's own memories out of the page.
+_SCOPED_OVERFETCH = 4
+
+
+@dataclass(frozen=True)
+class RecallScope:
+    """Whose memories a recall may return.
+
+    The provider and the working buffer are shared by every caller of one
+    tenant (tenant isolation itself is enforced below this layer). A memory
+    stamped with :data:`SCOPE_METADATA_KEY` belongs to that owner; a scope
+    admits it only when its ``key`` matches. A memory without the key is
+    shared and admitted by every scope.
+
+    Attributes:
+        key: The owner the caller is, or ``None`` for a caller with no known
+            identity and no conversation: such a scope admits shared memories
+            only, never anyone's scoped ones.
+    """
+
+    key: str | None
+
+    def admits(self, item: MemoryItem) -> bool:
+        """Whether ``item`` is shared or owned by this scope."""
+        metadata = item.metadata if isinstance(item.metadata, dict) else {}
+        owner = metadata.get(SCOPE_METADATA_KEY)
+        return owner is None or owner == self.key
+
+    def filter(self, items: Iterable[MemoryItem]) -> list[MemoryItem]:
+        """The subset of ``items`` this scope admits, order preserved."""
+        return [item for item in items if self.admits(item)]
 
 
 class SearchMixin:
@@ -59,13 +99,19 @@ class SearchMixin:
         query: str,
         limit: int = 5,
         query_vector: list[float] | None = None,
+        scope: RecallScope | None = None,
     ) -> list[tuple[MemoryItem, float]]:
+        items = list(self._working_memory)
+        embeddings = list(self._working_memory_embeddings)
+        if scope is not None:
+            # Filter before ranking, so the limit counts admitted items only.
+            kept = [i for i, item in enumerate(items) if scope.admits(item)]
+            items = [items[i] for i in kept]
+            embeddings = [embeddings[i] for i in kept]
+
         if not self.embedder:
-            matches = [
-                (m, 1.0)
-                for m in self._working_memory
-                if query.lower() in m.content.lower()
-            ]
+            # No embedder: the whole query must appear in the memory text.
+            matches = [(m, 1.0) for m in items if query.lower() in m.content.lower()]
             return matches[:limit]
 
         try:
@@ -80,16 +126,11 @@ class SearchMixin:
 
             # One matmul across the working-memory buffer instead of a
             # Python-level cosine per item.
-            scores = cosine_similarity_many(
-                query_embedding, self._working_memory_embeddings
-            )
+            scores = cosine_similarity_many(query_embedding, embeddings)
             scored_items: list[tuple[MemoryItem, float]] = [
                 (item, score)
                 for item, embedding, score in zip(
-                    self._working_memory,
-                    self._working_memory_embeddings,
-                    scores,
-                    strict=True,
+                    items, embeddings, scores, strict=True
                 )
                 if embedding and score >= self.similarity_threshold
             ]
@@ -101,11 +142,7 @@ class SearchMixin:
             logger.warning(
                 f"Semantic working memory search failed: {e}, falling back to keyword"
             )
-            matches = [
-                (m, 1.0)
-                for m in self._working_memory
-                if query.lower() in m.content.lower()
-            ]
+            matches = [(m, 1.0) for m in items if query.lower() in m.content.lower()]
             return matches[:limit]
 
     async def recall(
@@ -116,6 +153,7 @@ class SearchMixin:
         memory_type: MemoryType | None = None,
         include_working: bool = True,
         min_score: float | None = None,
+        scope: RecallScope | None = None,
     ) -> list[MemoryItem]:
         """
         Search for memories relevant to the given query across working and long-term memory.
@@ -133,6 +171,11 @@ class SearchMixin:
             include_working: Whether to include active context in the search.
             min_score: Relevance gate applied to every hit. ``None`` (default)
                 uses ``similarity_threshold``; pass ``0.0`` for ungated recall.
+            scope: Restrict the result to memories this scope admits (its own
+                plus shared ones) in both tiers. ``None`` (default) applies no
+                owner filter. The provider is asked for
+                ``limit * _SCOPED_OVERFETCH`` candidates and filtered here,
+                since the provider protocol carries no metadata filter.
 
         Returns:
             A list of relevant MemoryItem entries, sorted by similarity.
@@ -168,7 +211,7 @@ class SearchMixin:
 
         async def _run_working() -> list[tuple[MemoryItem, float]]:
             return await self._semantic_search_working_memory(
-                query, limit=limit, query_vector=query_vector
+                query, limit=limit, query_vector=query_vector, scope=scope
             )
 
         async def _run_provider() -> list[tuple[MemoryItem, float]]:
@@ -176,14 +219,17 @@ class SearchMixin:
             type_filter = (
                 memory_types[0] if memory_types and len(memory_types) == 1 else None
             )
+            fetch = limit if scope is None else limit * _SCOPED_OVERFETCH
             try:
                 provider_results = await self.provider.search(
                     query,
                     memory_type=type_filter,
-                    limit=limit,
+                    limit=fetch,
                     min_score=threshold,
                     query_vector=provider_vector,
                 )
+                if scope is not None:
+                    provider_results = scope.filter(provider_results)
                 return [
                     (item, getattr(item, "score", 0.5)) for item in provider_results
                 ]

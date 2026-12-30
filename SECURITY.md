@@ -13,8 +13,8 @@ receive backports — upgrade to the latest release.
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 1.9.x  | :white_check_mark: |
-| < 1.9  | :x:                |
+| 1.10.x  | :white_check_mark: |
+| < 1.10  | :x:                |
 
 The exact version is recorded in [`baselith/core/_version.py`](baselith/core/_version.py). The
 table above is rewritten by semantic-release on every release (see the
@@ -74,6 +74,18 @@ for their threat model. See the hardening guide at
 [`mkdocs-site/docs/advanced/security.md`](mkdocs-site/docs/advanced/security.md)
 and the supply-chain posture (SBOM, Trivy, Semgrep, cosign keyless signing,
 SLSA provenance, signed plugins) documented there.
+
+Every published wheel and sdist carries a build-provenance attestation and an
+SBOM attestation, signed by the release workflow. To check that a file came
+from this repository's pipeline:
+
+```bash
+gh attestation verify baselith_core-<version>-py3-none-any.whl \
+  --repo baselithcore/baselithcore
+```
+
+Container images are verified with `cosign`; the commands are in
+[`mkdocs-site/docs/advanced/kubernetes.md`](mkdocs-site/docs/advanced/kubernetes.md).
 
 Operator hardening checklist:
 

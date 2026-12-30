@@ -65,9 +65,9 @@ below.
 ### Initial Setup
 
 ```bash
-# Clone the repository
-git clone <repository-url>
-cd baselith-core
+# Clone your fork (or baselithcore/baselithcore directly for a read-only checkout)
+git clone https://github.com/<your-username>/baselithcore.git
+cd baselithcore
 
 # Recommended: uv creates the virtualenv, reads .python-version (3.12) and
 # installs the LOCKED set from uv.lock — the same one CI tests against.

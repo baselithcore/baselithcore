@@ -46,7 +46,6 @@ Three things sit beside that verdict:
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -311,7 +310,9 @@ async def _probe_tables(
 
 def bypass_accepted() -> bool:
     """Whether ``BASELITH_ALLOW_RLS_BYPASS`` is set to a truthy value."""
-    return os.getenv(ALLOW_BYPASS_ENV, "").lower() in ("1", "true", "yes", "on")
+    from baselith.core.utils.env_flags import env_bool
+
+    return env_bool(ALLOW_BYPASS_ENV, False)
 
 
 def log_coverage_gaps(posture: RlsPosture) -> None:

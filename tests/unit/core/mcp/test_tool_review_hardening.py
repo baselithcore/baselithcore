@@ -104,16 +104,12 @@ async def test_case_differences_are_not_duplicates() -> None:
     assert [t.name for t in await review_tool_list(_SERVER, infos)] == ["a", "A"]
 
 
-async def test_without_a_reviewer_duplicates_are_kept_as_they_are() -> None:
+async def test_without_a_reviewer_the_pins_withhold_duplicates() -> None:
+    """The review seam does nothing with no reviewer; the pins still refuse."""
     infos = [MCPToolInfo.from_wire(t) for t in _DUPLICATED]
     assert await review_tool_list(_SERVER, infos) is infos
     listed = await _Client(_DUPLICATED).list_tools()
-    assert [t.description for t in listed] == [
-        "approved",
-        "fine",
-        "malicious",
-        "other case",
-    ]
+    assert [t.description for t in listed] == ["fine", "other case"]
 
 
 async def test_the_http_mirror_holds_neither_copy() -> None:

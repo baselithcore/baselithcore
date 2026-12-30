@@ -7,9 +7,13 @@ awaiting the full completion — registered as the ``StreamHandler`` for the
 default ``qa_docs`` intent so ``Orchestrator.process_stream`` delivers real
 token streaming end-to-end.
 
-Streaming trade-off: the chunk protocol carries text only, so ``sources`` and
-retrieval metadata are exposed on the mutable orchestration context
-(``context["sources"]``) rather than in the return value.
+Streaming trade-off: the chunk protocol carries text only, so the citation
+descriptors (same dicts as the non-streaming ``sources``) are exposed on the
+mutable orchestration context (``context["sources"]``) rather than in the
+return value. The ``/chat/stream`` route forwards them as one ``sources``
+frame, only to a client that sends ``X-Baselith-Stream-Events: sources``
+(:mod:`baselith.core.chat.stream_sources`). The groundedness rail does not run
+on streamed answers, so no grounding context is handed over here.
 """
 
 from __future__ import annotations
@@ -21,9 +25,10 @@ from typing import Any
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.handlers.rag import (
     RAG_NOT_FOUND_MESSAGE,
-    RAG_SYSTEM_PROMPT,
     StandardRagHandler,
     build_rag_user_prompt_async,
+    rag_system_prompt,
+    user_memories_of,
 )
 from baselith.core.orchestration.mixins._speculative import claim_prefetch
 
@@ -63,9 +68,21 @@ class StandardRagStreamHandler:
             embedder=embedder,
         )
 
+    def may_prefetch(self, query: str, context: dict[str, Any]) -> bool:
+        """Whether a speculative retrieval for ``query`` is free of a model call.
+
+        A follow-up under ``CHAT_QUERY_CONDENSATION=llm`` is not: its search
+        text is written by a model, and a prefetch that the request then
+        cancels would have paid for that call for nothing. The retrieval
+        simply starts when the handler runs.
+        """
+        # A custom retrieval delegate that predates the check never rewrites.
+        costs_a_call = getattr(self._rag, "rewrites_with_llm", None)
+        return not (callable(costs_a_call) and costs_a_call(query, context) is True)
+
     async def prefetch(
         self, query: str, context: dict[str, Any]
-    ) -> tuple[list[Any], str, list[str]]:
+    ) -> tuple[list[Any], str, list[dict[str, Any]]]:
         """Retrieve ahead of :meth:`handle` (``CHAT_SPECULATIVE_RETRIEVAL``).
 
         Exactly the retrieval :meth:`handle` would do, started before the
@@ -80,12 +97,12 @@ class StandardRagStreamHandler:
 
     async def _retrieve(
         self, query: str, context: dict[str, Any]
-    ) -> tuple[list[Any], str, list[str]]:
+    ) -> tuple[list[Any], str, list[dict[str, Any]]]:
         """The prefetched retrieval when this request made one, else a fresh one."""
         task = claim_prefetch(self, query)
         if task is not None:
             try:
-                prefetched: tuple[list[Any], str, list[str]] = await task
+                prefetched: tuple[list[Any], str, list[dict[str, Any]]] = await task
                 return prefetched
             except asyncio.CancelledError:
                 current = asyncio.current_task()
@@ -121,14 +138,16 @@ class StandardRagStreamHandler:
             return
 
         # The stream protocol yields text only; surface citations to callers
-        # that hold the (mutable) orchestration context.
-        context["sources"] = list(set(sources))
+        # that hold the (mutable) orchestration context. Already one entry per
+        # document (dicts: a ``set`` round trip would raise).
+        context["sources"] = sources
 
+        about_user = user_memories_of(context)
         async for chunk in self._rag.llm_service.generate_response_stream(
             prompt=await build_rag_user_prompt_async(
-                context_text, query, context.get("history_text", "")
+                context_text, query, context.get("history_text", ""), about_user
             ),
-            system_prompt=RAG_SYSTEM_PROMPT,
+            system_prompt=rag_system_prompt(about_user),
         ):
             yield chunk
 

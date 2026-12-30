@@ -43,6 +43,9 @@ jobs:
           ruff --version
           ruff check .
       - name: Latest mypy
+        # Also after a ruff failure: this step names the removed or changed APIs
+        # of a new dependency, and a lint finding must not hide them.
+        if: always()
         run: |
           pip install uv
           uv pip install --system --group dev -e . mypy --upgrade
@@ -161,6 +164,8 @@ jobs:
           POSTGRES_DB: test_db
           DB_HOST: localhost
           REDIS_URL: redis://localhost:6379/0
+          # The unit tests mock redis and rq, so only these meet a new release.
+          BASELITH_TEST_REAL_REDIS: '1'
         run: pytest -n auto -q -m "not slow"
 
   restore_drill:

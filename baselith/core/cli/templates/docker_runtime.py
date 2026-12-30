@@ -77,7 +77,9 @@ services:
     ports:
       - '127.0.0.1:${BASELITH_REDIS_PORT:-6379}:6379'
     volumes:
-      - redis_core_data:/data
+      # Not /data: the image starts Redis with `--dir /var/lib/falkordb/data`, so
+      # a volume on /data stays empty and the data dies with the container.
+      - redis_core_data:/var/lib/falkordb/data
     healthcheck:
       test: ['CMD-SHELL', 'redis-cli ping | grep PONG']
       interval: 10s

@@ -132,6 +132,11 @@ services:
       # toolchain stays in the build stage and never ships.
       context: .
     container_name: baselith-core-api
+    # Docker sends SIGKILL 10 s after SIGTERM unless told otherwise. The API
+    # drains open streams for up to GRACEFUL_SHUTDOWN_TIMEOUT (30 s) and then
+    # tears down for up to 40 s more, so the default killed every open stream
+    # and the teardown on each redeploy.
+    stop_grace_period: 80s
     env_file: configs/.env.production
     environment:
       - APP_ENV=production
@@ -202,8 +207,10 @@ services:
     # (`openssl rand -hex 32`), or percent-encode it.
     # Passed via REDIS_ARGS (not a command override) so the image's default
     # entrypoint keeps loading the FalkorDB graph module.
+    # REDIS_APPENDONLY=yes turns the append-only file on. New volumes only:
+    # see redis-tiering.md before setting it on a volume that holds data.
     environment:
-      - REDIS_ARGS=--requirepass ${REDIS_PASSWORD:?REDIS_PASSWORD must be set}
+      - REDIS_ARGS=--requirepass ${REDIS_PASSWORD:?REDIS_PASSWORD must be set} --appendonly ${REDIS_APPENDONLY:-no}
       # redis-cli reads REDISCLI_AUTH: the healthcheck authenticates without
       # the password on its command line.
       - REDISCLI_AUTH=${REDIS_PASSWORD}
@@ -214,7 +221,9 @@ services:
     ports:
       - "127.0.0.1:6379:6379"
     volumes:
-      - falkordb_data:/data
+      # Not /data: the image starts Redis with `--dir /var/lib/falkordb/data`, so
+      # a volume on /data stays empty and the data dies with the container.
+      - falkordb_state:/var/lib/falkordb/data
     networks:
       - app_net
     security_opt:
@@ -293,6 +302,9 @@ services:
     build:
       context: .
     container_name: baselith-core-worker
+    # The worker lets the job in hand finish for up to 100 s before it stops;
+    # Docker's 10 s default killed it mid-job on every redeploy.
+    stop_grace_period: 120s
     env_file: configs/.env.production
     command: python -m baselith.core.task_queue.worker
     environment:
@@ -363,10 +375,13 @@ services:
     # and `user nginx;` (deploy/nginx/nginx.conf) makes it fork its workers as
     # an unprivileged user, which needs SETUID/SETGID. Without them nginx exits
     # at startup with "setgid(101) failed (1: Operation not permitted)".
+    # CHOWN: the master chowns its temp dirs on the /var/cache/nginx tmpfs
+    # to the worker user at startup; without it nginx exits there.
     cap_add:
       - NET_BIND_SERVICE  # bind :80 as a non-root worker
       - SETGID            # master -> worker privilege drop
       - SETUID
+      - CHOWN             # temp dirs on the tmpfs -> worker user
     tmpfs:
       - /var/cache/nginx
       - /var/run
@@ -425,7 +440,7 @@ services:
     restart: unless-stopped
 
 volumes:
-  falkordb_data:
+  falkordb_state:
   postgres_data:
   qdrant_data:
   prometheus_data:
@@ -532,6 +547,14 @@ worth keeping: dependencies and the project distribution are built in earlier
 stages and only their install prefixes are copied forward, so no compiler
 toolchain reaches the shipped layers. `--target deps` still gets you a shell
 with the toolchain when a dependency build needs debugging.
+
+The application's bytecode is compiled at build time (`python -m compileall
+--invalidation-mode checked-hash`) for `backend.py` and the whole `baselith`
+package. Of the package it used to cover `baselith/core` and `baselith/plugins`
+only, which left out the facade, the module every import of `baselith` runs
+first. See
+[Runtime tuning › Container build reproducibility](runtime-tuning.md#container-build-reproducibility)
+for why the `.pyc` files are hash-checked.
 
 The dependency set is installed **from `uv.lock` with hashes**: `uv export
 --frozen` emits every pinned version together with the sha256 digests the
@@ -704,9 +727,15 @@ The workflow builds each platform on a runner of its own architecture
 index with `docker buildx imagetools create`. It previously built
 `linux/amd64,linux/arm64` on a single amd64 runner, which runs the arm64 half
 under QEMU emulation — torch, the apt set, Chromium and two model downloads,
-all interpreted. It also keeps a per-platform layer cache in the registry
-(`:buildcache-amd64` / `:buildcache-arm64`), so a release that only changes code
-reuses the dependency, model and browser layers instead of rebuilding them.
+all interpreted.
+
+A release build restores **no layer cache** (`no-cache: true`). The registry
+cache is a tag that any workflow run allowed to write packages can move, and
+BuildKit trusts the layers it restores, so a planted layer would ship inside an
+image the workflow then signs as built from the tagged source. Each release is
+therefore a cold build from the source and the pinned base images, well inside
+the job's timeout. The two build jobs also hold no signing identity: the
+Dockerfile runs there, and the signature is made by `publish`, which runs none.
 
 Signing and the provenance attestation run against the **index** digest, which
 is what a puller of the tag resolves. `cosign sign --recursive` signs the
@@ -734,9 +763,9 @@ Three things the pipeline gained once it was turned back on by default:
   `/app` from every working directory, no CUDA package is present, the spaCy
   pipeline loads with NER, and Playwright launches headless. Each of those
   assertions exists because the corresponding property had silently broken. A
-  main-branch run also refreshes the shared `:buildcache-amd64`, which used to
-  be written only by releases — so the first build after a quiet month started
-  cold.
+  main-branch run also refreshes `:buildcache-amd64`, the layer cache these
+  pull-request builds read. Nothing they build leaves the runner, which is why
+  they may use a cache and a release may not.
 
 ### Postgres image and the vector store
 
@@ -836,7 +865,10 @@ compose file, does not carry the opt-in recycling and access-log switches.)
   grace — so the Helm chart sets `terminationGracePeriodSeconds: 80`
   (5 + 30 + 40, plus a margin). The bare Kubernetes default of 30s is too short
   for this image: set the grace explicitly outside the chart, and raise it
-  first if you raise this. See
+  first if you raise this. `compose.yaml` and `compose.prod.yaml` do so with
+  `stop_grace_period: 80s` on `api`: Docker sends SIGKILL 10 s after SIGTERM
+  unless told otherwise, which is shorter than the drain alone, so the default
+  killed every open stream and the teardown on each redeploy. See
   [Connection-pool drain on shutdown](runtime-tuning.md#connection-pool-drain-on-shutdown)
   for the arithmetic.
 - **`--timeout-keep-alive`** — how long an idle client connection is kept
@@ -943,6 +975,8 @@ Three ways out, in the order to try them:
 
 1. **A smaller pool.** Most requests hold a connection for milliseconds; a pool
    of 5–10 per worker usually serves a replica that used to ask for 20.
+   `values-production.yaml` sets 10: 220 connections at its full scale-out of 22
+   processes, which needs a server with `max_connections` of at least 223.
 2. **A larger `max_connections`** on the server (and `database.maxConnections`
    in the chart to match). Each backend costs memory on the server, so size the
    instance for it.
@@ -967,10 +1001,10 @@ bounds the queue for a connection (default `4 x DB_POOL_MAX_SIZE`): once that ma
 requests are waiting, the next is refused **immediately** with `503` and
 `Retry-After` instead of waiting out `DB_POOL_TIMEOUT` (30 s) to fail anyway, so an
 overload sheds load in milliseconds instead of stacking requests for half a minute
-each. `0` restores the unbounded queue. `DB_POOL_CHECK_SKIP_SECONDS` (default `0`)
-skips the per-checkout liveness probe for a connection handed back that recently; it
-saves a round trip per checkout and costs a failover being noticed by the first query
-on each connection, so use one or two seconds at most. If a read replica
+each. `0` restores the unbounded queue. `DB_POOL_CHECK_SKIP_SECONDS` (default `1`)
+skips the per-checkout liveness probe for a connection that answered one that recently,
+so a busy connection is probed once per window and not at every checkout. A failover inside that window is noticed by the first
+query on each connection, so do not go over two seconds; `0` probes every checkout. If a read replica
 (`DB_REPLICA_URL`) is configured, the operator run listing, feedback analytics,
 webhook-delivery and online-evaluation listings and the subject-access export are
 served from it; approvals, claims, recovery and erasure never are. See
@@ -1045,6 +1079,11 @@ Processes background tasks:
 
 **Concurrency** parameter determines parallel task execution (adjust based on CPU cores).
 
+Both compose files give the service `stop_grace_period: 120s`. On a stop signal
+the worker lets the job in hand finish for up to 100 s (see
+[Task Queue › Running Workers](../core-modules/task-queue.md#running-workers));
+under Docker's default of 10 s it was killed mid-job on every redeploy.
+
 #### External Sandbox Host
 
 Production code execution is expected to run on a separate sandbox host or node. API and worker connect to it over mutual TLS:
@@ -1099,7 +1138,10 @@ mounts.
 ```bash
 # Fill in the production env file. Both api and worker read it via
 # `env_file: configs/.env.production`; the preflight requires DB_HOST,
-# DB_PASSWORD, SECRET_KEY (>= 32 chars), SANDBOX_DOCKER_HOST and SANDBOX_CERTS_DIR.
+# DB_PASSWORD, SECRET_KEY (>= 32 chars), APP_BASE_URL, SANDBOX_DOCKER_HOST and
+# SANDBOX_CERTS_DIR. APP_BASE_URL is the public https URL: with AUTH_REQUIRED=true
+# the api refuses to start in production unless the JWT issuer/audience are
+# bound, and both are derived from it (explicit JWT_ISSUER/JWT_AUDIENCE win).
 $EDITOR configs/.env.production
 
 # Run preflight checks (required vars, sandbox certs, external daemon reachability)
@@ -1109,13 +1151,41 @@ $EDITOR configs/.env.production
 export COMPOSE_FILE=compose.prod.yaml
 
 # Start all services. --env-file feeds compose interpolation
-# (DB_PASSWORD, REDIS_PASSWORD, QDRANT_API_KEY, SANDBOX_DOCKER_HOST,
-#  SANDBOX_CERTS_DIR, SENTRY_DSN)
+# (DB_PASSWORD, REDIS_PASSWORD, QDRANT_API_KEY, APP_BASE_URL,
+#  SANDBOX_DOCKER_HOST, SANDBOX_CERTS_DIR, SENTRY_DSN)
 docker compose --env-file configs/.env.production up -d
+
+# Once the api is healthy (it runs the core Alembic migrations at boot), build
+# the enabled plugins' own tables, then restart so the plugins that booted
+# against a missing schema initialise again. Repeat after every upgrade and
+# after enabling a plugin. The exit code is the number of plugins that failed.
+docker compose --env-file configs/.env.production exec api baselith plugin schema-init
+docker compose --env-file configs/.env.production restart api worker
 
 # Verify status
 docker compose ps
 ```
+
+!!! note "Plugin schemas are a deploy step in Compose"
+    The Helm chart (`database.pluginSchemaInit`) can run
+    [`baselith plugin schema-init`](../api/cli.md#plugin-schema-init-build-plugin-schemas-at-deploy-time)
+    for you; `compose.prod.yaml` does not, because the serving process must not
+    hold DDL. Skip it and every plugin that keeps its own tables fails at its
+    first query (`relation ... does not exist`).
+
+!!! note "Shipping the tree with `git archive`"
+    `.gitattributes` excludes `/tests/`, `/benchmarks/`, `/.github/` and
+    `/.devcontainer/` from archives, anchored at the root. A plugin's own
+    `tests/` directory is part of the tree its `integrity_sha256` covers, so an
+    archive that drops it makes the plugin fail its integrity check on the
+    target.
+
+!!! note "Recreating the api behind the gateway"
+    The gateway resolves `api` through Docker's embedded DNS
+    (`resolver 127.0.0.11` plus `server api:8000 resolve` in
+    `deploy/nginx/nginx.conf`), so `docker compose up -d api` recreating the
+    container at a new address does not leave nginx answering `502` until it
+    is restarted.
 
 ---
 
@@ -1291,7 +1361,8 @@ server {
 
         # Timeout for LLM (long responses): above LLM_REQUEST_TIMEOUT (120s
         # default), or a synchronous POST /chat still working on a slow
-        # answer is cut into a 504 by the edge.
+        # answer is cut into a 504 by the edge. An Anthropic answer may take
+        # longer than that timeout: raise this one, or use /chat/stream.
         proxy_read_timeout 180s;
         proxy_connect_timeout 10s;
     }
@@ -1320,11 +1391,12 @@ server {
     # delivery. Regex so the versioned alias /v1/chat/stream is covered too —
     # a plain prefix location would let it fall through to `location /` and
     # its shorter read timeout. The other long-lived streams are listed as
-    # well: the run event feed (GET /runs/{id}/events), the MCP Streamable
+    # well: the run event feed (GET /runs/{id}/events and the run owner's
+    # GET /agent/runs/{id}/events), the MCP Streamable
     # HTTP transport (POST /mcp, SSE responses) — under `location /` each of
     # them was cut by the read timeout after a minute of silence (an agent waiting on a
     # slow LLM call).
-    location ~ ^(/v1)?/(chat/stream|runs/[^/]+/events|mcp)$ {
+    location ~ ^(/v1)?/(chat/stream|(agent/)?runs/[^/]+/events|mcp)$ {
         proxy_pass http://backend;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
@@ -1346,6 +1418,11 @@ server {
     }
 }
 ```
+
+The streaming location matches `/chat/stream`, `/runs/{id}/events`,
+`/agent/runs/{id}/events` (the feed a run's owner reads) and `/mcp`, each with
+and without the `/v1` prefix. A long-lived stream on any other path falls
+through to `location /` and its shorter read timeout.
 
 The `http` block of the shipped `deploy/nginx/nginx.conf` also sets
 `gzip_proxied any`. nginx's default is `off`: a request that arrives with a
@@ -1434,7 +1511,7 @@ request costs the app a worker, a quota lookup or a Redis round trip:
 | `api_req` | `location /` and synchronous chat | 30 r/s, burst 120 (`nodelay`) | `429` |
 | `auth_req` | `/admin`, `/admin/*`, `/v1/admin/*`, `/api/auth/*` (token and login endpoints an auth plugin serves) | 30 r/min, burst 20 (`nodelay`) | `429` |
 | `conn_per_ip` | every location | 64 concurrent requests per client | `429` |
-| `stream_conn` | the streaming location (`/chat/stream`, `/runs/{id}/events`, `/mcp`, and `/v1` aliases) | 16 concurrent streams per client | `429` |
+| `stream_conn` | the streaming location (`/chat/stream`, `/runs/{id}/events`, `/agent/runs/{id}/events`, `/mcp`, and `/v1` aliases) | 16 concurrent streams per client | `429` |
 
 Streams are exempt from `limit_req` — one stream is one request that lives for
 minutes, so its cost is concurrency, which `limit_conn` caps. `/health`
@@ -1827,15 +1904,19 @@ find "${BACKUP_DIR}" -name "backup_*.sql.gz" -mtime +30 -delete
 
 ### Redis Backups
 
-Redis AOF provides automatic persistence. Manual snapshots:
+The data directory of the FalkorDB image is `/var/lib/falkordb/data`, not `/data`:
 
 ```bash
-# Trigger manual snapshot (add -a "$REDIS_PASSWORD" when --requirepass is armed)
-docker compose exec falkordb redis-cli BGSAVE
+# Write a snapshot and wait for it (redis-cli authenticates through REDISCLI_AUTH)
+docker compose exec falkordb redis-cli SAVE
 
-# Copy RDB file
-docker compose cp falkordb:/data/dump.rdb ./backups/redis/
+# Copy it out
+docker compose cp falkordb:/var/lib/falkordb/data/dump.rdb ./backups/redis/
 ```
+
+`SAVE` blocks Redis while it writes. On a large graph use `BGSAVE` and wait until
+`redis-cli LASTSAVE` changes before copying. A backup job that archives the volume must
+name `falkordb_state` (`redis_data` in `compose.yaml`).
 
 ### Application State Backups
 

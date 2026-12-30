@@ -1,5 +1,5 @@
 name: reasoning-agent
-version: 0.3.0
+version: 0.3.1
 description: Agent capable of complex reasoning using Tree of Thoughts.
 author: System
 dependencies:
@@ -13,5 +13,5 @@ permissions:
   tools: []
   secrets: []
   filesystem: []
-integrity_sha256: 8f9a61fb884c807fc65988a4149a482ab95ffd0972c703381f739d7022b9a394
+integrity_sha256: b0df89b3e15810e961f25c5192446dcbc077925efe04ff4d3bb3d6a8119ac621
 hash_surface_version: 5

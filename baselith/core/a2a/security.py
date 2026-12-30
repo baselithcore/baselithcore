@@ -56,6 +56,7 @@ from baselith.core.a2a._nonce_ledger import (
     _RedisNonceLedger,
 )
 from baselith.core.observability.logging import get_logger
+from baselith.core.utils.env_flags import env_bool
 from baselith.core.utils.logsafe import sanitize_log_value
 
 logger = get_logger(__name__)
@@ -102,8 +103,7 @@ def legacy_nonceless_allowed() -> bool:
     explicit operator opt-in. Enabling it logs CRITICAL once so the weakened
     posture is never silent.
     """
-    raw = os.environ.get(_ENV_ALLOW_LEGACY_NONCELESS, "").strip().lower()
-    allowed = raw in ("1", "true", "yes", "on")
+    allowed = env_bool(_ENV_ALLOW_LEGACY_NONCELESS, False)
     global _warned_legacy_nonceless
     if allowed and not _warned_legacy_nonceless:
         logger.critical(
@@ -206,8 +206,7 @@ def unauthenticated_a2a_allowed() -> bool:
     """
     if not _is_production():
         return True
-    raw = os.environ.get(_ENV_ALLOW_UNAUTH, "").strip().lower()
-    return raw in ("1", "true", "yes", "on")
+    return env_bool(_ENV_ALLOW_UNAUTH, False)
 
 
 def warn_if_unauthenticated_in_production() -> None:
@@ -286,6 +285,13 @@ def _verify_mac(
     """
     if not timestamp_header or not signature_header:
         return False
+    # All four values are peer-supplied text that goes into the MAC as ASCII
+    # bytes. One that is not ASCII is not something a peer of ours signed, so
+    # it is refused here exactly like a wrong MAC; encoding it further down
+    # would raise before any MAC was compared, and the caller would answer 500.
+    supplied = (timestamp_header, signature_header, nonce_header, peer_header)
+    if not all(value is None or value.isascii() for value in supplied):
+        return False
     if not nonce_header and not legacy_nonceless_allowed():
         logger.warning(
             "Rejected A2A request: missing nonce (legacy nonce-less signatures "
@@ -293,14 +299,16 @@ def _verify_mac(
         )
         return False
     try:
-        timestamp = int(timestamp_header)
-    except ValueError:
+        fresh = abs(time.time() - int(timestamp_header)) <= max_skew_seconds
+    except (ValueError, OverflowError):
+        # OverflowError: a run of digits too long to set against the clock.
         return False
-    if abs(time.time() - timestamp) > max_skew_seconds:
+    if not fresh:
         return False
 
     if peer_header:
-        if not _PEER_ID_RE.match(peer_header):
+        # ``fullmatch``: ``$`` alone would let a trailing newline through.
+        if not _PEER_ID_RE.fullmatch(peer_header):
             logger.warning("Rejected A2A request: malformed peer id")
             return False
         peer_secret = get_a2a_peer_secrets().get(peer_header)

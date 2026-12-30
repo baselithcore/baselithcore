@@ -618,9 +618,18 @@ verify_code_challenge(verifier, challenge, "S256")   # -> bool
 wildcards, no path-suffix tolerance — those are how open redirectors turn into
 token exfiltration. The single exemption is loopback redirection for native
 clients (RFC 8252): `http://127.0.0.1:<any port>` and `http://[::1]:<any port>`
-match on scheme, host, path and query while ignoring the port, because a CLI
-cannot reserve one in advance. The exemption never applies to a non-loopback
-host.
+match on scheme, host, path, path parameters and query while ignoring the
+port, because a CLI cannot reserve one in advance. The exemption never applies
+to a non-loopback host.
+
+Before any comparison the URI must read one way only. A browser and a URL
+parser do not always agree on where a host ends
+(`http://evil.example\@127.0.0.1/cb` is a loopback address to one and
+`evil.example` to the other), so a URI is refused with `invalid_request` when
+there is anything in it to disagree about: a backslash, whitespace or a control
+character, user information, a fragment, a port that is not a number, no
+scheme, or a form the parser does not give back unchanged (an upper-case
+scheme, for one).
 
 ### Discovery documents
 
@@ -709,6 +718,11 @@ Three properties carry the security weight:
   request *is* the actor, so there is exactly one source of truth for who is
   acting.
 
+`TokenExchangeRequest` holds the presented `subject_token`, which is a live
+credential until it expires, so the field is excluded from the dataclass
+`repr`: a logged or captured request prints its other fields and omits the
+token.
+
 The narrowing survives **enforcement**, not just issuance: an agent-delegated
 identity (`act` carrying a `client_id`) is adjudicated by its explicit scopes
 alone — `AuthUser.effective_scopes()` skips role expansion for it, and the
@@ -769,6 +783,17 @@ whose enqueuer was itself under one), never from a header a client chose.
 | `scopes` | The concrete scopes a delegation was granted. `None` means *not a delegation, not narrowed*; an empty set is a delegation that holds nothing. |
 | `agent_id` | The in-process agent doing the work, when the code that builds the principal knows it. Never read from a token. |
 | `credential_id` | The token's `jti`, so an audit row can be tied to it. |
+| `person` | Whether the credential was one human being's, used in person (`AuthUser.is_person`). `False` when unknown. |
+
+A `user_id` is not always a person: that of an API key stands for everybody who uses the
+key. Code that keeps something about one human being checks `AuthUser.is_person`, or
+`person` on the principal where there is no request. It is `False` for an anonymous
+caller, an API key (the validator marks its identities with `auth_method: api_key`), the
+`service`, `job` and `scoped` roles, a client-credentials token, and anybody acting for
+the user: a delegated agent or an impersonating administrator. A client-credentials token
+is recognised by `sub` equal to `client_id`, `azp`, `appid`, `cid` or `oid`, or by the
+provider's own mark (`gty`, `idtyp: app`, a `service-account-` user name). Give the `service` role to
+the machine clients of a provider that does neither.
 
 ```python
 from baselith.core.auth import current_principal, principal_from_user
@@ -783,7 +808,8 @@ principal.to_dict()                # JSON-safe, sorted scopes; AgentPrincipal.fr
 delegation (no `scopes`, or `None`) is read as one that is not narrowed. A record that is
 not a mapping, or whose `scopes` are not a list, is a delegation that was granted nothing,
 so a stored cap that has gone unreadable never turns into full authority. An identifier of
-the wrong type is dropped, never guessed, and every field is bounded.
+the wrong type is dropped, never guessed, and every field is bounded. A record written
+before `person` existed is read as not a person.
 An admin impersonation also carries an `act`, without a `client_id`, and is not a
 delegation: the administrator sees what the target sees.
 

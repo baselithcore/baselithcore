@@ -23,7 +23,6 @@ policies unit-testable without a memory instance.
 
 from __future__ import annotations
 
-import os
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -41,7 +40,10 @@ _TRUTHY = ("1", "true", "yes", "on")
 
 def ttl_enforcement_enabled() -> bool:
     """Whether ``TierConfig.ttl_seconds`` is enforced (default: yes)."""
-    return os.getenv("BASELITH_MEMORY_TTL_ENFORCE", "true").lower() in _TRUTHY
+    from baselith.core.utils.env_flags import env_bool
+
+    # An empty value used to switch enforcement off despite the default.
+    return env_bool("BASELITH_MEMORY_TTL_ENFORCE", True)
 
 
 def select_promotable(
@@ -135,7 +137,9 @@ def decay_prune_enabled() -> bool:
     :meth:`HierarchicalMemory.prune_low_relevance` stays callable directly
     either way.
     """
-    return os.getenv("BASELITH_MEMORY_DECAY_PRUNE", "false").lower() in _TRUTHY
+    from baselith.core.utils.env_flags import env_bool
+
+    return env_bool("BASELITH_MEMORY_DECAY_PRUNE", False)
 
 
 def prune_low_relevance(memory: object, calculator: object = None) -> dict[str, int]:

@@ -20,6 +20,12 @@ returns a shaped result it did not produce.
 Tenant isolation is not re-implemented here: both retrieval paths go through
 :class:`~baselith.core.services.vectorstore.service.VectorStoreService`, which resolves
 the tenant from the ambient request context and hard-sets it on the query.
+
+What a client may name is bounded the way the HTTP knowledge API bounds it. A
+tenant's store holds more than the knowledge base (collections the runtime
+keeps for itself live beside it), so a collection other than the default must
+be one the operator exposed in ``KNOWLEDGE_COLLECTIONS``; the number of results
+is capped; and metadata may not carry the payload keys the store owns.
 """
 
 from __future__ import annotations
@@ -48,9 +54,39 @@ _PLAN_MAX_STEPS = 4
 _PLAN_ITERATIONS = 6
 
 
+#: The most results one search returns, whatever the client asks for. The same
+#: ceiling as the HTTP knowledge API: each hit is a whole chunk in the answer.
+MAX_TOP_K = 50
+
+
+class _NotExposedError(LookupError):
+    """The client named a collection the operator did not expose."""
+
+
 def _collection_override(collection: str) -> str | None:
-    """Translate the schema's sentinel into "use the configured collection"."""
-    return None if collection == DEFAULT_COLLECTION else collection
+    """Translate the schema's sentinel into "use the configured collection".
+
+    Any other name must be listed in ``KNOWLEDGE_COLLECTIONS``.
+
+    Raises:
+        _NotExposedError: The name is not an exposed collection.
+    """
+    if collection == DEFAULT_COLLECTION:
+        return None
+    from baselith.core.config.knowledge import get_knowledge_config
+
+    if not isinstance(collection, str) or (
+        collection not in get_knowledge_config().collections
+    ):
+        raise _NotExposedError(f"Collection {str(collection)[:64]!r} is not exposed.")
+    return collection
+
+
+def _result_limit(top_k: int | None) -> int:
+    """The number of hits to ask for: the client's, within ``1..MAX_TOP_K``."""
+    if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1:
+        top_k = get_mcp_config().mcp_rag_default_top_k
+    return min(top_k, MAX_TOP_K)
 
 
 async def _embed_query(query: str) -> list[float]:
@@ -88,8 +124,10 @@ async def search_knowledge_base(
 
     Args:
         query: Natural-language search query.
-        top_k: Number of results to return; falls back to the MCP config.
-        collection: Collection to search, or the ``default`` sentinel.
+        top_k: Number of results to return, at most :data:`MAX_TOP_K`; falls
+            back to the MCP config.
+        collection: An exposed collection to search, or the ``default``
+            sentinel.
 
     Returns:
         One entry per hit with its id, content, score and metadata. A
@@ -97,18 +135,21 @@ async def search_knowledge_base(
         an empty corpus returns ``[]``, which is a different answer and is
         reported as such.
     """
-    limit = top_k or get_mcp_config().mcp_rag_default_top_k
+    limit = _result_limit(top_k)
 
     try:
         from baselith.core.services.vectorstore.service import get_vectorstore_service
 
+        target = _collection_override(collection)
         vector = await _embed_query(query)
         results = await get_vectorstore_service().search(
             query_vector=vector,
             k=limit,
-            collection_name=_collection_override(collection),
+            collection_name=target,
             query_text=query,
         )
+    except _NotExposedError as exc:
+        return [{"error": str(exc)}]
     except Exception as exc:
         logger.error("mcp_search_knowledge_base_failed", error=str(exc))
         return [{"error": f"Knowledge base search unavailable: {exc}"}]
@@ -142,17 +183,25 @@ async def index_document(
         ``status`` is only ``indexed`` when the store confirmed a write.
     """
     try:
+        from baselith.core.services.vectorstore._indexing import RESERVED_PAYLOAD_KEYS
         from baselith.core.services.vectorstore.knowledge import (
             IngestError,
             ingest_document,
         )
 
+        extra = dict(metadata or {})
+        reserved = sorted(RESERVED_PAYLOAD_KEYS.intersection(extra))
+        if reserved:
+            # ``ingestion_chunks`` is how the pipeline is handed ready-made
+            # chunks, and ``tenant_id`` is what isolation reads: neither is a
+            # client's to set.
+            raise IngestError(f"metadata keys reserved by the store: {reserved}")
         result = await ingest_document(
             content,
-            metadata=dict(metadata or {}),
+            metadata=extra,
             collection=_collection_override(collection),
         )
-    except IngestError as exc:
+    except (IngestError, _NotExposedError) as exc:
         return {
             "status": "error",
             "error": str(exc),

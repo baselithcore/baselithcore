@@ -172,7 +172,8 @@ into the production machinery:
   (`plugin_data["loop_outcome"]`), so an escalated campaign is a resumable
   record, not a lost log line;
 - every attempt writes a `loop_last_progress_at` heartbeat to the
-  checkpoint, making a wedged campaign distinguishable from a slow one;
+  checkpoint, making a wedged campaign distinguishable from a slow one. It queues
+  behind the run's other writes, so it cannot conflict with a step being saved;
 - attempt progress is published on the
   [run-event stream](orchestration.md#structured-run-event-streaming-astream-events-equivalent);
 - a non-success outcome escalates through the default sink below unless the

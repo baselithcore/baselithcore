@@ -1,0 +1,25 @@
+WEBVTT
+
+00:00:00.000 --> 00:00:06.000
+A rollout with a 100-user limit
+
+00:00:06.000 --> 00:00:14.000
+Swarm chooses a release agent
+
+00:00:14.000 --> 00:00:20.000
+World model simulates the rollout
+
+00:00:20.000 --> 00:00:28.000
+A verifier stops repeated failures
+
+00:00:28.000 --> 00:00:36.000
+Fork the checkpoint for a pilot
+
+00:00:36.000 --> 00:00:46.000
+Test revisions of a rollout checklist
+
+00:00:46.000 --> 00:00:52.000
+Change one input and run again
+
+00:00:52.000 --> 00:00:58.000
+Run release_demo.py

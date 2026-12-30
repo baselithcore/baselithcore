@@ -43,6 +43,8 @@ nav = [
       { "First Plugin"         = "getting-started/first-plugin.md" },
       { "Docker Core"          = "getting-started/docker-core.md" },
       { "Framework Principles" = "getting-started/framework-principles.md" },
+      { "Compared to Other Frameworks" = "getting-started/comparison.md" },
+      { "Licensing in Brief"   = "getting-started/licensing.md" },
   ]},
 
   { "Architecture" = [
@@ -63,6 +65,7 @@ nav = [
       { "Orchestration"        = "core-modules/orchestration.md" },
       { "Memory System"        = "core-modules/memory.md" },
       { "Hierarchical Memory"  = "core-modules/hierarchical-memory.md" },
+      { "User Memories"        = "core-modules/user-memories.md" },
       { "Supermemory"          = "core-modules/supermemory.md" },
       { "Resilience"           = "core-modules/resilience.md" },
       { "Authentication & Authorization" = "core-modules/auth.md" },

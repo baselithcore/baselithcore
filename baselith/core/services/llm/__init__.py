@@ -20,6 +20,7 @@ from baselith.core.services.llm.direct_endpoints import (
 from baselith.core.services.llm.errors import (
     LLMClientError,
     LLMConnectionError,
+    LLMContextOverflowError,
     LLMRateLimitError,
     LLMRefusalError,
     LLMServerError,
@@ -91,6 +92,7 @@ from baselith.core.services.llm.usage_sinks import (
 __all__ = [
     "EffortLevel",
     "LLMClientError",
+    "LLMContextOverflowError",
     "LLMConnectionError",
     "LLMRateLimitError",
     "LLMRefusalError",

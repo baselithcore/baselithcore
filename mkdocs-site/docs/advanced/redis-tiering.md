@@ -184,7 +184,7 @@ redis-cli -n 2 INFO keyspace
 ### FalkorDB Configuration
 
 ```conf title="redis.conf"
-# Enable RDB + AOF for Tier 0 (Graph)
+# RDB snapshots plus the append-only file, for every tier on the instance
 save 900 1
 save 300 10
 save 60 10000
@@ -194,8 +194,46 @@ appendfsync everysec
 # Multi-DB support (default 16)
 databases 16
 
-# Memory eviction per DB
-maxmemory-policy allkeys-lru
+# One policy for the whole instance: Redis has no eviction policy per database
+maxmemory-policy noeviction
+```
+
+An evicting policy such as `allkeys-lru` belongs to a development stack or to a Redis
+that holds nothing but cache. Token revocations, API-key tombstones, replay nonces and
+queued jobs are keys too, and an evicted one is gone without an error. In production the
+API logs an ERROR at startup when it reads an evicting policy.
+
+### Turning on the append-only file
+
+`compose.prod.yaml` starts Redis with snapshots only. The default schedule saves after an
+hour when a single key changed, sooner under more writes, so a crash can lose up to an
+hour of queued jobs and token revocations. An orderly stop loses nothing: Redis saves
+before it exits. `REDIS_APPENDONLY=yes` adds the append-only file and brings the loss
+after a crash down to about one second.
+
+**On a new volume**, set `REDIS_APPENDONLY=yes` in the environment file before the first
+start.
+
+!!! danger "Never switch it on by restarting over existing data"
+    A Redis started with `--appendonly yes` on a volume that only holds `dump.rdb`
+    begins from an empty append-only file and ignores the snapshot. It comes up with
+    **no data**, the knowledge graph included, and its next save overwrites `dump.rdb`.
+
+On a volume that already holds data, switch it on while Redis is running, and set the
+variable afterwards:
+
+```bash
+alias stack='docker compose --env-file configs/.env.production'
+stack exec falkordb redis-cli SAVE
+stack cp falkordb:/var/lib/falkordb/data ./falkordb-data-backup
+
+stack exec falkordb redis-cli CONFIG SET appendonly yes
+# Wait for aof_enabled:1, aof_rewrite_in_progress:0, aof_last_bgrewrite_status:ok
+stack exec falkordb redis-cli INFO persistence
+
+# Only then: REDIS_APPENDONLY=yes in configs/.env.production, and
+stack up -d falkordb
+stack exec falkordb redis-cli DBSIZE   # the same count as before
 ```
 
 ### Application Configuration
@@ -237,7 +275,7 @@ class StorageConfig(BaseSettings):
     Monitor memory usage per database, not just globally.
 
 !!! warning "Eviction Policy"
-    Configure appropriate `maxmemory-policy` for each tier:
-    - Tier 0: `noeviction` (Graph must persist)
-    - Tier 1: `allkeys-lru` (Cache can be evicted)
-    - Tier 2: `noeviction` (Job queue is critical)
+    `maxmemory-policy` applies to the instance, never to one database. With the three
+    tiers on one Redis it must be `noeviction`: the graph and the job queue cannot lose
+    keys. To let the cache evict, give Tier 1 a Redis of its own and keep security state
+    out of it.

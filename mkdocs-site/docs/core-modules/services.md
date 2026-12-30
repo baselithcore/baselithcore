@@ -10,7 +10,9 @@ is documented in [Chat & RAG](chat.md), in particular
 [entry points](chat.md#entry-points) — `handle_chat_async` and
 `handle_chat_stream_async` take a stable `run_id` so a retried request resumes
 its durable run (a retried stream replays a completed answer, or resumes an
-interrupted run, through `services/chat/stream_session.py`).
+interrupted run, through `services/chat/stream_session.py`). A stream without one
+is named before it starts when a checkpoint store is configured, so the user who
+started it can [stop it or follow it](../api/rest.md#stop-or-follow-your-own-run).
 
 A conversation's history is keyed `<user>:<conversation_id>`
 (`services/chat/utils/conversation.py`). The user is the bound user context or,
@@ -18,6 +20,10 @@ where there is none, the user of the bound
 [agent principal](auth.md#the-agent-principal) — which is all a queued run has —
 so two users who send the same `conversation_id` never share a history, in a
 queued run any more than in a request.
+
+What people say about themselves can be remembered across conversations by
+`baselith/core/services/user_memory/`: off by default, described in [User
+Memories](user-memories.md); it reads at most four waiting messages per user.
 
 ## Overview
 
@@ -66,6 +72,7 @@ baselith/core/services/llm/
 ├── service.py          # Main LLMService (generate_response + generate)
 ├── interfaces.py       # Provider protocol
 ├── tool_calling.py     # Neutral tool/structured-output types
+├── deferred_tools.py   # Which tools a turn is sent when some load on demand
 ├── structured.py       # Native-vs-fallback orchestration for generate()
 ├── thinking.py         # Anthropic thinking-budget helpers
 ├── _telemetry.py       # Shared gen_ai.* span + cost-controller helpers
@@ -167,8 +174,8 @@ print(result.text)                     # any assistant text
 
 A forced choice (`ANY` or `forced(...)`) is relaxed to `auto`, with an
 `anthropic_forced_tool_choice_downgraded` warning, on the Anthropic models that
-reject it with a 400: Fable 5.1, Mythos 5.1 and Sonnet 5.5 (Haiku 5.5 accepts
-it). The list lives in
+reject it with a 400: Fable 5.1 and 5.2, Mythos 5.1 and 5.2, Opus 5.5 and 5.6,
+Sonnet 5.5 and 5.6 (Haiku 5.5 accepts it). The list lives in
 `model_capabilities.py`, and a newer model id needs its own row there (and in
 `models/pricing.py`), because the longest-prefix match would otherwise give it
 the settings of the shorter family id.
@@ -176,6 +183,12 @@ the settings of the shorter family id.
 Structured JSON output uses `response_format=ResponseFormat(schema={...})`. Tool
 specs are provider-agnostic; an MCP tool converts directly via
 `tool_spec_from_mcp(mcp_tool)` (the MCP `input_schema` maps to `parameters`).
+
+A spec with `deferred=True` is not shown to the model until the conversation loads it.
+Pass the same list on every turn: `tools_for_turn` (`deferred_tools.py`) sends it whole to
+a provider whose `supports_deferred_tools(model)` is `True` (Claude 4.5 and later, through
+`defer_loading`) and works out the shorter list for any other. The agent loops set it; see
+[Tools found by searching](agent.md#tools-found-by-searching).
 
 **Pydantic bridge (`generate_typed`).** Instead of hand-writing a JSON Schema
 and parsing text, pass a Pydantic model and get a validated instance back —
@@ -302,6 +315,65 @@ within a 1:3–3:1 ratio; earlier models only their fixed sizes).
 | Gemini (`function_declarations` + `response_schema`) | ✅ (optional extra `[gemini]`) |
 | HuggingFace | ❌ (fallback only) |
 
+**Gemini errors and finish reasons.** `GeminiProvider` holds its key as a
+`SecretStr` and unwraps it only to build the SDK client. SDK failures go
+through `map_gemini_exception` onto the shared error taxonomy:
+`APIError.code` 429 becomes `LLMRateLimitError`, 5xx `LLMServerError`, other
+4xx a breaker-neutral `LLMClientError`, and httpx/aiohttp timeouts and
+connection failures `LLMTimeoutError` / `LLMConnectionError`. So transient
+failures are retried and a bad request never opens the circuit breaker. The
+first candidate's finish reason is mapped by `gemini_stop`: `MAX_TOKENS` is
+`max_tokens` (logged as truncated on the text paths), the safety-type reasons
+(`SAFETY`, `RECITATION`, `BLOCKLIST`, `PROHIBITED_CONTENT`, `SPII` and the
+`IMAGE_*` variants) and a blocked prompt are `refusal`. A refusal raises
+`LLMRefusalError` unless the caller passes `allow_refusal=True`, as with
+Anthropic and OpenAI. `generate_structured` reports the mapped stop reason and
+leaves the policy to `apply_stop_reason`. Any other finish reason
+(`MALFORMED_FUNCTION_CALL`, `UNEXPECTED_TOOL_CALL`, `TOO_MANY_TOOL_CALLS`,
+`MISSING_THOUGHT_SIGNATURE`, `MALFORMED_RESPONSE`, `OTHER` and so on) keeps
+passing through lower-cased as the stop reason and now also logs a
+`llm_gemini_abnormal_finish` warning carrying the model and the reason, so an
+empty answer from a malformed tool call is no longer unexplained.
+
+**Gemini forced tool.** `ToolChoice.forced("name")` is function-calling mode
+`ANY` restricted to that function (`allowed_function_names`). It used to send
+`ANY` alone, which lets the model call any declared function. `any` stays
+unrestricted, `none` is mode `NONE`, and `auto` sends no `tool_config`.
+
+**Gemini usage accounting.** Every Gemini call publishes the metered usage the
+way the Anthropic and OpenAI providers do: to the caller's `usage_sink` (text,
+streaming and structured paths) and on `LLMResult.usage` (structured path), so
+the `LoopBudget`, the tenant ledger and the spans price the real buckets
+instead of an estimate. Gemini reports the prompt as one figure that already
+contains the cached tokens, so `usage_metadata` is split as follows:
+
+| `Usage` bucket | Gemini fields |
+|---|---|
+| `input_tokens` | `prompt_token_count` minus `cached_content_token_count`, plus `tool_use_prompt_token_count` |
+| `output_tokens` | `candidates_token_count` plus `thoughts_token_count` (thinking is billed as output) |
+| `cache_read_tokens` | `cached_content_token_count` (implicit cache hits included) |
+| `cache_write_tokens` | always 0: `generateContent` reports no cache-write bucket |
+
+`tokens_used` is the sum of the buckets, so thinking and tool-use tokens are in
+it. Before this, `tokens_used` was `prompt_token_count + candidates_token_count`
+and nothing reached `usage_sink`: thinking tokens never counted and a cache read
+was billed at the full input rate, so a deployment on a thinking model sees its
+Gemini spend go up, and well-cached prompts go down in price. A streamed call
+publishes once, from the last chunk's cumulative metadata, also when the stream
+ends in a refusal or an error. The pricing rows these numbers are priced against
+are listed in [Models, Pricing](models.md#pricing).
+
+**Gemini SDK range and API version.** The `gemini` extra accepts
+`google-genai>=1.16.0,<4.0` (it was `<2.0`). The provider's Gemini tests,
+including `test_gemini_sdk_contract.py`, which checks what the provider builds
+and reads against the SDK's real types, pass on 1.16, 1.30, 1.75, 2.34 and
+3.12; `uv.lock` stays on 1.75.0. google-genai 3.0 changed the SDK's default API
+version from `v1beta` to `v1`, so the client is built with an explicit
+`api_version` of `v1beta` (`GEMINI_API_VERSION`), the one 1.x and 2.x already
+used: which API answers a request no longer depends on the SDK release a
+deployment resolves. No request was sent to the live API with a 2.x or 3.x SDK,
+so make one real call before moving a production deployment onto one.
+
 When native tools are off or the provider lacks support, `generate()` falls back
 to **prompt coercion**: the tool catalog (and any response schema) is injected
 into the system prompt, JSON mode is requested via the legacy string path, and a
@@ -355,6 +427,17 @@ last rule a deployment whose hosted key lapsed served every request from its
 local stage instead, successfully and indefinitely, with a warning as the only
 symptom. A 5xx, a timeout, a connection error and a rate limit still fail over,
 which is what a chain is for.
+
+<a id="a-conversation-that-does-not-fit"></a>
+**A conversation that does not fit.** A request refused because it is longer than the
+model's window raises `LLMContextOverflowError`, a `LLMClientError`: no retry, no
+fallback, no effect on the breaker. It is recognised from an HTTP 413, from the provider's
+error code, or from the wording of a 400 or 422, for every provider that goes through
+`map_provider_exception`, for Gemini and for the OpenAI Responses API. The agent loops
+catch it and send a shorter conversation
+([Agent](agent.md#a-conversation-too-long-for-the-model)). Wordings differ between
+providers and change: one that is not recognised stays a plain `LLMClientError`, as
+before. Ollama is not covered, because it shortens the input itself without an error.
 
 **A fallback that serves is an alertable event.** The request returns 200
 either way, so a log line is not enough: each fallback answer increments
@@ -557,10 +640,10 @@ Everything after `history` is keyword-only, and the return is the ordinary
 **Two paths, one contract.** `service_supports_messages(service)` decides:
 `service.generate_messages(...)` when the service advertises
 `supports_messages` **and** that method is callable, otherwise
-`render_as_prompt(history)` through the legacy `generate(prompt=...)`. The
-degraded path appends
-[`CONVERGENCE_NUDGE`](messages.md#degradation-render_as_prompt) whenever the
-history contains a `ToolResultBlock` — a flattened conversation has no
+`render_for_completion(history)` through the legacy `generate(prompt=...)`. It
+appends
+[`CONVERGENCE_NUDGE`](messages.md#degradation-render_as_prompt) when the
+history contains a `ToolResultBlock` and the user has not just spoken mid-run — a flattened conversation has no
 `tool_result` block to say the work came back, so without the instruction the
 model re-requests calls it has already been answered until the iteration cap.
 It loses the structure, not the conversation.
@@ -596,12 +679,34 @@ returns a plain `str`, which turns the hint off instead of misplacing it.
 ephemeral `cache_control` on each block that ends a prefix. The characters on the
 wire are exactly the prompt. A boundary is spent only when the **cumulative**
 prefix (system prompt plus the text up to the boundary) reaches the cacheable
-minimum (`_PROMPT_CACHE_MIN_CHARS`, 4096 characters; the model capability table
-carries no per-model minimum, so it stays one static floor), at most three are
-used per request (the API allows four, the system prompt can take one), and a
-prompt with none eligible is sent as the plain string it always was.
-`BASELITH_LLM_PROMPT_CACHE=false` turns the splitting off. Other providers ignore
-the offsets.
+minimum of the target model, at most three are used per request (the API allows
+four, the system prompt can take one), and a prompt with none eligible is sent as
+the plain string it always was. `BASELITH_LLM_PROMPT_CACHE=false` turns the
+splitting off. Other providers ignore the offsets.
+
+The minimum is read from the model capability table
+(`prompt_cache_min_chars(model)`), at about four characters per token:
+
+| Family | Shortest cacheable prefix | Floor used |
+| --- | --- | --- |
+| Fable 5.x, Mythos 5.x, Opus 5, 5.5 and 5.6, Sonnet 5.5 and 5.6, Haiku 5.5, and an unlisted `claude-*` 5.x id | 512 tokens | 2048 characters |
+| Every other model, Sonnet 5 included | 1024 tokens or more | 4096 characters |
+
+Opus 4.7 (2048 tokens), Opus 4.6 and Haiku 4.5 (4096 tokens) need more than the
+general floor and are deliberately not given a higher one. The API ignores a
+breakpoint on a prefix it finds too short, without an error or a charge, so a
+floor that is too low costs nothing, while one that is too high gives up a cache
+read.
+
+The same rule holds for the part of a request that comes before the messages,
+on every Anthropic path that sends tools (the message API, the structured call
+and its streaming twin). Tools render ahead of `system`, so the tool block gets a
+breakpoint when it reaches the minimum by itself, and the system prompt gets one
+when **tools plus system** reach it. A small tool set and a short system prompt,
+each under the minimum and together over it, used to be sent unmarked: every new
+run, whose first message differs, then paid for both in full. The moving
+breakpoint at the end of the conversation is measured over tools, system and
+messages together, as before, so a message-API request spends at most three.
 
 The RAG prompt (`build_rag_user_prompt`) marks two boundaries inside the history
 section: where the **newest turn starts** (what the previous request cached) and
@@ -620,6 +725,42 @@ conversation that has filled its window never reads anything back. Set
 today) to drop several turns at once when the window overflows, which keeps the
 start fixed until the next drop. See
 [Chat › Conversation history](chat.md#conversation-history-and-the-prompt-cache).
+
+### Plain-text streams read as dictionaries (OpenAI, vLLM)
+
+`generate_stream` on the OpenAI and vLLM providers reads each streamed chunk as
+the dictionary the server sent, not as the SDK's typed object
+(`stream_chat_chunks` in `providers/_openai_request.py`: the SDK's
+`with_streaming_response.create(...)` and `parse(to=AsyncStream[object])`). A
+typed chunk is a tree of validated models built for every token and read for one
+string; building it cost more than everything else the stream did.
+
+Measured through the real `generate_stream` against the in-process stub server
+(`benchmarks/fake_llm.py`), CPU per 1,050-token stream, before and after
+interleaved in one process:
+
+| Path | Before | After |
+| --- | --- | --- |
+| OpenAI | 35.0 ms | 18.4 ms |
+| vLLM, text held back (default) | 37.4 ms | 18.4 ms |
+| vLLM, thinking off | 36.1 ms | 18.2 ms |
+
+The yielded text, the token counts and the usage record are the same; so are the
+figures on the oldest SDK release the package accepts. Three things differ:
+
+- The request carries one more header, `x-stainless-raw-response: stream`, which
+  is how the SDK is told not to parse the body itself.
+- A malformed chunk (not an object, `choices` that is not a list, a null choice,
+  a choice with no delta) is skipped. Some of these used to end the stream with
+  a provider error.
+- Closing the stream early closes the HTTP response before the close returns,
+  rather than when the generator is garbage-collected (see
+  [Resilience](resilience.md#streaming-async-generators) for the same change in
+  the circuit breaker).
+
+Turns with tools (`generate_messages_stream`) and the buffered `generate` still
+use the typed response. No call was made to a real OpenAI or vLLM endpoint for
+these figures.
 
 ### Streaming with tool calls
 
@@ -785,6 +926,165 @@ or fallback stage that switches provider resolves the endpoint that belongs to
 the provider actually called, via `api_base_for` (see
 [Central Per-Plugin LLM Policy](#central-per-plugin-llm-policy)).
 
+#### OpenAI Responses API (`LLM_OPENAI_API`)
+
+The `openai` provider speaks Chat Completions by default. `LLM_OPENAI_API=responses`
+makes it speak the Responses API instead (`LLMConfig.openai_api`, values `chat`
+and `responses`, default `chat`). Nothing else changes for the rest of the stack:
+the provider keeps its name (`openai`), key, `LLM_API_BASE`, error taxonomy and
+circuit breaker (`openai_provider`, so a fallback chain that skips an open
+`openai` stage still sees it), and a fallback stage `openai:<model>` follows the
+same setting. With the default, `create_provider` returns the same
+`OpenAIProvider` as before and `client.responses` is never touched.
+
+```env
+LLM_PROVIDER=openai
+LLM_OPENAI_API=responses
+```
+
+| | `chat` (default) | `responses` |
+| --- | --- | --- |
+| Provider class | `OpenAIProvider` | `OpenAIResponsesProvider` (subclass, imported only when selected) |
+| Endpoint | `/v1/chat/completions` | `/v1/responses` |
+| System prompt | leading `system` message | `instructions` |
+| Tool definition | nested `function` object, `strict` only when set | flat, `strict` **always sent explicitly** (omitted, the Responses API tries strict mode and silently falls back) |
+| Structured output | `response_format` | `text.format` (`json_schema`; `json_object` for JSON mode) |
+| Output cap | `max_completion_tokens` | `max_output_tokens`, which **includes reasoning tokens**; values below the API floor of 16 are raised to 16 |
+| Per-call `effort` hint | ignored | mapped to `reasoning.effort` |
+| State | none | none: every call sends `store=false` and never a `previous_response_id` |
+| Streamed agent turns | yes | no, see below |
+
+**Stateless, with the reasoning replayed.** A reasoning model's tool loop only
+works when the reasoning items it returned come back with the tool results. The
+provider keeps each response's complete `output` list, exactly as the API
+returned it, in one carrier `ThinkingBlock` (payload type `responses_output`)
+placed first in the assistant `Message` that `generate_messages` returns, next to
+the ordinary `TextBlock` and `ToolUseBlock`s the agent loop reads. On the next
+request those items are sent back verbatim and the message's own text and tool
+blocks are skipped, since they describe the same items. The carrier is replayed
+only to the model that produced it; a different model, a history compacted with
+`strip_thinking`, a turn rebuilt from durable storage, or a turn that came from
+another provider is rebuilt from its neutral blocks (`function_call` and
+`function_call_output` items correlated by `call_id`, no reasoning), which is
+always valid and loses only the reasoning. The carrier holds encrypted
+reasoning: it is persisted like any thinking block, counted by history
+compaction, and never logged. History compaction rewrites earlier turns, and
+OpenAI documents that on newer models an edit before a reasoning item makes the
+API drop that reasoning (it does not reject the request).
+
+The carrier is private to this provider: the Anthropic mapping only replays
+`thinking` and `redacted_thinking` payloads, so a fallback to Anthropic drops
+it, and Chat Completions ignores it.
+
+**Effort.** The per-call `effort` hint (`generate_response(effort=...)`, the
+`effort` of `generate_messages`, or one derived from `task_category`) becomes
+`reasoning.effort`; Chat Completions never sends it. A `reasoning_effort` kwarg
+passed by the caller wins over the hint, and the hint wins over the provider
+default `LLM_OPENAI_REASONING_EFFORT`. Nothing is sent to gpt-3, gpt-4 or chatgpt
+models. Whether a given model accepts a given value is the model's rule (some
+reject `none` or `minimal`); a rejected value is an HTTP 400, classified as a
+client error and not retried.
+
+| `effort` | `reasoning.effort` |
+| --- | --- |
+| `off` | `none` |
+| `low`, `medium`, `high`, `xhigh` | the same value |
+| `max` | `xhigh` (which models take `max` is per model, so the portable value is sent) |
+
+**Results.** Text comes from the `output_text` parts of `message` items and tool
+calls from `function_call` items (their `arguments` JSON string is parsed, with
+the same `_raw` fallback as Chat Completions). Usage splits `input_tokens` into
+fresh input and cached input (`input_tokens_details.cached_tokens`, a cache read)
+and takes `output_tokens` whole: reasoning tokens are already inside it and are
+billed as output. `cache_write_tokens` is not mapped, because how it is billed is
+not documented. Stop reasons: a completed response is `tool_use` when it holds a
+`function_call` and `end_turn` otherwise; `incomplete` is `max_tokens`
+(`max_output_tokens` can be spent on reasoning before any text, so a small cap
+yields an empty answer more often than on Chat Completions) and so follows the
+usual truncation policy; a `refusal` part, or `incomplete` for `content_filter`,
+is `refusal`.
+
+**Errors.** SDK exceptions map through the same table as Chat Completions
+(429 to `LLMRateLimitError`, 5xx to `LLMServerError`, other 4xx to
+`LLMClientError`, connection and timeout errors). A response whose `status` is
+`failed` arrives inside a successful HTTP call and is raised from its
+`error.code`: `rate_limit_exceeded` as `LLMRateLimitError`, `server_error` as
+`LLMServerError`, the request-rejection codes (`invalid_prompt`, the image codes,
+`bio_policy`, `data_residency_mismatch`) as `LLMClientError`, anything else as
+`LLMProviderError`. Both kinds count against the `openai_provider` breaker the
+same way; a rejected request is breaker-neutral. A response left `cancelled`,
+`queued` or `in_progress` is an error.
+
+**Streaming.** Plain text streaming (`generate_response_stream`, backed by
+`generate_stream`) works: text arrives as `response.output_text.delta` events,
+and the final `response.completed` event supplies the exact usage and stop
+reason through the same reader as a buffered call. Streaming a turn that
+carries tools is **not implemented**: `OpenAIResponsesProvider` declares
+`supports_streaming_tools = False`, so `generate_messages_stream` is never used
+by the agent loop and raises `NotImplementedError` if called directly. Agent
+turns therefore run buffered, and `on_text` receives nothing until the turn is
+done (the whole answer is returned at once, as for any provider without
+streaming tools). Provider-side state (`previous_response_id`), the built-in
+tools (web search, file search, code interpreter, MCP) and background mode are
+not used.
+
+**Endpoint requirement.** A custom `LLM_API_BASE` (a gateway, LiteLLM, Azure)
+must itself serve `/v1/responses`; many OpenAI-compatible servers only serve
+Chat Completions, and the failure is an ordinary 404, a client error.
+
+!!! warning "Not exercised against the live API in CI"
+    The test suite builds every response with the installed SDK's own
+    `Response.model_validate` from fixtures shaped like the documented API and
+    drives the provider through a fake client; it needs no key and never calls
+    OpenAI. It proves the request shapes, the mapping and the replay logic, and
+    that every request validates against the SDK's request types. It cannot
+    prove that the live service accepts a replayed turn (the pairing rules for
+    reasoning and function-call items are not documented in full). Make one live
+    smoke call before enabling `LLM_OPENAI_API=responses` in production: a tool
+    round trip on a reasoning model, with the second request carrying the first
+    response's items.
+
+A smoke script for that check (one tool round trip, the second request replaying the first response; it reads `OPENAI_API_KEY`):
+
+```python
+import asyncio, os
+
+from baselith.core.services.llm import LLMToolSpec, Message, ToolResultBlock
+from baselith.core.services.llm.messages import message_from_result
+from baselith.core.services.llm.providers.openai_responses_provider import (
+    OpenAIResponsesProvider,
+)
+
+tool = LLMToolSpec(
+    name="get_weather",
+    description="Current weather for a city",
+    parameters={
+        "type": "object",
+        "properties": {"city": {"type": "string"}},
+        "required": ["city"],
+    },
+)
+
+
+async def main(model: str) -> None:
+    provider = OpenAIResponsesProvider(api_key=os.environ["OPENAI_API_KEY"])
+    history = [Message.user("What is the weather in Rome? Use the tool.")]
+    first = await provider.generate_messages(history, model, tools=[tool])
+    assert first.tool_calls, "the model did not call the tool"
+    history.append(message_from_result(first))
+    history.append(
+        Message.tool_results(
+            [ToolResultBlock(first.tool_calls[0].id, "21 C, clear")]
+        )
+    )
+    second = await provider.generate_messages(history, model, tools=[tool])
+    print(second.text, second.usage)
+    await provider.close()
+
+
+asyncio.run(main("<a reasoning model your key can reach>"))
+```
+
 #### vLLM (`LLM_PROVIDER=vllm`)
 
 `VLLMProvider` talks to a self-hosted `vllm serve` over its OpenAI-compatible
@@ -916,6 +1216,30 @@ LLM_ANTHROPIC_AWS_REGION=eu-west-1   # or leave unset and export AWS_REGION
 The configured `LLM_MODEL` string is passed to the selected backend as-is, so
 it must use that backend's model naming (Bedrock model IDs / Vertex model
 names for the cloud backends).
+
+#### Beta features and gateway headers
+
+Two optional settings reach every Anthropic request. Both default to empty,
+which keeps today's behaviour exactly: the stable Messages endpoint, no beta
+header, no extra header.
+
+| Env | Value | Effect |
+| --- | ----- | ------ |
+| `LLM_ANTHROPIC_BETAS` | comma-separated list or JSON array of beta flags | Requests go through the SDK's beta Messages endpoint and carry the flags in the `anthropic-beta` header. A per-call `betas=` is merged on top. |
+| `LLM_ANTHROPIC_EXTRA_HEADERS` | JSON object of string header values | Added to every request (gateway routing, cost attribution). A per-call `extra_headers=` wins on a name clash. |
+
+```env
+LLM_ANTHROPIC_BETAS=files-api-2025-04-14,context-1m-2025-08-07
+LLM_ANTHROPIC_EXTRA_HEADERS={"X-Gateway-Route": "team-a"}
+```
+
+Header values may be gateway credentials, so the setting is a `SecretStr` and
+the provider keeps each value wrapped, unwrapping it only when the request is
+built; nothing logs them. A value that is not a JSON object of strings fails
+provider construction with an error that never quotes it. The settings apply to
+the Anthropic provider only (a fallback stage on another provider never sees
+them). On the `bedrock` and `vertex` backends the flags travel the same way, and
+the cloud decides whether it accepts them.
 
 !!! note "Cloud-auth dependencies"
     The Anthropic SDK resolves cloud credentials lazily at request time via
@@ -1208,7 +1532,7 @@ print(tracker.get_usage())
 # {"tokens_used": 150, "max_tokens": 10000, "remaining": 9850}
 ```
 
-Token estimation uses `tiktoken` when available (exact count per model encoding), with an intelligent character-class heuristic as fallback (different ratios for English prose, code, and CJK text). The implementation is shared via `baselith.core.utils.tokens`. The tiktoken encoder is never loaded on a running event loop (its first load reads, or downloads, the BPE file): a sync `estimate_tokens` call there starts a one-shot background load and uses the heuristic until it lands, while `estimate_tokens_async` awaits the load in a worker thread and returns the exact count.
+Token estimation uses `tiktoken` when available (exact count per model encoding), with an intelligent character-class heuristic as fallback (different ratios for English prose, code, and CJK text). The implementation is shared via `baselith.core.utils.tokens`. The tiktoken encoder is never loaded on a running event loop (its first load reads, or downloads, the BPE file): a sync `estimate_tokens` call there starts a one-shot background load and uses the heuristic until it lands, while `estimate_tokens_async` awaits the load in a worker thread and returns the exact count. Every generation path (text, streaming, `generate()`, `generate_messages()` and the event stream) passes the resolved model id to `estimate_tokens_async` for its pre-call prompt estimate, so a `claude*` model gets the Claude tokenizer factor (1.2x the cl100k count) and, with `BASELITH_EXACT_TOKEN_COUNTING=true`, the exact count from the Anthropic token-counting endpoint.
 
 !!! note "Enforced per-request budget"
     Beyond token tracking, each `generate_response` call charges its **real USD
@@ -1409,6 +1733,21 @@ fields tune the timeouts:
 | `request_timeout` | 120 s | `LLM_REQUEST_TIMEOUT` |
 | `connect_timeout` | 5 s | `LLM_CONNECT_TIMEOUT` |
 
+`request_timeout` counts the silence between two reads. A reply that is not
+streamed is one long silence, so there it bounds the whole call. **Anthropic
+replies are always read as a stream**, also when the caller waits for the
+finished message (`_anthropic_create.py`): the API keeps data coming while the
+model thinks, so a turn may take longer than `request_timeout`, and one that
+does is no longer cut off, billed and sent again. What the stream adds:
+
+- A turn still being written after ten minutes (longer for a very large
+  `max_tokens`: an hour per 128,000 tokens) is given up and **not** retried.
+- A connection that closes before the turn says why it stopped is an
+  `LLMConnectionError`, not a short answer.
+- An error that arrives inside the open stream is classified by its type
+  (`overloaded_error`, `rate_limit_error`, …) and retried like the same error
+  sent as an HTTP status.
+
 #### Honouring the provider's `Retry-After`
 
 A 429 usually carries the provider's own answer to *when to come back*. Backing
@@ -1454,8 +1793,9 @@ it because a stream failure can carry request bodies.
 
 `LLMConfig.max_concurrent_requests` (default `0` = unlimited, env
 `LLM_MAX_CONCURRENT_REQUESTS`) puts a per-process `asyncio.Semaphore` around
-the provider round-trip in `_generate_with_retry` — the path behind
-`generate()` / `generate_response()`. Token budgets and rate limits bound
+the provider round-trip of every text path: `generate_response()`, `generate()`,
+`generate_messages()` (the agent turns) and the three streaming flavours. (Image
+generation is not counted.) Token budgets and rate limits bound
 spend per request/minute, but nothing bounded *concurrency*: a burst of
 requests opened that many provider calls at once. Two deliberate properties:
 
@@ -1465,9 +1805,15 @@ requests opened that many provider calls at once. Two deliberate properties:
 - The semaphore is created lazily on first use, so it binds to the running
   event loop.
 
-The streaming path (`generate_response_stream`) holds a slot for the **whole
-stream** — from open to exhaustion — because an open stream occupies the
-provider exactly like a non-streaming call in flight.
+The streaming paths hold a slot for the **whole stream** — from open to
+close — because an open stream occupies the provider exactly like a non-streaming
+call in flight. So a consumer must not start another call *between two chunks* of
+a stream it is still reading: with the cap at 1 that call would wait for itself.
+
+Waiting for a slot counts against the ambient budget's `max_seconds`: a request
+that cannot get one in time ends with `BudgetExceededError`. A provider in
+`LLM_FALLBACK_CHAIN` has its own cap of the same size, so a slow primary does not
+take the fallback's slots.
 
 ### Call Rate Limit (opt-in)
 
@@ -1490,11 +1836,26 @@ across workers through `RedisRateLimiter`. Off by default: when disabled the
 gate is a single cached-config read. Details and the full settings table:
 [Resilience → LLM call rate limit](resilience.md#llm-call-rate-limit).
 
+### Stop Reasons
+
+`baselith/core/services/llm/stop_reasons.py` holds one stop-reason policy for
+every generation path. A refusal raises `LLMRefusalError` unless the caller
+passes `allow_refusal=True`. A truncated answer is logged as
+`llm_response_truncated`, and on the paths that return an `LLMResult` it is
+flagged `truncated=True` rather than returned as complete. Three reasons count
+as truncation (`TRUNCATION_STOP_REASONS`): `max_tokens` (the output cap),
+OpenAI's `length` (the same condition), and `model_context_window_exceeded`.
+Claude 4.5 and later send the last one when prompt plus output filled the
+context window before the requested cap was reached. The text is still
+returned, so the caller decides whether a partial answer is usable.
+
 ### Extended Thinking / Reasoning Effort
 
 The Anthropic provider supports an optional per-call **thinking budget**. Match the budget to the cognitive load of the task — hard problems benefit from a private reasoning scratchpad, while simple, high-volume calls do not (over-provisioning thinking wastes tokens and can degrade output).
 
-It is **opt-in**: when neither `effort` nor `thinking_budget` is passed, behaviour is unchanged (no thinking block).
+It is **opt-in**: when neither `effort` nor `thinking_budget` is passed, the request carries no thinking configuration and the **provider default** applies. That default depends on the family. On the 5.x families (Opus 5, 5.5 and 5.6, Sonnet 5, 5.5 and 5.6, Haiku 5.5, Fable 5.x, Mythos 5.x) a request without `thinking` runs adaptive thinking at the family's default effort. On Opus 4.8 / 4.7 and older it means no thinking. The capability table records this as `ModelCapabilities.thinking_on_by_default`.
+
+An explicit `effort="off"` is not the same as passing nothing. On a family where omitting `thinking` already means no thinking, it sends nothing. On a family that thinks by default it sends the smallest legal configuration: no `thinking` key and `output_config.effort = "low"`. Those families reject `{"type": "disabled"}`, and Sonnet 5.5 accepts its `between_tools` switch only under extra constraints, so the lowest effort tier is as far down as a request can go. Without this, an "off" call on a 5.x model thought at its default effort, which is harder than a `low` call. A `thinking_budget` above zero overrides `off`.
 
 ```python
 from baselith.core.services.llm.thinking import resolve_thinking, EffortLevel
@@ -1510,19 +1871,18 @@ text, tokens = await provider.generate(prompt, model, thinking_budget=8000)
 
 | Effort | Budget (tokens) | Typical task |
 | ------ | --------------- | ------------ |
-| `off`    | 0      | Simple Q&A, classification, routing |
+| `off`    | 0 (5.x families: `output_config.effort = "low"`) | Simple Q&A, classification, routing |
 | `low`    | 3 000  | Writing, summarization |
 | `medium` | 6 000  | Code implementation, debugging |
 | `high`   | 12 000 | Security review, architecture, hard reasoning |
 
-When enabled, the provider sets `temperature=1` and grows `max_tokens` to leave room for the visible answer above the thinking budget (both required by the Messages API).
+When enabled on a family that takes the legacy budget form, the provider sets `temperature=1` and grows `max_tokens` to leave room for the visible answer above the thinking budget (both required by the Messages API). Adaptive families get `thinking: {"type": "adaptive"}` plus `output_config.effort` instead, and never a `temperature`.
 
 #### Effort by task category
 
-With `LLM_THINKING_ENABLED=true`, `generate_response()` calls that carry a
-`task_category` (and no explicit `effort`/`thinking_budget`) automatically get
-the default tier for that category
-(`baselith.core.services.llm.thinking.DEFAULT_EFFORT_BY_TASK_CATEGORY`):
+With `LLM_THINKING_ENABLED=true`, calls that carry a `task_category` (and no
+explicit `effort`/`thinking_budget`) automatically get the default tier for that
+category (`baselith.core.services.llm.thinking.DEFAULT_EFFORT_BY_TASK_CATEGORY`):
 
 | Task category | Default effort |
 | ------------- | -------------- |
@@ -1531,12 +1891,41 @@ the default tier for that category
 | `summarization` | `low` |
 | `classification`, `embedding` | `off` |
 
-An explicit `effort=` argument always wins. Only providers with a thinking
-API honour the hint (currently Anthropic); the OpenAI provider strips it, and
-the selective-kwargs providers (Ollama, HuggingFace, Gemini) ignore it. The
-applied tier is recorded on the LLM span as
-`gen_ai.baselith.thinking_effort`, and the response cache key includes the
-effort so tiers never share cached answers.
+An explicit `effort=` argument always wins. A category whose default is `off`
+reaches the provider as `effort="off"` (rendered as described above), not as a
+missing argument; a category not in the table sends no `effort`, so the
+provider default applies. Only a real `LLM_THINKING_ENABLED=true` turns the
+derivation on.
+
+Every generation method of `LLMService` takes `effort=` and resolves it the same
+way (`baselith.core.services.llm.thinking.resolve_effort`), then hands the tier to
+the provider as an `effort` kwarg:
+
+| Method | `effort=` | Derived from `task_category` |
+| ------ | --------- | ---------------------------- |
+| `generate_response()` | yes | yes |
+| `generate()` (tools / structured output) and `generate_typed()` | yes | yes |
+| `generate_messages()` (agent turns) | yes | yes |
+| `generate_response_stream()` and `generate_stream_events()` | yes | no — a stream carries no category |
+
+On `generate_messages()` the tier also survives the degraded transcript path
+(a provider without the message API) and reaches every fallback-chain stage. The
+Anthropic provider renders it on all four of its request builders (buffered text,
+structured, message turns, streams). Only providers with a thinking API honour
+the hint: Anthropic, and OpenAI when `LLM_OPENAI_API=responses` (it becomes
+`reasoning.effort`, see
+[OpenAI Responses API](#openai-responses-api-llm_openai_api)). OpenAI on Chat
+Completions (the default) and vLLM strip it, and the selective-kwargs providers
+(Ollama, HuggingFace, Gemini) ignore it, so passing `effort=` is safe whichever
+provider is configured. The applied tier is recorded
+on the LLM span as `gen_ai.baselith.thinking_effort`, and the text path's
+response cache key includes the effort so tiers never share cached answers.
+
+!!! note "Thinking and a forced tool choice"
+    The Messages API refuses a `tool_choice` of `any` or `tool` while thinking is
+    on. When a request asks for both, the Anthropic provider keeps the forced
+    tool call (the contract a structured-output caller relies on) and drops
+    only the `thinking` block; `output_config.effort` is untouched.
 
 #### vLLM: thinking on or off for the deployment
 
@@ -1579,7 +1968,9 @@ baselith/core/services/vectorstore/
 ├── recursive_splitter.py     # The recursive character splitter (no LangChain)
 ├── splitters.py              # Document-aware splitters (markdown, python)
 ├── qa_splitter.py            # Question/answer chunking (one chunk per pair)
-├── chunking_hierarchical.py  # Parent/child chunking for small-to-big retrieval
+├── parent_chunks.py          # Hierarchical chunks: search small, serve the passage
+├── chunking_hierarchical.py  # The same idea as building blocks with a ParentStore
+├── _stale_chunks.py          # Deletes what a longer, older version left behind
 ├── knowledge.py              # Text-level ingest / search / delete helpers
 └── providers/
     ├── qdrant_provider.py    # Qdrant implementation (default)
@@ -1677,8 +2068,26 @@ baselith/core/services/vectorstore/
     [Cache](cache.md#embedding-vectors-redisvectorcache)); the entries an earlier
     release wrote under `...:embed:<dim>` are never read. Cached embeddings now **expire**
     after `VectorStoreConfig.embedding_cache_ttl` (default 7 days, env
-    `EMBEDDING_CACHE_TTL`); the backing `RedisCache` applies this as its
+    `EMBEDDING_CACHE_TTL`); the backing cache applies this as its
     `default_ttl`, so cache keys never accumulate unbounded.
+
+The index-time cache (`VectorStoreService.cache`, an `EmbeddingVectorCache`)
+stores vectors the same way: raw `float32` under
+`<CACHE_REDIS_PREFIX>:<tenant>:embedding:v2:<key>`. It used to write each
+vector as JSON, about 19.7 kB of decimal text for 1,024 dimensions, built
+and parsed on the event loop. For a batch of 2,080 chunks (cache work only,
+in-process Redis stand-in):
+
+| | JSON | `float32` |
+| --- | --- | --- |
+| Event loop held, write | 481 ms | 1.7 ms |
+| Event loop held, warm read | 235 ms | 29 ms |
+| Redis memory per vector | 19,731 B | 4,097 B |
+
+A hit still returns a list of floats with the same values. Entries written
+under `...:embedding:<key>` by an earlier release are not read again and
+expire on their TTL, so the first indexing run after the upgrade re-embeds
+what it finds. A Redis error is still a logged miss, never an exception.
 
 ### VectorStore Basic Usage
 
@@ -1702,12 +2111,98 @@ results = await vs.search(
     query_vector=query_embedding,   # Sequence[float]
     k=5,
     collection_name="documents",
-    query_text="find similar documents",   # drives re-ranking; part of the cache key only when rerank=True
+    query_text="find similar documents",   # drives re-ranking and hybrid search
 )
 
 for result in results:           # Sequence[SearchResult]
     print(f"{result.document.id}: {result.score}")
 ```
+
+### Hybrid Search
+
+A vector finds text that *means* the same; it is weak on the token that means only
+itself: an error code, a setting name, a part number. With
+`VECTORSTORE_HYBRID_SEARCH=true` a search that knows its question (`query_text`) also
+looks for its **words**, and merges the two rankings. It is off by default. The
+default RAG chat, the [Knowledge API](knowledge-api.md), the workflow `RETRIEVE` node
+and the MCP `search_knowledge_base` tool all pass the question, so the setting is all
+they need. The raw `query_points()` / `query_points_groups()` calls, and the plugins
+built on them, stay vector-only.
+
+Measured on this documentation (123 pages, 7,086 chunks, `BAAI/bge-m3`), share of
+questions with the right page among the first five results:
+
+| Question | Vector | Hybrid |
+| --- | --- | --- |
+| A setting or function name | 68% | 98% |
+| A section heading | 85% | 98–99% |
+| A page's one-line description | 89% | 90–91% |
+
+Names and headings contain the very words of the page, which flatters the keyword
+side; the last row is the fair one for a question in the user's own words. Measure on
+your own documents before relying on the gain.
+
+**What is stored.** Each chunk gets a sparse vector of its words (title, file name
+and text), weighed as BM25 does. No model is involved. An identifier is indexed whole
+and in parts, so `ERR-4417` is found by the code and by `4417`; case and accents do
+not matter; words are not stemmed. Of a question, the first 64 distinct words within its
+first 8,000 characters are searched.
+
+| | Qdrant | pgvector |
+| --- | --- | --- |
+| Where | sparse vector `lexical_v1` beside the dense one | table `lexical_v1_<collection>`, one row per chunk with its `tenant_id`, deleted with it |
+| New collection | any supported server | pgvector ≥ 0.7; on an older one the collection is created without, with a warning |
+| Existing collection | server and `qdrant-client` ≥ 1.18 | pgvector ≥ 0.7 |
+| How rare a word is, judged within | the tenant with `qdrant-client` ≥ 1.19, else the collection | the tenant |
+| Not searched | — | words found in more than 1,000 of the tenant's chunks |
+
+**Existing collections** are not changed at boot. Until one is upgraded it is searched
+by vector, and a warning says so. Upgrade it once every replica runs this release:
+
+```bash
+baselith vectorstore enable-hybrid --collection documents
+```
+
+The command reads the stored text, embeds nothing, and can be stopped and run again.
+See [CLI › `vectorstore enable-hybrid`](../api/cli.md#vectorstore-enable-hybrid-add-a-keyword-index).
+From then on every write keeps the index current, whatever the setting says, so
+hybrid search can be switched off and on again.
+
+**Tenants in the pgvector keyword table.** Each row carries the `tenant_id` of its
+chunk, and both the ranking query and the count of how many chunks hold a word
+filter on it. The terms are also salted per tenant, but the salt only spreads the
+tenants' words over one shared space so that a lookup reads mostly the tenant's own
+rows: it separates no one, and the column is what keeps another tenant's rows out
+of a search and out of a word's count. A count that reached its limit (1,000 chunks
+for a word, 10,000 for the tenant's corpus) is remembered in the process for 60
+seconds, because counting a frequent word reads its whole list of rows: after a large
+deletion, a word that has become rare is searched again within a minute. A keyword table that has no `tenant_id`
+column (one created by an earlier release) counts as no keyword index: the
+collection is searched by vector, `vectorstore status` reports `keyword_index:
+false`, and writes do not update the table. Run `baselith vectorstore
+enable-hybrid` on the collection again: it adds the column, fills it from each
+chunk's stored payload, and indexes the chunks written meanwhile.
+
+**What a caller sees.** Results are ordered by the merged ranking, but `score` is
+still the cosine similarity to the question, as in a vector search. A relevance floor
+(`CHAT_MIN_RELEVANCE_SCORE`, `min_score`, `score_threshold`) therefore keeps its
+meaning, and with it one consequence: a chunk found by an exact code but far from the
+question by meaning can still fall below the floor. Scores are no longer in descending
+order. With re-ranking on, the cross-encoder picks from the merged candidates.
+
+**When the keyword side fails** or takes more than two seconds longer than the vector
+side, the search answers with the vector results, logs a warning, and does not cache
+them.
+
+**Cost.** The two searches run at the same time. On 100,000 chunks in PostgreSQL the
+keyword one took about 23 ms for a tenant holding 95% of them and 10 ms for one
+holding 5%; indexing existing chunks took 24 s, and the table took 1.6 kB per chunk of 110
+words, index included. A pgvector search holds two pool connections instead of one, so
+review `DB_POOL_MAX_SIZE` on a busy deployment.
+
+Pass `lexical=False` to `create_collection()` for a collection that is never searched
+by its words; agent memory and the semantic cache do. `lexical=True` indexes one
+collection regardless of the setting.
 
 ### Write Durability
 
@@ -1718,6 +2213,16 @@ the agent loop may read back within the same turn. A fire-and-forget upsert
 would acknowledge before the point is visible and would report only
 request-level rejections, hiding post-acceptance failures. Pass `wait=False`
 explicitly if a caller knowingly accepts a non-durable write.
+
+The Qdrant provider sends an upsert in slices of 256 points (`batch_size`
+overrides it), each with the caller's `wait`. One request for a whole indexing
+batch (2,080 chunks of 1,024 dimensions) is a 47 MB body built in one
+uninterrupted half second on the event loop, and above the 32 MB a Qdrant server
+accepts by default; in slices the largest body is 5.8 MB and the longest stall
+about 80 ms (measured against a stub HTTP server, not a real Qdrant). A slice
+that fails leaves the earlier ones written; point ids are deterministic, so the
+retry or the per-document fallback overwrites them. The pgvector provider builds
+its rows (vector text and payload JSON) in a worker thread for the same reason.
 
 `index()` reports failures through its **return value**, not by raising: an
 embedding or upsert error is logged and yields a count lower than the number of
@@ -1745,6 +2250,10 @@ instead of 1000. Tenant isolation applies here as everywhere else: the current
 clears stale documents the same way — one `delete_documents()` per 500 ids,
 `INDEX_MAX_CONCURRENCY` chunks at a time; a chunk that fails keeps its ids in
 the registry, so the next run retries them.
+
+A document indexed again overwrites its chunks in place. When the new version has
+fewer, the indexing service and `ingest_document` delete the rest after the write, so
+text removed from a source file stops being found.
 
 Both providers also expose `list_collections()` (a Qdrant server's collections;
 the `vs_*` tables for pgvector), which the GDPR tenant purge uses to delete a
@@ -1782,13 +2291,23 @@ This isolation is executed **server-side** by the underlying provider (e.g., Qdr
 
 ### Reserved payload keys
 
-The indexing pipeline owns six payload keys, and caller metadata may not
+The indexing pipeline owns these payload keys, and caller metadata may not
 shadow them:
 
 ```python
 # baselith/core/services/vectorstore/_indexing.py
 RESERVED_PAYLOAD_KEYS = frozenset(
-    {"text", "source", "document_id", "tenant_id", "chunk_index", "chunk_count"}
+    {
+        "text",
+        "chunk_body",
+        "source",
+        "document_id",
+        "tenant_id",
+        "chunk_index",
+        "chunk_count",
+        "ingestion_chunks",
+        *PARENT_PAYLOAD_KEYS,  # parent_chunk_id, parent_chunk_first, parent_chunk_text
+    }
 )
 ```
 
@@ -1799,8 +2318,8 @@ sorted key names). The merge used to run the other way — `payload.update(metad
 *after* the literal — so a document whose metadata carried `tenant_id` named
 whatever tenant it liked, and since every isolation check downstream reads
 back this same payload (the pgvector `payload @>` predicate, the Qdrant field
-condition), one poisoned write was readable by the tenant it named. The other
-five are read back just as literally — a hit's content comes from `text` and
+condition), one poisoned write was readable by the tenant it named. The others
+are read back just as literally — a hit's content comes from `text` and
 its document id from `document_id` — so shadowing any of them corrupts
 retrieval in its own way. Keep your own metadata on distinct keys; a prefix
 such as `app_source` is enough.
@@ -1829,21 +2348,48 @@ ignores unknown keys, so setting either variable had no effect. See
 
 The key is built by `_search_cache_key()` and covers **every input that can
 change the rows**. Its shape is
-`<collection>:<tenant_id>:<retrieval_limit>:<fingerprint>:rr=<rerank>`, where
-the fingerprint is the leading 32 hex digits of a sha256 over:
+`<collection>:<tenant_id>:<retrieval_limit>:<fingerprint>:rr=<rerank>:g=<generation>`,
+(plus `:hy` for a [hybrid search](#hybrid-search)), where the fingerprint is the
+leading 32 hex digits of a sha256 over:
 
 1. the **full** query vector, packed as little-endian doubles;
 2. every provider kwarg — the injected `tenant_id`, a `query_filter`, a
    `document_id` restriction, anything else forwarded to the provider —
    canonically serialized (JSON with sorted keys; Pydantic models through
    `model_dump(mode="json")`, sets as sorted strings);
-3. `query_text`, but **only when `rerank=True`**. That is the one path where
-   the question reorders the rows; folding it in unconditionally would split
-   entries that are genuinely identical.
+3. `query_text`, but **only when `rerank=True` or the search is hybrid**. Those
+   are the paths where the question changes the rows; folding it in
+   unconditionally would split entries that are genuinely identical.
 
 Note `retrieval_limit`, not `k`: a re-ranked search deepens retrieval to
 `max(k * 3, 20)`, and the cached rows are what the provider was actually asked
 for.
+
+**Writes invalidate.** `<generation>` is the write generation of the
+(tenant, collection) pair, and every write moves it: `index()` after its
+upsert lands, `delete_document()`, `delete_documents()`, `delete_collection()`,
+and the trim of an older, longer version's tail
+(`_stale_chunks.delete_stale_tails`, which writes past the service). A query
+repeated after an ingest therefore sees the new rows at once, and a deleted
+document's chunk text is not served from the cache for the rest of the TTL.
+Code that writes through `service.provider` directly calls
+`VectorStoreService.invalidate_search_cache(collection)` itself.
+
+The generation has two halves, `<local>.<shared>`. `<local>` is a counter in
+the `SearchOrchestrator` (this process's writes; it moves even when Redis is
+unreachable, which also covers the pending rows below). `<shared>` is a random
+token stored in the search cache itself under `gen:<collection>:<tenant_id>`,
+so a write on one worker invalidates every worker; a random token rather than
+an increment, so two concurrent writes can never land on the same value. The
+token lives `max(24 h, 2 × search_cache_ttl)`: when it expires the generation
+reads as "none" again, which is only safe once nothing cached under "none" can
+still be alive. The generation is read **before** the provider is searched, so
+a search that races a write stores its rows under the old generation, where
+nobody looks for them. Old entries are never deleted; they expire on their TTL.
+The shared token and the entry are read in one round trip: the entry is asked for
+under the generation this process saw last, and used only if the token that comes
+back with it says that generation is still the current one. The first search after a
+write on that collection costs a second round trip.
 
 The re-rank step itself (`baselith/core/services/retrieval/reranker.py`) scores pairs
 through `baselith.core.nlp.rerank.score_pairs` on the bounded inference pool
@@ -1937,7 +2483,7 @@ metadata:
 | Splitter | Handles | Chunk metadata |
 | -------- | ------- | -------------- |
 | `MarkdownHeaderSplitter` | ATX heading hierarchy (`#`–`###` by default, `max_heading_level=3`) | `{"headings": [...]}` — the full heading path of the section |
-| `PythonCodeSplitter` | Top-level function/class units via stdlib `ast`, decorators and docstrings included; module-level code as its own chunks (chunk size `DEFAULT_CODE_CHUNK_SIZE`, 2000) | `{"kind": "function"\|"class"\|"module", "name": ...}`; unparsable source falls back entirely to recursive splitting with `{"kind": "fallback"}` |
+| `PythonCodeSplitter` | Top-level function/class units via stdlib `ast`, decorators and docstrings included; module-level code as its own chunks (chunk size `DEFAULT_CODE_CHUNK_SIZE`, 2000) | `{"kind": "function"\|"class"\|"module", "name": ...}`; unparsable source falls back entirely to recursive splitting with `{"kind": "fallback"}`. That covers a syntax error and source the parser gives up on (a chain nested too deep to parse, a file too large): the text is an uploaded file, and one the parser cannot read is still text that can be indexed |
 | `RecursiveTextSplitter` | Everything else — an adapter over `chunk_text`, behavior identical to the existing pipeline | none |
 
 The markdown splitter is **code-fence aware** (headings inside ` ``` ` blocks
@@ -1968,14 +2514,17 @@ Three input shapes are recognised, in this order:
 
 | Shape | Example |
 | ----- | ------- |
-| Table (CSV or TSV) | a header naming a `question` and an `answer` column |
+| Table (CSV or TSV) | a header naming a `question` and an `answer` column, two separate ones (a title such as "Questions and answers" is not a table); the header decides the delimiter (`,`, `;` or tab), and a doubled quote in a quoted cell is one quote |
 | Labelled lines | `Q:` / `Question:` then `A:` / `Answer:`, optionally numbered or bulleted; a value runs to the next label; labels inside a code fence are content |
 | Markdown FAQ | a heading ending in `?` is the question, the text under it the answer |
 
 At most 5000 pairs are read from a document, a question over 1000 characters
 drops its pair, and an answer over 8000 characters is cut. A document with **no**
 recognisable pair yields no chunks and `ingest_document(chunking="qa")` refuses
-it, rather than quietly indexing a mis-formatted FAQ as prose.
+it, rather than quietly indexing a mis-formatted FAQ as prose. A table with a cell
+over 131072 characters, which is most often a quote that is never closed, is refused
+too, with the line its row starts at. Parsing takes a time
+proportional to the length of the document, whatever its lines contain.
 
 `QASplitter` follows the splitter interface (`split_text`, `split`), and
 `qa_ingestion_chunks(text)` returns the pairs in the form the indexing pipeline
@@ -1996,7 +2545,8 @@ implementation:
   answers.
 - `ingest_document(content, document_id=, metadata=, collection=, chunking=,
   source_name=, replace=True)` with `chunking` one of `default` (by size), `auto`
-  (by structure: markdown headings, python units) or `qa`. Ingesting an id again
+  (by structure: markdown headings, python units), `qa` or `hierarchical` ([small
+  chunks searched, passages returned](#hierarchical-chunking-small-to-big-retrieval)). Ingesting an id again
   replaces the document: chunk ids are deterministic per tenant, document and
   position, so the new chunks overwrite the old ones in place and only the tail of
   a longer old version is deleted, *after* the new version is written, so a
@@ -2008,17 +2558,88 @@ Notes](../advanced/upgrade-notes.md#vector-point-ids-are-tenant-scoped).
 
 ### Hierarchical Chunking (small-to-big retrieval)
 
-`baselith/core/services/vectorstore/chunking_hierarchical.py` splits a document into
-large **parent** chunks (`DEFAULT_PARENT_CHUNK_SIZE`, 2000 chars, overlap 0 so
-a child belongs to exactly one parent) and each parent into small **child**
-chunks (`DEFAULT_CHILD_CHUNK_SIZE`, 400 chars, overlap 50). Children are what
-gets embedded and indexed — each carries a deterministic `parent_id`
-(`parent_chunk_id(document_id, parent_index)`, a stable 32-char hash) in its
-metadata — while parent texts live in an injected `ParentStore`
-(`InMemoryParentStore` is provided for tests and single-process use; implement
-the two-method `put`/`get` Protocol for a durable backend). At query time
-`expand_to_parents` maps child hits back to their parent texts, so the LLM
-sees full context while retrieval stays precise.
+One chunk size has to serve two purposes: a small chunk matches a question precisely, a
+large one gives the model enough to answer. With hierarchical chunks each does its own
+job. A document is cut into **passages** of up to 2,000 characters, and each passage into
+**small chunks** of up to 400. Only the small ones are embedded; a match brings back the
+passage it belongs to.
+
+Off by default. Turn it on for everything indexed from then on, or per document:
+
+```bash
+VECTORSTORE_HIERARCHICAL_CHUNKS=true
+CHAT_FINAL_TOP_K=2                    # passages are larger, so fewer are needed
+```
+
+```python
+await ingest_document(text, document_id="guide", chunking="hierarchical",
+                      source_name="guide.md")
+```
+
+Measured through `ingest_document` and `search_by_text` on 65 pages of this
+documentation (`BAAI/bge-m3`, 260 questions written by a local model from passages of
+those pages): share of questions for which the retrieved text contained everything
+needed to answer.
+
+| Setup | Results | Text sent (average) | Answer in one paragraph | Answer in two paragraphs |
+| --- | --- | --- | --- | --- |
+| By size (default) | 5 | 3,190 characters | 77% | 51% |
+| By size (default) | 8 | 5,080 | 83% | 57% |
+| Hierarchical | 2 | 3,220 | 86% | 81% |
+| Hierarchical | 3 | 4,800 | 88% | 85% |
+| Hierarchical | 5 | 7,940 | 92% | 87% |
+
+Indexing passages of 2,000 characters directly, without small chunks, did worse than the
+default for the same text sent: the gain comes from the pairing. These are English
+Markdown pages, where passages follow the sections; on the same pages cut as plain text
+the gain on two-paragraph questions was about half. Measure on your own documents.
+
+**How a document is cut.** Markdown and Python (recognised by file name) are cut along
+their sections and units, and small neighbours share a passage; anything else by size. A
+passage's `headings` are the path all of its sections share. Documents whose reader
+already makes its own chunks (Docling) are left as they are.
+
+**Passage fields of precomputed chunks are checked.** A caller that hands the pipeline
+ready-made chunks (`metadata["ingestion_chunks"]`) may give each one the passage keys
+itself. Retrieval uses the passage id as a lookup key and serves the passage text in
+place of the chunk, so each value must have the shape the chunker would produce:
+
+| Key | Accepted | Otherwise |
+| --- | --- | --- |
+| `parent_chunk_id` | a non-empty string of at most 128 characters (`MAX_PARENT_ID_CHARS`) | all three keys are dropped and the chunk is stored as a plain chunk |
+| `parent_chunk_first` | an integer of 0 or more | the key is dropped |
+| `parent_chunk_text` | a string of at most 2,000 characters (`MAX_PARENT_TEXT_CHARS`, the parent chunk size) | the key is dropped |
+
+Nothing is refused: the document is still indexed, and one
+`indexing_parent_chunk_fields_dropped` warning per document names the `document_id` and
+the keys left out. A chunk stored earlier with a passage id that is not a string is
+served as the plain chunk it is.
+
+**Where the passage is stored.** In the payload of its first chunk, once; the others
+point at it. So it needs no table or migration, works on Qdrant and pgvector alike, and
+is deleted and isolated by tenant with the document. An index holds about twice the
+vectors of the default one.
+
+**What a caller sees.** One result per passage, with the rank, score and metadata of its
+best chunk; `metadata["text"]` is the piece that matched. This applies to every
+`VectorStoreService.search()`: the default RAG chat, the knowledge API, the workflow
+`RETRIEVE` node and the MCP tool. The setting is not needed to read: a collection may mix
+both kinds. The raw `query_points()` / `query_points_groups()` calls, and what is built
+on them (the opt-in `RagWorkflowHandler` among them), see the small chunks alone.
+
+**Reading.** A collection that holds passages is searched six chunks deep per result, so
+that several matches in one passage do not leave the answer short, and passages not
+already among the hits are read by id in one more request. With re-ranking on, the
+cross-encoder scores the small chunks and passages are merged afterwards, so fewer than
+the requested results can come back. If a passage cannot be read, or belongs to another
+version of the document, the small chunk is served as it is and the result is not cached.
+
+#### Composing it yourself
+
+`baselith/core/services/vectorstore/chunking_hierarchical.py` offers the same idea as
+building blocks for a pipeline of your own, with passages in an injected `ParentStore`
+(`InMemoryParentStore` for tests; implement the two-method `put`/`get` Protocol for a
+durable one). Nothing in the runtime uses it.
 
 ```python
 from baselith.core.services.vectorstore import (
@@ -2037,9 +2658,6 @@ for parent in parents:                 # ExpandedParent: parent_id, text, score,
     print(parent.score, parent.text[:80])
 ```
 
-- **Opt-in and composable** — the default indexing pipeline in `_indexing.py`
-  is untouched; compose this layer explicitly where small-to-big retrieval is
-  wanted.
 - `expand_to_parents(hits, store, dedupe=True)` accepts heterogeneous hits —
   mappings (top-level or nested under `payload`/`metadata`) or objects such
   as `SearchResult` (via `document.metadata`). With `dedupe=True` (default)
@@ -2062,6 +2680,8 @@ baselith/core/services/vision/
 ├── __init__.py
 ├── service.py          # VisionService (routing, prompts, shared HTTP client)
 ├── backends.py         # Image provider calls (OpenAI, Anthropic, Google, Ollama)
+├── _anthropic.py       # Anthropic output limits and answer text (thinking-aware)
+├── _keys.py            # provider keys held as SecretStr, revealed per request
 ├── media_service.py    # MediaAnalysisMixin: analyze_document / analyze_audio
 ├── media_backends.py   # Document/audio provider calls + support matrix
 ├── media_models.py     # DocumentContent/AudioContent/UnsupportedContentError
@@ -2092,6 +2712,13 @@ print(response.tokens_used)
 description = await vision.describe_image(image)
 ocr_text = await vision.extract_text(image)
 ```
+
+`VisionRequest.max_tokens` sizes the visible answer. The current Claude families
+think before they answer and count that thinking in the same cap, so for them the
+service adds head-room on top of it. For a short answer where latency matters, set
+`effort="low"`; models without an effort setting ignore it. A refused or cut-short
+answer raises a typed error (see *Reading the answer* below); a complete Anthropic
+answer that carries no text raises `ValueError` naming the `stop_reason`.
 
 ### Screenshot Analysis
 
@@ -2128,6 +2755,22 @@ notes = await vision.analyze_audio(
 
 Provider selection mirrors the image path exactly: explicit `provider=`
 argument, else the service default.
+
+**Reading the answer.** Image, document and audio backends never read the reply
+by position: every Anthropic block that carries text is joined (a reply can open
+with `thinking` blocks, which carry none), and every non-thought Gemini text part
+is joined. The stop reason is checked
+before the text is returned. A refusal (Anthropic `refusal`, an OpenAI
+`refusal` field or `content_filter`, a Gemini safety-type finish reason or
+blocked prompt) raises `LLMRefusalError`. An answer cut short (Anthropic
+`max_tokens` / `model_context_window_exceeded`, OpenAI `length`, Gemini
+`MAX_TOKENS`) raises `VisionTruncatedError` (in
+`baselith/core/services/vision/backends.py`), which carries `stop_reason` and
+the `partial_content`. Image requests take their cap from
+`VisionRequest.max_tokens` (default `1024`); document and audio calls use a
+fixed 1024-token cap. For an Anthropic family that thinks, both are caps on the
+answer and the thinking head-room is added on top. The Gemini key is sent in the `x-goog-api-key` header, never as a `?key=`
+query parameter, so URL logging cannot record it.
 
 **Fail-closed content models.** `DocumentContent` takes exactly one of
 `data` (raw bytes) or `uri` (publicly reachable URL); `AudioContent` is
@@ -2166,14 +2809,14 @@ models.
 
 ### Model Selection
 
-Per-provider vision model identifiers are configuration-driven (no hardcoded model strings). Override them via environment variables; unset values fall back to the built-in defaults so existing deployments keep their current models.
+Per-provider vision model identifiers are configuration-driven (no hardcoded model strings). Override them via environment variables; unset values fall back to the built-in defaults. Every default is a model that is still served and has a price row, so cost accounting never falls to `UNKNOWN_PRICE`; `VISION_GOOGLE_MODEL` is `gemini-3.8-flash` (it was `gemini-2.0-flash`, shut down on 2026-06-01).
 
 | Env var | Default | Provider |
 | ------- | ------- | -------- |
 | `VISION_OPENAI_MODEL`    | `gpt-4o`                       | OpenAI |
 | `VISION_OPENAI_AUDIO_MODEL` | `gpt-4o-audio-preview`      | OpenAI (native audio — `gpt-4o` cannot take `input_audio`) |
 | `VISION_ANTHROPIC_MODEL` | `claude-opus-5`                | Anthropic |
-| `VISION_GOOGLE_MODEL`    | `gemini-2.0-flash`             | Google |
+| `VISION_GOOGLE_MODEL`    | `gemini-3.8-flash`             | Google |
 | `VISION_OLLAMA_MODEL`    | `llava`                        | Ollama (local) |
 
 `VisionService` resolves these into `service.models` at init, so the same instance honours whatever the deployment configures.
@@ -2186,6 +2829,32 @@ built once with an explicit `timeout=60.0` and `max_retries=2`. Previously the
 OpenAI backend constructed a fresh client per call, which leaked its httpx pool
 and inherited the SDK's 600 s default timeout. `await service.close()` closes
 both (a no-op if never used).
+
+### Credentials
+
+The three provider keys (`VISION_OPENAI_API_KEY` / `OPENAI_API_KEY`,
+`VISION_ANTHROPIC_API_KEY` / `ANTHROPIC_API_KEY`, `VISION_GOOGLE_API_KEY` /
+`GOOGLE_API_KEY`) are held on the service as `SecretStr`. The constructor
+accepts a `str` or a `SecretStr` for each, and the same goes for a key returned
+by a resolver registered with `register_api_key_resolver()`; precedence is
+unchanged (explicit argument, then resolver, then configuration). A blank key
+counts as no key. A service captured in a traceback, a debugger frame or a Sentry
+local therefore shows `SecretStr('**********')`, never the key. The plaintext
+is produced only where a request is built: the `x-api-key` header of the
+Anthropic calls, the `x-goog-api-key` header of the Gemini calls (the key never
+travels in the URL), and the `AsyncOpenAI(api_key=...)` constructor.
+
+### Relation to the LLM service
+
+Vision calls do **not** go through `LLMService`: they use their own provider
+selection (`VISION_PROVIDER`), models and keys, so they get neither the shared
+retry layer, the circuit breakers, the fallback chain nor the per-request and
+tenant cost accounting that text, structured and message calls share. The
+message API can carry an image (`ImageBlock`), but only on the Anthropic and
+OpenAI providers, and only on their native message path; a degraded turn
+renders the image as a text placeholder. Documents and audio have no neutral
+content block at all. Until that gap closes, a deployment that must meter
+vision spend does so from the `tokens_used` of each `VisionResponse`.
 
 ### OpenAI request shape
 
@@ -2343,7 +3012,9 @@ Safety properties: the egress policy allows exactly the base URL's host and no r
 followed (a 3xx is an error, so the key can never be steered elsewhere); the voice id is
 checked against `[A-Za-z0-9_-]{1,64}` before it enters the URL path; request and response
 bodies are capped by `VOICE_MAX_AUDIO_BYTES` / `VOICE_MAX_RESPONSE_BYTES` and one
-`VOICE_TIMEOUT_SECONDS` deadline covers the exchange, retries included. A provider error body is read
+`VOICE_TIMEOUT_SECONDS` deadline covers the exchange, retries included. The holders that carry a key
+to the wire (`ElevenLabsTarget`, `WireTarget`, and a per-call `VoiceOverrides.elevenlabs_api_key`)
+exclude it from `repr`, so a logged or captured call target never prints it. A provider error body is read
 only to choose a stable code and is never echoed or logged. The codes (all `VoiceUpstreamError`
 subclasses, so `except VoiceUpstreamError` still works): `key_invalid` (401/403),
 `permission_missing` (the key lacks a permission), `quota_exceeded`, `voice_not_found`,
@@ -2918,6 +3589,11 @@ structure. The selection is controlled by `DOCUMENTS_PDF_READER`:
 - `pypdf`: force the previous reader path.
 - `docling`: require Docling for PDFs and skip files that cannot be parsed by it.
 
+On macOS the reader runs Docling's models on the CPU: its layout model does not
+work on Apple's GPU, which Docling would pick on its own. Set `DOCLING_DEVICE`
+(`auto`, `cpu`, `mps`, `cuda`, `cuda:N`) to choose the device yourself. On other
+systems the choice stays with Docling.
+
 When Docling is active, the reader sends structured chunks to the vector store
 instead of only raw full-document text. Each chunk keeps page numbers, headings,
 provenance, original text, and a compact same-page context window. The embedding
@@ -3103,7 +3779,7 @@ VECTORSTORE_TIMEOUT_SECONDS=30.0
 VISION_PROVIDER=openai
 VISION_OPENAI_MODEL=gpt-4o
 VISION_ANTHROPIC_MODEL=claude-opus-5
-VISION_GOOGLE_MODEL=gemini-2.0-flash
+VISION_GOOGLE_MODEL=gemini-3.8-flash
 VISION_OLLAMA_MODEL=llava
 
 # Voice — there is no language setting; pass language= per call to

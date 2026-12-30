@@ -6,6 +6,7 @@ Provides synchronous and asynchronous connection pools for PostgreSQL.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from typing import Any
@@ -84,6 +85,9 @@ DB_RLS_TENANT_SCOPE = _storage_config.db_rls_tenant_scope
 
 logger = get_logger(__name__)
 
+# Threads ask for the first sync pool together at boot: building it twice would
+# leave a pool nobody opened in the module, and every later checkout failing.
+_SYNC_POOL_LOCK = threading.Lock()
 _POOL: ConnectionPool | None = None
 _ASYNC_POOL: AsyncConnectionPool | None = None
 _POOL_OPENED: bool = False
@@ -115,10 +119,9 @@ def _pool_policy(pool_class: Any, *, is_async: bool) -> dict[str, Any]:
     """The overload and liveness arguments every pool is built with.
 
     ``max_waiting`` bounds the queue for a connection. ``check`` is the pool's own
-    probe, wrapped in a :class:`~baselith.core.db._pool_check.RecentUseCheck` (with
-    the ``reset`` hook that stamps a hand-back) only when
-    ``DB_POOL_CHECK_SKIP_SECONDS`` asks to trust recently used connections; at
-    ``0`` the probe is installed exactly as before.
+    probe, wrapped in a :class:`~baselith.core.db._pool_check.RecentUseCheck` when
+    ``DB_POOL_CHECK_SKIP_SECONDS`` asks to trust recently probed connections. Never
+    pass ``reset``: it ties hand-backs to the loop that opened the pool.
     """
     policy: dict[str, Any] = {"max_waiting": DB_POOL_MAX_WAITING}
     if not DB_POOL_CHECK:
@@ -128,7 +131,6 @@ def _pool_policy(pool_class: Any, *, is_async: bool) -> dict[str, Any]:
     else:
         recent = RecentUseCheck(pool_class.check_connection, DB_POOL_CHECK_SKIP_SECONDS)
         policy["check"] = recent.acheck if is_async else recent.check
-        policy["reset"] = recent.astamp if is_async else recent.stamp
     return policy
 
 
@@ -150,24 +152,25 @@ def _refuse_rls_pooler_conflict() -> None:
 def _get_pool() -> ConnectionPool:
     """Get or initialize the synchronous connection pool."""
     global _POOL
-    if _POOL is None:
-        if not POSTGRES_ENABLED:
-            raise RuntimeError("PostgreSQL is disabled (POSTGRES_ENABLED=false).")
-        _refuse_rls_pooler_conflict()
-        _POOL = ConnectionPool(
-            conninfo=DB_CONNINFO,
-            min_size=DB_POOL_MIN_SIZE,
-            max_size=DB_POOL_MAX_SIZE,
-            timeout=DB_POOL_TIMEOUT,
-            # Liveness probe and queue bound: see ``_pool_policy``. A database
-            # restart or failover kills every pooled connection at once, and
-            # without the probe the pool keeps lending them out, so a
-            # maintenance window turns into a burst of 500s.
-            **_pool_policy(ConnectionPool, is_async=False),
-            kwargs=_connection_kwargs(TrackingCursor),
-            open=False,
-        )
-    return _POOL
+    with _SYNC_POOL_LOCK:
+        if _POOL is None:
+            if not POSTGRES_ENABLED:
+                raise RuntimeError("PostgreSQL is disabled (POSTGRES_ENABLED=false).")
+            _refuse_rls_pooler_conflict()
+            _POOL = ConnectionPool(
+                conninfo=DB_CONNINFO,
+                min_size=DB_POOL_MIN_SIZE,
+                max_size=DB_POOL_MAX_SIZE,
+                timeout=DB_POOL_TIMEOUT,
+                # Liveness probe and queue bound: see ``_pool_policy``. A database
+                # restart or failover kills every pooled connection at once, and
+                # without the probe the pool keeps lending them out, so a
+                # maintenance window turns into a burst of 500s.
+                **_pool_policy(ConnectionPool, is_async=False),
+                kwargs=_connection_kwargs(TrackingCursor),
+                open=False,
+            )
+        return _POOL
 
 
 def _get_async_pool() -> AsyncConnectionPool:
@@ -308,23 +311,24 @@ async def get_async_cursor(
 def _get_replica_pool() -> ConnectionPool:
     """Get or initialize the synchronous read-replica pool."""
     global _REPLICA_POOL
-    if _REPLICA_POOL is None:
-        if not DB_REPLICA_CONNINFO:
-            raise RuntimeError("No read replica configured (DB_REPLICA_URL unset).")
-        _REPLICA_POOL = ConnectionPool(
-            conninfo=DB_REPLICA_CONNINFO,
-            min_size=DB_POOL_MIN_SIZE,
-            max_size=DB_POOL_MAX_SIZE,
-            timeout=DB_POOL_TIMEOUT,
-            # Liveness probe and queue bound: see ``_pool_policy``. A database
-            # restart or failover kills every pooled connection at once, and
-            # without the probe the pool keeps lending them out, so a
-            # maintenance window turns into a burst of 500s.
-            **_pool_policy(ConnectionPool, is_async=False),
-            kwargs=_connection_kwargs(TrackingCursor),
-            open=False,
-        )
-    return _REPLICA_POOL
+    with _SYNC_POOL_LOCK:
+        if _REPLICA_POOL is None:
+            if not DB_REPLICA_CONNINFO:
+                raise RuntimeError("No read replica configured (DB_REPLICA_URL unset).")
+            _REPLICA_POOL = ConnectionPool(
+                conninfo=DB_REPLICA_CONNINFO,
+                min_size=DB_POOL_MIN_SIZE,
+                max_size=DB_POOL_MAX_SIZE,
+                timeout=DB_POOL_TIMEOUT,
+                # Liveness probe and queue bound: see ``_pool_policy``. A database
+                # restart or failover kills every pooled connection at once, and
+                # without the probe the pool keeps lending them out, so a
+                # maintenance window turns into a burst of 500s.
+                **_pool_policy(ConnectionPool, is_async=False),
+                kwargs=_connection_kwargs(TrackingCursor),
+                open=False,
+            )
+        return _REPLICA_POOL
 
 
 def _get_async_replica_pool() -> AsyncConnectionPool:

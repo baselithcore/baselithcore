@@ -35,7 +35,7 @@ __all__ = [
 DEFAULT_LABELS = ("default", "else")
 
 _MAX_TOP_K = 50
-_FENCE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL | re.IGNORECASE)
+_FENCE = "```"
 
 Retriever = Callable[..., Awaitable[list[dict[str, Any]]]]
 
@@ -58,10 +58,18 @@ def _llm(executor: WorkflowExecutor) -> Any:
 
 
 def _parse_json(node: WorkflowNode, text: str) -> Any:
+    # String operations, not a pattern: "optional blanks, anything, optional
+    # blanks" takes cubic time on a reply that is one long run of spaces.
     candidate = text.strip()
-    fenced = _FENCE.match(candidate)
-    if fenced:
-        candidate = fenced.group(1)
+    if (
+        len(candidate) >= 2 * len(_FENCE)
+        and candidate.startswith(_FENCE)
+        and candidate.endswith(_FENCE)
+    ):
+        candidate = candidate[len(_FENCE) : -len(_FENCE)]
+        if candidate[:4].lower() == "json":
+            candidate = candidate[4:]
+        candidate = candidate.strip()
     try:
         return json.loads(candidate)
     except ValueError as exc:

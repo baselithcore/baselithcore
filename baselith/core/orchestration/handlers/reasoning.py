@@ -57,8 +57,11 @@ class ReasoningHandler(BaseFlowHandler):
         ``context["strategy"]`` picks the engine:
 
         * ``"react"`` — explicit Thought/Action/Observation loop
-          (:class:`~baselith.core.reasoning.react.ReActAgent`), when tools are supplied
-          in ``context["react_tools"]``.
+          (:class:`~baselith.core.reasoning.react.ReActAgent`), over the tools
+          in ``context["react_tools"]``. When the caller supplies none (the key
+          is absent or ``None``) and ``MCP_SERVERS`` mounted external servers
+          at startup, their tools are used instead — each under its server's
+          autonomy category, through the same gates as any other tool.
         * ``"parallel_tools"`` — concurrent execution of independent tool calls
           (:class:`~baselith.core.orchestration.parallel.ParallelToolExecutor`), from
           ``context["tool_calls"]`` + ``context["tool_registry"]``.
@@ -101,8 +104,14 @@ class ReasoningHandler(BaseFlowHandler):
                         "supported_strategies": sorted(SUPPORTED_STRATEGIES),
                     },
                 }
-            if requested == "react" and context.get("react_tools"):
-                return await self._run_react(query, context)
+            if requested == "react":
+                react_tools = context.get("react_tools")
+                if react_tools is None and not context.get(UNRESOLVED_TOOLS_KEY):
+                    # A resumed run whose own tools could not be rebuilt must not
+                    # quietly swap in different ones: only a run that named none.
+                    react_tools = await self._mounted_mcp_tools()
+                if react_tools:
+                    return await self._run_react(query, context, react_tools)
             if requested == "parallel_tools" and context.get("tool_calls"):
                 return await self._run_parallel_tools(query, context)
             unresolved = context.get(UNRESOLVED_TOOLS_KEY)
@@ -196,18 +205,46 @@ class ReasoningHandler(BaseFlowHandler):
             "metadata": metadata,
         }
 
-    async def _run_react(self, query: str, context: dict[str, Any]) -> dict[str, Any]:
+    async def _mounted_mcp_tools(self) -> list[Any]:
+        """The tools of the MCP servers the application mounted at startup.
+
+        Empty when no server is mounted (``MCP_SERVERS`` unset), which is the
+        default. The MCP package is imported here, on the one request shape
+        that needs it, never at startup. A failure to list the tools is logged
+        and reads as "none", so the request falls back to Tree of Thoughts as
+        before.
+        """
+        try:
+            from baselith.core.mcp.declarative import mounted_tool_fns
+
+            tools: list[Any] = await mounted_tool_fns()
+        except Exception as exc:
+            logger.warning("react_mounted_mcp_tools_failed error=%s", exc)
+            return []
+        if tools:
+            logger.info("react_tools_from_mcp_servers count=%d", len(tools))
+        return tools
+
+    async def _run_react(
+        self,
+        query: str,
+        context: dict[str, Any],
+        react_tools: list[Any] | None = None,
+    ) -> dict[str, Any]:
         """Run the ReAct loop over the tools provided on the context.
 
         ``context["react_tools"]`` is a list of
-        :class:`~baselith.core.reasoning.react.ToolDefinition`. When the orchestrator
+        :class:`~baselith.core.reasoning.react.ToolDefinition` (or, when the
+        caller named none, the mounted MCP servers' tools, passed as
+        ``react_tools``). When the orchestrator
         exposes a skill service, the agent additionally gets the
         ``activate_skill`` tool plus the skill catalog in its system prompt
         (progressive disclosure: bodies load only on activation).
         """
         from baselith.core.reasoning.react import ReActAgent
 
-        tools = list(context["react_tools"])
+        tools = list(context["react_tools"] if react_tools is None else react_tools)
+        tools = self._behind_search(tools, context.get("contract_validator"))
         prompt_extra = context.get("system_prompt_extra", "")
         skill_service = context.get("skill_service")
         if skill_service is not None:
@@ -262,6 +299,47 @@ class ReasoningHandler(BaseFlowHandler):
             response["error"] = True
             response["metadata"]["error"] = result.error
         return response
+
+    def _behind_search(self, tools: list[Any], contract: Any | None) -> list[Any]:
+        """``tools``, made searchable when they are more than a model should see.
+
+        Off unless ``ORCHESTRATOR_TOOL_SEARCH_ABOVE`` is set. Every tool stays
+        shown when the search tool could not be called: a contract does not allow
+        it, or another tool has its name.
+        """
+        from baselith.core.config.orchestration import get_orchestration_config
+
+        config = get_orchestration_config()
+        if not config.tool_search_above or len(tools) <= config.tool_search_above:
+            return tools
+        from baselith.core.reasoning.tool_search import (
+            SEARCH_TOOL_NAME,
+            search_tool,
+            searchable,
+        )
+
+        hidden = searchable(tools)
+        refusal = ""
+        if any(tool.name == SEARCH_TOOL_NAME for tool in hidden):
+            refusal = "name_taken"
+        elif contract is not None:
+            from baselith.core.orchestration.contract import ContractViolationError
+
+            try:
+                contract.check_tool_call(SEARCH_TOOL_NAME)
+            except ContractViolationError:
+                refusal = "not_in_contract"
+        if refusal:
+            logger.warning(
+                "react_tool_search_off reason=%s tool=%s", refusal, SEARCH_TOOL_NAME
+            )
+            return tools
+        embedder = None
+        if config.tool_search_semantic:
+            from baselith.core.nlp import LazyEmbedder, get_embedder
+
+            embedder = LazyEmbedder(get_embedder, None)
+        return [*hidden, search_tool(hidden, embedder)]
 
     def _build_skill_tool(self, tools: list[Any], context: dict[str, Any]) -> Any:
         """Build the ``activate_skill`` ToolDefinition for the ReAct loop.

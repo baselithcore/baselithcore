@@ -1,0 +1,53 @@
+WEBVTT
+Language: en
+
+00:00:00.210 --> 00:00:02.721 line:0
+A thousand users. One new release.
+
+00:00:03.000 --> 00:00:05.176 line:0
+Only a hundred can try it first.
+
+00:00:06.250 --> 00:00:09.535 line:0
+In this simulation, three agents bid for the job.
+
+00:00:10.320 --> 00:00:13.195 line:0
+BaselithCore weighs their skills and workload.
+
+00:00:14.230 --> 00:00:17.020 line:0
+A world model simulates the full rollout.
+
+00:00:17.270 --> 00:00:19.037 line:0
+That’s ten times the limit.
+
+00:00:20.270 --> 00:00:23.366 line:0
+The verifier sees the same failure three times.
+
+00:00:24.620 --> 00:00:26.880 line:0
+The loop stops and asks for review.
+
+00:00:28.250 --> 00:00:31.731 line:0
+Fork the saved plan and try a five percent pilot.
+
+00:00:32.050 --> 00:00:34.457 line:0
+Fifty users. This plan passes.
+
+00:00:36.230 --> 00:00:38.980 line:0
+Now test two edits to the release checklist.
+
+00:00:39.480 --> 00:00:41.813 line:0
+The first drops a required step.
+
+00:00:42.520 --> 00:00:45.399 line:0
+The second covers all four, so it’s published.
+
+00:00:46.250 --> 00:00:48.875 line:0
+What if the pilot grows to twenty percent?
+
+00:00:49.540 --> 00:00:51.598 line:0
+Two hundred users. Too many.
+
+00:00:52.450 --> 00:00:54.234 line:0
+Try it with BaselithCore.
+
+00:00:54.840 --> 00:00:57.666 line:0
+No model key. No live deployment.

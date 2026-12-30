@@ -7,7 +7,9 @@ is unavailable, callers can keep the legacy pypdf/OCR path.
 
 from __future__ import annotations
 
+import os
 import re
+import sys
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
@@ -233,6 +235,21 @@ def _docling_chunks(
     return records
 
 
+def _accelerator_options() -> Any:
+    """Choose where Docling runs its models: the CPU on macOS.
+
+    Left to itself Docling picks Apple's GPU. Its layout model needs float64,
+    which that GPU does not support, so every PDF failed and was read by the
+    plain-text fallback, without its tables. ``DOCLING_DEVICE`` still wins, and
+    other systems keep Docling's own choice.
+    """
+    from docling.datamodel.accelerator_options import AcceleratorOptions
+
+    if sys.platform == "darwin" and not os.getenv("DOCLING_DEVICE", "").strip():
+        return AcceleratorOptions(device="cpu")
+    return AcceleratorOptions()
+
+
 def read_pdf_with_docling(
     path: Path, *, target_tokens: int = 240, context_tokens: int = 520
 ) -> StructuredPDF | None:
@@ -248,6 +265,7 @@ def read_pdf_with_docling(
     options = PdfPipelineOptions()
     options.do_ocr = True
     options.do_table_structure = True
+    options.accelerator_options = _accelerator_options()
     converter = DocumentConverter(
         format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=options)}
     )

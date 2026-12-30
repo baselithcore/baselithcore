@@ -180,7 +180,10 @@ function streamError(data) {
 /** Stream a chat response, invoking onChunk(text) for each decoded SSE chunk.
  *  Decodes the wire format emitted by plugins/api_routers/chat.py: splits on
  *  blank lines, reassembles multi-line `data:` fields, ignores `: keepalive`
- *  comment lines, stops at `event: done`.
+ *  comment lines, stops at `event: done`, and skips any other named event
+ *  (`reset`, `sources`, ...) so a frame this client does not know never lands
+ *  in the answer text. Only a frame with no `event:` field (or `message`) is
+ *  answer text.
  *  Returns true if streaming was used, false if unsupported (caller falls back).
  *  Throws ApiError if the server frames `event: error` mid-stream. */
 export async function streamChat(payload, onChunk) {
@@ -199,6 +202,7 @@ export async function streamChat(payload, onChunk) {
     for (const event of events) {
       if (event.event === 'done') return true;
       if (event.event === 'error') throw streamError(event.data);
+      if (event.event && event.event !== 'message') continue; // not answer text
       onChunk(event.data);
     }
     return false;

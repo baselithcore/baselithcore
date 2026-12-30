@@ -119,7 +119,9 @@ def _postgres_backend(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[[], 
         migration.upgrade()
 
     @contextlib.asynccontextmanager
-    async def _cursor(*, row_factory: Any = None) -> AsyncIterator[Any]:
+    async def _cursor(
+        *, row_factory: Any = None, read_only: bool = False
+    ) -> AsyncIterator[Any]:
         conn = await psycopg.AsyncConnection.connect(_conninfo(), autocommit=True)
         try:
             await conn.execute(f"SET search_path TO {schema}")

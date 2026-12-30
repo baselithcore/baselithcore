@@ -30,6 +30,13 @@ logger = logging.getLogger(__name__)
 MIN_TOOL_RESULT_BYTES = 512
 
 
+#: ``orchestration.autonomy.ALL_CATEGORIES``, repeated because configuration
+#: must not import the orchestration package (a test holds the two equal).
+AUTONOMY_CATEGORIES = frozenset(
+    {"read_only", "mutating", "destructive", "external_side_effect", "self_modify"}
+)
+
+
 class MCPServerSpec(BaseModel):
     """Declarative description of one external MCP server to mount.
 
@@ -48,14 +55,25 @@ class MCPServerSpec(BaseModel):
         autonomy_category: Category stamped on every tool the server
             exposes (``read_only`` | ``mutating`` | ``destructive`` |
             ``external_side_effect`` | ``self_modify``), consulted by the
-            approval gate.
+            approval gate. Left out, the tools count as ``destructive``, the
+            most restrictive: a server whose tools only read says so.
     """
 
     command: str | None = None
     args: list[str] = Field(default_factory=list)
     env: dict[str, str] = Field(default_factory=dict)
     url: str | None = None
-    autonomy_category: str = "read_only"
+    autonomy_category: str = "destructive"
+
+    @field_validator("autonomy_category")
+    @classmethod
+    def _known_category(cls, value: str) -> str:
+        """Refuse a category the approval gate does not know (a typo used to
+        load, then fail every call of every tool of the server)."""
+        if value not in AUTONOMY_CATEGORIES:
+            known = ", ".join(sorted(AUTONOMY_CATEGORIES))
+            raise ValueError(f"autonomy_category must be one of {known}")
+        return value
 
     @model_validator(mode="after")
     def _exactly_one_transport(self) -> Self:
@@ -347,7 +365,10 @@ class MCPConfig(AliasedSettings):
         default=300.0, alias="MCP_POOL_IDLE_SECONDS", gt=0
     )
     # OAuth client (baselith.core.mcp.oauth_client): per-call deadline and response cap
-    # for discovery, registration and token requests.
+    # for discovery, registration and token requests. A library for callers that
+    # run the interactive authorization flow and hand the token to
+    # MCPClient(auth=...); no startup path calls it (MCP_SERVERS entries connect
+    # without credentials).
     mcp_oauth_timeout_seconds: float = Field(
         default=15.0, alias="MCP_OAUTH_TIMEOUT_SECONDS", gt=0
     )
@@ -356,9 +377,12 @@ class MCPConfig(AliasedSettings):
     )
 
     # === Declarative external server registry ===
-    # Named external MCP servers, mountable by calling
-    # baselith.core.mcp.declarative.mount_configured_servers (a library entry point —
-    # no automatic startup wiring invokes it). Env-configurable via the
+    # Named external MCP servers. When this is non-empty the app's lifespan
+    # mounts them at startup (baselith.core.api._mcp_startup, via
+    # baselith.core.mcp.declarative.mount_configured_servers) into a pool kept
+    # on app.state, and the reasoning handler's ReAct strategy falls back to
+    # their tools when a request names none; empty (the default) loads and
+    # starts nothing. Env-configurable via the
     # MCP_SERVERS variable holding a JSON object, e.g.
     #   MCP_SERVERS='{"weather": {"command": "python",
     #                 "args": ["weather_server.py"],

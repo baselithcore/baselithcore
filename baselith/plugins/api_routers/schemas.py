@@ -32,7 +32,7 @@ documentation only — the error handlers render the body.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -135,7 +135,10 @@ class AsyncRunStatus(_Open):
 
     status: str | None = Field(
         default=None,
-        description="queued|running|retrying|completed|failed|cancelled — retrying is not terminal",
+        description=(
+            "queued|running|retrying|awaiting_approval|completed|failed|cancelled"
+            " — retrying and awaiting_approval are not terminal"
+        ),
     )
     progress: Number | None = None
     message: str | None = None
@@ -313,6 +316,39 @@ class RunForked(BaseModel):
     run_id: str
     status: str
     steps: int = Field(description="Recorded steps carried into the fork")
+
+
+class RunCancelResult(BaseModel):
+    """``POST /runs/{run_id}/cancel`` — what the request did to the run."""
+
+    run_id: str
+    status: Literal["cancelled", "cancel_requested", "already_finished"] = Field(
+        description="``cancelled``: the run is over now (it was paused or "
+        "orphaned). ``cancel_requested`` (HTTP 202): the executing task was "
+        "told to stop; the run's event stream ends on ``error: cancelled``. "
+        "``already_finished``: the run had completed or failed; nothing "
+        "changed."
+    )
+    delivered: Literal["local", "broadcast"] | None = Field(
+        default=None,
+        description="With ``cancel_requested``: ``local`` when this replica "
+        "executes the run, ``broadcast`` when the request was published for "
+        "the replica that does (cross-replica control, Redis bridge on).",
+    )
+
+
+class RunMessageAccepted(BaseModel):
+    """``POST /agent/runs/{run_id}/messages`` — the message is stored with the run."""
+
+    run_id: str
+    message_id: str = Field(
+        description="The run's event stream carries it in ``user_message`` when the "
+        "agent reads the message. A run that ends without that event did not read it."
+    )
+    run_status: Literal["running", "awaiting_approval"] = Field(
+        description="``running``: read before the agent's next model call. "
+        "``awaiting_approval``: read once the run is resumed."
+    )
 
 
 # ----------------------------------------------------------------- approvals

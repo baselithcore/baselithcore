@@ -208,6 +208,10 @@ class LeaseHolder:
 
     async def end_attempt(self) -> None:
         """Stop the heartbeat and release the lease (owner-conditional)."""
+        # The attempt is over: nothing here is cancellable any more.
+        from baselith.core.orchestration.run_control import get_run_control
+
+        get_run_control().detach(self.checkpoint.run_id, self.owner)
         task, self._heartbeat = self._heartbeat, None
         if task is not None:
             task.cancel()

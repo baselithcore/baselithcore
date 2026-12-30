@@ -56,6 +56,21 @@ request context or config entry cannot order an unbounded tree of LLM calls.
 
 Because the plugin registers an intent pattern, any user message containing keywords like `"analyze"`, `"solve"`, `"step by step"`, or `"plan"` will automatically be routed to the `ReasoningFlowHandler`.
 
+The handler answers with `response`, the key the orchestrator reads. The search
+ends on a thought (one step of plan), not on an answer, so the text is written
+from the winning path with one more model call, the way the core
+[`complex_reasoning` handler](../core-modules/reasoning.md) does it.
+`metadata.answer` says where the text came from:
+
+| `metadata.answer` | The response is |
+| --- | --- |
+| `synthesized` | the answer the model wrote from the question and the path |
+| `path` | the numbered steps of the path: the call failed, timed out or answered nothing |
+| `thought` | the winning thought: `TOT_ANSWER_SYNTHESIS=false`, or no path to write from |
+
+When the search found nothing the response is `No solution found.`. `content`
+repeats `response` for callers that already read it.
+
 ### 3. Programmatic Usage
 
 ```python
@@ -70,7 +85,7 @@ result = await agent.solve(
     branching_factor=3
 )
 
-print(result["best_solution"])
+print(result["best_solution"])      # The winning thought, not a written answer
 print(result["tree_visualization"]) # Shows the branching paths evaluated
 ```
 
@@ -86,7 +101,8 @@ When the run has a checkpoint, `ReasoningFlowHandler` records the whole search
 as one step under a `reasoning_agent` child scope keyed by the query digest,
 `max_steps` and `branching_factor`: a run resumed after the search finished
 replays its result (solution, steps, Mermaid export) instead of searching
-again. The scope is bound as ambient while the search runs, so the Tree of
+again. The written answer is a second step in the same scope, so a resumed run
+does not pay for it twice. The scope is bound as ambient while the search runs, so the Tree of
 Thoughts engine's own per-call steps (see
 [Reasoning](../core-modules/reasoning.md)) nest under it and an interrupted
 search resumes from the calls it already recorded rather than from zero. A

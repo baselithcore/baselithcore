@@ -83,7 +83,13 @@ class EvolutionService:
         logger.info("EvolutionService stopped")
 
     async def _on_evaluation_completed(self, data: dict[str, Any]) -> None:
-        """Process evaluation results."""
+        """Process evaluation results.
+
+        A low score stores a "Lesson Learned" (the judge's feedback), a high
+        one a "Best Practice" (the start of the answer itself). Both quote the
+        exchange they came from, so they are stamped with its owner (see
+        :meth:`_owned`) instead of being shared with every caller of the tenant.
+        """
         if not self._running:
             return
 
@@ -96,24 +102,59 @@ class EvolutionService:
                 # Store Lesson Learned
                 await self.memory_manager.remember(
                     content=f"Lesson Learned from {data.get('intent', 'unknown_intent')}: {data.get('feedback', '')}",
-                    metadata={
-                        "title": "Lesson Learned",
-                        "score": score,
-                        "type": "lesson_learned",
-                        "intent": data.get("intent", ""),
-                    },
+                    metadata=self._owned(
+                        {
+                            "title": "Lesson Learned",
+                            "score": score,
+                            "type": "lesson_learned",
+                            "intent": data.get("intent", ""),
+                        },
+                        data,
+                    ),
                 )
             elif score > 0.9:
                 # Store Best Practice
                 await self.memory_manager.remember(
                     content=f"Best Practice for {data.get('intent', 'unknown_intent')}: {data.get('response', '')[:200]}...",
-                    metadata={
-                        "title": "Best Practice",
-                        "score": score,
-                        "type": "best_practice",
-                        "intent": data.get("intent", ""),
-                    },
+                    metadata=self._owned(
+                        {
+                            "title": "Best Practice",
+                            "score": score,
+                            "type": "best_practice",
+                            "intent": data.get("intent", ""),
+                        },
+                        data,
+                    ),
                 )
+
+    @staticmethod
+    def _owned(metadata: dict[str, Any], data: dict[str, Any]) -> dict[str, Any]:
+        """Stamp ``metadata`` with the owner of the evaluated exchange.
+
+        The event bus runs the handler under the tenant and user that emitted
+        the event, so the owner is resolved the way chat memory resolves it
+        (:func:`~baselith.core.orchestration.mixins._context_assembly.resolve_memory_scope`):
+        the bound user, else the event's ``conversation_id``. The memory layer
+        keeps a scoped item out of every other owner's recall and prompt
+        context; the tenant boundary is the memory layer's own. With no known
+        owner the item stays shared, as it always was.
+
+        Args:
+            metadata: The lesson's metadata; returned stamped.
+            data: The ``EVALUATION_COMPLETED`` payload.
+
+        Returns:
+            ``metadata``, with the owner under ``memory_scope`` when known.
+        """
+        from baselith.core.memory.mixins.search import SCOPE_METADATA_KEY
+        from baselith.core.orchestration.mixins._context_assembly import (
+            resolve_memory_scope,
+        )
+
+        scope = resolve_memory_scope(data)
+        if scope.key is not None:
+            metadata[SCOPE_METADATA_KEY] = scope.key
+        return metadata
 
     def get_evolution_stats(self) -> dict[str, Any]:
         """Get evolution metrics."""

@@ -13,6 +13,7 @@ except ImportError:
     openai = None  # type: ignore[assignment]
 
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from typing import TYPE_CHECKING, Any, cast
 
 from pydantic import SecretStr
@@ -36,7 +37,10 @@ from baselith.core.services.llm.providers._openai_mapping import (
 )
 from baselith.core.services.llm.providers._openai_request import (
     extract_usage,
+    first_delta,
+    prompt_messages,
     refusal_of,
+    stream_chat_chunks,
 )
 from baselith.core.services.llm.providers._openai_request import (
     request_kwargs as _forwardable_kwargs,
@@ -454,41 +458,31 @@ class OpenAIProvider:
         client = self._ensure_client()
         try:
             request_kwargs = _forwardable_kwargs(kwargs, self._reasoning_effort, model)
-
-            system_prompt = kwargs.get("system", "")
-            messages = []
-            if system_prompt:
-                messages.append({"role": "system", "content": system_prompt})
-            messages.append({"role": "user", "content": prompt})
-
-            stream = await client.chat.completions.create(
-                model=model,
-                messages=messages,
-                stream=True,
-                # Ask for the terminal usage chunk so the final count is the
-                # provider's exact billing figure, not a tokenizer estimate.
-                stream_options={"include_usage": True},
-                **request_kwargs,
+            messages = prompt_messages(prompt, kwargs.get("system", ""))
+            chunks = stream_chat_chunks(
+                client, model=model, messages=messages, **request_kwargs
             )
 
             # During streaming we estimate tokens per-delta (metadata is not
             # available mid-stream); the terminal usage chunk then replaces the
             # running estimate with the exact billed total.
             tokens = estimate_tokens(prompt)
-            async for chunk in stream:
-                # With include_usage the final chunk carries usage and an empty
-                # choices list — guard before indexing.
-                if chunk.choices:
-                    content = str(chunk.choices[0].delta.content or "")
+            # Closed with this generator: a consumer that stops early releases
+            # the connection at once instead of whenever it is collected.
+            async with aclosing(chunks):
+                async for chunk in chunks:
+                    # With include_usage the final chunk carries usage and no
+                    # choices, so it has no delta to read.
+                    content = str((first_delta(chunk) or {}).get("content") or "")
                     if content:
                         tokens += estimate_tokens(content)
                         yield content, tokens
-                metered, total = extract_usage(chunk)
-                if total > 0:  # only the terminal chunk carries a count
-                    tokens = total
-                    # The record, not just the total: cached tokens bill apart.
-                    self._record_usage(kwargs, metered)
-                    yield "", tokens
+                    metered, total = extract_usage(chunk)
+                    if total > 0:  # only the terminal chunk carries a count
+                        tokens = total
+                        # The record, not the total alone: cached tokens bill apart.
+                        self._record_usage(kwargs, metered)
+                        yield "", tokens
 
         except Exception as e:
             logger.error(

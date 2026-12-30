@@ -13,7 +13,10 @@ Three asymmetries are worth knowing before reading the code:
   such field, so the flag is rendered into the text instead of being dropped —
   a failure the model cannot see is a failure it will not correct.
 * **Thinking blocks** replay verbatim on Anthropic (the signature is validated
-  server-side) and are dropped on OpenAI, which has no surface for them.
+  server-side) and are dropped on OpenAI Chat Completions, which has no surface
+  for them. A block is only meaningful to the provider that produced it: the
+  OpenAI Responses provider stores its replayable output items in a
+  ``ThinkingBlock`` of its own ``type``, and Anthropic must never see it.
 """
 
 from __future__ import annotations
@@ -40,9 +43,17 @@ __all__ = [
     "from_openai_message",
     "message_from_result",
     "render_as_prompt",
+    "render_for_completion",
     "to_anthropic",
     "to_openai",
 ]
+
+#: The only ``ThinkingBlock`` payload types Anthropic can take back. A thinking
+#: block is a carrier for whichever provider produced it (the OpenAI Responses
+#: provider keeps its replayable output items in one); after a fallback stage or
+#: a model switch a foreign payload must be dropped, never sent: the API
+#: answers an unknown block type with HTTP 400.
+_ANTHROPIC_THINKING_TYPES = frozenset({"thinking", "redacted_thinking"})
 
 #: Prefix that carries ``is_error`` to providers without an error flag.
 _ERROR_PREFIX = "Error: "
@@ -54,14 +65,38 @@ _ERROR_PREFIX = "Error: "
 #: has already been answered until the iteration cap. Deliberately kept out of
 #: :func:`render_as_prompt`, which also feeds the input-token estimate — an
 #: instruction is not part of the conversation being measured — so every
-#: transcript caller appends it explicitly.
+#: transcript caller goes through :func:`render_for_completion`.
 CONVERGENCE_NUDGE = (
     "Continue. Use the tool results above; when you have enough information, "
     "answer without calling more tools."
 )
 
 
-def _anthropic_block(block: ContentBlock) -> dict[str, Any] | None:
+def render_for_completion(messages: list[Message]) -> str:
+    """:func:`render_as_prompt`, with the nudge a flattened tool loop needs.
+
+    The nudge is left out when the user has just spoken, mid-run, on the turn being
+    sent: it tells the model to answer from the results it has, and what the user
+    said may be exactly that those results are about the wrong thing.
+    """
+    from baselith.core.orchestration.run_inbox import is_framed
+
+    transcript = render_as_prompt(messages)
+    has_results = any(
+        isinstance(block, ToolResultBlock) for m in messages for block in m.content
+    )
+    user_spoke = bool(messages) and any(
+        isinstance(block, TextBlock) and is_framed(block.text)
+        for block in messages[-1].content
+    )
+    if has_results and not user_spoke:
+        return f"{transcript}\n\n{CONVERGENCE_NUDGE}"
+    return transcript
+
+
+def _anthropic_block(
+    block: ContentBlock, deferred: frozenset[str] = frozenset()
+) -> dict[str, Any] | None:
     """One neutral block as an Anthropic content block (None to drop it)."""
     if isinstance(block, TextBlock):
         return {"type": "text", "text": block.text}
@@ -83,6 +118,12 @@ def _anthropic_block(block: ContentBlock) -> dict[str, Any] | None:
         # prefix for nothing.
         if block.is_error:
             wire["is_error"] = True
+        # The API answers a reference to a tool it was not sent with a 400.
+        loaded = [name for name in block.loaded_tools if name in deferred]
+        if loaded:
+            wire["content"] = [
+                {"type": "tool_reference", "tool_name": name} for name in loaded
+            ]
         return wire
     if isinstance(block, ImageBlock):
         if block.data:
@@ -99,15 +140,23 @@ def _anthropic_block(block: ContentBlock) -> dict[str, Any] | None:
         return None
     if isinstance(block, ThinkingBlock):
         # Verbatim: the payload is signed and re-validated on the next turn.
-        return dict(block.payload) or None
+        # Only Anthropic's own block types: another provider's carrier is
+        # opaque to it and would be rejected.
+        if block.payload.get("type") not in _ANTHROPIC_THINKING_TYPES:
+            return None
+        return dict(block.payload)
     return None
 
 
-def to_anthropic(messages: list[Message]) -> list[dict[str, Any]]:
+def to_anthropic(
+    messages: list[Message], *, deferred: frozenset[str] = frozenset()
+) -> list[dict[str, Any]]:
     """Render a neutral history as Anthropic ``messages``.
 
     Args:
         messages: Conversation so far, oldest first.
+        deferred: Names of the tools the request sends with ``defer_loading``. A
+            result that loaded some of them is sent as references to them.
 
     Returns:
         list[dict]: The ``messages`` array for ``client.messages.create``.
@@ -116,7 +165,9 @@ def to_anthropic(messages: list[Message]) -> list[dict[str, Any]]:
     """
     wire: list[dict[str, Any]] = []
     for message in messages:
-        blocks = [b for b in (_anthropic_block(x) for x in message.content) if b]
+        blocks = [
+            b for b in (_anthropic_block(x, deferred) for x in message.content) if b
+        ]
         if blocks:
             wire.append({"role": message.role, "content": blocks})
     return wire

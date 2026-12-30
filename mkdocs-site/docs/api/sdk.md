@@ -10,8 +10,8 @@ any language can be generated. Neither package is published to PyPI or npm:
 install them from the repository checkout. The SDKs wrap the REST API
 documented in [REST API](rest.md) with retries, idempotency keys, streaming, and
 a typed error hierarchy. Both expose the same surface — chat, streaming chat,
-feedback and the probes, plus async agent runs, run event streams and history,
-human-in-the-loop approvals and webhooks; see [Coverage](#coverage) for the
+feedback and the probes, plus async agent runs, run event streams, history and
+cancellation, human-in-the-loop approvals and webhooks; see [Coverage](#coverage) for the
 full method-to-route map.
 
 ## Coverage
@@ -28,6 +28,9 @@ Python names are listed; the TypeScript client uses the camelCase spelling
 | Async run | `submit_agent_run`                     | `POST /v1/agent/async`                              | API key / bearer |
 | Async run | `get_agent_run`                        | `GET /v1/agent/status/{task_id}`                    | API key / bearer |
 | Async run | `wait_for_run` (polls `get_agent_run`) | —                                                   | API key / bearer |
+| Own runs  | `attach_run` (SSE → `RunEvent`)        | `GET /v1/agent/runs/{run_id}/events`                | API key / bearer |
+| Own runs  | `cancel_run`                           | `POST /v1/agent/runs/{run_id}/cancel`               | API key / bearer |
+| Own runs  | `message_run`                          | `POST /v1/agent/runs/{run_id}/messages`             | API key / bearer |
 | Runs      | `stream_run_events` (SSE → `RunEvent`) | `GET /v1/runs/{run_id}/events`                      | admin Basic      |
 | Runs      | `get_run_history` (paginated)          | `GET /v1/runs/{run_id}/history`                     | admin Basic      |
 | Approvals | `list_approvals` (paginated)           | `GET /v1/approvals`                                 | admin Basic      |
@@ -40,10 +43,20 @@ Python names are listed; the TypeScript client uses the camelCase spelling
 | Webhooks  | `replay_webhook_delivery`              | `POST /v1/webhooks/deliveries/{delivery_id}/replay` | `webhooks:write` |
 | Paging    | `iter_pages` (follows `next_cursor`)   | any paginated method above                          | —                |
 
-The runs and approvals routers are mounted only with
+Run events are typed. In Python each frame is a subclass of `RunEvent`
+(`RunStartedEvent`, `ThoughtEvent`, `ToolCallEvent`, `ToolResultEvent`,
+`UserMessageEvent`, `ApprovalRequestedEvent`, `RunFinalEvent`, `RunErrorEvent`) with named
+properties, so `match event: case ToolCallEvent(tool_name=name)` works. In
+TypeScript `isKnownRunEvent(event)` narrows to `KnownRunEvent`, a union
+discriminated on `type`. An event type the SDK does not know stays a plain
+`RunEvent`, so a newer server does not break an older client. The frames on the
+wire are unchanged.
+
+The runs (own runs included) and approvals routers are mounted only with
 `ORCHESTRATOR_CHECKPOINT_ENABLED`, webhooks only with `WEBHOOKS_ENABLED`; a
 deployment without them answers 404. Not covered (use the
-[OpenAPI schema](#openapi-schema)): run fork and state-at-version, the admin,
+[OpenAPI schema](#openapi-schema)): the operator's cancel, run fork and
+state-at-version, the admin,
 privacy, compliance and prompt routes, and the WebSocket chat. There is no
 runs *listing* route on the server, so the SDKs have none either.
 
@@ -104,8 +117,8 @@ Pass exactly one credential:
   self-issued tokens **and** [federated SSO / OIDC](../core-modules/auth.md#federated-sso-openid-connect)
   tokens.
 
-The runs and approvals routes sit behind the admin HTTP Basic credentials
-instead: pass `basic_auth=("admin", "<password>")` (sent as
+The operator's `/runs` and `/approvals` routes sit behind the admin HTTP Basic
+credentials instead: pass `basic_auth=("admin", "<password>")` (sent as
 `Authorization: Basic …`). `bearer_token` and `basic_auth` both set
 `Authorization`, so passing both raises `BaselithConfigError`.
 
@@ -192,7 +205,10 @@ except AuthenticationError as e:
 `POST /chat/stream` is [Server-Sent Events](rest.md#post-chatstream-sse-streaming),
 and both clients decode the wire format for you: `data:` frames become text
 chunks, multi-line frames are rejoined, `: keepalive` comments are ignored, and
-`event: done` ends the iteration. A stream that fails *after* the 200 headers
+`event: done` ends the iteration. A frame with an `event:` name the client does
+not handle (`event: reset`, `event: sources`, or one added later) is skipped, so
+it is never read as answer text; only a frame with no `event:` field, or
+`event: message`, is. A stream that fails *after* the 200 headers
 went out carries `event: error` instead — which the clients raise rather than
 yield, so a failure can never masquerade as model output:
 
@@ -226,6 +242,63 @@ try {
   else throw err;
 }
 ```
+
+### Stop an answer, or follow it from elsewhere
+
+`chat_stream` hands the id of the run behind the answer to `on_run_id` before
+the first chunk. The user who asked can then stop it, or attach to it from
+another connection:
+
+```python
+run: list[str] = []
+for chunk in client.chat_stream("Write a long report", on_run_id=run.append):
+    print(chunk, end="")
+
+# From another thread, tab or device, with the same user's credentials
+client.cancel_run(run[0], reason="wrong question")
+for event in client.attach_run(run[0]):
+    print(event.type, event.data)      # ends after final / error / human
+```
+
+```typescript
+let runId = "";
+for await (const chunk of client.chatStream("Write a long report", {
+  onRunId: (id) => (runId = id),
+})) process.stdout.write(chunk);
+
+await client.cancelRun(runId, { reason: "wrong question" });
+for await (const event of client.attachRun(runId)) console.log(event.type, event.data);
+```
+
+A run the calling credential did not start raises `NotFoundError`, exactly like
+an unknown one. The callback is not called when the server names no run
+(checkpointing off). Leaving `attach_run` does not stop the run; leaving
+`chat_stream` before it ends does. An `error` event from `attach_run` carries a code, never the
+text of an exception; see
+[REST › Stop or follow your own run](rest.md#stop-or-follow-your-own-run).
+
+To correct the run instead of stopping it, send it a message:
+
+```python
+sent = client.message_run(run[0], "Only the 2025 figures")
+for event in client.attach_run(run[0]):
+    if isinstance(event, UserMessageEvent) and event.message_id == sent.message_id:
+        print("the agent has read it")
+```
+
+```typescript
+const sent = await client.messageRun(runId, "Only the 2025 figures");
+for await (const event of client.attachRun(runId)) {
+  if (isKnownRunEvent(event) && event.type === "user_message" &&
+      event.data.message_id === sent.message_id) console.log("the agent has read it");
+}
+```
+
+The call returns when the message is stored with the run; the event says that the
+agent read it (attach before sending if the server runs without the Redis bridge, or
+the event may be gone by then). A refusal is a `BaselithAPIError` whose `code` tells the cases apart
+([REST › Correct a run while it works](rest.md#correct-a-run-while-it-works)). Both
+clients send an `Idempotency-Key`, so a retry does not say it twice.
 
 ### Async runs, run events, approvals and webhooks
 
@@ -265,10 +338,18 @@ with BaselithClient("https://api.example.com", basic_auth=("admin", "pw")) as op
             )
             ops.resume_run(pending.run_id)
 
-    # Structured events (SSE): subscribe before starting/resuming the run
+    # Structured events (SSE): attach to a run that exists, at any time
     for event in ops.stream_run_events("run-123"):
         print(event.id, event.type, event.content)  # ends after final/error/human
 ```
+
+A chat that reaches a gated tool does not return an answer: `chat` returns a
+`ChatResponse` with `awaiting_approval` set, the `run_id` to decide and resume,
+and the gated `tool_name` and `category` under `pending_approval` (`answer` is
+only the pause notice). The three fields are optional, so a response without
+them reads as an ordinary answer (in Python `awaiting_approval` is `False` and
+the others `None`; in the TypeScript client all three are optional properties of
+`ChatResponse`).
 
 `wait_for_run` polls `get_agent_run` until the status is `completed`,
 `failed` or `cancelled` and raises `RunTimeoutError` (carrying `last_status`)
@@ -276,9 +357,15 @@ once `timeout` seconds pass. `stream_run_events` reuses the chat stream's SSE
 decoder — keepalive comments are skipped, multi-line `data:` is rejoined — but
 reads each frame's `id:` into `RunEvent.id`, yields `event: error` as an
 ordinary terminal event rather than raising, and stops after the terminal
-`final` / `error` / `human` event. The feed is fan-out only: the
-`last_event_id` argument is sent as `Last-Event-ID` but cannot rewind it, so
-catch up from `get_run_history` after a reconnect. Pages expose `items`,
+`final` / `error` / `human` event. Attaching to a run that already ended or
+paused yields its outcome as one frame (`id` `synthetic:<run_id>:<status>`,
+`replayed_from_checkpoint: true`) and ends, and an unknown run is a `404`, so
+start the run before attaching. After a dropped connection pass the `id` of the
+last event you hold as `last_event_id` (`lastEventId`): a server that runs the
+Redis run-events bridge sends what followed it first
+([Catching up](../core-modules/orchestration.md#structured-run-event-streaming-astream-events-equivalent)),
+possibly repeating an event under the same `id`. Without the bridge the argument
+has no effect, so catch up from `get_run_history`. Pages expose `items`,
 `next_cursor` and `has_more`; `iter_pages(fetch, *args, **kwargs)` (also a
 module-level function, with `aiter_pages` for the async client) passes the
 cursor back until `has_more` is false. Path parameters are percent-encoded, so
@@ -402,6 +489,23 @@ npx openapi-typescript sdk/openapi.json -o client.d.ts
 # Python client
 openapi-python-client generate --path sdk/openapi.json
 ```
+
+Generators name methods and types after the operation's `operationId`, so the
+ids are shaped for that:
+
+- A `/v1` operation is `{tag}_{handler}` — `webhooks_create_webhook`,
+  `approvals_decide`, `runs_fork`; an untagged route is grouped by its first
+  path segment, and `chat` stays `chat`. The id carries no path, no HTTP verb
+  and no version, so it survives a new API version.
+- The deprecated unprefixed copy of each operation keeps the id FastAPI derives
+  from its path (`create_webhook_webhooks_post`), unchanged: a client already
+  generated from the unprefixed paths sees no renamed method.
+- Every id in the schema is unique. A form upload's request model is named
+  after the id too (`Body_knowledge_upload_document`).
+
+Generate from the `/v1` operations, which are the ones to pin to. Renaming a
+route handler or its router tag renames the id, so the `openapi_drift` diff
+shows it in review.
 
 ### The clients stay in step with the schema
 

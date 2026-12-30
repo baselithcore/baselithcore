@@ -92,7 +92,7 @@ def sliding_retry_after(
 
 
 def rate_limit_headers(limit: int, current: int, reset_seconds: int) -> dict[str, str]:
-    """Build IETF ``RateLimit`` + ``Retry-After`` headers for a 429 response."""
+    """Build the ``RateLimit-*`` (pre-standard names) + ``Retry-After`` headers for a 429."""
     reset = max(0, reset_seconds)
     return {
         "Retry-After": str(reset),

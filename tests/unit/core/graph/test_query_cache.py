@@ -14,6 +14,7 @@ These tests use the real cache and assert on what the caller receives.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
 from unittest.mock import MagicMock
 
@@ -160,5 +161,5 @@ class TestSyncTTLCache:
         """The whole point: a synchronous caller gets a value, not an awaitable."""
         cache = SyncTTLCache()
 
-        assert not asyncio.iscoroutinefunction(cache.get)
-        assert not asyncio.iscoroutinefunction(cache.set)
+        assert not inspect.iscoroutinefunction(cache.get)
+        assert not inspect.iscoroutinefunction(cache.set)

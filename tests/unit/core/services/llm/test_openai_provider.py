@@ -164,6 +164,27 @@ class AsyncIterator:
             raise StopAsyncIteration
 
 
+def _text_chunk(content):
+    """One streamed chunk as the text path reads it: the decoded JSON object."""
+    return {"choices": [{"delta": {"content": content}}]}
+
+
+def _text_stream(client, chunks=(), error=None):
+    """Fake the SDK seam the text stream reads.
+
+    ``chat.completions.with_streaming_response.create(...)`` is a context
+    manager: the request goes out on entry (where a refused one raises), and
+    ``parse`` hands back the stream of chunks.
+    """
+    response = MagicMock()
+    response.parse = AsyncMock(return_value=AsyncIterator(chunks))
+    create = MagicMock()
+    create.return_value.__aenter__.return_value = response
+    create.return_value.__aenter__.side_effect = error
+    client.chat.completions.with_streaming_response.create = create
+    return create
+
+
 @pytest.mark.asyncio
 class TestOpenAIProviderGenerateStream:
     """Tests for OpenAIProvider.generate_stream method."""
@@ -172,15 +193,7 @@ class TestOpenAIProviderGenerateStream:
         """Verify generate_stream yields content chunks."""
         mock_client = AsyncMock()
 
-        # Create mock chunks
-        mock_chunks = []
-        for content in ["Hello", " world", "!"]:
-            chunk = MagicMock()
-            chunk.choices = [MagicMock()]
-            chunk.choices[0].delta.content = content
-            mock_chunks.append(chunk)
-
-        mock_client.chat.completions.create.return_value = AsyncIterator(mock_chunks)
+        _text_stream(mock_client, [_text_chunk(c) for c in ["Hello", " world", "!"]])
 
         with patch(
             "baselith.core.services.llm.providers.openai_provider.openai"
@@ -204,24 +217,10 @@ class TestOpenAIProviderGenerateStream:
         """Verify generate_stream skips chunks with no content."""
         mock_client = AsyncMock()
 
-        mock_chunks = []
-        # First chunk with content
-        chunk1 = MagicMock()
-        chunk1.choices = [MagicMock()]
-        chunk1.choices[0].delta.content = "Content"
-        mock_chunks.append(chunk1)
-        # Second chunk with empty content
-        chunk2 = MagicMock()
-        chunk2.choices = [MagicMock()]
-        chunk2.choices[0].delta.content = ""
-        mock_chunks.append(chunk2)
-        # Third chunk with None content
-        chunk3 = MagicMock()
-        chunk3.choices = [MagicMock()]
-        chunk3.choices[0].delta.content = None
-        mock_chunks.append(chunk3)
-
-        mock_client.chat.completions.create.return_value = AsyncIterator(mock_chunks)
+        # Content, then empty content, then None content.
+        _text_stream(
+            mock_client, [_text_chunk("Content"), _text_chunk(""), _text_chunk(None)]
+        )
 
         with patch(
             "baselith.core.services.llm.providers.openai_provider.openai"
@@ -243,7 +242,7 @@ class TestOpenAIProviderGenerateStream:
     async def test_generate_stream_raises_on_error(self):
         """Verify generate_stream raises LLMProviderError on exception."""
         mock_client = AsyncMock()
-        mock_client.chat.completions.create.side_effect = Exception("Stream error")
+        _text_stream(mock_client, error=Exception("Stream error"))
 
         with patch(
             "baselith.core.services.llm.providers.openai_provider.openai"
@@ -266,14 +265,7 @@ class TestOpenAIProviderGenerateStream:
         """Verify generate_stream accumulates token counts."""
         mock_client = AsyncMock()
 
-        mock_chunks = []
-        for content in ["A", "B"]:
-            chunk = MagicMock()
-            chunk.choices = [MagicMock()]
-            chunk.choices[0].delta.content = content
-            mock_chunks.append(chunk)
-
-        mock_client.chat.completions.create.return_value = AsyncIterator(mock_chunks)
+        _text_stream(mock_client, [_text_chunk("A"), _text_chunk("B")])
 
         with patch(
             "baselith.core.services.llm.providers.openai_provider.openai"

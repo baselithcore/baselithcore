@@ -19,6 +19,7 @@ from baselith.core.services.llm.messages import (
     ToolUseBlock,
 )
 from baselith.core.services.llm.tool_calling import LLMToolSpec
+from tests.unit.core.services.llm.anthropic_fakes import stream_of
 
 MODERN = "claude-opus-5"
 # Long enough to clear the provider's cacheable-prefix floor (4096 chars);
@@ -84,6 +85,7 @@ def _without_breakpoints(wire):
 def _client(response=None):
     client = MagicMock()
     client.messages.create = AsyncMock(return_value=response or _response())
+    client.messages.stream = stream_of(client.messages.create)
     return client
 
 

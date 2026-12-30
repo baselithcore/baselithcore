@@ -26,6 +26,7 @@ from baselith.core.reasoning.history_summary import (
 from baselith.core.services.llm.messages import (
     Message,
     TextBlock,
+    ThinkingBlock,
     ToolResultBlock,
     ToolUseBlock,
 )
@@ -104,6 +105,30 @@ class TestSummarisedCompaction:
         # The newest turns go back verbatim, and the tail opens on assistant.
         assert out[2:] == history[-4:]
         assert out[2].role == "assistant"
+
+    async def test_kept_tail_drops_thinking_signed_over_summarised_turns(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The tail's thinking was signed over the turns the summary replaces;
+        # replaying it would fail the provider's history check.
+        _enable(monkeypatch)
+        history = _history(5)
+        signed = {"type": "thinking", "thinking": "", "signature": "sig"}
+        last_call = history[-2]
+        history[-2] = Message(
+            role="assistant",
+            content=[ThinkingBlock(payload=dict(signed)), *last_call.content],
+        )
+
+        out = await compact_history_for_loop(
+            history, _llm(), max_tokens=BUDGET, keep_recent=4
+        )
+
+        assert is_summary_message(out[1])
+        assert not any(
+            isinstance(block, ThinkingBlock) for m in out for block in m.content
+        )
+        _assert_paired(out)
 
     async def test_summary_is_labelled_untrusted_user_turn(
         self, monkeypatch: pytest.MonkeyPatch

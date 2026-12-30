@@ -71,10 +71,17 @@ a terminal state.
 These routes take the admin HTTP Basic credentials:
 
 ```python
+from baselith_sdk import BaselithClient, RunFinalEvent, ToolCallEvent
+
 with BaselithClient("https://api.example.com", basic_auth=("admin", "pw")) as ops:
     # Structured agent events over SSE; ends after a final/error/human event.
+    # Each one is a typed RunEvent subclass; an unknown type stays a RunEvent.
     for event in ops.stream_run_events("run-123"):
-        print(event.id, event.type, event.content)
+        match event:
+            case ToolCallEvent(tool_name=name):
+                print("calling", name)
+            case RunFinalEvent(response=answer):
+                print(answer)
 
     history = ops.get_run_history("run-123", limit=20)
 
@@ -93,8 +100,10 @@ with BaselithClient("https://api.example.com", basic_auth=("admin", "pw")) as op
             ops.resume_run(pending.run_id)
 ```
 
-Subscribe to the event stream before starting or resuming the run — the feed
-is not replayed (`last_event_id=` is sent but cannot rewind it).
+Attach to the event stream of a run that exists (an unknown run id is a 404).
+The feed first sends the progress that follows `last_event_id=` (all that is kept when you
+pass none) if the server runs the Redis run-events bridge, and starts at the moment
+you attach if it does not. A finished or paused run ends it with its outcome.
 
 ### Webhooks
 

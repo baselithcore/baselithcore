@@ -10,6 +10,7 @@ keeps ``__package__ == __spec__.parent`` (avoids DeprecationWarning).
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import sys
 import types
@@ -82,15 +83,36 @@ def _install_reexport_hook(
     stub.__getattr__ = __getattr__  # type: ignore[method-assign]
 
 
+def _register_plugins_package(plugins_root: Path) -> None:
+    """Import the real ``baselith.plugins``, or stand in for it when there is none.
+
+    A stand-in that knows only ``plugins_root`` hides the bundled plugins for the
+    rest of the process: with plugins loaded from another directory first,
+    ``baselith.plugins.goals`` and the core shims that point at bundled plugins no
+    longer import, and the signed overlay the package registers on import is
+    skipped. ``plugins_root`` goes last on the package path, so it adds modules
+    and never shadows a bundled one.
+    """
+    try:
+        package = importlib.import_module("baselith.plugins")
+    except ModuleNotFoundError as exc:
+        if exc.name != "baselith.plugins":
+            raise
+        package = types.ModuleType("baselith.plugins")
+        package.__path__ = []
+        package.__package__ = "baselith.plugins"
+        sys.modules["baselith.plugins"] = package
+    root = str(plugins_root)
+    if root not in package.__path__:
+        package.__path__.append(root)
+
+
 def ensure_parent_packages(plugin_name: str, plugin_dir: Path) -> None:
     """Register synthetic parent packages so __package__ == __spec__.parent."""
     plugins_root = plugin_dir.parent
 
     if "baselith.plugins" not in sys.modules:
-        pkg = types.ModuleType("baselith.plugins")
-        pkg.__path__ = [str(plugins_root)]
-        pkg.__package__ = "baselith.plugins"
-        sys.modules["baselith.plugins"] = pkg
+        _register_plugins_package(plugins_root)
 
     pkg_fqn = f"baselith.plugins.{plugin_name}"
     if pkg_fqn in sys.modules:

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import AsyncIterator
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from baselith.core.lifecycle.deterministic import get_llm_override_kwargs
 from baselith.core.middleware.cost_control import (
@@ -25,6 +25,7 @@ from baselith.core.services.llm._accounting import (
     record_usage_cost,
     set_usage_span_attributes,
 )
+from baselith.core.services.llm._provider_call import provider_slot
 from baselith.core.services.llm._stream_fallback import open_stream
 from baselith.core.services.llm._telemetry import (
     gen_ai_provider_for,
@@ -50,8 +51,14 @@ async def stream_response(
     system_prompt: str | None = None,
     temperature: float | None = None,
     max_tokens: int | None = None,
+    effort: str | None = None,
 ) -> AsyncIterator[str]:
-    """Stream a response, with full budget/telemetry accounting."""
+    """Stream a response, with full budget/telemetry accounting.
+
+    ``effort`` is the caller's extended-thinking tier (no category is known
+    here, so nothing is derived); it reaches every stage's ``generate_stream``
+    as an ``effort`` kwarg, which providers without a thinking API ignore.
+    """
     from baselith.core.observability import get_tracer
 
     # Lazy: a module-level import of baselith.core.orchestration would be circular
@@ -64,16 +71,17 @@ async def stream_response(
     max_tokens = configured_max_tokens(max_tokens, service.config)
     tracer = get_tracer("llm-service")
 
-    with tracer.start_span(
-        f"chat {model}",
-        attributes={
-            "gen_ai.operation.name": "chat",
-            **provider_attributes(gen_ai_provider_for(service.config)),
-            "gen_ai.request.model": model,
-            "gen_ai.baselith.prompt_length": len(prompt),
-            "gen_ai.baselith.streaming": True,
-        },
-    ) as span:
+    span_attributes: dict[str, Any] = {
+        "gen_ai.operation.name": "chat",
+        **provider_attributes(gen_ai_provider_for(service.config)),
+        "gen_ai.request.model": model,
+        "gen_ai.baselith.prompt_length": len(prompt),
+        "gen_ai.baselith.streaming": True,
+    }
+    if effort is not None:
+        span_attributes["gen_ai.baselith.thinking_effort"] = effort
+
+    with tracer.start_span(f"chat {model}", attributes=span_attributes) as span:
         # Gate on the ambient tenant's cumulative USD budget before any
         # provider spend (no-op unless tenant cost limits are configured).
         from baselith.core.quotas.cost_enforcement import enforce_tenant_cost_budget
@@ -84,7 +92,7 @@ async def stream_response(
         await acquire_llm_call_slot(service.config.provider)
 
         # Track input tokens (large prompts encode off the event loop)
-        stream_input_tokens = await estimate_tokens_async(prompt)
+        stream_input_tokens = await estimate_tokens_async(prompt, model)
         report_tokens_to_middleware(stream_input_tokens, model="input_stream")
         if service.cost_tracker:
             service.cost_tracker.track_tokens(stream_input_tokens, model="input_stream")
@@ -103,6 +111,8 @@ async def stream_response(
                 stream_kwargs["temperature"] = temperature
             if max_tokens is not None:
                 stream_kwargs["max_tokens"] = max_tokens
+            if effort is not None:
+                stream_kwargs["effort"] = effort
             # CORE_DETERMINISTIC_MODE pins sampling on streams as well.
             stream_kwargs.update(get_llm_override_kwargs(service.config.provider))
             # Providers that read the stream's usage events publish the metered
@@ -118,7 +128,7 @@ async def stream_response(
             # The concurrency guard (LLM_MAX_CONCURRENT_REQUESTS) is held for
             # the WHOLE stream: an open stream occupies the provider exactly
             # like a non-streaming call in flight.
-            async with service._concurrency_guard():
+            async with provider_slot(service):
                 chunks, _serving, serving_provider, serving_model = await open_stream(
                     service, prompt, model, stream_kwargs
                 )

@@ -7,13 +7,13 @@ vector search.
 """
 
 import asyncio
-import os
 from collections import Counter
 from collections.abc import Iterable
 from typing import Any
 
 from baselith.core.observability.logging import get_logger
 from baselith.core.utils.concurrency import run_inference
+from baselith.core.utils.env_flags import env_bool
 from baselith.core.utils.similarity import cosine_similarity_many
 from baselith.core.utils.text_canon import canonical_key
 
@@ -25,12 +25,7 @@ logger = get_logger(__name__)
 
 # Fuse dense (cosine) recall with a BM25 keyword pass via Reciprocal Rank
 # Fusion. Off-switch preserves the pure-cosine behaviour exactly.
-_HYBRID_RECALL_ENABLED = os.getenv("BASELITH_MEMORY_HYBRID_RECALL", "true").lower() in (
-    "1",
-    "true",
-    "yes",
-    "on",
-)
+_HYBRID_RECALL_ENABLED = env_bool("BASELITH_MEMORY_HYBRID_RECALL", True)
 
 # Above this corpus size the BM25 fusion pass (tokenization + scoring + RRF —
 # pure CPU) is offloaded to the inference executor instead of running inline
@@ -165,9 +160,7 @@ class HierarchySearchMixin:
         order unchanged. The k results themselves never change, only their
         order, so downstream truncation semantics are preserved.
         """
-        if len(items) < 2 or os.getenv(
-            "BASELITH_MEMORY_RERANK", "false"
-        ).lower() not in ("1", "true", "yes", "on"):
+        if len(items) < 2 or not env_bool("BASELITH_MEMORY_RERANK", False):
             return items
         try:
             # Lazy import kept: baselith.core.chat.dependencies pulls optional heavy deps.

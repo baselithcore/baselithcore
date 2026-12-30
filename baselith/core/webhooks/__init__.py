@@ -21,7 +21,11 @@ from baselith.core.webhooks.service import WebhookService, get_webhook_service
 from baselith.core.webhooks.signing import (
     SIGNATURE_HEADER,
     build_signature_header,
+    build_standard_headers,
+    generate_signing_secret,
+    standard_webhooks_secret,
     verify_signature,
+    verify_standard_webhook,
 )
 
 # Deprecated re-exports (since 1.0, removed in 2.0) — see the module docstring.
@@ -54,8 +58,12 @@ __all__ = [
     "WebhookService",
     "WebhookStore",
     "build_signature_header",
+    "build_standard_headers",
+    "generate_signing_secret",
     "get_webhook_service",
     "resolve_pinned_target",
+    "standard_webhooks_secret",
     "validate_webhook_url",
     "verify_signature",
+    "verify_standard_webhook",
 ]

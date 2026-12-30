@@ -31,7 +31,6 @@ from collections.abc import Callable
 from typing import Any
 
 from baselith.core.config.evaluation import EvaluationConfig, get_evaluation_config
-from baselith.core.context import reset_tenant_context, set_tenant_context
 from baselith.core.events import EventBus, EventNames, get_event_bus
 from baselith.core.observability.logging import get_logger
 
@@ -65,14 +64,6 @@ logger = get_logger(__name__)
 DEFAULT_MAX_CONCURRENT_EVALUATIONS = 8
 #: Seconds between two retention sweeps of the online store.
 RETENTION_SWEEP_INTERVAL_SECONDS = 3600.0
-
-
-def _number(value: Any) -> float | None:
-    return (
-        float(value)
-        if isinstance(value, (int, float)) and not isinstance(value, bool)
-        else None
-    )
 
 
 class EvaluationService:
@@ -266,21 +257,13 @@ class EvaluationService:
         self._ensure_workers()
         if self._queue is None:
             return
-        tenant = data.get("tenant_id")
-        context, guardrails = data.get("context"), data.get("guardrails")
-        tokens = _number(data.get("tokens"))
-        sample = OnlineSample(
+        sample = OnlineSample.from_flow(
+            data,
             intent=intent,
             query=query,
             response=response,
             run_id=run_id,
-            tenant_id=tenant if isinstance(tenant, str) and tenant else None,
             judged=decision.judged,
-            context=context if isinstance(context, dict) else {},
-            guardrails=guardrails if isinstance(guardrails, dict) else {},
-            duration_ms=_number(data.get("duration_ms")),
-            cost_usd=_number(data.get("cost_usd")),
-            tokens=int(tokens) if tokens is not None else None,
         )
         try:
             self._queue.put_nowait(sample)
@@ -296,19 +279,14 @@ class EvaluationService:
         queue = self._queue
         while True:
             sample = await queue.get()
-            # The worker is not in any request: without this the sample's text
-            # and the judge's feedback reach event subscribers (memory, the
-            # skill/pattern store) under the ambient ``default`` tenant instead
-            # of the tenant whose conversation produced them.
-            token = set_tenant_context(sample.tenant_id) if sample.tenant_id else None
             try:
-                await self.process_sample(sample)
+                # The worker is in no request: run as the flow's tenant and user.
+                with sample.bound():
+                    await self.process_sample(sample)
             except Exception as exc:
                 record_failure("pipeline")
                 logger.warning("online_eval_failed: %s", exc)
             finally:
-                if token is not None:
-                    reset_tenant_context(token)
                 queue.task_done()
 
     async def process_sample(self, sample: OnlineSample) -> None:
@@ -441,6 +419,9 @@ class EvaluationService:
                     "response": response,
                     "run_id": run_id,
                     "tenant_id": tenant_id,
+                    # Whose exchange this judged: subscribers that store what
+                    # they learn (the lesson memory) scope it by this.
+                    "conversation_id": context.get("conversation_id"),
                     "source": "judge",
                 },
             )

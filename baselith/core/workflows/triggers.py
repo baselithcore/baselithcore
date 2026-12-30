@@ -92,7 +92,7 @@ class TriggerVerifier:
         self,
         secret: SecretStr | None,
         tolerance_seconds: int,
-        shared_ledger: RedisClaimLedger | None | object = _AUTO,
+        shared_ledger: RedisClaimLedger | object | None = _AUTO,
     ) -> None:
         """
         Args:

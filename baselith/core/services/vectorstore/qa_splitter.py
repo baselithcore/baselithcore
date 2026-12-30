@@ -37,6 +37,7 @@ __all__ = [
     "MAX_QUESTION_CHARS",
     "QAPair",
     "QASplitter",
+    "UnreadableTableError",
     "parse_qa_pairs",
     "qa_ingestion_chunks",
 ]
@@ -48,14 +49,19 @@ MAX_QUESTION_CHARS = 1000
 #: A longer answer is cut at this length.
 MAX_ANSWER_CHARS = 8000
 
+# Anyone who can upload a document writes these lines, so no pattern puts two
+# optional runs of the same character next to each other (``\s*\d*\s*``): on a
+# long run that takes quadratic time or worse.
 _LABEL_PREFIX = r"^\s*(?:[-*+]\s+|\d+[.)]\s+|#{1,6}\s+)?(?:\*\*)?"
 _QUESTION_LABEL = re.compile(
-    _LABEL_PREFIX + r"(?:q|question)\s*\d*\s*[:.)\-]\s*(?:\*\*)?\s*(.*)$", re.IGNORECASE
+    _LABEL_PREFIX + r"(?:q|question)\s*(?:\d+\s*)?[:.)\-]\s*(?:\*\*)?\s*(.*)$",
+    re.IGNORECASE,
 )
 _ANSWER_LABEL = re.compile(
-    _LABEL_PREFIX + r"(?:a|answer)\s*\d*\s*[:.)\-]\s*(?:\*\*)?\s*(.*)$", re.IGNORECASE
+    _LABEL_PREFIX + r"(?:a|answer)\s*(?:\d+\s*)?[:.)\-]\s*(?:\*\*)?\s*(.*)$",
+    re.IGNORECASE,
 )
-_HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
+_HEADING = re.compile(r"^#{1,6}\s+(.+)$")
 _FENCE = re.compile(r"^\s*(```|~~~)")
 
 
@@ -82,6 +88,26 @@ def _keep(question: str, answer: str) -> QAPair | None:
     return QAPair(question, answer[:MAX_ANSWER_CHARS])
 
 
+class UnreadableTableError(ValueError):
+    """A question/answer table has a row that cannot be read."""
+
+
+def _dialect_of(header: str) -> dict[str, Any]:
+    """How a table is written, read from its header, as ``csv.reader`` options.
+
+    Not ``csv.Sniffer``: on a header full of quotes its expressions take a time
+    that grows with the fourth power of the length.
+    """
+    quote = "'" if header.startswith("'") else '"'
+    unquoted = re.sub(f"{quote}[^{quote}]*{quote}", "", header)
+    delimiter = max(",;\t", key=unquoted.count)
+    return {
+        "delimiter": delimiter,
+        "quotechar": quote,
+        "skipinitialspace": f"{delimiter} " in unquoted,
+    }
+
+
 def _parse_table(text: str) -> list[QAPair]:
     head = text.lstrip().splitlines()[:1]
     if not head:
@@ -89,24 +115,40 @@ def _parse_table(text: str) -> list[QAPair]:
     header = head[0].lower()
     if "question" not in header or "answer" not in header:
         return []
+    table = text.lstrip()
+    # ``newline=None``: ``csv`` refuses lines that end in a bare "\r".
+    rows = csv.DictReader(io.StringIO(table, newline=None), **_dialect_of(head[0]))
+    done = 0  # lines of the rows read so far
+    pairs: list[QAPair] = []
     try:
-        dialect = csv.Sniffer().sniff(head[0], delimiters=",;\t")
-    except csv.Error:
-        dialect = csv.excel
-    rows = csv.DictReader(io.StringIO(text.lstrip()), dialect=dialect)
+        q_key, a_key = _columns(rows)
+        done = rows.line_num
+        # One column named for both is a title: "Questions and answers".
+        if q_key is None or a_key is None or q_key == a_key:
+            return []
+        for row in rows:
+            done = rows.line_num
+            pair = _keep(row.get(q_key) or "", row.get(a_key) or "")
+            if pair is not None:
+                pairs.append(pair)
+            if len(pairs) >= MAX_PAIRS:
+                break
+    except csv.Error as exc:
+        above = len(text[: len(text) - len(table)].splitlines())
+        raise UnreadableTableError(
+            f"the table cannot be read: the row that starts at line {above + done + 1} "
+            f"has a cell over {csv.field_size_limit()} characters, or a quote that "
+            "is never closed"
+        ) from exc
+    return pairs
+
+
+def _columns(rows: csv.DictReader[str]) -> tuple[str | None, str | None]:
+    """The names of the question and the answer column, as the header has them."""
     fields = {(name or "").strip().lower(): name for name in rows.fieldnames or []}
     q_key = next((fields[n] for n in fields if "question" in n), None)
     a_key = next((fields[n] for n in fields if "answer" in n), None)
-    if q_key is None or a_key is None:
-        return []
-    pairs: list[QAPair] = []
-    for row in rows:
-        pair = _keep(row.get(q_key) or "", row.get(a_key) or "")
-        if pair is not None:
-            pairs.append(pair)
-        if len(pairs) >= MAX_PAIRS:
-            break
-    return pairs
+    return q_key, a_key
 
 
 def _parse_labelled(text: str) -> list[QAPair]:
@@ -164,7 +206,8 @@ def _parse_markdown_faq(text: str) -> list[QAPair]:
         heading = None if in_fence else _HEADING.match(line)
         if heading:
             flush()
-            title = heading.group(2).strip()
+            # A heading may be closed by a run of "#".
+            title = heading.group(1).rstrip().rstrip("#").strip()
             question = title if title.endswith("?") else None
             body = []
         elif question is not None:
@@ -184,11 +227,22 @@ def parse_qa_pairs(text: str) -> list[QAPair]:
     Returns:
         The pairs in document order, at most :data:`MAX_PAIRS`. Empty when no
         shape matches.
+
+    Raises:
+        UnreadableTableError: The text is a table with a row that cannot be
+            read, and no other shape matches.
     """
+    unreadable: UnreadableTableError | None = None
     for parser in (_parse_table, _parse_labelled, _parse_markdown_faq):
-        pairs = parser(text)
+        try:
+            pairs = parser(text)
+        except UnreadableTableError as exc:
+            unreadable = exc
+            continue
         if pairs:
             return pairs
+    if unreadable is not None:
+        raise unreadable
     return []
 
 

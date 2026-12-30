@@ -5,6 +5,10 @@ description: Multi-tier memory management with compression and persistence
 
 ## Overview
 
+!!! info "Remembering facts about a person"
+    To have the assistant remember what users say about themselves across
+    conversations, see [User Memories](user-memories.md): a separate, opt-in feature.
+
 The `baselith/core/memory` module is the **cognitive backbone** of BaselithCore, implementing an intelligent three-tier memory architecture that balances performance, semantic richness, and long-term knowledge retention.
 
 **Key Benefits**:
@@ -145,7 +149,9 @@ graph TB
 **L1: Short-Term / Working Memory**
 
 - **Storage**: In-process buffer inside `AgentMemory` (a Python list)
-- **Capacity**: `working_memory_limit` items (default 10; oldest evicted first)
+- **Capacity**: `working_memory_limit` items per tenant (default 10; oldest
+  evicted first), shared by every caller of that tenant unless reads pass a
+  [`scope`](#owner-scoping-recallscope)
 - **Purpose**: Fast retrieval for the most recent turns
 
 **L2: Knowledge Graph**
@@ -165,8 +171,9 @@ graph TB
 
 **Memory Flow**:
 
-1. **New memory** (`add_memory` / `remember`) → added to L1 working memory;
-   if `memory_type != SHORT_TERM` and a provider is set, also persisted
+1. **New memory** (`add_memory` / `remember`) → a `SHORT_TERM` item (the
+   default) goes to L1 working memory; any other type goes to the provider
+   when one is set, and to L1 only when there is none
 2. **Embedding Generated** → computed by the embedder when available
 3. **Relationships** → optionally stored in the graph provider (L2)
 4. **Aging** → `compress_old_memories` summarizes/prunes older items
@@ -289,10 +296,37 @@ class AgentMemory(StorageMixin, SearchMixin, OptimizationMixin, ContextMixin):
         memory_type: MemoryType | None = None,
         include_working: bool = True,
         min_score: float | None = None,
+        scope: RecallScope | None = None,
     ) -> list[MemoryItem]: ...
 
-    async def get_context_async(self, max_tokens: int = 2000) -> str: ...
+    def get_context(
+        self, max_tokens: int = 2000, scope: RecallScope | None = None
+    ) -> str: ...
+
+    async def get_context_async(
+        self, max_tokens: int = 2000, scope: RecallScope | None = None
+    ) -> str: ...
 ```
+
+### Owner scoping (`RecallScope`)
+
+The working buffer is per tenant and the provider collection is filtered by
+tenant underneath, but inside a tenant both are shared by every caller. An
+item whose metadata carries `memory_scope` (`SCOPE_METADATA_KEY`, in
+`baselith/core/memory/mixins/search.py`) belongs to that owner;
+`RecallScope(key=...)` admits the items whose `memory_scope` equals its key
+plus every item with no `memory_scope` (shared tenant knowledge).
+`RecallScope(key=None)` admits shared items only. Passing `scope=` to
+`recall`, `get_context` or `get_context_async` applies the filter to both
+tiers; omitting it keeps the whole-tenant view. The provider protocol has no
+metadata filter, so a scoped recall asks the provider for `4 × limit`
+candidates and filters them here.
+
+The orchestrator stamps and filters by this scope for its own memory writes
+and recall (`user:<id>` for an authenticated caller, `conversation:<id>`
+otherwise) — see
+[Chat › Long-term memory](chat.md#long-term-memory-chat_long_term_memory_enabled-default-false).
+Without an embedder, working-memory recall is a whole-query substring match.
 
 `similarity_threshold` gates **every** tier of `recall`: working memory
 already filtered at it, and provider (long-term) hits are now held to the same
@@ -381,15 +415,30 @@ refused, because there the summary replaces the originals.
 ### What compaction requires
 
 `compress_old_memories` is destructive — the items folded into a summary are
-deleted once it is written — so three preconditions gate a run. None of them
-degrades the run: the first two abort it and return `None`, the third leaves
-the sources in place:
+deleted once it is written — so four preconditions gate a run. None of them
+degrades the run: the first, second and fourth abort it and return `None`, the
+third leaves the sources in place:
 
 | Precondition | Why | Without it |
 | --- | --- | --- |
 | A provider that can enumerate (`list_items`) | What gets deleted must be what was read | Returns `None`, logged as `memory_compression_unsupported` |
 | An `llm_service` on the `AgentMemory` | A summary that is a truncation of three items is data loss, not compression | Returns `None`, logged as `memory_compression_skipped_no_summarizer` |
 | Summaries that record their `source_ids` | Only the items a summary actually absorbed may be deleted | The summary is written and nothing is deleted — space, not a memory, is what is lost |
+| A batch with one owner | A summary is a new item built from several; folding different owners' items puts one owner's text where another can recall it | Returns `None`, logged as `memory_compression_unsupported` |
+
+**One owner per batch.** The compressor does not stamp its summaries with an
+owner, so a summary of items owned by different `memory_scope` values (see
+[Owner scoping](#owner-scoping-recallscope)) would be recallable by all of them —
+or, with no scope at all, by every caller of the tenant — and the originals would
+be deleted. `_enumerate_for_compression` therefore raises
+`MemoryCompactionUnsupported` when the batch carries more than one distinct
+`memory_scope`; shared items (no `memory_scope`) count as an owner of their own,
+because folding a user's memory into shared knowledge publishes it. A batch with
+exactly one owner compacts, and its summaries are stamped with that
+`memory_scope`, so they stay as private as their sources. The batch is read in
+provider order, so on a collection that holds several users' items a run
+normally refuses; compaction there needs a read that is scoped to one owner
+first.
 
 The batch used to come from `provider.search("")` — the nearest neighbours of
 the empty string's embedding, an arbitrary slice that changed between runs —
@@ -504,7 +553,14 @@ tenant, so it issues a filtered delete through the vector backend's
 `delete_by_filter` — every point owned by the ambient tenant, or only those whose
 `type` payload matches `memory_type`. It never drops the collection (it used to,
 wiping all tenants and ignoring `memory_type`). On a backend without filtered
-deletion it deletes nothing and logs `vector_memory_clear_unsupported`.
+deletion it deletes nothing and logs `vector_memory_clear_unsupported`. The
+delete goes through the backend rather than the service, so `clear()` also calls
+`VectorStoreService.invalidate_search_cache()` for the collection; without that a
+cleared memory was still recalled from the 300-second search cache.
+
+The `agent_memory` collection is personal data once chat memory is on, and it is
+reachable by a data-subject request: see
+[Privacy › Built-in providers](privacy.md#built-in-providers).
 
 !!! note "A recalled item keeps the id it was stored under"
     Items are written with `Document.id = str(item.id)`, so the identity
@@ -738,7 +794,9 @@ again. The bootstrap logs a warning naming the consequence
 (`memory_persistence_disabled` when it is switched off,
 `memory_persistence_unavailable` when the provider could not be built — an
 unreachable backend does not fail startup) and the long-term tier degrades to
-the in-process deque, so every memory is lost on exit.
+the in-process deque, so every memory is lost on exit. The boot-time
+[embedder warm-up](../advanced/performance-optimizations.md#embedder-warmup-at-boot-2026-08)
+is skipped too, unless `hierarchical_memory` is also requested.
 
 !!! note "The provider is built off the event loop"
     Constructing the vector client runs a server compatibility check and the
@@ -906,6 +964,9 @@ BM25 misses semantic neighbours. Fusing both catches both.
 | `bm25_doc_stats` | `text -> (term_freqs, token_count)`, the input both of the above take |
 | `HybridSearcher` | RRF fuser over independent ranked lists |
 | `ScoredHit` | Frozen dataclass: `doc_id` + `score` |
+
+This is the in-process index of agent memory. Documents have their own, kept in the
+vector database: see [Services › Hybrid Search](services.md#hybrid-search).
 
 Defaults: BM25 `k1=1.5`, `b=0.75`; RRF `k=60`; equal 0.5/0.5 weights.
 Tune per-domain (legal text favours BM25; general knowledge favours

@@ -73,10 +73,15 @@ mkdocs-site/** linguist-documentation=true
 
 # Keep working-tree-only paths out of exported archives (`git archive`, and the
 # GitHub source tarballs attached to a release).
-.github/ export-ignore
-.devcontainer/ export-ignore
-tests/ export-ignore
-benchmarks/ export-ignore
+#
+# Anchored at the root ON PURPOSE. An unanchored `tests/` matches a `tests`
+# directory at any depth, so `git archive` also dropped every
+# `baselith/plugins/*/tests/`: the plugin tree on the target then no longer
+# hashed to its manifest's integrity_sha256 and the plugin was refused.
+/.github/ export-ignore
+/.devcontainer/ export-ignore
+/tests/ export-ignore
+/benchmarks/ export-ignore
 .editorconfig export-ignore
 .gitattributes export-ignore
 .pre-commit-config.yaml export-ignore

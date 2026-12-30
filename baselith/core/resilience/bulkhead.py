@@ -2,10 +2,19 @@
 Bulkhead pattern.
 
 Limits concurrent execution of specific operations to prevent resource exhaustion.
+
+Library primitive: nothing in the framework wraps a call in a :class:`Bulkhead`,
+so no request path is concurrency-limited by default and
+``RESILIENCE_BULKHEAD_MAX_CONCURRENT`` changes nothing until code of yours
+builds a ``Bulkhead()`` without an explicit limit. Applying one is a decision
+about a specific dependency (how many calls it can take at once), made at that
+dependency's call site with its own number, which is why the framework does not
+guess a default for any of them.
 """
 
 import asyncio
 import functools
+import inspect
 from collections.abc import Callable
 from threading import Lock
 from typing import Any, TypeVar
@@ -37,8 +46,13 @@ class Bulkhead:
         Initialize bulkhead.
 
         Args:
-            max_concurrent: Maximum concurrent operations (default: from config)
-            name: Name for logging
+            max_concurrent: Maximum concurrent operations (default:
+                ``RESILIENCE_BULKHEAD_MAX_CONCURRENT``, read only here).
+            name: Name of this bulkhead, used in error messages.
+
+        Raises:
+            ValueError: If the limit is below 1. A semaphore of 0 would make
+                every call wait forever, which is a hang, not a limit.
         """
         config = get_resilience_config()
         self.max_concurrent = (
@@ -46,6 +60,11 @@ class Bulkhead:
             if max_concurrent is not None
             else config.bulkhead_max_concurrent
         )
+        if self.max_concurrent < 1:
+            raise ValueError(
+                f"Bulkhead '{name}': max_concurrent must be at least 1, "
+                f"got {self.max_concurrent}"
+            )
         self.name = name
         self._semaphore = asyncio.Semaphore(self.max_concurrent)
         self._current = 0
@@ -59,7 +78,7 @@ class Bulkhead:
 
     def __call__(self, func: F) -> F:
         """Decorator to wrap async function with bulkhead."""
-        if not asyncio.iscoroutinefunction(func):
+        if not inspect.iscoroutinefunction(func):
             raise TypeError("Bulkhead decorator only works with async functions")
 
         @functools.wraps(func)

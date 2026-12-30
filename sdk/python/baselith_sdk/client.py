@@ -8,35 +8,33 @@ Both clients share the same surface and the same construction:
     print(client.chat("hello").answer)
 
 Covered: chat (plain and streamed), feedback, liveness/readiness, async agent
-runs (submit, poll, ``wait_for_run``), run event streams and state history,
+runs (submit, poll, ``wait_for_run``), run event streams, state history and
+cancellation (:mod:`._runs`),
 human-in-the-loop approvals, and webhook subscriptions and deliveries.
 
 Auth (API key, bearer or HTTP Basic), retries with backoff on 429/5xx (per-call
 policy: see :mod:`._base`), idempotency keys, timeouts and ``/v1`` routing live
 in :mod:`._base`. Routes are written
 as their OpenAPI templates with ``path_params`` filled in by the transport, so
-the ``sdk-contract`` gate can read them from this file.
+the ``sdk-contract`` gate can read them from the source.
 """
 
 from __future__ import annotations
 
 import time  # noqa: F401  (tests patch ``client.time.sleep``)
 import uuid
-from typing import Any, AsyncIterator, Iterator
+from typing import Any, AsyncIterator, Callable, Iterator
 
 from . import _pagination
 from ._base import (
     _DEFAULT_RESUME_TIMEOUT,
     _asse_body,
-    _AsyncBase,
     _sse_body,
-    _SyncBase,
 )
+from ._runs import AsyncRunsMixin, RunsMixin, notify_run_id
 from ._sse import (  # noqa: F401
     ChatStreamError,
-    _aiter_run_events,
     _aiter_sse_chunks,
-    _iter_run_events,
     _iter_sse_chunks,
 )
 from .models import (
@@ -50,8 +48,6 @@ from .models import (
     FeedbackRequest,
     HealthStatus,
     ReadinessStatus,
-    RunEvent,
-    RunHistoryPage,
     RunResumeResult,
     WebhookCreated,
     WebhookCreateRequest,
@@ -62,7 +58,7 @@ from .models import (
 )
 
 
-class BaselithClient(_SyncBase):
+class BaselithClient(RunsMixin):
     """Synchronous client. Usable as a context manager."""
 
     # --- Chat, feedback, probes ---
@@ -72,17 +68,26 @@ class BaselithClient(_SyncBase):
         resp = self._request("POST", "/chat", json=req)
         return ChatResponse.model_validate(resp.json())
 
-    def chat_stream(self, query: str, **kwargs: Any) -> Iterator[str]:
+    def chat_stream(
+        self,
+        query: str,
+        *,
+        on_run_id: Callable[[str], None] | None = None,
+        **kwargs: Any,
+    ) -> Iterator[str]:
         """Stream the agent's answer as text chunks.
 
         The wire format is Server-Sent Events (see ``ChatStreamError`` for the
         mid-stream failure case); this decodes the frames and yields just the
-        text.
+        text. ``on_run_id`` is called once, before the first chunk, with the id
+        :meth:`cancel_run` and :meth:`attach_run` take, when the server names one.
         """
         chat_url = self._url("/chat/stream")
         kw = self._stream_kwargs(self._headers(), ChatRequest(query=query, **kwargs))
         with self._http.stream("POST", chat_url, **kw) as r:
-            yield from _iter_sse_chunks(_sse_body(r))
+            body = _sse_body(r)
+            notify_run_id(r, on_run_id)
+            yield from _iter_sse_chunks(body)
 
     def submit_feedback(
         self, *, idempotency_key: str | None = None, **kwargs: Any
@@ -145,32 +150,6 @@ class BaselithClient(_SyncBase):
         return _pagination.wait_for_run(
             self.get_agent_run, task_id, timeout, poll_interval
         )
-
-    # --- Runs: events and history ---
-    def stream_run_events(
-        self, run_id: str, *, last_event_id: str | None = None
-    ) -> Iterator[RunEvent]:
-        """Stream a run's structured events (SSE) until its terminal event.
-
-        Subscribe before starting or resuming the run: the feed is fan-out
-        only, not replayed (``last_event_id`` is sent but cannot rewind it).
-        """
-        events_url = self._url("/runs/{run_id}/events", path_params={"run_id": run_id})
-        kw = self._stream_kwargs(self._stream_headers(last_event_id))
-        with self._http.stream("GET", events_url, **kw) as r:
-            yield from _iter_run_events(_sse_body(r))
-
-    def get_run_history(
-        self, run_id: str, *, limit: int | None = None, cursor: str | None = None
-    ) -> RunHistoryPage:
-        """One page of a run's version-ascending snapshot summaries."""
-        resp = self._request(
-            "GET",
-            "/runs/{run_id}/history",
-            path_params={"run_id": run_id},
-            params={"limit": limit, "cursor": cursor},
-        )
-        return RunHistoryPage.model_validate(resp.json())
 
     # --- Approvals ---
     def list_approvals(
@@ -300,7 +279,7 @@ class BaselithClient(_SyncBase):
         return WebhookReplay.model_validate(resp.json())
 
 
-class AsyncBaselithClient(_AsyncBase):
+class AsyncBaselithClient(AsyncRunsMixin):
     """Asynchronous client. Usable as an async context manager."""
 
     # --- Chat, feedback, probes ---
@@ -310,12 +289,20 @@ class AsyncBaselithClient(_AsyncBase):
         resp = await self._request("POST", "/chat", json=req)
         return ChatResponse.model_validate(resp.json())
 
-    async def chat_stream(self, query: str, **kwargs: Any) -> AsyncIterator[str]:
+    async def chat_stream(
+        self,
+        query: str,
+        *,
+        on_run_id: Callable[[str], None] | None = None,
+        **kwargs: Any,
+    ) -> AsyncIterator[str]:
         """Stream the agent's answer as text chunks (see the sync client)."""
         chat_url = self._url("/chat/stream")
         kw = self._stream_kwargs(self._headers(), ChatRequest(query=query, **kwargs))
         async with self._http.stream("POST", chat_url, **kw) as r:
-            async for chunk in _aiter_sse_chunks(await _asse_body(r)):
+            body = await _asse_body(r)
+            notify_run_id(r, on_run_id)
+            async for chunk in _aiter_sse_chunks(body):
                 yield chunk
 
     async def submit_feedback(
@@ -372,27 +359,6 @@ class AsyncBaselithClient(_AsyncBase):
         return await _pagination.await_run(
             self.get_agent_run, task_id, timeout, poll_interval
         )
-
-    # --- Runs: events and history ---
-    async def stream_run_events(
-        self, run_id: str, *, last_event_id: str | None = None
-    ) -> AsyncIterator[RunEvent]:
-        events_url = self._url("/runs/{run_id}/events", path_params={"run_id": run_id})
-        kw = self._stream_kwargs(self._stream_headers(last_event_id))
-        async with self._http.stream("GET", events_url, **kw) as r:
-            async for event in _aiter_run_events(await _asse_body(r)):
-                yield event
-
-    async def get_run_history(
-        self, run_id: str, *, limit: int | None = None, cursor: str | None = None
-    ) -> RunHistoryPage:
-        resp = await self._request(
-            "GET",
-            "/runs/{run_id}/history",
-            path_params={"run_id": run_id},
-            params={"limit": limit, "cursor": cursor},
-        )
-        return RunHistoryPage.model_validate(resp.json())
 
     # --- Approvals ---
     async def list_approvals(

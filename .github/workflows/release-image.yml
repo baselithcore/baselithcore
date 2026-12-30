@@ -211,8 +211,10 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: read
+      # No id-token: the provenance and the SBOM BuildKit attaches below are
+      # generated inside the build and need no identity; the signature and the
+      # GitHub attestation are made by `publish`, which runs no Dockerfile.
       packages: write        # push the platform image by digest
-      id-token: write         # SLSA provenance
     outputs:
       digest: ${{ steps.build.outputs.digest }}
     steps:
@@ -248,14 +250,16 @@ jobs:
           # job below names it, so neither leg can leave a half-finished
           # single-arch image sitting on the release tag.
           outputs: type=image,name=${{ needs.meta.outputs.image }},push-by-digest=true,name-canonical=true,push=true
-          # Layer cache in the registry, per platform. Without it every release
-          # re-downloaded torch and the model weights and reinstalled Chromium
-          # from scratch; the Dockerfile keeps those layers above the source
-          # COPYs, so a release that only changes code now reuses all of them.
-          # Registry rather than type=gha: the cache for this image is several
-          # GB and would be evicted from the 10GB Actions cache continuously.
-          cache-from: type=registry,ref=${{ needs.meta.outputs.image }}:buildcache-amd64
-          cache-to: type=registry,ref=${{ needs.meta.outputs.image }}:buildcache-amd64,mode=max
+          # No layer cache, on purpose. The registry cache (`:buildcache-*`)
+          # is a tag any workflow run with packages:write can move, from any
+          # branch, and BuildKit trusts what it restores: a layer planted there
+          # would be shipped inside an image that this workflow then signs and
+          # attests as built from the tagged source. A release is built from
+          # the source and the pinned base images only. It costs a cold build
+          # per release (well inside the timeout above); pull-request and main
+          # builds in ci.yml keep the cache, since nothing they build leaves
+          # the runner.
+          no-cache: true
           # `org.opencontainers.image.source` is what links the GHCR package to
           # this repository: without it the package shows up unattached (absent
           # from the repo's Packages sidebar, inheriting none of its settings).
@@ -284,7 +288,6 @@ jobs:
     permissions:
       contents: read
       packages: write
-      id-token: write
     outputs:
       digest: ${{ steps.build.outputs.digest }}
     steps:
@@ -308,8 +311,8 @@ jobs:
           file: Dockerfile
           platforms: linux/arm64
           outputs: type=image,name=${{ needs.meta.outputs.image }},push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=registry,ref=${{ needs.meta.outputs.image }}:buildcache-arm64
-          cache-to: type=registry,ref=${{ needs.meta.outputs.image }}:buildcache-arm64,mode=max
+          # No layer cache: see build-amd64.
+          no-cache: true
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ needs.meta.outputs.sha }}

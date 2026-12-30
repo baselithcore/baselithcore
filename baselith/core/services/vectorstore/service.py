@@ -23,6 +23,7 @@ from baselith.core.services.vectorstore._dimension import (
 )
 from baselith.core.services.vectorstore.embedding_cache import (
     EmbedderProtocol,
+    EmbeddingVectorCache,
 )
 from baselith.core.services.vectorstore.exceptions import VectorStoreError
 from baselith.core.services.vectorstore.interfaces import VectorStoreProtocol
@@ -49,11 +50,9 @@ class VectorStoreService:
         """
         self.config = config or get_vectorstore_config()
 
-        # Initialize Embedding Cache (Redis): avoids re-calculating identical
-        # vectors. The TTL bounds Redis memory: without one, every unique
-        # chunk leaves a permanent key and memory grows until eviction/OOM.
-        # A non-numeric/malformed configured TTL degrades to the default
-        # rather than crashing service construction.
+        # Embedding cache (Redis, raw float32): identical chunks are not
+        # embedded twice. The TTL bounds Redis memory; a malformed configured
+        # TTL degrades to the default rather than crashing construction.
         _default_embedding_ttl = 7 * 24 * 3600
         try:
             embedding_ttl = int(
@@ -61,7 +60,7 @@ class VectorStoreService:
             )
         except (TypeError, ValueError):
             embedding_ttl = _default_embedding_ttl
-        self.cache = RedisCache(prefix="embedding", default_ttl=embedding_ttl)
+        self.cache = EmbeddingVectorCache(default_ttl=embedding_ttl)
 
         # Initialize Search Result Cache: improves performance for repeated queries.
         self.search_cache = RedisCache(prefix="search")
@@ -150,6 +149,7 @@ class VectorStoreService:
                     collection_name=collection_name, **kwargs
                 )
                 logger.info(f"Deleted collection '{collection_name}' via provider")
+                await self.invalidate_search_cache(collection_name)
             elif hasattr(self.provider, "client") and hasattr(
                 self.provider.client, "delete_collection"
             ):
@@ -159,6 +159,7 @@ class VectorStoreService:
                 logger.info(
                     f"Deleted collection '{collection_name}' via provider's client"
                 )
+                await self.invalidate_search_cache(collection_name)
             else:
                 logger.warning("Provider does not support deleting collections.")
         except Exception as e:
@@ -198,6 +199,17 @@ class VectorStoreService:
             embedder=embedder,
             **kwargs,
         )
+
+    async def invalidate_search_cache(self, collection_name: str | None = None) -> None:
+        """Stop serving cached searches of (current tenant, collection).
+
+        Called after every write of this service lands (index, deletes,
+        collection drop) — and by anyone writing through ``provider`` — so a
+        repeated query sees new rows at once and a deleted document's chunks
+        are not served from cache for the rest of the TTL (erasure). See
+        :meth:`SearchOrchestrator.invalidate`.
+        """
+        await self.orchestrator.invalidate(collection_name)
 
     async def search(
         self,
@@ -293,6 +305,7 @@ class VectorStoreService:
                     value=document_id,
                     **kwargs,
                 )
+                await self.invalidate_search_cache(collection_name)
                 logger.info(
                     f"Successfully deleted all chunks for document {document_id}"
                 )
@@ -333,6 +346,7 @@ class VectorStoreService:
                     value=list(document_ids),
                     **kwargs,
                 )
+                await self.invalidate_search_cache(collection_name)
             else:
                 logger.warning(
                     "Provider lacks efficient filtered deletion. "

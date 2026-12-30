@@ -109,7 +109,14 @@ class ResilienceConfig(BaseSettings):
 
     # === Bulkhead ===
     bulkhead_max_concurrent: int = Field(
-        default=10, description="Default max concurrent operations"
+        default=10,
+        description=(
+            "Concurrency limit used by baselith.core.resilience.Bulkhead() "
+            "when it is built without max_concurrent. Read only there: the "
+            "framework wraps no call in a Bulkhead, so no request path is "
+            "limited by it and changing it affects only code that builds one "
+            "(a value below 1 is refused)"
+        ),
     )
 
 

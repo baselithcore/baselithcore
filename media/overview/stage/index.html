@@ -1,0 +1,28 @@
+<!doctype html>
+<meta charset="utf-8" />
+<style>
+  @font-face {
+    font-family: Geist;
+    src: url(/node_modules/@fontsource-variable/geist/files/geist-latin-wght-normal.woff2);
+    font-weight: 100 900;
+  }
+  @font-face {
+    font-family: 'Geist Mono';
+    src: url(/node_modules/@fontsource-variable/geist-mono/files/geist-mono-latin-wght-normal.woff2);
+    font-weight: 100 900;
+  }
+  body {
+    margin: 0;
+    background: #000;
+  }
+</style>
+<script type="importmap">
+  {
+    "imports": {
+      "three": "/node_modules/three/build/three.module.js",
+      "three/addons/": "/node_modules/three/examples/jsm/"
+    }
+  }
+</script>
+<canvas id="film"></canvas>
+<script type="module" src="/stage/main.mjs"></script>

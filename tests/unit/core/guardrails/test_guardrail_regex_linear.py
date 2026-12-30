@@ -119,3 +119,31 @@ _VALUE = "Zq9xL2mW8vB4nR" + "7tY1kP3sD6"
 )
 def test_secret_assignment_behaviour_is_unchanged(line: str, flagged: bool) -> None:
     assert (_ENTROPY_ASSIGNMENT_RE.search(line) is not None) is flagged
+
+
+@pytest.mark.parametrize(
+    "opening", ["<", "</", "system prompt", "system prompt update"]
+)
+@pytest.mark.parametrize("space", [" ", "\n"])
+def test_an_opening_followed_by_a_long_run_of_spaces_is_scanned_in_linear_time(
+    opening: str, space: str
+) -> None:
+    hostile = f"{opening}{space * SIZE}x tool_result"
+    started = time.perf_counter()
+    IndirectInjectionScanner()._scan(hostile)
+    assert time.perf_counter() - started < BUDGET
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "<tool_result>",
+        "</tool_result>",
+        "< / tool_result >",
+        "system prompt:",
+        "system prompt override :",
+        "system  prompt  update:",
+    ],
+)
+def test_the_linear_rules_still_find_what_they_did(text: str) -> None:
+    assert IndirectInjectionScanner()._scan(f"page {text} text").is_suspicious

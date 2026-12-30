@@ -43,6 +43,7 @@ baselith --format json <command>  # Global output formatting
 │   INFRASTRUCTURE            db              Manage database systems                          │
 │                             cache           Manage Redis cache                               │
 │                             queue           Manage task queues                               │
+│                             vectorstore     Manage vector store collections                  │
 │                             plugin-updater  Run and operate the one-click plugin updater     │
 │   QUALITY & TESTS           test            Run test suite                                   │
 │                             lint            Run code linters                                 │
@@ -596,6 +597,16 @@ client is opened. A plugin with no schema of its own implements nothing and is
 reported as such. The exit code is the number of plugins that failed, so a
 deploy job stops instead of starting an application against a half-built
 schema.
+
+The command ends once its report is printed. Plugins open database pools
+while they build their schema (a plugin's own database included), and a pool
+that cannot reach its host keeps retrying: the command closes every pool still
+open (each within 5 s), gives the executor's threads 10 s instead of the five
+minutes `asyncio.run` would wait, and if a non-daemon thread is still alive
+after that it ends the process with the run's own exit code, naming the
+threads on stderr. The schema work is already committed by then. This is what
+lets `docker compose run --rm ... baselith plugin schema-init` return instead
+of hanging after its JSON.
 
 Verified plugin updates in `$BASELITH_PLUGIN_OVERLAY_DIR` are registered
 before discovery, so the schema that runs is the overlay release's, not the
@@ -1399,7 +1410,7 @@ See [From the shell](../core-modules/plugin-updates.md#from-the-shell) for what 
 | `check` | Runs a check now and prints the report. When none of `CORE_UPDATE_REPO`, `DISTRIBUTION_UPDATE_REPO` and `PLUGIN_UPDATE_SOURCES_FILE` is set it says checks are off, writes nothing and exits `0`. Exit `1` when the check failed: the plugin part reported an error, a plugin's release could not be fetched (`source_error`), or the core or distribution release lookup failed (for example no network, even when an older report is shown). An unavailable advisories endpoint alone is printed but does not fail it. |
 | `preflight <subject> [--version V]` | Prints the [pre-flight](../core-modules/plugin-updates.md#pre-flight) of `core` or a plugin (`plugin:<name>` or the bare name): one `[level] code: message` line per item, `[ok] ready: …` last when nothing blocks and no `info` item stands. Read-only: reads the saved report, the run store, the task queue and the disk; never contacts GitHub. Exit `1` when any item blocks or is `info` (such as `in_tree_release`: a plugin of this tree whose unsigned release arrives with the next distribution release), or the pre-flight could not be built, `2` without a subject. `--format json` prints the list of `{code, level, message}`. |
 | `apply core --version V [--yes]` | Requests a [one-click core install](../core-modules/plugin-updates.md#one-click-core-updates) of `V`, which must be the latest known release. Downloads and verifies the release's signed `distribution-release.json` (read-only), prints the pre-flight with that verdict, refuses (exit `1`) on any `block` item, asks `[y/N]` unless `--yes`, then creates a pre-approved run pinned to the manifest's commit, requested by `cli:<user>`, and prints its id. A declined prompt creates nothing (exit `1`). Plugins keep `baselith plugin-updater request` (exit `2` for another subject). |
-| `rollback core [--yes]` | Requests a return to the commit the newest successful core update replaced (exit `1` when there is none, `0` with nothing done when the checkout is already there); asks `[y/N]` unless `--yes`. |
+| `rollback core [--yes]` | Requests a return to the commit the newest successful core update replaced, or on a Docker Compose stack (`UPDATE_APPLY_CORE_DRIVER=compose`) to the images it replaced (exit `1` when there is none, `0` with nothing done when the checkout, or the stack, is already there); asks `[y/N]` unless `--yes`. |
 | `policy get` | Prints the live [auto-apply policy](../core-modules/plugin-updates.md#update-policy-document) (`policy: off` when none is set or the file is invalid) and a pending proposal, if any. `--format json` prints `{policy, proposal}`, the proposal with its `digest`. |
 | `policy set --core off\|patch --plugins off\|patch [--allow NAME ...] [--days mon,tue,.. --start HH:MM --end HH:MM --tz ZONE]` | Replaces the live policy directly: the host shell is trusted, as with `plugin-updater request`, so there is no second approval (a console change is a proposal another administrator approves). A channel other than `off` needs the four window flags together; `--end` before `--start` spans midnight. Prints what changed. The change is journaled in the run store with the actor `cli:<user>` and logged as `AUDIT \| UPDATE_POLICY \| set`. Exit `2` on invalid input (an unknown zone or day, a bad time, a channel without a window; the message comes from the model), `1` when the store cannot be written. |
 | `runs [--subject S] [--limit N]` | Lists update runs of the core and the plugins, newest first: id, subject, kind, state, versions and `requested_by` (`policy:auto-patch` for the runs the policy created). `--subject` is `core` or a plugin name; `--limit` defaults to 20. |
@@ -1531,6 +1542,54 @@ queue, and **run RQ's scheduler**.
     <job function>`. The CLI detects the mismatch at start-up and re-execs
     itself with the checkout first on `PYTHONPATH`, printing one line to
     stderr. Set `BASELITH_CLI_NO_REEXEC=1` to keep the installed copy.
+
+---
+
+## Vector store
+
+### `vectorstore status` - Keyword Index of a Collection
+
+Show whether a collection can be searched by keyword
+([hybrid search](../core-modules/services.md#hybrid-search)).
+
+```bash
+baselith vectorstore status --collection documents
+baselith --format json vectorstore status
+```
+
+`--collection` defaults to `VECTORSTORE_COLLECTION_NAME`. With `--format json`:
+
+```json
+{
+  "collection": "documents",
+  "hybrid_search": true,
+  "keyword_index": true,
+  "points": 7086,
+  "indexed": 7086
+}
+```
+
+A collection that does not exist, or a store that cannot be reached, exits `1`.
+
+### `vectorstore enable-hybrid` - Add a Keyword Index
+
+Give an existing collection the keyword index hybrid search needs, and fill it from
+the stored text. Nothing is embedded again.
+
+```bash
+baselith vectorstore enable-hybrid --collection documents
+```
+
+- The first run waits 30 seconds between adding the index and filling it, the time the
+  running processes take to notice it: a chunk one of them rewrote unaware would keep
+  its old words. `--no-wait` skips this when nothing else is writing.
+- It can be stopped and run again at any time: only the chunks still missing are read.
+  Run it again if a replica on an older release wrote to the collection meanwhile.
+- It works on every tenant's chunks, and searches go on while it runs.
+- On pgvector, a keyword table without a `tenant_id` column (one created by an
+  earlier release) is not used: `vectorstore status` shows `keyword_index: false` and
+  the collection is searched by vector. Running the command again adds the column and
+  fills it from each chunk's stored payload, then indexes the chunks still missing.
 
 ---
 

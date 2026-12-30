@@ -238,7 +238,10 @@ wraps the (real, or a test `MockTransport`) transport in
 `resolve_pinned_target` before **every** request that reaches the wire —
 including every redirect hop `httpx` follows internally, which a one-shot
 pre-request check would miss. When the target needs pinning, the transport
-builds a *new* `httpx.Request` with the pinned URL, `Host` header, and
+builds a *new* `httpx.Request` with the pinned URL, the `Host` header the
+original URL implies (the host, plus the port when it is not the scheme's
+default, so a server on `:8443` that builds its own URLs from `Host` still
+names itself correctly), and
 `extensions={"sni_hostname": host}` (TLS SNI + certificate verification stay
 on the original hostname) rather than mutating the request in place, so
 relative redirects — which `httpx` joins against the original

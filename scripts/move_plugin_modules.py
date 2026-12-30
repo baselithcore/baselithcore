@@ -214,7 +214,7 @@ def rewrite_python(path: Path, rm: Remapper, dry_run: bool) -> bool:
         if replacement is None:
             continue
         indent = re.match(r"[ \t]*", lines[node.lineno - 1]).group(0)
-        # keep a trailing comment (``# noqa: E402``) of a single-line statement
+        # keep a trailing comment (an E402 waiver, say) of a single-line statement
         tail = ""
         if node.end_lineno == node.lineno:
             comment = re.search(r"\s+(#.*)$", lines[node.lineno - 1].rstrip("\n"))

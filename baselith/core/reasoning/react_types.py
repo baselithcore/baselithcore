@@ -7,16 +7,20 @@ focused on the loop itself. Every name here is re-exported from
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import inspect
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from baselith.core.orchestration._categories import (
     UNDECLARED_DESTRUCTIVE,
     UndeclaredCategory,
     category_declared,
 )
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from baselith.core.services.llm.tool_calling import ToolCall
 
 
 class StepType(str, Enum):
@@ -79,10 +83,37 @@ class ReActResult:
     hit_limit: bool = False
     error: str | None = None
 
+    def format_trace(self) -> str:
+        """A human-readable representation of the run, for logs and display."""
+        lines = [f"=== ReAct Trace ({self.iterations_used} iterations) ==="]
+        lines += [str(step) for step in self.trace]
+        if self.hit_limit:
+            lines.append(
+                "[WARNING] Iteration limit reached — answer may be incomplete."
+            )
+        lines.append(f"\nFinal Answer: {self.final_answer}")
+        return "\n".join(lines)
+
 
 # The default category: "destructive", undeclared (see baselith.core.orchestration._categories).
 _UndeclaredCategory = UndeclaredCategory
 _UNDECLARED_DESTRUCTIVE: str = UNDECLARED_DESTRUCTIVE
+
+
+class ToolFinder(Protocol):
+    """The searchable tools behind one search tool."""
+
+    async def suggest(self, request: str) -> tuple[str, ...]:
+        """Names worth showing from the start of a run that answers ``request``."""
+        ...
+
+    def loaded(self, observation: str) -> tuple[str, ...]:
+        """Names a search made available, read from what the model was told.
+
+        From the text and not from the search itself: a resumed run replays the
+        recorded text without searching again, and loads the same tools.
+        """
+        ...
 
 
 @dataclass
@@ -102,6 +133,12 @@ class ToolDefinition:
             the most *restrictive* category (``destructive``), so an
             undeclared tool is gated, never silently waved through. Declare
             ``read_only`` explicitly for side-effect-free tools.
+        searchable: Leave the tool out of what the model is shown until a
+            search loads it (:mod:`baselith.core.reasoning.tool_search`).
+        finder: For the tool that finds the searchable ones, what it finds.
+        concurrent: Whether a call may run while other calls of the same turn
+            do. ``None`` (default) means only when the tool is ``read_only``
+            (:mod:`baselith.core.reasoning.tool_ordering`).
     """
 
     name: str
@@ -109,12 +146,26 @@ class ToolDefinition:
     description: str
     parameters: dict[str, Any] | None = None
     category: str = _UNDECLARED_DESTRUCTIVE
+    searchable: bool = False
+    finder: ToolFinder | None = None
+    concurrent: bool | None = None
     #: ``(fn, declared parameters as text, validator)``: the compiled argument
     #: validator and what it was built from (see ``react_schema``). Not part of
     #: the tool's identity, so never compared, shown or passed to ``__init__``.
     _validator_cache: tuple[Any, str | None, Any] | None = field(
         default=None, init=False, repr=False, compare=False
     )
+
+    @classmethod
+    def of(cls, tool: Callable[..., Any] | ToolDefinition) -> ToolDefinition:
+        """``tool`` itself, or a plain callable wrapped with the default category."""
+        if isinstance(tool, ToolDefinition):
+            return tool
+        return cls(
+            name=tool.__name__,
+            fn=tool,
+            description=inspect.getdoc(tool) or tool.__name__,
+        )
 
     def json_schema(self) -> dict[str, Any]:
         """The JSON-Schema object describing this tool's arguments.
@@ -165,9 +216,32 @@ class ToolDefinition:
         return self.category if self.category in ALL_CATEGORIES else DESTRUCTIVE
 
 
+async def suggested_tools(
+    tools: Mapping[str, ToolDefinition], request: str
+) -> tuple[str, ...]:
+    """The searchable tools to show from the start of a run for ``request``."""
+    for definition in tools.values():
+        if definition.finder is not None:
+            return await definition.finder.suggest(request)
+    return ()
+
+
+def loaded_tools(
+    tools: Mapping[str, ToolDefinition], call: ToolCall, observation: str
+) -> tuple[str, ...]:
+    """The searchable tools a finished ``call`` made available to the model."""
+    definition = tools.get(call.name)
+    if definition is None or definition.finder is None:
+        return ()
+    return definition.finder.loaded(observation)
+
+
 __all__ = [
     "ReActResult",
     "StepType",
     "ToolDefinition",
+    "ToolFinder",
     "TraceStep",
+    "loaded_tools",
+    "suggested_tools",
 ]

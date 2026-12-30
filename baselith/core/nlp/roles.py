@@ -74,20 +74,23 @@ def model_encoder(model: Any, role: str) -> Callable[..., Any]:
     return encode
 
 
-async def aencode_query(embedder: Any, sentences: Any, **kwargs: Any) -> Any:
-    """Embed the search side with any embedder, async or sync, off the loop.
+async def aencode(
+    embedder: Any, sentences: Any, role: str = DOCUMENT, **kwargs: Any
+) -> Any:
+    """Embed ``sentences`` for ``role`` with any embedder, async or sync, off the loop.
 
     Args:
         embedder: A :class:`~baselith.core.nlp.models.CachedEmbedder`, a
             :class:`~baselith.core.nlp.lazy.LazyEmbedder`, a sentence-transformers
             model or anything with an ``encode`` method.
-        sentences: One query or a list of them.
+        sentences: One text or a list of them.
+        role: :data:`QUERY` for the search side, :data:`DOCUMENT` for the indexed one.
         **kwargs: Passed to the embedder's method.
 
     Returns:
         Whatever the embedder returns (numpy for the built-in ones).
     """
-    method = model_encoder(embedder, QUERY)
+    method = model_encoder(embedder, role)
     if inspect.iscoroutinefunction(method):
         result = await method(sentences, **kwargs)
     else:
@@ -97,9 +100,15 @@ async def aencode_query(embedder: Any, sentences: Any, **kwargs: Any) -> Any:
     return result
 
 
+async def aencode_query(embedder: Any, sentences: Any, **kwargs: Any) -> Any:
+    """:func:`aencode` for the search side."""
+    return await aencode(embedder, sentences, QUERY, **kwargs)
+
+
 __all__ = [
     "DOCUMENT",
     "QUERY",
+    "aencode",
     "aencode_query",
     "cache_key",
     "model_encoder",

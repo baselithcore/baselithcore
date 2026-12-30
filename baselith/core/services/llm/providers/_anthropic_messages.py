@@ -29,17 +29,18 @@ from baselith.core.services.llm.messages import (
     render_as_prompt,
     to_anthropic,
 )
+from baselith.core.services.llm.model_capabilities import prompt_cache_min_chars
 from baselith.core.services.llm.providers._anthropic_mapping import (
     _PROMPT_CACHE_ENABLED,
     _PROMPT_CACHE_MIN_CHARS,
-    _apply_tool_cache_control,
-    _build_system_param,
+    _build_prefix,
     _to_anthropic_tool_choice,
     _to_anthropic_tools,
 )
 from baselith.core.services.llm.providers._anthropic_request import (
     build_request_kwargs,
     resolve_tool_choice,
+    unthink_forced_tool_choice,
 )
 from baselith.core.services.llm.providers._anthropic_schema import (
     json_schema_format,
@@ -68,6 +69,7 @@ def apply_history_cache_control(
     wire: list[dict[str, Any]],
     *,
     prefix_chars: int = 0,
+    min_chars: int = _PROMPT_CACHE_MIN_CHARS,
 ) -> list[dict[str, Any]]:
     """Mark the end of the conversation with an ephemeral cache breakpoint.
 
@@ -89,6 +91,7 @@ def apply_history_cache_control(
         wire: The Anthropic ``messages`` array.
         prefix_chars: Serialized size of everything that renders *ahead of* the
             messages — the tool block and the system prompt.
+        min_chars: The cacheable minimum for the target model.
 
     Returns:
         list[dict]: The same array, with the final content block of the final
@@ -97,7 +100,7 @@ def apply_history_cache_control(
     if not wire or not _PROMPT_CACHE_ENABLED:
         return wire
     total = prefix_chars + sum(len(str(entry)) for entry in wire)
-    if total < _PROMPT_CACHE_MIN_CHARS:
+    if total < min_chars:
         return wire
     last = wire[-1]
     blocks = last.get("content")
@@ -121,19 +124,21 @@ def _build_create_kwargs(
     kwargs: dict[str, Any],
 ) -> dict[str, Any]:
     """Shape the ``messages.create`` request for one message-API turn."""
-    system_param = _build_system_param(system or kwargs.get("system") or "")
-    tool_entries = (
-        _apply_tool_cache_control(_to_anthropic_tools(tools)) if tools else None
-    )
+    min_chars = prompt_cache_min_chars(model)
     # Everything that renders ahead of the messages counts toward the cacheable
     # minimum; see ``apply_history_cache_control``.
-    prefix_chars = len(str(system_param)) + (
-        sum(len(str(entry)) for entry in tool_entries) if tool_entries else 0
+    tool_entries, system_param, prefix_chars = _build_prefix(
+        _to_anthropic_tools(tools, defer=True) if tools else None,
+        system or kwargs.get("system") or "",
+        min_chars=min_chars,
     )
+    deferred = frozenset(spec.name for spec in tools or () if spec.deferred)
     create_kwargs: dict[str, Any] = {
         "model": model,
         "messages": apply_history_cache_control(
-            to_anthropic(messages), prefix_chars=prefix_chars
+            to_anthropic(messages, deferred=deferred),
+            prefix_chars=prefix_chars,
+            min_chars=min_chars,
         ),
         "system": system_param,
         **build_request_kwargs(model, kwargs),
@@ -143,6 +148,7 @@ def _build_create_kwargs(
         create_kwargs["tool_choice"] = _to_anthropic_tool_choice(
             resolve_tool_choice(model, tool_choice)
         )
+        unthink_forced_tool_choice(create_kwargs)
     if response_format is not None:
         # Merged, not assigned: adaptive thinking may already have put an
         # effort tier in output_config, and a caller may have added keys.

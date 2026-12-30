@@ -1,0 +1,53 @@
+{
+  "id": "resp_parallel",
+  "object": "response",
+  "created_at": 1766000000.0,
+  "model": "gpt-5-2025-08-07",
+  "status": "completed",
+  "error": null,
+  "incomplete_details": null,
+  "instructions": null,
+  "metadata": {},
+  "parallel_tool_calls": true,
+  "temperature": 1.0,
+  "top_p": 1.0,
+  "tool_choice": "auto",
+  "tools": [],
+  "store": false,
+  "output": [
+    {
+      "id": "rs_2",
+      "type": "reasoning",
+      "summary": [],
+      "encrypted_content": "gAAAAB-opaque-reasoning-blob-2"
+    },
+    {
+      "id": "fc_2",
+      "type": "function_call",
+      "status": "completed",
+      "call_id": "call_a",
+      "name": "get_weather",
+      "arguments": "{\"city\": \"Rome\"}"
+    },
+    {
+      "id": "fc_3",
+      "type": "function_call",
+      "status": "completed",
+      "call_id": "call_b",
+      "name": "get_time",
+      "arguments": "{\"tz\": \"Europe/Rome\"}"
+    }
+  ],
+  "usage": {
+    "input_tokens": 150,
+    "input_tokens_details": {
+      "cached_tokens": 0,
+      "cache_write_tokens": 0
+    },
+    "output_tokens": 80,
+    "output_tokens_details": {
+      "reasoning_tokens": 60
+    },
+    "total_tokens": 230
+  }
+}

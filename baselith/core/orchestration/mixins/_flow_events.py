@@ -22,6 +22,7 @@ from typing import Any
 from baselith.core.context import get_tenant_or_default
 from baselith.core.events import EventNames, get_event_bus
 from baselith.core.observability.logging import get_logger
+from baselith.core.orchestration.mixins._context_assembly import _caller_user_id
 
 logger = get_logger(__name__)
 
@@ -78,6 +79,11 @@ def build_flow_completed(
         "run_id": run_id,
         "tenant_id": get_tenant_or_default(),
     }
+    # The caller the flow belonged to, resolved as chat memory resolves it: a
+    # consumer that runs outside the request (the online-eval worker) cannot ask.
+    user_id = _caller_user_id()
+    if user_id:
+        payload["user_id"] = user_id
     if streamed:
         payload["streamed"] = True
     if budget is not None:

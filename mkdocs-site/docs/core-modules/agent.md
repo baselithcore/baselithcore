@@ -43,7 +43,7 @@ result.iterations        # LLM round-trips used
   `ToolDefinition`s are accepted too). The tool loop runs until the model
   answers without tool calls, bounded by `max_iterations`. A sync callable
   runs in a worker thread, every call is bounded by `tool_timeout`, and the
-  calls of one turn overlap — see
+  read-only calls of one turn overlap — see
   [How a tool call runs](#how-a-tool-call-runs).
 - **A real message history** — the loop keeps a
   [neutral `Message` history](messages.md) and only ever appends to it: the
@@ -59,6 +59,11 @@ result.iterations        # LLM round-trips used
   (`baselith/core/services/llm/message_transport.py`), now shared with the
   [ReAct loop](reasoning.md#the-turn-is-a-message-not-a-rebuilt-prompt) —
   same transport, same degradation, no behaviour change on this side.
+- **A user who speaks mid-run** — in a run started through the orchestrator the loop
+  reads [the messages its user sends](orchestration.md#a-message-from-the-user) before
+  each model call, and does not end on an answer given without them while a turn is
+  left. A consumer of `run_events` then sees the text of the held-back answer followed
+  by the final one; `Completed.result` is the final one.
 - **Conversations** — `agent.run(prompt, history=[...])` continues a stored
   conversation: prior `Message`s are sent verbatim before the new prompt
   (the caller's list is never mutated; a history ending on an unanswered
@@ -114,8 +119,9 @@ reach into.
 
 ### Deferred tools
 
-An agent armed with more tools than its model handles well can advertise a
-focused set and reveal the rest on demand:
+A host that knows which tools a request needs can advertise a focused set and reveal
+the rest itself (to let the model look for them, see
+[Tools found by searching](#tools-found-by-searching)):
 
 ```python
 agent = Agent(tools=[weather, stocks, find_tools])
@@ -128,9 +134,185 @@ agent.reveal_tools(["stocks"])         # from inside a tool: advertised from the
   through the same chokepoint) but leaves them out of the tool specs; unknown
   names are ignored. `tool_names` still lists every tool.
 - `reveal_tools(names)` advertises deferred tools again and returns the names
-  it newly revealed. The loop rebuilds the specs on every round trip, so a tool
-  that reveals others (a "find tools" meta-tool) changes the very next model
+  it newly revealed. The loop checks the shown set before every round trip, so a
+  tool that reveals others (a "find tools" meta-tool) changes the very next model
   call of the same run.
+- **The specs are rebuilt only when the shown set changes**: the set of deferred
+  tools is different (a tool revealed by `reveal_tools` or by a tool search), or
+  a tool object was replaced. On every other round trip the loop sends the list
+  it built before, without inferring each tool's schema again, so the tool
+  definitions are byte-identical from one turn to the next. A provider's prompt
+  cache needs exactly that.
+- **Resume.** Under a [checkpoint](#how-a-tool-call-runs) the tools a call
+  revealed are stored with the record of that call (a `revealed` list beside the
+  observation; a call that revealed nothing stores exactly what it stored
+  before). A resumed run replays the call without running its body, and reveals
+  the same tools again before it builds the next turn, so each replayed turn is
+  offered the tool set it was offered the first time and finds its recorded
+  answer. A checkpoint written before reveals were stored has no such list: the
+  first resume of such a run takes the old path: the turn after the reveal
+  misses its record and the run goes live from there.
+
+!!! warning "A tool list that changes during a run costs you the prompt cache"
+    The tool definitions sit at the head of the prompt a provider caches, so
+    revealing a tool between two turns of one conversation changes that head and
+    invalidates the cache for everything after it: every later turn is paid at
+    the uncached price. On models that carry thinking blocks from turn to turn
+    (Anthropic's extended thinking with preserved thinking), editing `tools`
+    mid-conversation can also invalidate the thinking that follows and the
+    provider may reject the request. Keep the tool set constant while a run is in
+    flight where you can: choose the advertised set before `run` (per request,
+    from the task) with `defer_tools`, and treat `reveal_tools` as the exception
+    for a model that cannot cope with the whole list, not as the default way to
+    shrink it.
+
+### Tools found by searching
+
+With several MCP servers mounted, the definitions of every tool travel with every
+model call: they cost tokens each time, and a model picks worse among many. Mark the
+tools a run rarely needs as searchable, and the model gets one tool, `search_tools`,
+in their place:
+
+```python
+from baselith.core.agent import Agent
+from baselith.core.nlp import LazyEmbedder, get_embedder
+from baselith.core.reasoning.tool_search import search_tool, searchable
+
+# Ranked by keyword: nothing to configure.
+agent = Agent(tools=[answer_faq, *searchable(everything_else)])
+
+# Ranked by meaning: also finds a tool for a request in another language.
+hidden = searchable(everything_else)
+embedder = LazyEmbedder(get_embedder, None)   # the vector store's model
+agent = Agent(tools=[answer_faq, *hidden, search_tool(hidden, embedder)])
+```
+
+- **Before the first model call** the tools that fit the request best (eight at most)
+  are found and, on a provider that cannot defer tools itself, shown from the start.
+  Most requests need no search at all.
+- **A search loads eight tools at most.** They can be called from the next model call
+  on. A tool named exactly in the query comes first.
+- **Choose the ranking by who writes.** By keyword a request only finds a tool whose
+  name, description or argument names share a word with it, so an Italian request over
+  English descriptions finds little. By meaning it does. When the embedder fails, that
+  search is by keyword and `tool_search_embedder_failed` is logged.
+- **Claude 4.5 and later** defer tools natively: every definition is sent with
+  `defer_loading` and a search result refers to the tools it found. The tool list never
+  changes, so the prompt cache and the thinking blocks tied to it stay valid. Keep one
+  tool always shown; `search_tools` counts.
+- **Any other provider** is sent the visible tools, then the suggested ones, then the
+  loaded ones in the order they were loaded. A load changes the head of the prompt, so
+  the call after it misses the prompt cache once.
+- **Resume and failover** need nothing. What was loaded is part of the conversation
+  (`ToolResultBlock.loaded_tools`), so a resumed run, or a fallback provider that takes
+  over half-way, is offered the same tools.
+
+`ToolDefinition(searchable=True)` marks a single tool. A tool of your own that finds
+others can take the place of `search_tools`: give it a `finder` with the two methods of
+`ToolFinder` (`baselith/core/reasoning/react_types.py`).
+
+Measured on a catalogue of 95 tools with 30 requests, three runs each, over the typed
+agent. The figure is how often the first tool called, searches aside, was a right one:
+
+| Model (local) | Requests in | All tools shown | By keyword | By meaning (`bge-m3`) |
+|---|---|---|---|---|
+| `qwen2.5:3b` | English | 77% | 88% | **97%** |
+| `qwen2.5:3b` | Italian | 64% | 28% | **88%** |
+| `qwen2.5:7b-instruct` | English | **98%** | 88% | 94% |
+| `qwen2.5:7b-instruct` | Italian | 83% | 52% | **88%** |
+| Input tokens per request | | 4,660 | 550 to 760 | 650 to 670 |
+
+The number of tools per search was chosen on these same requests, so expect a little
+less on others, and measure on yours. The native path of Claude has been tested against
+the documented request format, not against the live API.
+
+!!! warning "Hidden is not forbidden"
+    A searchable tool still runs when it is called by name, through the same approval
+    gate, contract and budget as any other. To forbid a tool, use a contract or an
+    autonomy policy. Two consequences: a contract with `allowed_tools` must list
+    `search_tools`, or every search is refused; and a search is a tool call, so it
+    counts against `max_iterations` and `max_tool_calls`.
+
+Prefer this to `defer_tools` / `reveal_tools` for a large catalogue. Those remain for a
+host that decides by itself what to show.
+
+### Agents as tools
+
+`agent_tool` turns an agent into a tool another agent can call, so a planner can
+hand a sub-task to a specialist that has its own prompt, tools and limits:
+
+```python
+from baselith.core.agent import Agent
+from baselith.core.agent.as_tool import agent_tool
+
+researcher = Agent(system_prompt="You research.", tools=[search])
+planner = Agent(
+    tools=[agent_tool(researcher, name="researcher", description="Research a topic.")]
+)
+await planner.run("Summarise the state of the art in X")
+```
+
+Nothing changes for an agent that does not use it, and the module is not imported
+by `baselith.core.agent` (import it from `baselith.core.agent.as_tool`). The
+calling model sees one tool taking a `task` string and an optional `context`
+string (pass `input_schema=` for another shape). The wrapper is an ordinary tool:
+arguments are validated, the call goes through the approval gate, the ledger and
+a checkpoint step like any other, and the nested agent's answer reaches the
+model once, inside the usual untrusted-output envelope. The model cannot choose
+the tenant or the principal; the nested run inherits both.
+
+- **The category is derived, never assumed.** The wrapper's autonomy category is
+  the most restrictive of the nested agent's tools (`read_only` < `mutating` <
+  `external_side_effect` < `self_modify` < `destructive`; an agent with no tools
+  is `read_only`). A tool nobody declared counts as `destructive` and keeps the
+  wrapper undeclared, like a plain callable. `category=` may raise it; lowering
+  it below that raises `ValueError` unless `allow_lower_category=True`, because
+  a lowered wrapper skips approvals its own tools would need. An agent built
+  with `autonomy_policy=None` (its tools run ungated) is refused unless
+  `allow_ungated=True`.
+- **Several specialists at once.** Read-only ones asked for in the same turn work at the
+  same time. One that has effects, or tools of undeclared category, works alone unless
+  you pass `concurrent=True` ([Which calls overlap](#which-calls-overlap)).
+- **Depth and cycles are bounded.** An agent that is already running higher up
+  the call chain is refused (`agent_cycle`; calling itself included), and so is
+  a chain more than `max_depth` agents deep below the one that started the run
+  (`agent_depth_exceeded`). `max_depth` defaults to `3` and is capped by the
+  deployment setting `ORCHESTRATOR_AGENT_TOOL_MAX_DEPTH` (default `3`), so a
+  plugin cannot raise it past the operator's limit. Both refusals reach the
+  calling model as a tool error it can act on, not as an exception.
+- **One budget.** The nested run charges the budget it runs under (the
+  request's, or the calling agent's) once, plus any `loop_limits` of its own.
+  When the nested agent's *own* cap runs out the calling model is told and the
+  run goes on; when the enclosing budget is the one that ran out the run ends
+  with `BudgetExceededError`, as it would for any other tool.
+- **A pause in the nested run pauses the whole run.** If the nested agent
+  reaches an approval gate the exception is `ApprovalPendingError` of the *outer*
+  run, whose checkpoint stays `awaiting_approval` (see [run control raised by a
+  tool](#how-a-tool-call-runs)). After the decision the resumed run replays the
+  nested agent's recorded turns and tool calls instead of paying for them again.
+- **Durable under a checkpoint.** The nested agent runs under a child
+  [checkpoint scope](orchestration.md#durable-resume-of-the-typed-agent) of the
+  call (inside a request that has an ambient checkpoint but a parent that is
+  not itself checkpointed, under a child of that one), so a resume replays a
+  finished nested run as one recorded observation and a half-finished one up to
+  its last recorded step. Two identical calls in one run keep separate scopes.
+- **The approval policy it follows is the one around it.** Inside an
+  orchestrated request that is the request's policy, as for any agent a handler
+  builds. For a *standalone* parent that carries its own `autonomy_policy` (and
+  its own channel or checkpoint), the parent publishes them for the duration of
+  its tool calls so the nested agent is gated by the same policy instead of
+  falling back to the destructive-tool guard. The tool contract the parent
+  answers to (its own, when a host gave it one, else the one it inherited) is
+  handed down the same way, with or without a policy, and also inside a
+  request: the nested agent answers to it unless it carries a contract of its
+  own. A parent with neither a policy nor a contract publishes nothing, and an
+  agent that nests by hand (calling `agent.run` inside a tool body) is
+  unchanged.
+
+The calling agent's `tool_timeout` (120 s by default) bounds one nested run
+from start to finish; raise it for a nested agent that takes several model turns.
+Nested agents are not exposed to the model as a catalogue: each one is a tool you
+list on purpose.
 
 ## What `run()` raises
 
@@ -148,6 +330,12 @@ The last two are new failure modes for callers that previously only had to handl
 validation and iteration exhaustion. Both come from the shared enforcement
 chokepoint (`baselith.core.orchestration.enforcement`), so an `Agent` embedded in an
 orchestrated request is subject to exactly the same caps as any other path.
+
+`ApprovalPendingError`, `BudgetExceededError` and `CheckpointConflictError` also
+leave `run()` when a **tool body** raises one (a nested agent that paused for
+approval, a plugin that spent past the request's budget): they steer the run, so
+the model is not told the tool "failed" and asked to retry. Any other exception
+a tool raises is still an error observation the model can read.
 
 !!! note "Effectful tools are deduplicated by default now"
     `tool_ledger=None` used to mean *no ledger at all*, so a typed agent re-ran
@@ -186,7 +374,9 @@ orchestrated request is subject to exactly the same caps as any other path.
     no durable ledger configured — and continues from the first turn that was
     never recorded. A replayed turn charges no cost or tokens (it still counts
     as an iteration). `run_id` defaults to the checkpoint's. Turns run their
-    calls sequentially in this mode. Without a checkpoint nothing changes.
+    calls sequentially in this mode. The tools a call revealed
+    ([deferred tools](#deferred-tools)) are replayed with it. Without a
+    checkpoint nothing changes.
 
 ## Safe defaults for a standalone run
 
@@ -247,7 +437,14 @@ runs inside it reads them, so a plugin handler that builds
   `_human_intervention` / `_checkpoint` win over the request's;
 - the destructive-tool guard above stays armed whenever the agent finds **no**
   policy, so a nested agent is never less guarded than the same agent
-  standalone.
+  standalone;
+- the request's **tool contract** (`contract_validator`: `allowed_tools`,
+  `must_not`) is inherited whatever policy the agent carries, its own, the
+  request's or an explicit `None`: a tool the request may not call is refused
+  for the nested agent too, or building an agent would be a way around the
+  list. An agent a host gave a contract of its own (`agent._contract_validator`)
+  answers to that one and not to the request's. A request with no contract
+  changes nothing.
 
 To restore the old behaviour for a deployment, run the orchestrator at a looser
 level (`AutonomyPolicy(level=AutonomyLevel.FULLY_AUTONOMOUS)`), or construct
@@ -324,15 +521,46 @@ the [ReAct executor](reasoning.md#concurrent-multi-tool-turns) already had:
   a tool cannot outlive the request whose answer it is computing. An elapsed
   deadline comes back to the model as a failed `tool_result` and the loop
   continues: the call failed, not the run.
-- **Overlapped.** When one turn carries several tool calls, the model emitted
-  all of them before seeing any result, so they are independent by
-  construction. The approved ones run concurrently under a semaphore of
-  `MAX_PARALLEL_TOOL_CALLS = 8` (`baselith/core/reasoning/react_tools.py`), so the turn
-  costs the slowest call instead of the sum. Each result is written back at
+- **Overlapped where that is safe.** Read-only calls next to each other in a turn
+  run concurrently under a semaphore of `MAX_PARALLEL_TOOL_CALLS = 8`
+  (`baselith/core/reasoning/react_tools.py`), so a turn of lookups costs the slowest
+  call instead of the sum. A call that can change something runs alone, after the
+  calls before it and before the calls after it: see
+  [Which calls overlap](#which-calls-overlap). Each result is written back at
   the index of the call that produced it, so the `tool_result` blocks stay in
   the order the model asked regardless of completion order. The first call to
   fail hard (not a tool error, which is an observation, but a failure of the
   runtime around it) cancels the others and the turn waits for them to stop.
+
+### Which calls overlap
+
+A model that asks for `write_file` and then `read_file` in one turn means them in that
+order. Overlapped, the read returned the file as it was before the write.
+
+| The tool | In a turn with several calls |
+| --- | --- |
+| `category="read_only"` | Overlaps with the read-only calls next to it |
+| Any other category, or none declared | Runs alone, in the order the model asked |
+| `concurrent=True` | Overlaps, whatever its category |
+| `concurrent=False` | Runs alone, read-only or not |
+
+A plain function passed in `tools=[...]` declares no category, so it runs alone. If it only
+reads, say so:
+
+```python
+from baselith import Agent, ToolDefinition
+
+Agent(tools=[
+    ToolDefinition("get_order", get_order, "Read an order.", category="read_only"),
+    # Effectful, but two calls never touch the same thing:
+    ToolDefinition("send_email", send_email, "Send an email.", concurrent=True),
+])
+```
+
+`concurrent` changes only when a call runs. The approval, budget and ledger rules still
+follow `category`. `ORCHESTRATOR_ORDERED_TOOL_CALLS=false` brings back the earlier
+behaviour for the whole deployment: every call of a turn overlaps. The rule lives in
+`baselith/core/reasoning/tool_ordering.py` and is shared with the ReAct loop.
 
 !!! info "Under a checkpoint the calls overlap with `ORCHESTRATOR_DURABLE_PARALLEL`"
     A durable run executes the calls of a turn one at a time by default (3
@@ -353,6 +581,19 @@ the [ReAct executor](reasoning.md#concurrent-multi-tool-turns) already had:
     later tool in the same turn has already run its side effect. Unknown-tool
     and denial observations are filled in at their own index.
 
+!!! warning "Behaviour change: run control raised inside a tool stops the run"
+    A tool whose body raises `ApprovalPendingError`, `BudgetExceededError` or
+    `CheckpointConflictError` used to have it turned into an `is_error`
+    observation: the run carried on, the model was told to try something else,
+    and the next recorded step wrote `running` over the persisted
+    `awaiting_approval`. These three now propagate out of the loop exactly as
+    they do when the gate raises them: the checkpoint keeps its pause, the call
+    is not recorded as done (the resume runs it), and the idempotency-ledger
+    claim of an effectful call is released so the resume is not told it is still
+    in flight. A tool that wants to report such a condition to the model rather
+    than stop the run catches it and returns a failed `SkillResult` itself. The
+    ReAct loop follows the same rule ([Reasoning](reasoning.md#gated-tool-execution)).
+
 !!! note "Ledger keys do not depend on completion order — or on position"
     Each call draws its occurrence (how many identical calls the run already
     requested) in emission order, before anything executes, so overlapping the
@@ -365,6 +606,52 @@ the [ReAct executor](reasoning.md#concurrent-multi-tool-turns) already had:
     for it. The agent stops waiting and reports the timeout, and bounding the
     work itself — a client-side timeout on your HTTP call, say — stays the
     tool's job.
+
+### Reading the part of an output that was cut
+
+A tool output longer than `BASELITH_TOOL_OUTPUT_MAX_CHARS` (default `8000`) reaches the
+model as its start and its end. If the answer was in the middle, calling the tool again
+returns the same two pieces. Give the agent `tool_output_reader()` and the whole text is
+kept while the run lasts:
+
+```python
+from baselith import Agent, tool_output_reader
+
+Agent(tools=[fetch_report, tool_output_reader()])
+```
+
+A cut output then carries a note with a reference, and the model calls `read_tool_output`
+with that reference and either `find` (the passages containing a text) or `offset` (read on
+from a position). Without the tool nothing is kept and nothing changes.
+
+- **It belongs to one run.** The text stays in memory with the run that produced it.
+  Another run, a nested agent or another tenant cannot read it. After a restart, the
+  resumed run is told the text is gone and calls the original tool again.
+- **It is bounded**: 2 million characters for one output, 8 million for the run. The
+  oldest output is dropped first.
+- **It is still untrusted.** What is read back is scanned and put in the untrusted-output
+  envelope like any tool result. The full text is scanned once, the first time it is
+  read, on the tool pool, so a very long output does not hold up other requests.
+- An agent with a tool contract must list `read_tool_output` in `allowed_tools`.
+
+The model decides whether to look, and a small one often does not. On questions whose
+answer was in the part cut out, `qwen2.5:7b-instruct` found it in about one run in four;
+in the others it said the answer was not there. Without the tool it never found it. Test
+it with the model you deploy, and raise `BASELITH_TOOL_OUTPUT_MAX_CHARS` or make the tool
+return less when the answer must not be missed.
+
+### A conversation too long for the model
+
+When a provider refuses a request because the conversation does not fit the model, the
+client raises `LLMContextOverflowError`. The loop then shortens the conversation and sends
+it again, up to three times: older messages first, then the middle of the newest tool
+results. The prompt is never shortened. When nothing more can be saved, the error leaves
+`run()`.
+
+A durable run records how often a turn was shortened, so a resumed run rebuilds the same
+conversation. The ReAct native loop does the same; the text-parsed loop does not. See
+[Services › error taxonomy](services.md#a-conversation-that-does-not-fit) for which
+provider errors are recognised.
 
 ### Tool hooks on a typed agent
 

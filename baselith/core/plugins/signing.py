@@ -174,8 +174,9 @@ def load_trust_roots(plugin_name: str | None = None) -> list[str]:
 
 def is_signature_required() -> bool:
     """Whether ``BASELITH_REQUIRE_PLUGIN_SIGNATURES`` is set to a truthy value."""
-    raw = os.environ.get(_REQUIRE_ENV, "").strip().lower()
-    return raw in ("1", "true", "yes", "on")
+    from baselith.core.utils.env_flags import env_bool
+
+    return env_bool(_REQUIRE_ENV, False)
 
 
 def _report_rejected_signer(

@@ -117,6 +117,26 @@ class TestIterSettings:
         assert "GIZMO_PIN_LENGTH" in names  # one link down
         assert "GIZMO_BOOTSTRAP_EMAIL" in names  # two links down
 
+    def test_a_response_model_named_like_a_settings_class_is_not_one(self, repo):
+        """Class names repeat across modules; a base is the one its module defines.
+
+        A route's response model called ``MemorySettings`` shared its name with
+        a settings class elsewhere, and the reference page listed the fields of
+        its subclass as required environment variables nothing reads.
+        """
+        routes = repo / "baselith" / "plugins" / "gadget"
+        routes.mkdir(parents=True)
+        (routes / "api.py").write_text(
+            '"""Gadget routes."""\n\n'
+            "from pydantic import BaseModel\n\n\n"
+            "class WidgetConfig(BaseModel):\n    paused: bool\n\n\n"
+            "class WidgetView(WidgetConfig):\n    active: bool\n"
+        )
+        names = {setting.env for setting in iter_settings(repo)}
+
+        assert "ACTIVE" not in names and "PAUSED" not in names
+        assert "WIDGET_HOST" in names  # the real settings class is still found
+
     def test_alias_choices_keep_the_prefixed_name_first(self, repo):
         setting = next(s for s in iter_settings(repo) if s.env == "WIDGET_API_KEY")
 

@@ -5,15 +5,18 @@ Uses an in-memory fake implementing the Redis surface the DLQ relies on
 """
 
 import json
+import traceback
 import types
 
 import pytest
+from rq.exceptions import AbandonedJobError
 
 from baselith.core.task_queue.dead_letter import (
     DeadLetterError,
     DeadLetterQueue,
     DeadLetterRecord,
     dead_letter_handler,
+    job_killed_handler,
 )
 
 
@@ -258,3 +261,74 @@ class TestHandler:
         job = _fake_job()
         # Must swallow internal errors and still return True.
         assert dead_letter_handler(job, ValueError, ValueError("x"), None) is True
+
+
+class TestKilledJobs:
+    """A killed process raises nothing: RQ reports only how it ended."""
+
+    @pytest.fixture
+    def recorded(self, monkeypatch):
+        calls = []
+
+        class _DLQ:
+            def record(self, job, error, tb):
+                calls.append((error, tb))
+
+        monkeypatch.setattr(
+            "baselith.core.task_queue.dead_letter.get_dead_letter_queue", lambda: _DLQ()
+        )
+        return calls
+
+    @pytest.mark.parametrize(
+        ("wait_status", "expected"),
+        [
+            (9, "was killed by SIGKILL (often out of memory)"),
+            (11, "was killed by SIGSEGV"),
+            (100, "was killed by signal 100"),  # no such name on any platform
+            (3 << 8, "exited with code 3"),
+            (None, "past the job's time limit"),
+        ],
+    )
+    def test_the_record_says_how_the_process_ended(
+        self, recorded, wait_status, expected
+    ):
+        job = _fake_job()
+        job.retries_left = None
+
+        job_killed_handler(job, 4242, wait_status, None)
+
+        [(error, trace)] = recorded
+        assert expected in error
+        assert "JobKilledError" in trace
+
+    def test_a_killed_job_with_retries_left_is_not_recorded(self, recorded):
+        job = _fake_job()
+        job.retries_left = 1
+
+        job_killed_handler(job, 4242, 9, None)
+
+        assert recorded == []
+
+    def test_an_abandoned_job_is_recorded_without_a_traceback_object(self, recorded):
+        """rq 2 passes its own frames where a traceback belongs."""
+        job = _fake_job()
+        job.retries_left = None
+
+        dead_letter_handler(
+            job, AbandonedJobError, AbandonedJobError(), traceback.extract_stack()
+        )
+
+        [(error, _)] = recorded
+        assert error == "AbandonedJobError"
+
+    def test_a_raised_exception_keeps_its_traceback(self, recorded):
+        job = _fake_job()
+        job.retries_left = None
+        try:
+            raise ValueError("nope")
+        except ValueError as exc:
+            dead_letter_handler(job, ValueError, exc, exc.__traceback__)
+
+        [(error, trace)] = recorded
+        assert error == "nope"
+        assert "test_a_raised_exception_keeps_its_traceback" in trace

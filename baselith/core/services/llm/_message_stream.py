@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from baselith.core.services.llm._deadline import stream_within_deadline
 from baselith.core.services.llm._fallback_support import fatal_exception_types
+from baselith.core.services.llm._provider_call import stream_in_provider_slot
 from baselith.core.services.llm.errors import safe_error_text
 from baselith.core.services.llm.exceptions import (
     LLMProviderError,
@@ -93,8 +94,11 @@ async def stream_attempt(
     final: LLMResult | None = None
     inner = cast(
         "AsyncGenerator[Any, None]",
-        service.provider.generate_messages_stream(  # type: ignore[attr-defined]
-            messages, model, **kwargs
+        stream_in_provider_slot(
+            service,
+            lambda: service.provider.generate_messages_stream(  # type: ignore[attr-defined]
+                messages, model, **kwargs
+            ),
         ),
     )
     outer = cast("AsyncGenerator[Any, None]", stream_within_deadline(inner))

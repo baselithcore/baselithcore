@@ -39,8 +39,10 @@ from baselith.core.config.mcp import MCPConfig, MCPServerSpec, get_mcp_config
 from baselith.core.config.memory import (
     MemoryRuntimeConfig,
     SupermemoryConfig,
+    UserMemoryConfig,
     get_memory_runtime_config,
     get_supermemory_config,
+    get_user_memory_config,
 )
 from baselith.core.config.orchestration import (
     OrchestrationConfig,
@@ -130,6 +132,7 @@ __all__ = [
     "VoiceConfig",
     "WebhookConfig",
     "KnowledgeApiConfig",
+    "UserMemoryConfig",
     "WorkflowsConfig",
     "WorldModelConfig",
     "evaluation_config",
@@ -169,6 +172,7 @@ __all__ = [
     "get_voice_config",
     "get_webhook_config",
     "get_knowledge_config",
+    "get_user_memory_config",
     "get_workflows_config",
     "get_world_model_config",
     "is_production_env",

@@ -6,7 +6,10 @@ timeout policy and failing loudly when a required credential is absent.
 
 from __future__ import annotations
 
+import json
 from typing import Any
+
+from pydantic import SecretStr
 
 from baselith.core.services.llm.exceptions import LLMProviderError
 from baselith.core.services.llm.interfaces import LLMProviderProtocol
@@ -21,6 +24,58 @@ from baselith.core.services.llm.interfaces import LLMProviderProtocol
 # The consequence for tests: patch a provider where it is *defined*
 # (``baselith.core.services.llm.providers.openai_provider.OpenAIProvider``), not as an
 # attribute of this module, which no longer has one.
+
+
+def _anthropic_betas(config: Any) -> list[str]:
+    """``LLM_ANTHROPIC_BETAS`` as a list; empty for anything that is not one.
+
+    Only a real list counts: a test-double config answers every attribute with
+    a truthy object, and that must not become a beta header.
+    """
+    raw = getattr(config, "anthropic_betas", None)
+    if not isinstance(raw, list | tuple):
+        return []
+    return [str(beta).strip() for beta in raw if str(beta).strip()]
+
+
+def _parse_header_object(raw: SecretStr | str) -> dict[str, str] | None:
+    """Decode the header JSON; ``None`` when it is not an object of strings.
+
+    Its own frame so the decoded text (which may be a credential) is never a
+    local of the frame that raises the error a traceback or Sentry reports.
+    """
+    text = raw.get_secret_value() if isinstance(raw, SecretStr) else raw
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or not all(
+        isinstance(name, str) and name.strip() and isinstance(value, str)
+        for name, value in data.items()
+    ):
+        return None
+    return data
+
+
+def _anthropic_extra_headers(config: Any) -> dict[str, str]:
+    """``LLM_ANTHROPIC_EXTRA_HEADERS`` decoded; empty when unset.
+
+    Raises:
+        LLMProviderError: The value is not a JSON object of string header
+            values. The message never quotes the value: it may be a credential.
+    """
+    raw = getattr(config, "anthropic_extra_headers", None)
+    if not isinstance(raw, SecretStr | str):
+        return {}
+    if not (raw.get_secret_value() if isinstance(raw, SecretStr) else raw).strip():
+        return {}
+    headers = _parse_header_object(raw)
+    if headers is None:
+        raise LLMProviderError(
+            "LLM_ANTHROPIC_EXTRA_HEADERS must be a JSON object of string header "
+            'values, e.g. {"X-Route": "team-a"}'
+        )
+    return headers
 
 
 def create_provider(config: Any) -> LLMProviderProtocol:
@@ -45,9 +100,24 @@ def create_provider(config: Any) -> LLMProviderProtocol:
     if config.provider == "openai":
         if not api_key_str:
             raise LLMProviderError("OpenAI API key is required")
-        from baselith.core.services.llm.providers.openai_provider import OpenAIProvider
+        # ``LLM_OPENAI_API`` picks the wire API; only the exact value
+        # ``responses`` leaves Chat Completions (a test-double config answers
+        # every attribute with a truthy object, and must not switch it).
+        openai_cls: type[Any]
+        if getattr(config, "openai_api", "chat") == "responses":
+            from baselith.core.services.llm.providers.openai_responses_provider import (
+                OpenAIResponsesProvider,
+            )
 
-        return OpenAIProvider(
+            openai_cls = OpenAIResponsesProvider
+        else:
+            from baselith.core.services.llm.providers.openai_provider import (
+                OpenAIProvider,
+            )
+
+            openai_cls = OpenAIProvider
+
+        provider: LLMProviderProtocol = openai_cls(
             api_key=api_key_str,
             request_timeout=request_timeout,
             connect_timeout=connect_timeout,
@@ -56,6 +126,7 @@ def create_provider(config: Any) -> LLMProviderProtocol:
             base_url=getattr(config, "api_base", None),
             reasoning_effort=getattr(config, "openai_reasoning_effort", None),
         )
+        return provider
     elif config.provider == "ollama":
         from baselith.core.services.llm.providers.ollama_provider import OllamaProvider
 
@@ -116,6 +187,9 @@ def create_provider(config: Any) -> LLMProviderProtocol:
             aws_region=getattr(config, "anthropic_aws_region", None),
             vertex_project=getattr(config, "anthropic_vertex_project", None),
             vertex_region=getattr(config, "anthropic_vertex_region", None),
+            # Empty by default: the stable endpoint, no beta or extra header.
+            betas=_anthropic_betas(config),
+            extra_headers=_anthropic_extra_headers(config),
         )
     elif config.provider == "gemini":
         if not api_key_str:

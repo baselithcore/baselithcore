@@ -11,6 +11,7 @@ already triggered the synthetic registration.
 
 from __future__ import annotations
 
+import subprocess
 import sys
 import types
 from pathlib import Path
@@ -32,7 +33,7 @@ def plugin_tree(tmp_path: Path) -> Path:
 def _restore_sys_modules():
     saved = {
         name: sys.modules.get(name)
-        for name in ("plugins", "baselith.plugins.sample_plugin")
+        for name in ("baselith.plugins", "baselith.plugins.sample_plugin")
     }
     saved_attr = getattr(sys.modules.get("baselith.plugins"), "sample_plugin", None)
     yield
@@ -78,3 +79,44 @@ def test_existing_parent_is_not_replaced(plugin_tree: Path) -> None:
     assert sys.modules["baselith.plugins"] is sentinel
     assert sentinel.MARKER == "original"  # type: ignore[attr-defined]
     assert sentinel.sample_plugin is sys.modules["baselith.plugins.sample_plugin"]  # type: ignore[attr-defined]
+
+
+def test_loading_from_another_directory_first_keeps_the_bundled_plugins(
+    plugin_tree: Path,
+) -> None:
+    """In a fresh process: here some earlier test has imported the real package.
+
+    A stand-in package that only knew the other directory hid every bundled
+    plugin and the core shims pointing at them.
+    """
+    script = f"""
+import importlib, pathlib, sys
+from baselith.core.plugins._module_paths import ensure_parent_packages
+assert "baselith.plugins" not in sys.modules
+ensure_parent_packages("sample_plugin", pathlib.Path({str(plugin_tree)!r}))
+import baselith.plugins.goals
+import baselith.core.doc_sources.web
+from baselith.plugins.sample_plugin import VALUE
+assert VALUE == "from-init"
+assert sys.modules["baselith.plugins"].__file__
+"""
+    done = subprocess.run(
+        [sys.executable, "-B", "-c", script], capture_output=True, text=True
+    )
+    assert done.returncode == 0, done.stderr[-2000:]
+
+
+def test_a_core_without_bundled_plugins_gets_a_stand_in(
+    plugin_tree: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def missing(name: str) -> types.ModuleType:
+        raise ModuleNotFoundError(f"No module named {name!r}", name=name)
+
+    monkeypatch.delitem(sys.modules, "baselith.plugins", raising=False)
+    monkeypatch.setattr(
+        "baselith.core.plugins._module_paths.importlib.import_module", missing
+    )
+
+    ensure_parent_packages("sample_plugin", plugin_tree)
+
+    assert list(sys.modules["baselith.plugins"].__path__) == [str(plugin_tree.parent)]

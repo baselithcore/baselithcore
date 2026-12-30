@@ -19,19 +19,20 @@ Two independent switches:
 
 from __future__ import annotations
 
-import os
 from typing import Any
 
 _ENABLED_ENV = "BASELITH_OPENINFERENCE_ENABLED"
 _CONTENT_ENV = "BASELITH_OPENINFERENCE_CAPTURE_CONTENT"
-_TRUTHY = ("1", "true", "yes", "on")
 
 #: Cap on captured prompt/completion text per span attribute.
 MAX_CONTENT_CHARS = 4096
 
 
 def _flag(name: str) -> bool:
-    return os.environ.get(name, "").strip().lower() in _TRUTHY
+    # Lazy: ``baselith.core.utils`` sits on a less stable tier than this package.
+    from baselith.core.utils.env_flags import env_bool
+
+    return env_bool(name, False)
 
 
 def openinference_enabled() -> bool:

@@ -85,7 +85,16 @@ class TestMCPServerSpec:
         assert spec.args == []
         assert spec.env == {}
         assert spec.url is None
-        assert spec.autonomy_category == "read_only"
+        # Left out, a server's tools are gated: only a declared server reads freely.
+        assert spec.autonomy_category == "destructive"
+
+    def test_an_unknown_category_is_refused_at_load(self) -> None:
+        from baselith.core.config.mcp import AUTONOMY_CATEGORIES
+        from baselith.core.orchestration.autonomy import ALL_CATEGORIES
+
+        assert AUTONOMY_CATEGORIES == ALL_CATEGORIES
+        with pytest.raises(ValueError, match="autonomy_category"):
+            MCPServerSpec(command="python", autonomy_category="readonly")
 
     def test_url_only_is_valid(self) -> None:
         spec = MCPServerSpec(url="https://example.com/mcp")

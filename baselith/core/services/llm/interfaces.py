@@ -133,6 +133,10 @@ class MessageCapableProvider(Protocol):
     # which cannot carry tool-call correlation, ``is_error`` or thinking
     # blocks.
     supports_messages: bool
+    # Optional, by absence False: ``supports_deferred_tools(model) -> bool``, for a
+    # provider that keeps ``LLMToolSpec.deferred`` tools hidden by itself and shows
+    # those a tool result names in ``loaded_tools``. Every other provider is only
+    # handed the tools to show (see ``deferred_tools.tools_for_turn``).
 
     async def generate_messages(
         self,

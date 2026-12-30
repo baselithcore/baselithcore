@@ -56,6 +56,13 @@ To use the Reasoning Agent in your application:
 
 This plugin can be extended by providing it with custom `tools` (passed into the `solve()` method). By default, it attempts to use the `SandboxService` to run and verify code snippets during its reasoning steps.
 
+## Answer
+
+`ReasoningFlowHandler` returns the text for the user in `response` (repeated in
+`content`). It is written from the winning path with one model call after the
+search; if that call fails, the numbered path is the answer. Set
+`TOT_ANSWER_SYNTHESIS=false` to return the winning thought instead.
+
 ## Bounds
 
 `ReasoningFlowHandler` clamps the resolved `max_steps` to `1..10` and

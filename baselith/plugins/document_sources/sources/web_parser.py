@@ -7,9 +7,8 @@ and collecting links from web pages.
 from __future__ import annotations
 
 import re
+from typing import TYPE_CHECKING
 from urllib.parse import urljoin, urlparse
-
-from bs4 import BeautifulSoup
 
 from ..utils import normalize_text
 from .web_constants import (
@@ -22,6 +21,11 @@ from .web_constants import (
     MIN_BLOCK_CHARS,
     MIN_HEADING_CHARS,
 )
+
+if TYPE_CHECKING:
+    # Imported in ``parse_page``: this module is loaded with the indexing
+    # bootstrap on every start, and only a web crawl parses HTML.
+    from bs4 import BeautifulSoup
 
 
 def clean_block(text: str, min_chars: int) -> str | None:
@@ -161,6 +165,8 @@ def parse_page(
     Returns:
         Tuple of (text, title, language, links) or None if parsing fails
     """
+    from bs4 import BeautifulSoup
+
     soup = BeautifulSoup(html, "html.parser")
 
     # Remove unwanted tags

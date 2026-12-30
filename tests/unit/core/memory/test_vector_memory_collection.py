@@ -43,7 +43,9 @@ async def test_the_collection_is_created_before_the_first_write_only() -> None:
     await provider.add_many([_item("b"), _item("c")])
 
     assert calls == ["create", "index", "index"]
-    service.create_collection.assert_awaited_once_with(collection_name="agent_memory")
+    service.create_collection.assert_awaited_once_with(
+        collection_name="agent_memory", lexical=False
+    )
 
 
 async def test_a_failed_creation_is_retried_and_the_write_still_runs() -> None:

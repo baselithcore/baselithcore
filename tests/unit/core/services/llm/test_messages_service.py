@@ -6,6 +6,7 @@ one. A provider without the message API must still get the conversation — as a
 rendered transcript — rather than the loop silently losing its history.
 """
 
+from contextlib import nullcontext
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -158,7 +159,9 @@ class TestCrossProviderFailover:
 
         stage = Mock(supports_native_tools=True, supports_messages=True)
         stage.generate_messages = AsyncMock(return_value=LLMResult(text="from stage 2"))
-        clone = Mock(provider=stage, config=service.config)
+        clone = Mock(
+            provider=stage, config=service.config, _concurrency_guard=nullcontext
+        )
         monkeypatch.setattr(fallback_runtime, "_clone_service", lambda *a, **k: clone)
 
         result = await service.generate_messages(HISTORY)
@@ -177,7 +180,9 @@ class TestCrossProviderFailover:
 
         stage = Mock(supports_native_tools=True, supports_messages=False)
         stage.generate_messages = AsyncMock(return_value=LLMResult(text="wrong shape"))
-        clone = Mock(provider=stage, config=service.config)
+        clone = Mock(
+            provider=stage, config=service.config, _concurrency_guard=nullcontext
+        )
         monkeypatch.setattr(fallback_runtime, "_clone_service", lambda *a, **k: clone)
 
         with pytest.raises(LLMProviderError):

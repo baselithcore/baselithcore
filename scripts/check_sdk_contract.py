@@ -32,7 +32,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 OPENAPI_PATH = REPO_ROOT / "sdk" / "openapi.json"
-PYTHON_CLIENT = REPO_ROOT / "sdk" / "python" / "baselith_sdk" / "client.py"
+PYTHON_CLIENT = REPO_ROOT / "sdk" / "python" / "baselith_sdk"
 TS_CLIENT = REPO_ROOT / "sdk" / "typescript" / "src" / "client.ts"
 
 #: Version prefix the clients prepend for versioned calls.
@@ -62,20 +62,11 @@ def _spec_routes() -> set[tuple[str, str]]:
     }
 
 
-def python_client_calls(path: Path = PYTHON_CLIENT) -> set[tuple[str, str]]:
-    """``{(METHOD, path)}`` the Python client issues.
-
-    Read from the AST. Two shapes matter: ``self._request("POST", "/chat", ...)``
-    carries its verb inline, while the streaming helper assigns
-    ``url = self._url("/chat/stream")`` and passes it to
-    ``self._http.stream("POST", url, ...)`` — so the verb has to be taken from
-    the streaming call, never assumed.
-    """
-    tree = ast.parse(path.read_text(encoding="utf-8"))
+def _function_calls(function: ast.AST) -> set[tuple[str, str]]:
+    """The calls of one function (a URL variable means nothing outside it)."""
     calls: set[tuple[str, str]] = set()
-
     url_vars: dict[str, str] = {}
-    for node in ast.walk(tree):
+    for node in ast.walk(function):
         if (
             isinstance(node, ast.Assign)
             and isinstance(node.value, ast.Call)
@@ -89,7 +80,7 @@ def python_client_calls(path: Path = PYTHON_CLIENT) -> set[tuple[str, str]]:
         ):
             url_vars[node.targets[0].id] = node.value.args[0].value
 
-    for node in ast.walk(tree):
+    for node in ast.walk(function):
         if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
             continue
         consts = [
@@ -111,6 +102,29 @@ def python_client_calls(path: Path = PYTHON_CLIENT) -> set[tuple[str, str]]:
                 and isinstance(target.args[0], ast.Constant)
             ):
                 calls.add((consts[0].upper(), target.args[0].value))
+    return calls
+
+
+def python_client_calls(path: Path = PYTHON_CLIENT) -> set[tuple[str, str]]:
+    """``{(METHOD, path)}`` the Python client issues.
+
+    Read from the AST. Two shapes matter: ``self._request("POST", "/chat", ...)``
+    carries its verb inline, while the streaming helper assigns
+    ``url = self._url("/chat/stream")`` and passes it to
+    ``self._http.stream("POST", url, ...)`` — so the verb has to be taken from
+    the streaming call, never assumed.
+
+    ``path`` is one module, or a package whose modules are all read: a client
+    method that moves to a sibling module must not leave the gate's sight.
+    """
+    if path.is_dir():
+        found: set[tuple[str, str]] = set()
+        return found.union(*map(python_client_calls, sorted(path.glob("*.py"))))
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    calls: set[tuple[str, str]] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            calls |= _function_calls(node)
 
     return {
         (method, route)

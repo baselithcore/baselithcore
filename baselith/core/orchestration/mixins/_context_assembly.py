@@ -11,11 +11,13 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from baselith.core.observability.logging import get_logger
 
 if TYPE_CHECKING:
+    from baselith.core.memory.mixins.search import RecallScope
     from baselith.core.orchestration.limits import LoopBudget
 
 logger = get_logger(__name__)
@@ -27,6 +29,14 @@ _CONTEXT_TOKENS_UNDER_PRESSURE = 1000
 _TOKEN_PRESSURE_THRESHOLD = 0.8
 
 
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    """Whether ``fn`` declares a ``name`` parameter (``False`` if unknowable)."""
+    try:
+        return name in inspect.signature(fn).parameters
+    except (TypeError, ValueError):  # builtins, C callables, mocks
+        return False
+
+
 def _accepts_query(fn: Any) -> bool:
     """Whether ``fn`` takes a ``query`` keyword (query-aware context assembly).
 
@@ -34,10 +44,52 @@ def _accepts_query(fn: Any) -> bool:
     sections by relevance to the current request when given one; managers
     whose signature predates that keyword are called as before.
     """
-    try:
-        return "query" in inspect.signature(fn).parameters
-    except (TypeError, ValueError):  # builtins, C callables, mocks
-        return False
+    return _accepts_kwarg(fn, "query")
+
+
+def _caller_user_id() -> str | None:
+    """The authenticated caller: the bound user, else the bound principal's user."""
+    from baselith.core.auth.principal import current_principal
+    from baselith.core.context import get_current_user_id
+
+    user_id = get_current_user_id()
+    if user_id:
+        return user_id
+    principal = current_principal()
+    if principal is not None and principal.user_id:
+        return principal.user_id
+    return None
+
+
+def resolve_memory_scope(context: Mapping[str, Any] | None) -> RecallScope:
+    """Whose long-term memories this request may read and write.
+
+    The user scope wins: a known caller (bound user, else the bound
+    principal's user — the same identity the chat history key uses) owns
+    ``"user:<id>"``, so memories follow the user across conversations. With no
+    known caller the request falls back to its conversation,
+    ``"conversation:<id>"`` — an id the client chose, so two anonymous clients
+    sending the same id share it, exactly as they share the chat history.
+    With neither the scope has no key: it reads shared memories only and
+    nothing is written for it. The tenant boundary is enforced below this
+    layer and is unaffected.
+
+    Args:
+        context: The orchestration context (``conversation_id`` is read), or
+            ``None`` when the caller has none.
+
+    Returns:
+        The scope to filter recall by and stamp writes with.
+    """
+    from baselith.core.memory.mixins.search import RecallScope
+
+    user_id = _caller_user_id()
+    if user_id:
+        return RecallScope(key=f"user:{user_id}")
+    conversation_id = context.get("conversation_id") if context else None
+    if conversation_id:
+        return RecallScope(key=f"conversation:{conversation_id}")
+    return RecallScope(key=None)
 
 
 def enforce_tenant_isolation(context: dict[str, Any]) -> None:
@@ -96,6 +148,27 @@ async def skip_memory_recall() -> None:
     """Stand-in for :func:`inject_memory_context` when the handler opted out."""
 
 
+async def recall_user_memories(context: dict[str, Any]) -> None:
+    """Put the facts the user stated about themselves on *context*.
+
+    Independent of the memory manager: the block lands under ``user_memories``
+    (see :mod:`baselith.core.services.user_memory.prompt`) for the handlers that
+    read it. Nothing is loaded or queried while the feature is off.
+
+    The key is the server's: whatever a caller's context held under it is
+    dropped first, so a block written by anything but the store never reaches
+    the prompt as "what the user said about themselves", feature on or off.
+    """
+    from baselith.core.config.memory import get_user_memory_config
+
+    context.pop("user_memories", None)
+    if not get_user_memory_config().enabled:
+        return
+    from baselith.core.services.user_memory.prompt import inject_user_memories
+
+    await inject_user_memories(context)
+
+
 async def inject_memory_context(
     orchestrator: Any, query: str, context: dict[str, Any], budget: LoopBudget
 ) -> None:
@@ -104,6 +177,11 @@ async def inject_memory_context(
     Recall and history assembly are independent reads, so they are overlapped
     rather than awaited serially. A memory failure is logged and skipped — it
     degrades the answer but must not fail the request.
+
+    Both reads are scoped to the caller (:func:`resolve_memory_scope`) when the
+    manager accepts a ``scope`` keyword, as ``AgentMemory`` does: another
+    user's memories of the same tenant never reach this request. A manager
+    without that keyword is called unscoped, as before.
     """
     memory_manager = orchestrator.memory_manager
     if not memory_manager:
@@ -114,21 +192,31 @@ async def inject_memory_context(
         if budget.token_pressure() > _TOKEN_PRESSURE_THRESHOLD:
             context_tokens = _CONTEXT_TOKENS_UNDER_PRESSURE
 
+        scope = resolve_memory_scope(context)
+        recall = memory_manager.recall
+        recall_kwargs: dict[str, Any] = (
+            {"scope": scope} if _accepts_kwarg(recall, "scope") else {}
+        )
         if hasattr(memory_manager, "get_context_async"):
+            get_context_async = memory_manager.get_context_async
+            history_kwargs: dict[str, Any] = (
+                {"scope": scope} if _accepts_kwarg(get_context_async, "scope") else {}
+            )
             memories, recent_history = await asyncio.gather(
-                memory_manager.recall(query, limit=5),
-                memory_manager.get_context_async(max_tokens=context_tokens),
+                recall(query, limit=5, **recall_kwargs),
+                get_context_async(max_tokens=context_tokens, **history_kwargs),
             )
         else:
-            memories = await memory_manager.recall(query, limit=5)
+            memories = await recall(query, limit=5, **recall_kwargs)
             get_context = memory_manager.get_context
+            history_kwargs = {"max_tokens": context_tokens}
             # Hand the request to a query-aware manager so its Background and
             # Long-term sections are gated by relevance rather than recency.
-            recent_history = (
-                get_context(max_tokens=context_tokens, query=query)
-                if _accepts_query(get_context)
-                else get_context(max_tokens=context_tokens)
-            )
+            if _accepts_query(get_context):
+                history_kwargs["query"] = query
+            if _accepts_kwarg(get_context, "scope"):
+                history_kwargs["scope"] = scope
+            recent_history = get_context(**history_kwargs)
 
         # Flatten for prompt context, marked as untrusted background data.
         context["memory_context"] = render_memory_context(memories)
@@ -306,6 +394,42 @@ def rag_only_intent(orchestrator: Any, context: dict[str, Any]) -> str | None:
     return default_intent if isinstance(default_intent, str) else None
 
 
+async def resolve_intent_with_recall(
+    orchestrator: Any,
+    query: str,
+    context: dict[str, Any],
+    intent: str | None,
+    budget: LoopBudget,
+) -> str:
+    """Resolve the request's intent while recalling memory for it.
+
+    ``rag_only`` pins the default (retrieval) intent and skips the classifier;
+    an explicitly passed (or checkpoint-restored) intent wins. Memory recall
+    (embedding + vector search) and intent classification (which consumes only
+    ``query``) are independent, so they overlap instead of paying both
+    latencies in series; when the intent is already known, recall runs alone.
+
+    Returns:
+        The resolved intent — always set by the time this returns.
+    """
+    intent = intent or rag_only_intent(orchestrator, context)
+    if not intent:
+        _, _, intent = await asyncio.gather(
+            inject_memory_context(orchestrator, query, context, budget),
+            recall_user_memories(context),
+            orchestrator.classify_intent_async(query),
+        )
+    else:
+        await asyncio.gather(
+            inject_memory_context(orchestrator, query, context, budget),
+            recall_user_memories(context),
+        )
+    # Resolved by here (provided, restored, pinned or classified); the assert
+    # restores the concrete type after gather's Any unpacking.
+    assert intent is not None
+    return intent
+
+
 __all__ = [
     "annotate_modality",
     "consumes_memory_context",
@@ -313,5 +437,8 @@ __all__ = [
     "inject_capabilities",
     "inject_memory_context",
     "rag_only_intent",
+    "recall_user_memories",
+    "resolve_intent_with_recall",
+    "resolve_memory_scope",
     "skip_memory_recall",
 ]

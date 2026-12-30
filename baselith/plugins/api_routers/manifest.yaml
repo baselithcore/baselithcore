@@ -1,5 +1,5 @@
 name: api-routers
-version: 0.5.1
+version: 0.5.2
 description: Opt-in HTTP routers mounted through the plugin contract - prompt catalog,
   WebSocket chat, async runs, and feature-gated webhooks, privacy (DSR), compliance,
   approvals, run controls, the workflow catalog (run, trigger, resume) and the
@@ -20,5 +20,5 @@ permissions:
   tools: []
   secrets: []
   filesystem: []
-integrity_sha256: c22c369bdc6e33655aea168075603df1d00c5fa50e3fa1e3c7427310ab7c6745
+integrity_sha256: 37d020eeaa0a8ae4d41a303b20601fd4703807043ee3ba2d1add8ccc291a6bdf
 hash_surface_version: 5

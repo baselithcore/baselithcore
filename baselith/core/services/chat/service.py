@@ -24,6 +24,7 @@ from baselith.core.services.chat.utils.conversation import (
     build_chat_memory,
     conversation_key,
     is_recordable,
+    learner,
     load_history,
     record_turn,
 )
@@ -47,6 +48,28 @@ if TYPE_CHECKING:
     RerankerLike: TypeAlias = CrossEncoder | LazyReranker
 
 logger = get_logger(__name__)
+
+
+def response_sources(raw: Any) -> list[dict[str, Any]] | None:
+    """A handler's ``sources`` in the shape ``ChatResponse.sources`` declares.
+
+    The built-in handlers return one dict per cited document. A handler that
+    still returns plain strings (file names, ids) gets each wrapped as
+    ``{"source": s}`` here instead of failing response validation after the
+    answer was generated and the turn recorded.
+
+    Args:
+        raw: The ``sources`` value of an orchestrator result.
+
+    Returns:
+        A list of dicts, or ``None`` when the result named no sources.
+    """
+    if raw is None:
+        return None
+    items = [raw] if isinstance(raw, str | dict) else raw
+    if not isinstance(items, list | tuple):
+        return None
+    return [item if isinstance(item, dict) else {"source": str(item)} for item in items]
 
 
 class ChatServiceConfig:
@@ -286,12 +309,15 @@ class ChatService:
             # Run the underlying async orchestrator in a temporary loop.
             result = asyncio.run(self.agent.process(req.query, context))
 
+            from baselith.core.services.chat.utils.pause import pause_fields
+
             return ChatResponse(
                 answer=result.get("response", "")
                 or result.get("error", "Generation failed"),
                 metadata=result.get("metadata", {}),
-                sources=result.get("sources"),
+                sources=response_sources(result.get("sources")),
                 conversation_id=req.conversation_id,
+                **pause_fields(result),
             )
         except Exception:
             self._record_metric("chat_request_errors_total", route="sync")
@@ -378,6 +404,7 @@ class ChatService:
             # Validate input using Guardrails
             validate_input(req.query)
 
+            learn = learner(req.query, req.conversation_id)
             history_key = self._history_key(req)
             turns, history_text = await load_history(self.history_manager, history_key)
             context = {
@@ -407,12 +434,16 @@ class ChatService:
                     req.query,
                     result["response"],
                 )
+                learn()
+
+            from baselith.core.services.chat.utils.pause import pause_fields
 
             return ChatResponse(
                 answer=result.get("response", ""),
                 metadata=result.get("metadata", {}),
-                sources=result.get("sources"),
+                sources=response_sources(result.get("sources")),
                 conversation_id=req.conversation_id,
+                **pause_fields(result),
             )
         except Exception:
             self._record_metric("chat_request_errors_total", route="async_sync")
@@ -458,4 +489,4 @@ class ChatService:
         record_chat_metric(name, route, value)
 
 
-__all__ = ["ChatService", "ChatServiceConfig"]
+__all__ = ["ChatService", "ChatServiceConfig", "response_sources"]

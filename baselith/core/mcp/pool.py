@@ -38,19 +38,11 @@ class MCPConnectionPool:
         # its name is compared with what was approved.
         self._pins: dict[str, ToolPins] = {}
         self._lock = asyncio.Lock()
+        self._connecting: set[str] = set()
 
     async def add_server(self, name: str, server_script: str) -> MCPServerInfo:
-        """Add and connect to a server."""
-        async with self._lock:
-            if name in self._clients:
-                raise ValueError(f"Server '{name}' already exists")
-
-            client = MCPClient(server_script, server_name=name)
-            info = await client.connect()
-            self._adopt_pins(name, client)
-            self._clients[name] = client
-
-            return info
+        """Add and connect to a server (the connect runs outside the pool lock)."""
+        return await self.add_client(name, MCPClient(server_script, server_name=name))
 
     async def add_client(
         self, name: str, client: MCPClient, env: dict[str, str] | None = None
@@ -78,17 +70,21 @@ class MCPConnectionPool:
             ValueError: A server named ``name`` already exists.
         """
         async with self._lock:
-            if name in self._clients:
+            if name in self._clients or name in self._connecting:
                 raise ValueError(f"Server '{name}' already exists")
-
+            self._connecting.add(name)
+        try:
             if getattr(client, "server_name", None) is None:
                 # The tool-list reviewers see the server under this name.
                 client.server_name = name
+            # Outside the lock: one slow handshake must not queue the others.
             info = await client.connect(env=env)
-            self._adopt_pins(name, client)
-            self._clients[name] = client
-
+            async with self._lock:
+                self._adopt_pins(name, client)
+                self._clients[name] = client
             return info
+        finally:
+            self._connecting.discard(name)
 
     def _adopt_pins(self, name: str, client: MCPClient) -> None:
         """Give a re-mounted server the pins of the one it replaces.
@@ -164,10 +160,21 @@ class MCPConnectionPool:
         return result
 
     async def close_all(self) -> None:
-        """Close all connections."""
-        for client in self._clients.values():
-            await client.disconnect()
+        """Close all connections.
+
+        One server that fails to disconnect is logged and does not stop the
+        others from closing (each owns a subprocess or a session), and every
+        client is dropped from the pool either way.
+        """
+        clients = list(self._clients.items())
         self._clients.clear()
+        for name, client in clients:
+            try:
+                await client.disconnect()
+            except Exception as exc:
+                logger.warning(
+                    "mcp_disconnect_failed", server_name=name, error=str(exc)
+                )
 
     async def __aenter__(self) -> MCPConnectionPool:
         """Async context manager entry."""

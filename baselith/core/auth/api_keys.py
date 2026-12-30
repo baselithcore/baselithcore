@@ -194,6 +194,7 @@ class APIKeyValidator:
             expires_at=expires_at,
             scopes=scopes or set(),
             tenant_id=tenant_id or "default",
+            metadata={"auth_method": "api_key"},
         )
 
     async def validate_key(self, api_key: str) -> AuthUser | None:

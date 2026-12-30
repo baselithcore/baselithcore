@@ -149,6 +149,7 @@ class TenantScopedRedisCache(RedisTTLCache[Any, Any]):
         base_prefix: str,
         namespace: str,
         default_ttl: float | None = None,
+        early_refresh_beta: float | None = None,
     ) -> None:
         """Build a tenant-scoped view over one Redis client.
 
@@ -157,6 +158,8 @@ class TenantScopedRedisCache(RedisTTLCache[Any, Any]):
             base_prefix: Deployment-wide key prefix (``CACHE_REDIS_PREFIX``).
             namespace: Cache-layer segment, e.g. ``response`` or ``rerank``.
             default_ttl: Entry TTL in seconds; falls back to the cache config.
+            early_refresh_beta: See :class:`RedisTTLCache`; ``0`` turns the
+                early miss off.
         """
         # The parent prefix is only a placeholder: every key path below
         # re-derives the prefix from the bound tenant.
@@ -164,6 +167,7 @@ class TenantScopedRedisCache(RedisTTLCache[Any, Any]):
             client,
             prefix=f"{base_prefix}:{namespace}",
             default_ttl=default_ttl,
+            early_refresh_beta=early_refresh_beta,
         )
         self._base_prefix = base_prefix.rstrip(":")
         self._namespace_segment = namespace.strip(":")
@@ -302,6 +306,10 @@ def _build_cache(
             base_prefix=CACHE_REDIS_PREFIX,
             namespace=namespace,
             default_ttl=ttl,
+            # An early miss tells the caller to recompute the entry. History
+            # cannot be recomputed: the miss read as an empty conversation and
+            # the next turn was then written over the stored ones.
+            early_refresh_beta=0.0 if namespace == "history" else None,
         )
     return TenantScopedTTLCache(maxsize=maxsize, ttl=ttl)
 

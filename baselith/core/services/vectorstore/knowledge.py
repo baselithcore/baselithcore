@@ -19,7 +19,6 @@ from typing import Any
 from baselith.core.models.domain import Document
 from baselith.core.observability.logging import get_logger
 from baselith.core.services.vectorstore.chunking import chunk_text
-from baselith.core.services.vectorstore.exceptions import VectorStoreError
 
 logger = get_logger(__name__)
 
@@ -35,10 +34,12 @@ __all__ = [
     "search_by_text",
 ]
 
-#: ``default`` splits by size, ``auto`` follows the document's structure
-#: (markdown headings, python units) and ``qa`` makes one chunk per
-#: question/answer pair, embedding the question.
-CHUNKING_MODES = ("default", "auto", "qa")
+#: ``default`` splits by size (or as ``hierarchical`` when the deployment sets
+#: ``VECTORSTORE_HIERARCHICAL_CHUNKS``), ``auto`` follows the document's structure
+#: (markdown headings, python units), ``qa`` makes one chunk per question/answer
+#: pair, embedding the question, and ``hierarchical`` searches small chunks but
+#: returns the whole passage around them.
+CHUNKING_MODES = ("default", "auto", "qa", "hierarchical")
 
 #: A document id is a path segment, a log field and a payload value.
 DOCUMENT_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$")
@@ -163,17 +164,30 @@ async def search_by_text(
 
 
 def _chunks_for(
-    content: str, chunking: str, source_name: str | None
+    document_id: str, content: str, chunking: str, source_name: str | None
 ) -> tuple[list[dict[str, Any]], int]:
     """``(precomputed ingestion chunks, number of chunks)`` for a mode.
 
     Precomputed chunks are empty for the default mode, which the indexing
     pipeline splits itself.
     """
-    if chunking == "qa":
-        from baselith.core.services.vectorstore.qa_splitter import qa_ingestion_chunks
+    if chunking == "hierarchical":
+        from baselith.core.services.vectorstore.parent_chunks import (
+            hierarchical_chunks,
+        )
 
-        pairs = qa_ingestion_chunks(content)
+        small = hierarchical_chunks(document_id, content, source_name)
+        return small, len(small)
+    if chunking == "qa":
+        from baselith.core.services.vectorstore.qa_splitter import (
+            UnreadableTableError,
+            qa_ingestion_chunks,
+        )
+
+        try:
+            pairs = qa_ingestion_chunks(content)
+        except UnreadableTableError as exc:
+            raise IngestError(str(exc)) from exc
         if not pairs:
             raise IngestError(
                 "no question/answer pairs found: use 'Q:'/'A:' lines, a "
@@ -206,52 +220,6 @@ def _chunks_for(
     return [], len(chunk_text(content))
 
 
-async def _previous_chunk_count(
-    store: Any, document_id: str, collection: str | None
-) -> int:
-    """How many chunks the stored version of a document has (0 if none/unknown)."""
-    from baselith.core.context import get_current_tenant_id
-    from baselith.core.services.vectorstore.chunking import chunk_point_id
-
-    try:
-        points = await store.retrieve(
-            [chunk_point_id(document_id, 0, get_current_tenant_id())],
-            collection_name=collection,
-        )
-    except VectorStoreError as exc:
-        logger.warning(
-            "knowledge_previous_version_unreadable document=%s error=%s; "
-            "chunks of an older, longer version may remain",
-            document_id,
-            exc,
-        )
-        return 0
-    for point in points or []:
-        payload = getattr(point, "payload", None) or {}
-        count = payload.get("chunk_count")
-        if payload.get("document_id") == document_id and isinstance(count, int):
-            return count
-    return 0
-
-
-async def _trim_stale_chunks(
-    store: Any, document_id: str, collection: str | None, keep: int, previous: int
-) -> None:
-    """Delete chunks ``keep..previous-1`` left over from a longer older version."""
-    from baselith.core.context import get_current_tenant_id
-    from baselith.core.services.vectorstore.chunking import chunk_point_id
-
-    if previous <= keep:
-        return
-    tenant = get_current_tenant_id()
-    await store.provider.delete(
-        collection_name=collection or store.config.collection_name,
-        point_ids=[
-            chunk_point_id(document_id, i, tenant) for i in range(keep, previous)
-        ],
-    )
-
-
 async def ingest_document(
     content: str,
     *,
@@ -273,8 +241,8 @@ async def ingest_document(
         metadata: Extra payload stored with every chunk.
         collection: Target collection; the configured default when ``None``.
         chunking: One of :data:`CHUNKING_MODES`.
-        source_name: File name, used by ``auto`` to pick a structure-aware
-            splitter.
+        source_name: File name, used by ``auto`` and ``hierarchical`` to pick a
+            structure-aware splitter.
         replace: Remove what an older, longer version left behind. Chunk ids
             are deterministic per tenant, document and position, so the new
             chunks overwrite the old ones in place; only the tail past the new
@@ -286,8 +254,13 @@ async def ingest_document(
 
     Raises:
         IngestError: Bad id, unknown mode, empty content, a ``qa`` document
-            with no pairs, or nothing was written.
+            with no pairs or an unreadable table, or nothing was written.
     """
+    from baselith.core.services.vectorstore._stale_chunks import (
+        delete_stale_tails,
+        stored_chunk_counts,
+    )
+
     if chunking not in CHUNKING_MODES:
         raise IngestError(f"unknown chunking mode {chunking!r}; use {CHUNKING_MODES}")
     if not content or not content.strip():
@@ -299,14 +272,19 @@ async def ingest_document(
             "':' or '-', starting with a letter or digit"
         )
 
-    precomputed, planned = _chunks_for(content, chunking, source_name)
+    store = service or _service()
+    if (
+        chunking == "default"
+        and getattr(store.config, "hierarchical_chunks", False) is True
+    ):
+        chunking = "hierarchical"
+    precomputed, planned = _chunks_for(doc_id, content, chunking, source_name)
     payload_meta = dict(metadata or {})
     if precomputed:
         payload_meta["ingestion_chunks"] = precomputed
     document = Document(id=doc_id, content=content, metadata=payload_meta)
 
-    store = service or _service()
-    previous = await _previous_chunk_count(store, doc_id, collection) if replace else 0
+    before = await stored_chunk_counts(store, [doc_id], collection) if replace else {}
     written = await store.index(
         [document],
         collection_name=collection,
@@ -314,7 +292,7 @@ async def ingest_document(
     )
     if not written:
         raise IngestError("the store accepted the request but wrote nothing")
-    await _trim_stale_chunks(store, doc_id, collection, planned, previous)
+    await delete_stale_tails(store, collection, before, {doc_id: planned})
     return IngestResult(
         document_id=doc_id, collection=collection, chunks=planned, chunking=chunking
     )

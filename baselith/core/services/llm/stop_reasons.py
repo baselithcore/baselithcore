@@ -3,9 +3,10 @@
 The API tells you *why* a turn ended — and the stack ignored it. Three of the
 six reasons change what the answer means:
 
-* ``max_tokens`` — the answer is cut off mid-sentence. Returned as if
-  complete, it silently corrupts anything downstream that parses it (JSON,
-  a plan, a tool argument);
+* ``max_tokens`` (and ``model_context_window_exceeded``, the same cut-off
+  caused by the context window rather than the output cap) — the answer is
+  cut off mid-sentence. Returned as if complete, it silently corrupts anything
+  downstream that parses it (JSON, a plan, a tool argument);
 * ``refusal`` — the model declined. The call succeeded, was billed, and the
   text is empty or an apology; callers that treat it as a normal answer act on
   nothing;
@@ -33,6 +34,7 @@ logger = get_logger(__name__)
 
 __all__ = [
     "MAX_PAUSE_TURN_CONTINUATIONS",
+    "STOP_CONTEXT_WINDOW_EXCEEDED",
     "STOP_MAX_TOKENS",
     "STOP_PAUSE_TURN",
     "STOP_REFUSAL",
@@ -44,12 +46,18 @@ __all__ = [
 ]
 
 STOP_MAX_TOKENS = "max_tokens"
+STOP_CONTEXT_WINDOW_EXCEEDED = "model_context_window_exceeded"
 STOP_PAUSE_TURN = "pause_turn"
 STOP_REFUSAL = "refusal"
 
 #: Reasons that mean "the answer is incomplete". ``length`` is OpenAI's
-#: spelling of the same condition, so one policy covers both providers.
-TRUNCATION_STOP_REASONS = frozenset({STOP_MAX_TOKENS, "length"})
+#: spelling of the output-cap condition, so one policy covers both providers.
+#: ``model_context_window_exceeded`` (Claude 4.5+) means generation stopped
+#: because prompt plus output filled the context window — not the requested
+#: cap, but the answer is cut off all the same.
+TRUNCATION_STOP_REASONS = frozenset(
+    {STOP_MAX_TOKENS, STOP_CONTEXT_WINDOW_EXCEEDED, "length"}
+)
 
 #: How many times a ``pause_turn`` is resumed before giving up. A paused turn
 #: that never ends is a runaway cost, so the loop is bounded.
@@ -132,7 +140,7 @@ def apply_stop_reason(
 
     Returns:
         LLMResult: The same result, with ``truncated`` set when the answer was
-        cut short by the output cap.
+        cut short by the output cap or the context window.
 
     Raises:
         LLMRefusalError: On a refusal, unless ``allow_refusal`` is set.

@@ -34,6 +34,7 @@ from baselith.core.services.llm._accounting import (
     record_usage_cost,
 )
 from baselith.core.services.llm._deadline import stream_within_deadline
+from baselith.core.services.llm._provider_call import stream_in_provider_slot
 from baselith.core.services.llm._telemetry import (
     gen_ai_provider_for,
     record_genai_metrics,
@@ -96,6 +97,7 @@ async def generate_stream_events(
     temperature: float | None = None,
     max_tokens: int | None = None,
     allow_refusal: bool = False,
+    effort: str | None = None,
 ) -> AsyncIterator[StreamEvent]:
     """Stream a structured generation as neutral events (see module doc).
 
@@ -103,6 +105,10 @@ async def generate_stream_events(
     False (the default) a refusal raises
     :class:`~baselith.core.services.llm.errors.LLMRefusalError` once the turn is
     accounted for, rather than reaching the consumer as an empty answer.
+
+    ``effort`` is the caller's extended-thinking tier; it reaches the provider
+    on both branches (the buffered one through ``service.generate``). Providers
+    without a thinking API ignore it.
     """
     import time
 
@@ -131,6 +137,7 @@ async def generate_stream_events(
             temperature=temperature,
             max_tokens=max_tokens,
             allow_refusal=allow_refusal,
+            effort=effort,
         )
         if result.text:
             yield TextDelta(result.text)
@@ -150,7 +157,7 @@ async def generate_stream_events(
     # branch above takes its slot inside ``service.generate``.
     await acquire_llm_call_slot(service.config.provider)
 
-    input_tokens = await estimate_tokens_async(prompt)
+    input_tokens = await estimate_tokens_async(prompt, model)
     report_tokens_to_middleware(input_tokens, model="input")
     if service.cost_tracker:
         service.cost_tracker.track_tokens(input_tokens, model="input")
@@ -164,6 +171,8 @@ async def generate_stream_events(
         extra["max_tokens"] = max_tokens
     if allow_refusal:
         extra["allow_refusal"] = True
+    if effort is not None:
+        extra["effort"] = effort
     # CORE_DETERMINISTIC_MODE pins sampling on the event stream too.
     extra.update(get_llm_override_kwargs(service.config.provider))
 
@@ -175,9 +184,13 @@ async def generate_stream_events(
     # refusal must raise *instead of* delivering a result.
     final_event: StreamEnd | None = None
     final: LLMResult | None = None
-    async for event in stream_within_deadline(
-        provider_stream(prompt, model, tools=tools, tool_choice=tool_choice, **extra)
-    ):
+    events = stream_in_provider_slot(
+        service,
+        lambda: provider_stream(
+            prompt, model, tools=tools, tool_choice=tool_choice, **extra
+        ),
+    )
+    async for event in stream_within_deadline(events):
         if isinstance(event, StreamEnd):
             final_event = event
             final = event.result

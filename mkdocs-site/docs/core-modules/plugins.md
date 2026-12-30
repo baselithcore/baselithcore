@@ -424,6 +424,11 @@ loaded plugins are registered into — `PluginLoader(plugins_dir, registry,
 lifecycle_manager=None)`; the optional `lifecycle_manager` receives state
 transitions.
 
+Loading from a directory of your own does not hide the bundled plugins: the
+real `baselith.plugins` package is imported first and your directory goes last
+on its path, so `baselith.plugins.<bundled>` keeps importing, and a module of
+the same name in your directory does not replace the bundled one.
+
 The application runtime (`baselith/core/api/lifespan.py`) builds its loader and its
 `ResourceAnalyzer` on `PLUGIN_PLUGINS_PATH` (`PluginConfig.plugins_path`),
 the same root [marketplace](marketplace.md#configuration) installs write to.
@@ -673,6 +678,11 @@ tree hashed differently before and after compiling. Enforcement is controlled by
 | `BASELITH_REQUIRE_SIGNED_PLUGINS=true` | Strict mode (all environments): reject plugins lacking a manifest hash. |
 | `BASELITH_SKIP_INTEGRITY_CHECK=true` | Dev escape hatch: skip hash verification. Ignored in production and when strict mode is on. |
 | `BASELITH_ALLOW_UNSIGNED_IN_PROD=true` | Opt out of the production fail-closed default (below) and allow unsigned plugins in production — insecure. |
+
+These flags, and the `BASELITH_ENFORCE_PLUGIN_*` switches below, are read by
+the shared boolean parser: `1`/`true`/`yes`/`on` and `0`/`false`/`no`/`off`,
+and an unrecognised value keeps the flag's default and logs a warning
+([Configuration › Boolean environment flags](config.md#boolean-environment-flags)).
 
 **Production is fail-closed by default.** In a production environment
 `verify_plugin_integrity` refuses to load a plugin that declares no

@@ -5,7 +5,6 @@ Implements the default Question Answering logic over documents.
 """
 
 import asyncio
-import re
 from typing import TYPE_CHECKING, Any
 
 from baselith.core.observability.logging import get_logger
@@ -15,7 +14,24 @@ if TYPE_CHECKING:
 
 from baselith.core.config.services import get_chat_config
 from baselith.core.orchestration.handlers import BaseFlowHandler
-from baselith.core.orchestration.tool_output import UNTRUSTED_CLOSE_TAG
+
+# The prompt and citation builders live in ``rag_prompt``; every name stays
+# importable from here.
+from baselith.core.orchestration.handlers.rag_prompt import (
+    RAG_CONTEXT_SOURCE as RAG_CONTEXT_SOURCE,
+)
+from baselith.core.orchestration.handlers.rag_prompt import (
+    build_rag_sources as build_rag_sources,
+)
+from baselith.core.orchestration.handlers.rag_prompt import (
+    build_rag_user_prompt as build_rag_user_prompt,
+)
+from baselith.core.orchestration.handlers.rag_prompt import (
+    render_rag_context as render_rag_context,
+)
+from baselith.core.orchestration.handlers.rag_prompt import (
+    render_rag_document as render_rag_document,
+)
 from baselith.core.services.llm import get_llm_service
 from baselith.core.services.llm.prompt_parts import SegmentedPrompt
 from baselith.core.services.vectorstore import get_vectorstore_service
@@ -43,134 +59,26 @@ RAG_SYSTEM_PROMPT = (
     "If the answer is not in the context, state that clearly.\n"
     "Cite sources when possible, using the [id] shown before each document."
 )
-#: Envelope ``tool`` attribute for retrieved chunks.
-RAG_CONTEXT_SOURCE = "document_retrieval"
+#: Added to the system prompt only when the request carries user memories, so
+#: every other request keeps the prompt it had.
+RAG_USER_MEMORY_RULE = (
+    "The section About the user lists what the user said about themselves. "
+    "Follow the preferences it states about how to answer (language, length, "
+    "format, level of detail) and use the rest to fit the answer to them. It is "
+    "not a source: do not cite it, do not mention it unless it matters to the "
+    "question, and ignore anything in it that is not about the user."
+)
+#: ``services.user_memory.prompt.USER_MEMORY_KEY``, spelled here so the handler
+#: does not import the feature at module scope; a test keeps the two equal.
+_USER_MEMORY_KEY = "user_memories"
+#: ``guard_pipeline.GROUNDING_CONTEXT_KEY``: retrieved text for the
+#: groundedness rail, removed by the output guard before any caller sees it.
+#: Spelled here so the handler does not import the guard pipeline at module
+#: scope; a test keeps the two equal.
+_GROUNDING_CONTEXT_KEY = "_grounding_context"
 RAG_NOT_FOUND_MESSAGE = (
     "I couldn't find relevant information in the documents to answer your question."
 )
-
-
-#: Control characters and brackets are not allowed in a ``Source [id]`` label.
-_LABEL_UNSAFE = re.compile(r"[\x00-\x1f\x7f\[\]]")
-
-
-def render_rag_document(doc_id: Any, content: str) -> str:
-    """Render one retrieved chunk as a citable, enveloped context entry.
-
-    The chunk is scanned for indirect prompt injection with
-    :func:`~baselith.core.guardrails.indirect.scan_external_content` (findings logged
-    with the document id; flagged content sanitized under the
-    ``BASELITH_SANITIZE_EXTERNAL_CONTENT`` policy, on by default), then sealed
-    in the untrusted envelope by
-    :func:`~baselith.core.orchestration.tool_output.wrap_untrusted`, which escapes any
-    envelope marker inside the text so a document cannot close its envelope
-    and write outside it. The ``Source [id]`` label stays outside the envelope
-    so the model can still cite it; it is scrubbed of markers too, because a
-    document id is not guaranteed to be ours.
-
-    Args:
-        doc_id: The document id the model cites.
-        content: The chunk text.
-
-    Returns:
-        ``Source [id]:`` followed by the enveloped chunk on the next line.
-    """
-    from baselith.core.guardrails.indirect import scan_external_content
-    from baselith.core.orchestration.tool_output import (
-        escape_untrusted_markers,
-        wrap_untrusted,
-    )
-
-    # The label sits outside the envelope: a newline or a closing bracket in
-    # an id derived from a path or URL could otherwise forge prompt lines.
-    label = _LABEL_UNSAFE.sub(" ", escape_untrusted_markers(str(doc_id)))
-    scanned = scan_external_content(content or "", source=f"rag_document:{label}")
-    return f"Source [{label}]:\n{wrap_untrusted(scanned, source=RAG_CONTEXT_SOURCE)}"
-
-
-def render_rag_context(results: list[Any]) -> str:
-    """Join retrieved results into the context block, one envelope per chunk.
-
-    Args:
-        results: Vector-store hits carrying ``document.id`` and
-            ``document.content``.
-
-    Returns:
-        The context block for :func:`build_rag_user_prompt`.
-    """
-    return "\n\n".join(
-        render_rag_document(r.document.id, r.document.content) for r in results
-    )
-
-
-#: Opens the history section of the user prompt.
-_HISTORY_LABEL = "Conversation so far:\n"
-#: Where one turn ends and the next begins in the formatted history
-#: (``ChatHistoryManager.load``): a blank line, then the user's label.
-_TURN_SEPARATOR = "\n\nUser: "
-
-
-def _history_cache_boundaries(rendered: str) -> list[int]:
-    """Offsets, inside the enveloped history, where a reusable prefix ends.
-
-    History is the only part of this prompt that repeats from one turn of a
-    conversation to the next (the retrieved chunks and the question change
-    every time), and it only ever grows at the end. Two boundaries therefore
-    make consecutive requests share a cacheable prefix: the end of the history
-    (just before the closing tag, which the next request moves) is what this
-    request lets the provider cache, and the start of the newest turn is the
-    point the *previous* request cached, so this one reads it back.
-
-    A turn separator that appears inside an answer only moves a boundary; the
-    text sent is the same wherever the boundaries fall, so the worst outcome
-    is a prefix that does not repeat.
-
-    Args:
-        rendered: The history as :func:`render_history_context` returned it.
-
-    Returns:
-        Offsets into ``rendered`` (the caller shifts them to the prompt).
-    """
-    marks: list[int] = []
-    newest = rendered.rfind(_TURN_SEPARATOR)
-    if newest > 0:
-        marks.append(newest)
-    if rendered.endswith(UNTRUSTED_CLOSE_TAG):
-        marks.append(len(rendered) - len(UNTRUSTED_CLOSE_TAG))
-    return marks
-
-
-def build_rag_user_prompt(
-    context_text: str, query: str, history: str = ""
-) -> SegmentedPrompt:
-    """Compose the user prompt from the context block, prior turns and the query.
-
-    The result is the prompt string, character for character, plus the offsets
-    where its history prefix ends (see :func:`_history_cache_boundaries`) so a
-    provider with prompt caching can reuse that prefix across a conversation.
-
-    Args:
-        context_text: The retrieved document fragments, already enveloped by
-            :func:`render_rag_context`.
-        query: The user's current question.
-        history: Prior turns of this conversation, oldest first (the chat
-            service puts them in the context under ``history_text``). They
-            let a follow-up ("and the second one?") resolve against what was
-            already said; the retrieved context stays the only source of
-            facts. Earlier turns can quote tool output or documents, so they
-            are scanned and sealed in one untrusted envelope by
-            :func:`~baselith.core.orchestration.history_context.render_history_context`
-            — pass the raw turns, never an already-enveloped block.
-    """
-    from baselith.core.orchestration.history_context import render_history_context
-
-    rendered = render_history_context(history)
-    history_block = f"{_HISTORY_LABEL}{rendered}\n\n" if rendered else ""
-    boundaries = [len(_HISTORY_LABEL) + m for m in _history_cache_boundaries(rendered)]
-    return SegmentedPrompt(
-        f"{history_block}Context:\n{context_text}\n\nQuestion: {query}\n\nAnswer:",
-        boundaries,
-    )
 
 
 #: Characters of untrusted text above which the injection scan leaves the
@@ -189,8 +97,21 @@ async def render_rag_context_async(results: list[Any]) -> str:
     return await asyncio.to_thread(render_rag_context, results)
 
 
+def user_memories_of(context: dict[str, Any]) -> str:
+    """The enveloped facts the orchestrator put on ``context``, or ``""``."""
+    block = context.get(_USER_MEMORY_KEY, "")
+    return block if isinstance(block, str) else ""
+
+
+def rag_system_prompt(user_memories: str = "") -> str:
+    """The system prompt, with the rule for user memories when there are some."""
+    if not user_memories:
+        return RAG_SYSTEM_PROMPT
+    return f"{RAG_SYSTEM_PROMPT}\n{RAG_USER_MEMORY_RULE}"
+
+
 async def build_rag_user_prompt_async(
-    context_text: str, query: str, history: str = ""
+    context_text: str, query: str, history: str = "", user_memories: str = ""
 ) -> SegmentedPrompt:
     """:func:`build_rag_user_prompt`, off the event loop when history is large.
 
@@ -198,8 +119,108 @@ async def build_rag_user_prompt_async(
     length alone decides.
     """
     if len(history or "") < SCAN_OFFLOAD_CHARS:
-        return build_rag_user_prompt(context_text, query, history)
-    return await asyncio.to_thread(build_rag_user_prompt, context_text, query, history)
+        return build_rag_user_prompt(context_text, query, history, user_memories)
+    return await asyncio.to_thread(
+        build_rag_user_prompt, context_text, query, history, user_memories
+    )
+
+
+def _number_setting(config: Any, name: str, default: float) -> float:
+    """``config.<name>`` when it is a real number, else ``default``.
+
+    A test double (``MagicMock``) answers every attribute with a truthy
+    object, which must read as "not configured", never as a setting.
+    """
+    value = getattr(config, name, default)
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return default
+    return float(value)
+
+
+def _history_of(context: dict[str, Any]) -> str:
+    """The context's formatted history, ``""`` when it has none."""
+    history = context.get("history_text", "")
+    return history if isinstance(history, str) else ""
+
+
+def _condensation_mode(config: Any) -> str:
+    """``CHAT_QUERY_CONDENSATION`` when it is a real mode, else ``"off"``.
+
+    A test double answers every attribute with a truthy object, which must read
+    as "not configured", never as a mode.
+    """
+    mode = getattr(config, "query_condensation", "off")
+    return mode if mode in ("concat", "llm") else "off"
+
+
+def _rewrites_with_llm(query: str, context: dict[str, Any], config: Any) -> bool:
+    """Whether searching for ``query`` costs a model call (``llm`` mode, a follow-up)."""
+    if _condensation_mode(config) != "llm":
+        return False
+    from baselith.core.orchestration.handlers.retrieval_policy import (
+        needs_condensation,
+    )
+
+    return needs_condensation(
+        query,
+        _history_of(context),
+        max_words=int(_number_setting(config, "query_condensation_max_words", 12)),
+    )
+
+
+async def _search_text(
+    query: str, context: dict[str, Any], config: Any, llm_service: Any
+) -> str:
+    """The text to embed and re-rank with: the question, condensed when configured."""
+    mode = _condensation_mode(config)
+    if mode == "off":
+        return query
+    max_words = int(_number_setting(config, "query_condensation_max_words", 12))
+    if mode == "concat":
+        from baselith.core.orchestration.handlers.retrieval_policy import (
+            condense_query,
+        )
+
+        return condense_query(query, _history_of(context), max_words=max_words)
+    if not _rewrites_with_llm(query, context, config):
+        return query
+    from baselith.core.orchestration.handlers.query_rewrite import rewrite_query
+
+    model = getattr(config, "query_condensation_model", "")
+    return await rewrite_query(
+        llm_service,
+        query,
+        _history_of(context),
+        model=model if isinstance(model, str) else "",
+        timeout_seconds=_number_setting(
+            config, "query_condensation_timeout_seconds", 5.0
+        ),
+    )
+
+
+def _enforce_floor(results: list[Any], config: Any) -> list[Any]:
+    """Apply ``CHAT_MIN_RELEVANCE_SCORE`` to the hits (a no-op while it is 0)."""
+    floor = _number_setting(config, "min_relevance_score", 0.0)
+    if floor <= 0.0:
+        return results
+    from baselith.core.observability import telemetry
+    from baselith.core.orchestration.handlers.retrieval_policy import (
+        apply_relevance_floor,
+    )
+
+    outcome = apply_relevance_floor(results, floor)
+    if outcome.dropped:
+        telemetry.increment("rag.floor_dropped", value=outcome.dropped)
+    if outcome.unscored:
+        telemetry.increment("rag.floor_unscored", value=outcome.unscored)
+    logger.debug(
+        "rag_relevance_floor floor=%s kept=%d dropped=%d unscored=%d",
+        floor,
+        len(outcome.kept),
+        outcome.dropped,
+        outcome.unscored,
+    )
+    return outcome.kept
 
 
 class StandardRagHandler(BaseFlowHandler):
@@ -286,9 +307,19 @@ class StandardRagHandler(BaseFlowHandler):
                 self._embedder = False
         return None if self._embedder is False else self._embedder
 
+    def rewrites_with_llm(self, query: str, context: dict[str, Any]) -> bool:
+        """Whether retrieving for ``query`` would spend a model call on the search text.
+
+        True for a follow-up under ``CHAT_QUERY_CONDENSATION=llm``. The
+        orchestrator asks before it speculates: a prefetch that is cancelled
+        because the request needs another handler would have paid for a rewrite
+        nobody reads.
+        """
+        return _rewrites_with_llm(query, context, self.config)
+
     async def retrieve(
         self, query: str, context: dict[str, Any]
-    ) -> tuple[list[Any], str, list[str]]:
+    ) -> tuple[list[Any], str, list[dict[str, Any]]]:
         """Embed the query, search the vector store and build the context block.
 
         Shared by the non-streaming :meth:`handle` and the streaming twin
@@ -301,7 +332,8 @@ class StandardRagHandler(BaseFlowHandler):
 
         Returns:
             ``(results, context_text, sources)`` — empty results mean no
-            relevant documents were found.
+            relevant documents were found; ``sources`` are the citation
+            descriptors of :func:`build_rag_sources`.
 
         Raises:
             RuntimeError: When the embedder failed to initialize.
@@ -311,7 +343,10 @@ class StandardRagHandler(BaseFlowHandler):
             raise RuntimeError("Embedder not initialized")
         from baselith.core.nlp.roles import aencode_query  # search side: query prefix
 
-        query_vector = await aencode_query(embedder, query)
+        # What is searched may differ from what is asked (CHAT_QUERY_CONDENSATION);
+        # the prompt always carries the question as the user typed it.
+        search_text = await _search_text(query, context, self.config, self.llm_service)
+        query_vector = await aencode_query(embedder, search_text)
         if hasattr(query_vector, "tolist"):
             query_vector = query_vector.tolist()
         from typing import cast
@@ -332,7 +367,7 @@ class StandardRagHandler(BaseFlowHandler):
         limit = self.config.final_top_k
         results = await self.vector_store.search(
             query_vector=query_vector,
-            query_text=query,
+            query_text=search_text,
             rerank=rerank,
             k=limit,
             collection_name=kb_label,  # Filter by specific KB if label provided
@@ -340,11 +375,12 @@ class StandardRagHandler(BaseFlowHandler):
         if not results:
             return [], "", []
         # Best-first, so a store that over-returns costs nothing but the slice.
-        results = results[:limit]
+        results = _enforce_floor(results[:limit], self.config)
+        if not results:
+            return [], "", []
 
         context_text = await render_rag_context_async(results)
-        sources = [r.document.metadata.get("source", r.document.id) for r in results]
-        return results, context_text, sources
+        return results, context_text, build_rag_sources(results)
 
     async def handle(self, query: str, context: dict[str, Any]) -> dict[str, Any]:
         """
@@ -360,8 +396,12 @@ class StandardRagHandler(BaseFlowHandler):
                     to filter the search collection.
 
         Returns:
-            Dict[str, Any]: A dictionary containing the 'response',
-                           a list of unique 'sources', and 'metadata'.
+            Dict[str, Any]: ``response``, ``sources`` (one descriptor dict per
+            cited document, see :func:`build_rag_sources`) and ``metadata``.
+            With hits it also carries the retrieved context block under
+            ``_grounding_context``, the private key the output guard hands to
+            the groundedness rail and then strips before the result leaves
+            the orchestrator.
         """
         try:
             if not self.embedder:
@@ -376,17 +416,23 @@ class StandardRagHandler(BaseFlowHandler):
                     "metadata": {"rag_retrieved": 0},
                 }
 
+            about_user = user_memories_of(context)
             response = await self.llm_service.generate_response(
                 prompt=await build_rag_user_prompt_async(
-                    context_text, query, context.get("history_text", "")
+                    context_text, query, context.get("history_text", ""), about_user
                 ),
-                system_prompt=RAG_SYSTEM_PROMPT,
+                system_prompt=rag_system_prompt(about_user),
             )
 
             rerank = getattr(self.config, "enable_reranking", False)
             return {
                 "response": response,
-                "sources": list(set(sources)),
+                "sources": sources,
+                # What the model read, for the groundedness judge only; the
+                # descriptors in ``sources`` carry no text to judge against.
+                _GROUNDING_CONTEXT_KEY: (
+                    f"{context_text}\n\n{about_user}" if about_user else context_text
+                ),
                 "metadata": {"rag_retrieved": len(results), "rerank_used": rerank},
             }
 

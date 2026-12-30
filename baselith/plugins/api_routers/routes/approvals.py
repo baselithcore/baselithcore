@@ -13,7 +13,6 @@ the admin router — approvals are operator actions.
 
 from __future__ import annotations
 
-import asyncio
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -42,6 +41,7 @@ from baselith.core.orchestration.checkpoint_approvals import (
 )
 from baselith.core.orchestration.checkpoint_errors import CheckpointConflictError
 from baselith.core.orchestration.checkpoint_factory import get_default_checkpoint_store
+from baselith.core.orchestration.checkpoint_projection import load_checkpoints
 from baselith.plugins.api_routers.routes.admin import verify_credentials
 from baselith.plugins.api_routers.schemas import (
     ApprovalRecorded,
@@ -185,12 +185,14 @@ async def list_pending_approvals(
         keyed = [k for k in keyed if k < after]
     page_keys = keyed[:limit]
     has_more = len(keyed) > limit
-    # Only the page is loaded, concurrently: the summaries carry no payload.
-    checkpoints = await asyncio.gather(*(store.load(r) for _, r in page_keys))
+    # Only the page is loaded (the summaries carry no payload), in one
+    # statement where the store can: a page of 200 loaded one run per
+    # connection queued on the pool until it refused the rest.
+    loaded = await load_checkpoints(store, [run_id for _, run_id in page_keys])
     pending = [
         entry
-        for (_, run_id), checkpoint in zip(page_keys, checkpoints, strict=True)
-        if (entry := _pending_entry(run_id, checkpoint)) is not None
+        for _, run_id in page_keys
+        if (entry := _pending_entry(run_id, loaded.get(run_id))) is not None
     ]
     next_cursor = (
         encode_cursor({"u": page_keys[-1][0], "r": page_keys[-1][1]})
@@ -362,5 +364,11 @@ async def resume(run_id: str) -> dict[str, Any]:
     finally:
         if token is not None:
             reset_tenant_context(token)
+    # A queued run that paused is still ``awaiting_approval`` on its task and
+    # owes its originator a terminal event: report the resumed outcome the way
+    # the crash-recovery sweep does (completed, failed, or paused again).
+    from baselith.core.orchestration.run_completion import notify_resumed_completion
+
+    await notify_resumed_completion(checkpoint, result)
     # The agent loop's result is arbitrary: keep the pre-model wire encoding.
     return jsonable_encoder({"run_id": run_id, "result": result})

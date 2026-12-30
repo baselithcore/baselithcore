@@ -285,10 +285,25 @@ class Tracer:
         try:
             yield span
         except Exception as e:
-            span.set_status(SpanStatus.ERROR, str(e))
-            span.add_event("exception", {"message": str(e), "type": type(e).__name__})
+            # A database error quotes the row it refused: message and stack stay in.
+            from baselith.core.observability._span_errors import exportable_text
+
+            redacted = exportable_text(e)
+            message = str(e) if redacted is None else redacted
+            span.set_status(SpanStatus.ERROR, message)
+            span.add_event("exception", {"message": message, "type": type(e).__name__})
             if otel_span is not None:
-                self._mark_otel_error(otel_span, e)
+                self._mark_otel_error(otel_span, e, redacted)
+            # mas_llm_errors_total: the one place every failed LLM call passes.
+            # Imported here: only a failing span pays for it, and the tracer
+            # sits on every entry point's import path.
+            from baselith.core.observability._llm_error_metric import (
+                record_llm_call_error,
+            )
+
+            record_llm_call_error(
+                span.attributes, parent.attributes if parent else None, e
+            )
             raise
         finally:
             span.end()
@@ -364,13 +379,22 @@ class Tracer:
             logger.debug("Span %s not mirrored to OTel", span.name, exc_info=True)
 
     @staticmethod
-    def _mark_otel_error(otel_span: Any, exc: Exception) -> None:
-        """Record an exception and ERROR status on the bridged OTel span."""
+    def _mark_otel_error(
+        otel_span: Any, exc: Exception, redacted: str | None = None
+    ) -> None:
+        """Record the error on the bridged OTel span.
+
+        With *redacted* (``_span_errors``) only the class and that text go:
+        ``record_exception`` exports the message and the stack trace.
+        """
         try:
             from opentelemetry.trace import Status, StatusCode
 
-            otel_span.record_exception(exc)
-            otel_span.set_status(Status(StatusCode.ERROR, str(exc)))
+            if redacted is None:
+                otel_span.record_exception(exc)
+            else:
+                otel_span.set_attribute("error.type", type(exc).__qualname__)
+            otel_span.set_status(Status(StatusCode.ERROR, redacted or str(exc)))
         except Exception:  # pragma: no cover - defensive
             logger.debug("OTel span error status not recorded", exc_info=True)
 

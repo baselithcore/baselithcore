@@ -164,6 +164,10 @@ class CallOccurrences:
         self._seen[identity] = occurrence + 1
         return occurrence
 
+    def peek(self, tool: str, args: Any) -> int:
+        """The number :meth:`next` would return, without claiming it."""
+        return self._seen.get((tool, canonical_arguments(args)), 0)
+
 
 # Moved from ``checkpoint`` (module size cap); re-exported there.
 def _canonical_args_hash(args: Any) -> str:

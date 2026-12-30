@@ -15,15 +15,16 @@ from baselith.core.observability.logging import get_logger
 from baselith.core.services.llm.cost_control import estimate_tokens
 from baselith.core.services.llm.errors import map_provider_exception
 from baselith.core.services.llm.exceptions import describe_exception
+from baselith.core.services.llm.model_capabilities import prompt_cache_min_chars
 from baselith.core.services.llm.providers._anthropic_mapping import (
-    _apply_tool_cache_control,
-    _build_system_param,
+    _build_prefix,
     _to_anthropic_tool_choice,
     _to_anthropic_tools,
 )
 from baselith.core.services.llm.providers._anthropic_request import (
     build_request_kwargs,
     resolve_tool_choice,
+    unthink_forced_tool_choice,
 )
 from baselith.core.services.llm.providers._anthropic_schema import (
     json_schema_format,
@@ -79,19 +80,23 @@ async def generate_structured(
         split and the stop reason the caller needs to interpret it.
     """
     try:
+        tool_entries, system_param, _ = _build_prefix(
+            _to_anthropic_tools(tools) if tools else None,
+            kwargs.get("system", ""),
+            min_chars=prompt_cache_min_chars(model),
+        )
         create_kwargs: dict[str, Any] = {
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
-            "system": _build_system_param(kwargs.get("system", "")),
+            "system": system_param,
             **build_request_kwargs(model, kwargs),
         }
-        if tools:
-            create_kwargs["tools"] = _apply_tool_cache_control(
-                _to_anthropic_tools(tools)
-            )
+        if tool_entries is not None:
+            create_kwargs["tools"] = tool_entries
             create_kwargs["tool_choice"] = _to_anthropic_tool_choice(
                 resolve_tool_choice(model, tool_choice)
             )
+            unthink_forced_tool_choice(create_kwargs)
         if response_format is not None:
             # Modern structured-outputs surface (output_config.format), not the
             # deprecated top-level output_format. Merged rather than assigned:

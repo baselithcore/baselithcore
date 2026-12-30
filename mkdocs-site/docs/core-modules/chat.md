@@ -87,6 +87,22 @@ print(response.answer)
 print(response.sources)  # Optional[list[dict]] of source documents
 ```
 
+`response.sources` holds one dict per cited document — `source`,
+`document_id`, `score`, and `title` / `chunk_index` / `page` when known (see
+[Orchestration › Streaming pipeline](orchestration.md#streaming-pipeline)). A
+plugin handler that still returns plain strings has each wrapped as
+`{"source": s}` by the service.
+
+A run that paused for human approval is not an answer: `response.awaiting_approval`
+is `True`, `response.run_id` names the run to decide and resume, and
+`response.pending_approval` carries the gated `tool_name` and `category`
+(`baselith/core/services/chat/utils/pause.py`); `response.answer` is only the
+pause notice. For an answer `awaiting_approval` is `False` and
+`pending_approval` `None`; `run_id` is set only when the orchestrator result
+names its run (a pause, or the replay of a completed stable run). See
+[Orchestration › Durable approvals](orchestration.md#durable-human-in-the-loop-approvals-pause-decide-resume)
+for deciding and resuming.
+
 ### Entry points
 
 `ChatService` (in `baselith/core/services/chat/service.py`, subclassed by
@@ -139,7 +155,12 @@ replay, the answer is regenerated), a run still streaming elsewhere raises
 honour `Last-Event-ID` (see
 [durable streams](orchestration.md#durable-streams-process_stream-with-a-run-id)).
 Without one the stream is still a checkpointed run when a store is configured,
-under a generated id nobody can resume by request.
+under a generated `chat-…` id. No request can resume it by key, but the route
+returns the id (`X-Baselith-Run-Id`), so the user who started it can
+[stop it, follow it](../api/rest.md#stop-or-follow-your-own-run) or
+[correct it](../api/rest.md#correct-a-run-while-it-works). It is a
+`ChatStream` too (`mode="fresh"`, `run_id=None` without a store), so `sources` is
+available either way.
 
 `handle_chat_stream` delegates to `handle_chat_stream_async` and drains it
 through `baselith.core.utils.concurrency.drain_async_iterator`, so the guardrails, the
@@ -161,9 +182,62 @@ The `Orchestrator` that `ChatService` builds takes an optional
 `memory_manager`. It is `None` unless `CHAT_LONG_TERM_MEMORY_ENABLED=true`, in
 which case the service constructs an `AgentMemory` (`baselith/core/memory/manager.py`)
 with the persistent provider and the LLM summarizer the lazy `memory` resource
-uses, and the loop recalls past interactions before answering and writes the
-exchange back afterwards. That costs an embedding and a store round-trip per
-request, which is why it is opt-in. Conversation history (the last turns
+uses, plus the default embedder wrapped in a `LazyEmbedder` (nothing loads
+until the first recall). The provider is given the same embedder instance when
+it has none, so a recall encodes its query once for both tiers.
+
+What the loop does with it:
+
+- **Before answering** it recalls up to 5 memories relevant to the query and
+  renders the working buffer as `recent_history`, both **scoped to the
+  caller** (see below). Recalled memories are scanned for indirect prompt
+  injection and sealed in the untrusted envelope before they reach the prompt.
+- **After answering** it writes the exchange in the background as **one**
+  `EPISODIC` item, `User Query: …` followed by `Agent Response: …` (the
+  output-guarded answer). With a persistent provider (`MEMORY_PERSISTENCE_ENABLED`,
+  the default) that is one embedding and one vector upsert into the
+  `agent_memory` collection, so it outlives the process; without one it lands
+  in the in-process working buffer (10 items per tenant). The item carries
+  `memory_scope`, `intent` and, when the orchestration context has one,
+  `conversation_id`.
+
+**Scope.** The collection and the buffer are shared by every user of a tenant
+(tenant isolation is enforced underneath and is unchanged), so each item is
+owned:
+
+| Caller | Scope key | Reads |
+|---|---|---|
+| Authenticated user (bound user, else the bound principal's user) | `user:<id>` | that user's items, across conversations, plus shared ones |
+| No known user, request has a `conversation_id` | `conversation:<id>` | that conversation's items plus shared ones |
+| Neither | none | shared items only; **nothing is written** |
+
+"Shared" means an item with no `memory_scope`, i.e. one some other writer
+stored for the whole tenant. Like the conversation history, a conversation
+scope trusts the client-chosen id: two anonymous clients sending the same id
+share it. The provider has no metadata filter yet, so a scoped recall asks it
+for `4 × limit` candidates and drops the ones the scope does not admit; a user
+whose items are all ranked below other owners' can still miss recall.
+
+!!! note "Conversation id on the write path"
+    The scope for an anonymous caller and the `conversation_id` stamped on an
+    item both come from the orchestration context, which the write is handed
+    as `schedule_memory_write(..., context=...)`. Where the call site passes no
+    context, an authenticated caller's exchange is still written under its
+    user scope (without `conversation_id`) and an anonymous caller's is not
+    written.
+
+!!! note "Subject access and erasure"
+    The persisted exchanges are personal data. With `PRIVACY_ENABLED` the
+    `agent_memory` collection is part of the data-subject export and erasure of
+    a `user:<id>` scope (the `agent_memory` provider); a `conversation:<id>`
+    scope names no person and is reached only by a tenant purge. See
+    [Privacy › Built-in providers](privacy.md#built-in-providers).
+
+Without an embedder, working-buffer recall is a whole-query substring match;
+the chat memory always has one, but if the model cannot load (no `[rag]` extra
+and no remote embedder) each encode fails with a warning and recall degrades
+to that match. The write and the recall each cost an embedding and a store
+round-trip per request, which is why the feature is opt-in. Conversation history (the last turns
 replayed into the prompt) is a separate mechanism, governed by
 `CHAT_MEMORY_ENABLED` and described under
 [Conversation History](#conversation-history). If `AgentMemory` cannot be
@@ -188,7 +262,9 @@ CHAT_LONG_TERM_MEMORY_ENABLED=true
     code by registering it for an intent, as its docstring shows:
     `orchestrator.register_handler("rag_full", RagWorkflowHandler(service))`.
     Until then the steps below, the answer caches and the `CHAT_GUARDRAILS_*`
-    keyword guard (`baselith/core/chat/guardrails.py`) do not run.
+    keyword guard (`baselith/core/chat/guardrails.py`) do not run. What the
+    default `/chat` path does instead is `StandardRagHandler`; its retrieval
+    settings are under [Retrieval policy](#retrieval-policy-default-rag-handler).
 
 The RAG pipeline is implemented natively as an **Orchestrator-compatible
 `FlowHandler`** (`RagWorkflowHandler` in `baselith/core/chat/rag_workflow.py`) driving a
@@ -388,6 +464,11 @@ CHAT_RAG_PRECHECK_MAXSIZE=256 # in-process backend only
 
 ## Conversation History
 
+!!! info "Across conversations"
+    History belongs to one `conversation_id`. What a person says about themselves can be
+    kept for the next one: see [User Memories](user-memories.md) (off by default). The
+    message is read after a complete answer; a failed, abandoned or replayed one is not.
+
 `POST /chat` and `POST /chat/stream` are stateful per `conversation_id`.
 `handle_chat_async` and `handle_chat_stream_async` load the conversation's prior
 turns **before** orchestration and pass them to the flow handler in the context
@@ -395,7 +476,12 @@ under `history_text` (oldest first, preceded by the rolling summary when there i
 one). The default `qa_docs` handler places them in the prompt as
 `Conversation so far:` ahead of the retrieved context — see
 [Orchestration › Streaming pipeline](orchestration.md#streaming-pipeline).
-Retrieval itself still runs on the raw query; there is no query rewriting.
+By default retrieval runs on the question as typed, so a bare follow-up
+("and the second one?") searches without its topic. `CHAT_QUERY_CONDENSATION=concat`
+appends the previous user question to a short follow-up for the search only, and
+`CHAT_QUERY_CONDENSATION=llm` has a model write a standalone search query for
+it (one extra, small call per follow-up); see
+[Retrieval policy](#retrieval-policy-default-rag-handler).
 
 Replayed turns and retrieved documents are **data, not instructions**: both the
 `qa_docs` handler and the chat workflow's `build_prompt` (`baselith/core/chat/prompt.py`)
@@ -405,7 +491,8 @@ scan them for indirect prompt injection and seal each in an untrusted envelope
 itself off as the user's request.
 
 The turn is recorded **after** the answer, and only a real answer: a result
-carrying `error`, or an empty `response`, is not stored. On the streaming route
+carrying `error`, a run paused for approval (`awaiting_approval`, whose
+`response` is the pause notice), or an empty `response`, is not stored. On the streaming route
 the turn is recorded once the stream completes; a stream that raises or that the
 client abandons is not recorded, so a partial answer is never replayed to the
 model as something it said. A failure to load or store history is logged and the
@@ -472,6 +559,19 @@ writers on *different* workers are not serialised; a client that must never
 lose a turn under that race should not fire two turns of one conversation in
 parallel.
 
+Under `CACHE_BACKEND=redis` the turns live in the `history` namespace of
+`TenantScopedRedisCache`, and that namespace is built with
+`early_refresh_beta=0.0`:
+[probabilistic early refresh](cache.md#xfetch-probabilistic-early-refresh) is off
+for it, whatever `BASELITH_CACHE_XFETCH_BETA` is set to. Early refresh treats a
+still-valid entry as a miss so that one caller recomputes it ahead of the TTL.
+Conversation history cannot be recomputed: an early miss made a turn answer
+without the earlier turns and then overwrite the stored history with that turn
+alone. With it off, a history read is a plain `GET`, which also takes two `PTTL`
+commands out of every chat request: the deterministic Redis command count of a
+chat turn goes from 8 to 6, and of a turn answered from the response cache from
+7 to 5. The response, pre-check and rerank caches keep early refresh.
+
 ### Conversation history and the prompt cache
 
 The window slides by default: once `CHAT_MEMORY_MAX_TURNS` turns are stored, each
@@ -514,6 +614,35 @@ async for chunk in stream:
 The `chat_request_latency{route="stream"}` histogram is observed when the
 stream finishes (drained, failed or closed by the consumer), so it measures the
 whole generation; a pipeline that fails before streaming records it at once.
+
+### Citations on a stream
+
+The chunk protocol carries text only, so the streaming RAG handler records the
+cited documents on the orchestration context and `ChatStream.sources` exposes
+them: after the last chunk, the same one-dict-per-document list
+`ChatResponse.sources` carries (`None` when nothing was cited, and for a
+replayed or paused run, which executes nothing).
+
+```python
+stream = await chat.handle_chat_stream_async(req)
+async for chunk in stream:
+    print(chunk, end="")
+print(stream.sources)  # [{"source": "manual.pdf", "document_id": "d1", "score": 0.91}]
+```
+
+`POST /chat/stream` forwards them as one extra SSE event, `event: sources`,
+sent after the last text chunk and before `event: done`
+(`baselith/core/chat/stream_sources.py`). It is **opt-in per request**: send
+`X-Baselith-Stream-Events: sources`. Clients released before the SDKs and the
+bundled web UI learned to skip a named event they do not handle read every frame
+that is not `done` or `error` as answer text, so an unannounced event would land
+inside the answer of every client already deployed; a request without the header
+gets the stream it always got. The current Python and TypeScript SDKs and the
+web UI ignore any named event other than `done` and `error` (and send no such
+header), so only a frame with no `event:` field, or `event: message`, is answer
+text to them. The event is also withheld when nothing was
+cited and when the stream did not end on its own (client gone, timeout, failure).
+See [REST › chat streaming](../api/rest.md#post-chatstream-sse-streaming).
 
 ---
 
@@ -618,7 +747,7 @@ Key `ChatDependencyConfig` fields (`baselith/core/chat/dependencies.py`):
 | Field                    | Description                                   |
 | ------------------------ | --------------------------------------------- |
 | `embedder_model`         | Embedding model for similarity search         |
-| `reranker_model`         | Cross-encoder for reranking (runs on the dedicated inference pool — see [NLP › Where inference runs](nlp.md#where-inference-runs)) |
+| `reranker_model`         | Cross-encoder for reranking (runs on the dedicated inference pool — see [NLP › Where inference runs](nlp.md#where-inference-runs)). Left unset with a rerank server configured, it resolves to the served model — see [Inference services](../advanced/inference-services.md) |
 | `history_enabled`        | Toggle conversation history                   |
 | `history_max_turns`      | Conversation turns kept in context            |
 | `response_cache_enabled` | Toggle exact-match response caching           |
@@ -652,7 +781,41 @@ its device (8 off CUDA, 32 on CUDA) — see
     them: four times the retrieved context for the same answer, about 4,000 more
     input tokens per turn. With re-ranking on, the vector store still widens its
     own candidate pool (`max(k * 3, 20)`) before narrowing back to `k`;
-    `CHAT_INITIAL_SEARCH_K` is therefore not read by this handler.
+    `CHAT_INITIAL_SEARCH_K` is therefore not read by this handler — nor by anything
+    else in the runtime: the setting is deprecated and has no effect (the opt-in
+    `RagWorkflowHandler` pipeline sizes its sweep with the `ChatService.INITIAL_SEARCH_K`
+    class constant).
+
+### Retrieval policy (default RAG handler) {#retrieval-policy-default-rag-handler}
+
+Three `ChatConfig` settings (`baselith/core/config/chat.py`) tune what the default
+`qa_docs` handler searches for and keeps. Both behaviours are **off by default**;
+enable them together:
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `CHAT_QUERY_CONDENSATION` | `off` | `concat`: a short follow-up is searched together with the previous user question. `llm`: a model rewrites it into a standalone search query (one small call; on any failure the question is searched as typed). |
+| `CHAT_QUERY_CONDENSATION_MAX_WORDS` | `12` | Longer questions are treated as standalone. |
+| `CHAT_QUERY_CONDENSATION_MODEL` | empty | Model for the `llm` rewrite; empty is the deployment default. |
+| `CHAT_QUERY_CONDENSATION_TIMEOUT_SECONDS` | `5.0` | Time the `llm` rewrite may take before the question is searched as typed. |
+| `CHAT_MIN_RELEVANCE_SCORE` | `0.0` | Drop retrieved chunks scoring below this (`0.0`-`1.0`); `0.0` is off. |
+
+```bash
+CHAT_QUERY_CONDENSATION=concat
+CHAT_MIN_RELEVANCE_SCORE=0.35   # calibrate for YOUR re-ranker, see below
+```
+
+The floor compares the score the vector store returns: the re-ranker's when
+`CHAT_ENABLE_RERANKING` is on and the model answered, the vector similarity
+otherwise. A value that suits one is wrong for the other, so measure it with
+`python scripts/run_retrieval_evals.py --embedder real --sweep 0.2,0.3,0.4`.
+When no chunk reaches the floor the handler answers with its fixed "no relevant
+documents" reply and does not call the model. **A floor without condensation
+hurts follow-ups**: the bare question (`and the second one?`) scores low against
+everything and is answered "not found". Details, limits and the exact search
+text are in [Orchestration](orchestration.md#retrieval-policy-relevance-floor-and-query-condensation);
+the logic is covered by the [retrieval eval gate](evaluation.md#retrieval-eval-gate),
+which does not measure the quality of any real embedding model.
 
 !!! tip "Plugin Extension"
     Register custom `FlowHandler`s in your plugin to intercept or augment the RAG pipeline at specific graph nodes without modifying core code.

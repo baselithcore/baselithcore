@@ -1,4 +1,4 @@
-"""Request/response shaping for the OpenAI provider (pure, no client).
+"""Request/response shaping for the OpenAI provider.
 
 Two corrections live here:
 
@@ -12,12 +12,16 @@ Two corrections live here:
   degraded case where a server sends nothing else.
 
 Kept out of the provider module for the file-size cap; pure functions, so they
-test without a client.
+test without a client. The one exception is :func:`stream_chat_chunks`, which
+opens the text stream for every provider speaking this protocol and hands its
+chunks back as the plain ``dict`` each was decoded into.
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import AsyncGenerator
+from types import SimpleNamespace
 from typing import Any
 
 from baselith.core.services.llm.usage import Usage
@@ -26,8 +30,11 @@ __all__ = [
     "RESERVED_KWARGS",
     "apply_reasoning_defaults",
     "extract_usage",
+    "first_delta",
+    "prompt_messages",
     "refusal_of",
     "request_kwargs",
+    "stream_chat_chunks",
     "token_cap",
 ]
 
@@ -127,20 +134,117 @@ def request_kwargs(
     return apply_reasoning_defaults(out, model, reasoning_effort)
 
 
+def _usage_view(raw: dict[str, Any]) -> SimpleNamespace:
+    """A decoded ``usage`` object, readable by attribute like the SDK's model.
+
+    One accounting rule (:meth:`Usage.from_openai`) then serves both shapes,
+    instead of a second copy of the cached-token arithmetic for dicts.
+    """
+    details = raw.get("prompt_tokens_details")
+    nested = SimpleNamespace(**details) if isinstance(details, dict) else None
+    return SimpleNamespace(**{**raw, "prompt_tokens_details": nested})
+
+
 def extract_usage(response: Any) -> tuple[Usage, int]:
     """Split the response's usage, and keep the total it reported.
 
     Args:
-        response: A chat completion (or chunk) carrying ``usage``.
+        response: A chat completion carrying ``usage`` — the SDK's object, or
+            a streamed chunk as the ``dict`` it was decoded into.
 
     Returns:
         tuple: the metered :class:`Usage` (empty when the server sent no
         per-bucket counts) and ``usage.total_tokens`` (0 when absent).
     """
-    raw = getattr(response, "usage", None)
+    if isinstance(response, dict):
+        raw = response.get("usage")
+        if isinstance(raw, dict):
+            raw = _usage_view(raw)
+    else:
+        raw = getattr(response, "usage", None)
     if raw is None:
         return Usage(), 0
     return Usage.from_openai(raw), _coerce_int(getattr(raw, "total_tokens", 0))
+
+
+def prompt_messages(prompt: str, system: str = "") -> list[dict[str, str]]:
+    """The message list for a single-prompt call.
+
+    Args:
+        prompt: The user turn.
+        system: System prompt; no ``system`` message is sent when empty.
+
+    Returns:
+        list: The optional ``system`` message, then the ``user`` message.
+    """
+    messages: list[dict[str, str]] = []
+    if system:
+        messages.append({"role": "system", "content": system})
+    messages.append({"role": "user", "content": prompt})
+    return messages
+
+
+async def stream_chat_chunks(
+    client: Any, **create_kwargs: Any
+) -> AsyncGenerator[dict[str, Any], None]:
+    """Stream one chat completion as plain decoded chunks.
+
+    By default the SDK builds a typed model out of every chunk — about half
+    the CPU a text stream spends per token — to expose fields this path never
+    reads. Asking for ``object`` instead keeps the same HTTP client, the same
+    event decoding and the same in-stream error handling, and skips only that
+    construction.
+
+    The response is closed when this generator is: on exhaustion, on an error,
+    and when the consumer stops early — close it (``contextlib.aclosing``)
+    rather than drop it, so the connection is released at once.
+
+    Args:
+        client: An ``AsyncOpenAI`` client.
+        **create_kwargs: ``chat.completions.create`` arguments (``model``,
+            ``messages``, ...). ``stream`` and ``stream_options`` are set here.
+
+    Yields:
+        dict: One chunk as decoded from the wire. An event whose payload is not
+        a JSON object is dropped.
+
+    Raises:
+        openai.OpenAIError: As ``chat.completions.create`` raises it — a
+            failed request before the first chunk, an ``error`` event after.
+    """
+    # Imported on first use: this module shapes requests for callers that
+    # never open a stream, and must not pull the SDK in for them.
+    from openai import AsyncStream
+
+    async with client.chat.completions.with_streaming_response.create(
+        stream=True,
+        # Ask for the terminal usage chunk so the final count is the
+        # provider's exact billing figure, not a tokenizer estimate.
+        stream_options={"include_usage": True},
+        **create_kwargs,
+    ) as response:
+        stream = await response.parse(to=AsyncStream[object])
+        async for chunk in stream:
+            if isinstance(chunk, dict):
+                yield chunk
+
+
+def first_delta(chunk: dict[str, Any]) -> dict[str, Any] | None:
+    """The first choice's delta in a streamed chunk.
+
+    Args:
+        chunk: One chunk from :func:`stream_chat_chunks`.
+
+    Returns:
+        The delta — empty when the choice carries none — or ``None`` for a
+        chunk without choices, as the usage chunk that ends a stream is.
+    """
+    choices = chunk.get("choices")
+    if not choices or not isinstance(choices, list):
+        return None
+    first = choices[0]
+    delta = first.get("delta") if isinstance(first, dict) else None
+    return delta if isinstance(delta, dict) else {}
 
 
 def refusal_of(message: Any) -> str | None:

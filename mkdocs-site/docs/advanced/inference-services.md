@@ -214,6 +214,19 @@ still matching) the served model is used and a `remote_model_substituted`
 warning names both. A reranker produces scores, not stored vectors, so a
 served reranker still substitutes with that warning.
 
+**The chat reranker follows the server unless you name one.** The chat
+retrieval path asks for `CHAT_RERANKER_MODEL`, whose default is
+`cross-encoder/ms-marco-MiniLM-L-6-v2`, while the server default is
+`BASELITH_RERANK_MODEL=BAAI/bge-reranker-v2-m3`. Requested ≠ served sends the
+factories to the local runtime whenever sentence-transformers is installed, so
+a configured rerank server used to sit idle while MiniLM loaded in-process.
+Now, when `CHAT_RERANKER_MODEL` is not set (neither in the environment nor in
+code) and a rerank server is configured (`BASELITH_RERANK_BACKEND=remote`, the
+default, with `BASELITH_RERANK_URL` set), `ChatConfig.reranker_model` resolves
+to `BASELITH_RERANK_MODEL`, and the served model is used. A value you set is
+always kept — set `CHAT_RERANKER_MODEL` to the MiniLM id to keep reranking
+locally next to a server. Without a server URL the default stays MiniLM.
+
 **Query and document sides.** The stand-in follows sentence-transformers'
 convention: `encode` / `encode_document` embed documents (document prefix),
 `encode_query` — or `encode(..., prompt_name="query")` — embeds queries (query

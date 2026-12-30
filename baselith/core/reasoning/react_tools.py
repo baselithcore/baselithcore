@@ -26,7 +26,10 @@ from baselith.core.orchestration.durable_fanout import (
     run_durable_fanout,
 )
 from baselith.core.orchestration.tool_output import escape_untrusted_markers
-from baselith.core.reasoning.react_failure import failure_fragment
+from baselith.core.reasoning.react_failure import (
+    control_flow_errors,
+    failure_observation,
+)
 from baselith.core.reasoning.react_ledger import ToolLedgerMixin, observation_is_error
 from baselith.core.reasoning.react_tool_gate import (
     ArgumentRewrite,
@@ -38,6 +41,7 @@ from baselith.core.reasoning.react_tool_gate import (
     render_observation,
 )
 from baselith.core.reasoning.react_types import ToolDefinition
+from baselith.core.reasoning.tool_ordering import overlap_groups
 from baselith.core.utils.concurrency import run_tool_call
 from baselith.core.utils.fanout import Halt, run_fanout
 
@@ -60,19 +64,6 @@ def _unknown_tool_message(name: str, tools: dict[str, ToolDefinition]) -> str:
     return (
         f"Error: unknown tool '{escape_untrusted_markers(name)}'. "
         f"Available tools: {list(tools)}"
-    )
-
-
-def _failure_observation(name: str, exc: Exception) -> str:
-    """``Error executing '<tool>': <what it said>``, the tool's words sealed.
-
-    The prefix and the tool name are the runtime's and stay outside the
-    envelope; the exception message is the tool's (an HTTP tool may put the
-    remote response body in it), so it is bounded, scanned and enveloped.
-    """
-    return (
-        f"Error executing '{escape_untrusted_markers(name)}': "
-        f"{failure_fragment(name, str(exc), fallback=type(exc).__name__)}"
     )
 
 
@@ -150,9 +141,10 @@ class ToolExecutionMixin(ToolLedgerMixin):
     ) -> list[str]:
         """Run one turn's ``(name, arguments)`` calls, observations in order.
 
-        A native multi-tool turn emits every call before seeing any result, so
-        the calls are independent by construction and running them one at a
-        time paid the sum of their latencies instead of the slowest.
+        A native multi-tool turn emits every call before seeing any result.
+        Calls that cannot disturb each other overlap, so the turn pays the
+        slowest and not the sum; a call with effects keeps its place in the
+        order (:mod:`baselith.core.reasoning.tool_ordering`).
 
         The **gates** still run sequentially, ahead of any execution: approval
         and budget refusals are fail-closed and abort the turn, so a tool later
@@ -208,24 +200,17 @@ class ToolExecutionMixin(ToolLedgerMixin):
                     self._draw_step_occurrence(tool, (), kwargs)
                     for _, tool, kwargs, _ in runnable
                 ]
-                overlapped = await run_durable_fanout(
-                    self._checkpoint,
-                    [
-                        partial(
-                            self._invoke_durable_unit,
-                            tool,
-                            kwargs,
-                            run_kwargs,
-                            occurrence,
-                            gate,
-                        )
-                        for (_, tool, kwargs, run_kwargs), occurrence in zip(
-                            runnable, drawn, strict=True
-                        )
-                    ],
-                )
-                for (index, *_), observation in zip(runnable, overlapped, strict=True):
-                    observations[index] = observation
+                units = list(zip(runnable, drawn, strict=True))
+                for group in overlap_groups(units, lambda unit: unit[0][1]):
+                    overlapped = await run_durable_fanout(
+                        self._checkpoint,
+                        [
+                            partial(self._invoke_durable_unit, *call[1:], drawn_, gate)
+                            for call, drawn_ in group
+                        ],
+                    )
+                    for (call, _), observation in zip(group, overlapped, strict=True):
+                        observations[call[0]] = observation
             elif self._checkpoint is not None:
                 # Durable mode runs the turn sequentially by default: the
                 # checkpoint's replay cursor must assign the same key to the
@@ -250,14 +235,15 @@ class ToolExecutionMixin(ToolLedgerMixin):
                         )
 
                 # A hard failure of one call cancels the others and waits for them.
-                results = await run_fanout(
-                    [
-                        partial(_run_unit, _run, tool, kw, run_kw)
-                        for _, tool, kw, run_kw in runnable
-                    ]
-                )
-                for (index, *_), observation in zip(runnable, results, strict=True):
-                    observations[index] = observation
+                for calls_ in overlap_groups(runnable, lambda call: call[1]):
+                    results = await run_fanout(
+                        [
+                            partial(_run_unit, _run, tool, kw, run_kw)
+                            for _, tool, kw, run_kw in calls_
+                        ]
+                    )
+                    for (index, *_), observation in zip(calls_, results, strict=True):
+                        observations[index] = observation
 
         return [o if o is not None else "" for o in observations]
 
@@ -453,6 +439,10 @@ class ToolExecutionMixin(ToolLedgerMixin):
                 observation, ok = render_observation(name, result)
                 # Hooks read the tool's own value, not the envelope around it.
                 return await _finish(observation, ok, result)
+            except control_flow_errors():
+                # Run control, not a tool failure. First on purpose:
+                # ``ApprovalPendingError`` is an ``OSError`` and would be retried.
+                raise
             except TimeoutError:
                 # Also reachable via a tool's own socket timeout (builtin
                 # TimeoutError subclasses OSError, so this clause must come
@@ -480,10 +470,10 @@ class ToolExecutionMixin(ToolLedgerMixin):
                     await asyncio.sleep(delay)
                     continue
                 logger.warning("Tool '%s' raised %s: %s", name, type(exc).__name__, exc)
-                return await _finish(_failure_observation(name, exc), False)
+                return await _finish(failure_observation(name, exc), False)
             except Exception as exc:
                 logger.warning("Tool '%s' raised %s: %s", name, type(exc).__name__, exc)
-                return await _finish(_failure_observation(name, exc), False)
+                return await _finish(failure_observation(name, exc), False)
         # Unreachable: every path in the loop returns.
         return f"Error executing '{safe_name}': exhausted retries"
 

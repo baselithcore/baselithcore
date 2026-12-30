@@ -3,8 +3,10 @@
 Selection: a run whose ``driver`` is not ``host`` belongs to a driver this
 updater does not run (a GitOps run lives in the console's own table), so it is
 failed with ``unknown_driver`` and never executed. A ``host`` run of the core
-subject goes to ``core-host`` (``core_driver_unavailable`` when no such driver
-is registered); every other ``host`` run goes to ``plugin-overlay``.
+subject goes to the core driver the updater was built with (``core-host``,
+or ``core-compose`` on a Docker Compose stack; ``core_driver_unavailable``
+when it is not registered); every other ``host`` run goes to
+``plugin-overlay``.
 
 Recovery of a run whose driver cannot be resolved cannot know what the
 interrupted run left behind, so it ends ``rollback_failed``: the claim stays
@@ -46,9 +48,11 @@ class DriverRouter:
         store: RunStore,
         *,
         resolve: Callable[[str], ApplyDriver] = get_driver,
+        core_driver: str = CORE_HOST_DRIVER,
     ) -> None:
         self._store = store
         self._resolve = resolve
+        self._core_driver = core_driver
 
     @property
     def overlay_root(self) -> Path | None:
@@ -66,7 +70,7 @@ class DriverRouter:
                 UNKNOWN_DRIVER, f"driver {run.driver!r} does not run in this updater"
             )
         if run.subject_key == CORE_SUBJECT:
-            name, code = CORE_HOST_DRIVER, CORE_DRIVER_UNAVAILABLE
+            name, code = self._core_driver, CORE_DRIVER_UNAVAILABLE
         else:
             name, code = PLUGIN_OVERLAY_DRIVER, UNKNOWN_DRIVER
         try:

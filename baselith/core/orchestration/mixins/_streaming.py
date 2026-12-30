@@ -42,8 +42,10 @@ from collections.abc import AsyncGenerator
 from contextlib import AbstractContextManager, aclosing
 from typing import Any
 
+from baselith.core.api.events import EventType
 from baselith.core.auth.principal import AgentPrincipal, bound_stream
 from baselith.core.observability.logging import get_logger
+from baselith.core.orchestration.autonomy import ApprovalPendingError
 from baselith.core.orchestration.budget_context import (
     activate_budget,
     activate_request_gate,
@@ -53,7 +55,10 @@ from baselith.core.orchestration.budget_context import (
 from baselith.core.orchestration.checkpoint_errors import CheckpointConflictError
 from baselith.core.orchestration.checkpoint_lease import end_checkpoint_attempt
 from baselith.core.orchestration.checkpoint_principal import resumed_principal
-from baselith.core.orchestration.checkpoint_scope import bind_checkpoint
+from baselith.core.orchestration.checkpoint_scope import (
+    bind_checkpoint,
+    save_checkpoint,
+)
 from baselith.core.orchestration.limits import (
     BudgetExceededError,
     LoopBudget,
@@ -67,9 +72,11 @@ from baselith.core.orchestration.mixins._context_assembly import (
     inject_capabilities,
     inject_memory_context,
     rag_only_intent,
+    recall_user_memories,
     skip_memory_recall,
 )
 from baselith.core.orchestration.mixins._failure_paths import (
+    CANCELLED_RESPONSE,
     handle_budget_exceeded,
     handle_cancellation,
 )
@@ -81,6 +88,7 @@ from baselith.core.orchestration.mixins._speculative import (
     SpeculativeRetrieval,
     speculative_scope,
 )
+from baselith.core.orchestration.run_events import publish_run_event
 
 logger = get_logger(__name__)
 
@@ -322,21 +330,31 @@ async def stream_with_loop_controls(
             inject_memory_context(orchestrator, query, context, budget)
             if consumes_memory_context(handler)
             else skip_memory_recall(),
+            recall_user_memories(context),
             return_exceptions=True,
         )
-        opened, recalled = outcomes
+        opened, recalled, _ = outcomes
         if isinstance(opened, BaseException):
             raise opened
         manager = opened
         if manager is not None:
             context["checkpoint"] = manager
             run_id = manager.run_id
+            # Registered here, not inside the gathered open above: that runs in
+            # a child task that is gone by now, and an operator's cancel must
+            # land on the task that drives this stream.
+            from baselith.core.orchestration.run_control import get_run_control
+
+            get_run_control().attach(manager)
             if resume:
                 # Bound around each step, never across a ``yield``: the consumer
                 # is another context, and what it is handed must not carry it.
                 run_principal = resumed_principal(
                     manager.checkpoint.inputs, manager.checkpoint.tenant_id
                 )
+        # The same lifecycle events ``process()`` publishes: a client attached to
+        # the run (another tab, a reconnect) is told how it ends.
+        publish_run_event(run_id, EventType.RUN_STARTED, {"intent": intent})
         if isinstance(recalled, BaseException):
             raise recalled
         inject_capabilities(orchestrator, context, query=query)
@@ -355,17 +373,46 @@ async def stream_with_loop_controls(
     except BudgetExceededError as exc:
         refusal = await handle_budget_exceeded(exc, intent, manager, run_id)
         yield refusal["response"]
-    except (asyncio.CancelledError, GeneratorExit):
-        # The client left or the process is draining: record it (shielded),
-        # then let the cancellation/close proceed.
-        await handle_cancellation(intent, manager, run_id)
-        raise
+    except (asyncio.CancelledError, GeneratorExit) as stop:
+        # The client left, the process is draining or an operator cancelled the
+        # run: record it (shielded). An operator's cancel that nothing else
+        # joined ends the stream with a notice; every other one proceeds.
+        if await handle_cancellation(
+            intent, manager, run_id, may_absorb=isinstance(stop, asyncio.CancelledError)
+        ):
+            yield CANCELLED_RESPONSE
+        else:
+            raise
+    except ApprovalPendingError as exc:
+        # A durable human-in-the-loop pause, not a failure: the checkpoint is
+        # already ``awaiting_approval``. Failing it here (the generic branch
+        # below) discarded the pending decision. Keep the budget for the
+        # resumed run and tell the client how to resume, as process() does.
+        logger.info(
+            "run_paused_awaiting_approval",
+            extra={"intent": intent, "run_id": exc.run_id, "tool": exc.tool_name},
+        )
+        if manager is not None:
+            try:
+                manager.update_budget(budget.snapshot())
+                await asyncio.shield(save_checkpoint(manager))
+            except Exception as cp_err:
+                logger.warning("stream_pause_budget_not_saved error=%s", cp_err)
+        context["awaiting_approval"] = True
+        context["run_id"] = exc.run_id
+        publish_run_event(
+            exc.run_id,
+            EventType.HUMAN_REQUEST,
+            {"tool_name": exc.tool_name, "category": exc.category},
+        )
+        yield str(exc)
     except Exception as exc:
         if manager is not None:
             try:
                 await asyncio.shield(manager.fail(str(exc)))
             except Exception as cp_err:
                 logger.warning("stream_failure_not_recorded error=%s", cp_err)
+        publish_run_event(run_id, EventType.ERROR, {"error": str(exc)})
         raise
     finally:
         for stage in reversed(pipeline):
@@ -387,8 +434,11 @@ async def stream_with_loop_controls(
     if not completed:
         return
     answer = "".join(chunks)
+    publish_run_event(
+        run_id, EventType.RESPONSE_FINAL, {"intent": intent, "response": answer}
+    )
     if getattr(orchestrator, "memory_manager", None):
-        orchestrator._schedule_memory_write(query, answer, intent)
+        orchestrator._schedule_memory_write(query, answer, intent, context)
     # The streamed answer completes a flow like any other: without the event
     # online evaluation never saw streamed traffic. Chunks were guarded on the
     # way out, so ``answer`` is the text the user received.

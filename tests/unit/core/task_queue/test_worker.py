@@ -101,13 +101,17 @@ class TestSchedulerAndConcurrency:
     def test_build_worker_registers_dead_letter_handler(
         self, mock_worker_cls, mock_queue_cls, mock_redis
     ):
-        from baselith.core.task_queue.dead_letter import dead_letter_handler
+        from baselith.core.task_queue.dead_letter import (
+            dead_letter_handler,
+            job_killed_handler,
+        )
         from baselith.core.task_queue.worker import build_worker
 
         build_worker(["default"], MagicMock())
 
         _args, kwargs = mock_worker_cls.call_args
         assert kwargs["exception_handlers"] == [dead_letter_handler]
+        assert kwargs["work_horse_killed_handler"] is job_killed_handler
 
     @patch("baselith.core.task_queue.worker.Process")
     @patch("baselith.core.task_queue.worker.WorkerSupervisor")
@@ -166,7 +170,9 @@ class TestQueueUrlResolution:
             captured["url"] = url
             return MagicMock()
 
-        monkeypatch.setattr(tq.BlockingConnectionPool, "from_url", fake_from_url)
+        import redis
+
+        monkeypatch.setattr(redis.BlockingConnectionPool, "from_url", fake_from_url)
         tq.get_queue_redis_connection()
 
         # The consumer side (baselith.core.task_queue.worker) resolves via get_redis_url().

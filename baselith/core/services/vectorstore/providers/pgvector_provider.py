@@ -18,6 +18,7 @@ dependency — vectors cross the wire in pgvector's text encoding.
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -33,14 +34,20 @@ from baselith.core.services.vectorstore._dimension import (
 )
 from baselith.core.services.vectorstore.exceptions import VectorStoreError
 from baselith.core.services.vectorstore.providers._pgvector_encoding import (
+    _encode_points,
     _encode_vector,
+)
+from baselith.core.services.vectorstore.providers._pgvector_lexical import (
+    PgVectorLexicalMixin,
 )
 from baselith.core.services.vectorstore.providers._pgvector_match import (
     match_fragment,
 )
 from baselith.core.services.vectorstore.providers._pgvector_search import (
+    EXTVERSION_SQL,
     bind_vector_once,
     fetch_in_transaction,
+    version_tuple,
 )
 from baselith.core.utils import jsoncodec
 
@@ -160,20 +167,8 @@ def _filter_where(
 #: GUC prefix is reserved by the extension, so setting it is an error.
 _ITERATIVE_SCAN_MIN_VERSION = (0, 8)
 
-_EXTVERSION_SQL = "SELECT extversion FROM pg_extension WHERE extname = 'vector'"
 
-
-def _version_tuple(raw: str) -> tuple[int, ...]:
-    """``"0.8.1"`` -> ``(0, 8, 1)``; non-numeric parts end the tuple."""
-    parts: list[int] = []
-    for piece in raw.split("."):
-        if not piece.isdigit():
-            break
-        parts.append(int(piece))
-    return tuple(parts)
-
-
-class PgVectorProvider:
+class PgVectorProvider(PgVectorLexicalMixin):
     """Vector store provider backed by PostgreSQL + pgvector."""
 
     #: Whether the server's pgvector supports ``hnsw.iterative_scan``; probed
@@ -190,12 +185,12 @@ class PgVectorProvider:
             return self._iterative_scan_ok
         try:
             async with get_async_cursor() as cur:
-                await cur.execute(_EXTVERSION_SQL)
+                await cur.execute(EXTVERSION_SQL)
                 row = await cur.fetchone()
         except Exception as exc:
             logger.debug("pgvector_version_probe_failed", extra={"error": str(exc)})
             return False
-        version = _version_tuple(str(row[0])) if row else ()
+        version = version_tuple(str(row[0])) if row else ()
         self._iterative_scan_ok = version >= _ITERATIVE_SCAN_MIN_VERSION
         return self._iterative_scan_ok
 
@@ -229,7 +224,7 @@ class PgVectorProvider:
         typmod = int(row[0])
         return typmod if typmod > 0 else None
 
-    async def _assert_dimension(self, table: str, size: int) -> None:
+    async def _assert_dimension(self, table: str, size: int) -> bool:
         """Fail loudly when the live column disagrees with the configuration.
 
         ``CREATE TABLE IF NOT EXISTS`` is a no-op against an existing table, so
@@ -237,7 +232,7 @@ class PgVectorProvider:
         it) used to be silent here and surface much later as a per-row insert
         failure, once a batch of documents had already been chunked and
         embedded. Checking the column up front turns that into one clear error
-        at collection setup.
+        at collection setup. Returns whether the table was already there.
         """
         existing = await self._existing_dimension(table)
         if existing is not None and existing != size:
@@ -247,6 +242,7 @@ class PgVectorProvider:
                 f"into a new collection, or set VECTORSTORE_EMBEDDING_DIM="
                 f"{existing} to match the existing column."
             )
+        return existing is not None
 
     async def create_collection(
         self, collection_name: str, vector_size: int, **kwargs: Any
@@ -265,7 +261,7 @@ class PgVectorProvider:
         hnsw_m = int(config.hnsw_m)
         hnsw_ef_construction = int(config.hnsw_ef_construction)
         try:
-            await self._assert_dimension(table, size)
+            existed = await self._assert_dimension(table, size)
             ddl = (
                 "CREATE EXTENSION IF NOT EXISTS vector;\n"
                 f"CREATE TABLE IF NOT EXISTS {table} (\n"
@@ -297,28 +293,26 @@ class PgVectorProvider:
             hnsw_m,
             hnsw_ef_construction,
         )
+        if not existed and self.wants_lexical(kwargs):
+            await self._try_enable_lexical(collection_name)
 
     async def upsert(
         self, collection_name: str, points: list[dict[str, Any]], **kwargs: Any
     ) -> None:
         """Upsert points (dicts with ``id``, ``vector``, optional ``payload``)."""
         table = _table(collection_name)
+        if not points:
+            return
+        if await self.lexical_ready(collection_name):
+            await self._upsert_with_lexical(collection_name, points)
+            return
         sql = (
             f"INSERT INTO {table} (id, embedding, payload) "  # noqa: S608  # nosec B608
             "VALUES (%s, %s::vector, %s::jsonb) "
             "ON CONFLICT (id) DO UPDATE SET "
             "embedding = EXCLUDED.embedding, payload = EXCLUDED.payload"
         )
-        if not points:
-            return
-        rows = [
-            (
-                str(point["id"]),
-                _encode_vector(point["vector"]),
-                jsoncodec.dumps(point.get("payload", {})).decode(),
-            )
-            for point in points
-        ]
+        rows = await asyncio.to_thread(_encode_points, points)
         # executemany: psycopg pipelines the whole batch instead of paying one
         # network round-trip per point on a single connection checkout.
         async with get_async_cursor() as cur:

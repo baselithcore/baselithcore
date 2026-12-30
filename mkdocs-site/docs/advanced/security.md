@@ -781,6 +781,7 @@ the repository's **Security → Code scanning** tab.
 | Dependency CVEs / SBOM | **Trivy** + **CycloneDX** (in `ci.yml`) | Vulnerability scan and a generated software bill of materials |
 | Dependency updates | Manual, gated by CI | Automated bump PRs are deliberately off: `pip-audit` (on the base install **and** on the locked set with every non-conflicting extra, so torch/transformers/pypdf/playwright are covered) and Trivy block on known vulnerabilities, so a CVE surfaces as a red build rather than a queue of PRs. Version ceilings stay a reviewed decision — `anthropic` is capped `<1.0`, `openai` `<3.0` in `pyproject.toml` |
 | Container image CVEs | **Trivy** (`image_build` in `ci.yml`, `scan` in `release-image.yml`) | The image is built and scanned on every PR that touches its inputs (`Dockerfile`, `.dockerignore`, `pyproject.toml`, `uv.lock`), and again at release **before any tag is created**. Fixable HIGH/CRITICAL blocks; every **fixable** MEDIUM-and-up finding goes to the Security tab under the `container-image` category. Findings with no fixed version are not reported: they cannot be acted on from this repository, and the image's last layer applies Debian's security updates, so a fix is picked up by the next build the day it ships |
+| Package provenance | Sigstore attestations (`build_dist` → `attest_dist` → `publish_pypi` in `ci.yml`) | The wheel and the sdist are built from the release tag by hash-pinned tools, in a job that can write nowhere and cannot sign; a second job that runs no fetched code attests build provenance and the CycloneDX SBOM; PyPI receives them through trusted publishing. A release whose version is not the one in the tagged tree is refused before the tag exists. Verify with `gh attestation verify` — see [Publishing](publishing.md#verifying-a-release) |
 | Image provenance | **cosign** + SLSA (`release-image.yml`) | Keyless-signed images with provenance and SBOM attestations, published on every release. `RELEASE_IMAGE_DISABLED=true` is the kill switch; `workflow_dispatch` cuts one on demand for a release tag. The tag is resolved once to a commit that must already be part of `main`, every job builds that commit, and `latest` plus the major and minor tags only ever move forward (re-running an older release publishes its exact tag only) |
 
 CodeQL runs in **report mode** — it publishes findings without failing the
@@ -2155,6 +2156,16 @@ cached entry.
   only `http`/`https`/`mailto` or relative URLs; `javascript:` / `data:` /
   `vbscript:` (including whitespace/control-char obfuscation) are rejected at
   schema validation, closing the agent-driven XSS path.
+- **An A2UI `action` is an event name, never a URL.** `Button.action` and
+  `Form.action` accept 1 to 128 characters of `A-Z a-z 0-9 _ . : - /` with no
+  URL scheme and no leading `//` (`orders:refund` reads as a scheme and is
+  refused; `orders.refund` is not), so a client that renders the value into a form
+  or a click handler cannot be made to run script or post elsewhere. `id` is
+  capped at 128 characters, and `metadata` / `payload` at 16 KiB of JSON, 8
+  levels deep. See [A2A › A2UI](../core-modules/a2a.md#whitelisted-components).
+- **Malformed A2A signature headers get the ordinary `401`.** A non-ASCII
+  timestamp, nonce, signature or peer id, or a timestamp too long to compare
+  with the clock, is refused like a wrong MAC, never answered with a `500`.
 - **A2A errors say nothing.** An unhandled exception on the dispatch,
   streaming-dispatch or message paths returns a bare JSON-RPC `-32603`
   `"Internal error"` with no `data`. The exception text — psycopg/redis

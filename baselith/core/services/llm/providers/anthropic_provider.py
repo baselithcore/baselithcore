@@ -2,7 +2,7 @@
 Anthropic Claude provider implementation.
 """
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from typing import Any
 
 from pydantic import SecretStr
@@ -19,6 +19,10 @@ from baselith.core.services.llm.cost_control import estimate_tokens
 from baselith.core.services.llm.errors import LLMRefusalError, map_provider_exception
 from baselith.core.services.llm.exceptions import LLMProviderError, describe_exception
 from baselith.core.services.llm.messages import Message
+from baselith.core.services.llm.model_capabilities import (
+    capabilities_for,
+    prompt_cache_min_chars,
+)
 from baselith.core.services.llm.providers._anthropic_mapping import (
     _build_system_param,
     _build_user_content,
@@ -61,6 +65,10 @@ class AnthropicProvider:
     # arrive, tool calls delivered whole on the final result.
     supports_streaming_tools: bool = True
 
+    def supports_deferred_tools(self, model: str) -> bool:
+        """Whether ``model`` loads deferred tools itself (``tool_reference``)."""
+        return capabilities_for(model).supports_deferred_tools
+
     #: Serving backends. ``api`` (default) needs an Anthropic key; ``bedrock``
     #: and ``vertex`` use the Anthropic SDK's native cloud clients, which
     #: authenticate through the cloud's own credential chain (AWS SigV4 /
@@ -77,7 +85,7 @@ class AnthropicProvider:
         vertex_project: str | None = None,
         vertex_region: str | None = None,
         betas: list[str] | None = None,
-        extra_headers: dict[str, str] | None = None,
+        extra_headers: Mapping[str, str | SecretStr] | None = None,
         extra_body: dict[str, Any] | None = None,
     ):
         """
@@ -99,7 +107,9 @@ class AnthropicProvider:
                 route through ``client.beta.messages`` and carry ``betas``.
                 Per-call ``betas=`` are merged on top.
             extra_headers: Headers added to every request (gateway routing,
-                cost attribution, org-specific tags).
+                cost attribution, org-specific tags). Values may be plain or
+                ``SecretStr``; they are held wrapped (a gateway header can be a
+                credential) and unwrapped only when a request is built.
             extra_body: Extra top-level request fields, for API surface this
                 provider does not model yet — the escape hatch that keeps a new
                 API feature from requiring a provider release.
@@ -131,7 +141,10 @@ class AnthropicProvider:
         self._vertex_project = vertex_project
         self._vertex_region = vertex_region
         self._betas: list[str] = list(betas or [])
-        self._extra_headers: dict[str, str] = dict(extra_headers or {})
+        self._extra_headers: dict[str, SecretStr] = {
+            name: value if isinstance(value, SecretStr) else SecretStr(value)
+            for name, value in (extra_headers or {}).items()
+        }
         self._extra_body: dict[str, Any] = dict(extra_body or {})
         self.client: anthropic.AsyncAnthropic | None = None
 
@@ -190,7 +203,10 @@ class AnthropicProvider:
         """
         client = self._ensure_client()
         extra: dict[str, Any] = {}
-        headers = {**self._extra_headers, **(kwargs.get("extra_headers") or {})}
+        headers = {
+            **{name: v.get_secret_value() for name, v in self._extra_headers.items()},
+            **(kwargs.get("extra_headers") or {}),
+        }
         if headers:
             extra["extra_headers"] = headers
         body = {**self._extra_body, **(kwargs.get("extra_body") or {})}
@@ -270,17 +286,20 @@ class AnthropicProvider:
             if json_mode and "json" not in system_prompt.lower():
                 system_prompt += "\nOutput MUST be a valid JSON object."
 
+            min_chars = prompt_cache_min_chars(model)
             create_kwargs: dict[str, Any] = {
                 "model": model,
                 "messages": [
                     {
                         "role": "user",
                         "content": _build_user_content(
-                            prompt, prefix_chars=len(system_prompt)
+                            prompt,
+                            prefix_chars=len(system_prompt),
+                            min_chars=min_chars,
                         ),
                     }
                 ],
-                "system": _build_system_param(system_prompt),
+                "system": _build_system_param(system_prompt, min_chars=min_chars),
                 **build_request_kwargs(model, kwargs),
                 **forwardable_kwargs(kwargs),
             }

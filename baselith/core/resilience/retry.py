@@ -9,6 +9,7 @@ Provides resilience patterns for:
 import asyncio
 import builtins
 import functools
+import inspect
 import random
 import time
 from collections.abc import Callable
@@ -213,7 +214,7 @@ def retry(
 
             _raise_last_exception(last_exception)
 
-        if asyncio.iscoroutinefunction(func):
+        if inspect.iscoroutinefunction(func):
             return cast(Callable[P, Any], async_wrapper)
         return cast(Callable[P, Any], wrapper)
 
@@ -237,7 +238,7 @@ def timeout(seconds: float) -> Callable[[Callable[P, Any]], Callable[P, Any]]:
 
     def decorator(func: Callable[P, Any]) -> Callable[P, Any]:
         """Apply timeout logic to the async function."""
-        if not asyncio.iscoroutinefunction(func):
+        if not inspect.iscoroutinefunction(func):
             raise TypeError("timeout decorator only works with async functions")
 
         @functools.wraps(func)

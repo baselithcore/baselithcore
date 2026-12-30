@@ -229,6 +229,34 @@ class TestResume:
             "wipe the table", context={}, run_id="run-1", resume=True
         )
 
+    def test_resume_reports_the_outcome_to_the_runs_originator(
+        self, client, store, monkeypatch
+    ):
+        """A queued run paused on approval must reach a terminal task state."""
+        import anyio
+
+        anyio.run(lambda: _paused_run(store))
+        fake_agent = AsyncMock()
+        fake_agent.process = AsyncMock(return_value={"response": "done"})
+
+        class _FakeChatService:
+            agent = fake_agent
+
+        import baselith.core.chat as chat_module
+        import baselith.core.orchestration.run_completion as run_completion
+
+        notified = AsyncMock(return_value=True)
+        monkeypatch.setattr(chat_module, "chat_service", _FakeChatService())
+        monkeypatch.setattr(run_completion, "notify_resumed_completion", notified)
+
+        resp = client.post("/approvals/run-1/resume")
+
+        assert resp.status_code == 200
+        notified.assert_awaited_once()
+        checkpoint, result = notified.await_args.args
+        assert checkpoint.run_id == "run-1"
+        assert result == {"response": "done"}
+
     def test_resume_runs_under_the_checkpoint_owner_tenant(
         self, client, store, monkeypatch
     ):

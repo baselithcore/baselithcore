@@ -4,21 +4,15 @@ Document Ingestion Tasks
 RQ tasks for async document processing pipeline.
 """
 
-import asyncio
-from collections.abc import Coroutine
 from typing import Any
 
 from rq import get_current_job
 
 from baselith.core.observability.logging import get_logger
+from baselith.core.task_queue.job_loop import job_loop, run_in_job_loop
 from baselith.core.task_queue.status import get_task_tracker, update_job_progress
 
 logger = get_logger(__name__)
-
-
-def _run_async[T](coro: Coroutine[Any, Any, T]) -> T:
-    """Helper to run async code in RQ job."""
-    return asyncio.run(coro)
 
 
 def ingest_document_task(
@@ -61,7 +55,7 @@ def ingest_document_task(
                 metadata=metadata or {},
             )
 
-        result = _run_async(_ingest())
+        result = run_in_job_loop(_ingest())
 
         update_job_progress(90, "Finalizing")
 
@@ -114,34 +108,38 @@ def batch_ingest_task(
 
         indexing_service = get_indexing_service()
 
-        for i, file_path in enumerate(file_paths):
-            progress = int((i / total) * 100)
-            update_job_progress(progress, f"Processing {i + 1}/{total}: {file_path}")
-
-            try:
-
-                async def _ingest(
-                    file_path: str = file_path,
-                    collection: str = collection,
-                    metadata: dict[str, Any] | None = metadata,
-                ) -> Any:
-                    return await indexing_service.ingest_file(
-                        file_path=file_path,
-                        collection=collection,
-                        metadata=metadata or {},
-                    )
-
-                result = _run_async(_ingest())
-                results.append(
-                    {
-                        "file_path": file_path,
-                        "status": "completed",
-                        "chunks": getattr(result, "chunks_created", 0),
-                    }
+        # One loop for the whole batch, so the files share one database pool.
+        with job_loop() as runner:
+            for i, file_path in enumerate(file_paths):
+                progress = int((i / total) * 100)
+                update_job_progress(
+                    progress, f"Processing {i + 1}/{total}: {file_path}"
                 )
-            except Exception as e:
-                logger.warning(f"[batch_ingest] Failed to ingest {file_path}: {e}")
-                failed.append({"file_path": file_path, "error": str(e)})
+
+                try:
+
+                    async def _ingest(
+                        file_path: str = file_path,
+                        collection: str = collection,
+                        metadata: dict[str, Any] | None = metadata,
+                    ) -> Any:
+                        return await indexing_service.ingest_file(
+                            file_path=file_path,
+                            collection=collection,
+                            metadata=metadata or {},
+                        )
+
+                    result = runner.run(_ingest())
+                    results.append(
+                        {
+                            "file_path": file_path,
+                            "status": "completed",
+                            "chunks": getattr(result, "chunks_created", 0),
+                        }
+                    )
+                except Exception as e:
+                    logger.warning(f"[batch_ingest] Failed to ingest {file_path}: {e}")
+                    failed.append({"file_path": file_path, "error": str(e)})
 
         result_data = {
             "total": total,
@@ -197,7 +195,7 @@ def reindex_collection_task(
 
         update_job_progress(20, "Reindexing documents")
 
-        stats = _run_async(_reindex())
+        stats = run_in_job_loop(_reindex())
 
         result_data = {
             "collection": collection,

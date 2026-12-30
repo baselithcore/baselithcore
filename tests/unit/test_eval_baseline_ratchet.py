@@ -143,7 +143,7 @@ class TestBaselineDocument:
         target = tmp_path / "baseline.json"
         write_baseline(tmp_path, target)
         counts = load_baseline(target)
-        assert set(counts) == {"cases", "red_team", "runs"}
+        assert set(counts) == {"cases", "red_team", "retrieval", "runs"}
         assert all(isinstance(v, int) for v in counts.values())
 
     def test_load_baseline_document_keeps_metadata(self, tmp_path: Path) -> None:
@@ -163,3 +163,52 @@ class TestRepoBaselineMetadata:
         assert document[DATASET_HASH_KEY] == dataset_sha256(evals_dir)
         assert isinstance(document[DATASET_VERSION_KEY], int)
         assert check_eval_baseline(evals_dir, document) == []
+
+
+class TestRetrievalSuite:
+    """``evals/retrieval/`` holds lists (counted) and a floors mapping (hashed only)."""
+
+    @staticmethod
+    def _seed_retrieval(root: Path, docs: int, queries: int) -> None:
+        (root / "retrieval").mkdir(parents=True)
+        (root / "retrieval" / "corpus.yaml").write_text(
+            "".join(f"- doc_id: d{i}\n" for i in range(docs))
+        )
+        (root / "retrieval" / "queries.yaml").write_text(
+            "".join(f"- query_id: q{i}\n" for i in range(queries))
+        )
+        (root / "retrieval" / "floors.yaml").write_text(
+            "floors:\n  hybrid:\n    all.mrr: 0.8\n"
+        )
+
+    def test_documents_and_queries_are_counted_and_the_floors_file_is_not(
+        self, tmp_path: Path
+    ) -> None:
+        self._seed_retrieval(tmp_path, docs=3, queries=5)
+
+        assert count_suites(tmp_path)["retrieval"] == 8
+
+    def test_dropping_a_query_fails_the_ratchet(self, tmp_path: Path) -> None:
+        self._seed_retrieval(tmp_path, docs=3, queries=5)
+        baseline = dict(count_suites(tmp_path))
+        (tmp_path / "retrieval" / "queries.yaml").write_text("- query_id: q0\n")
+
+        violations = check_eval_baseline(tmp_path, baseline)
+
+        assert len(violations) == 1
+        assert "retrieval" in violations[0]
+
+    def test_lowering_a_floor_is_visible_as_dataset_drift(self, tmp_path: Path) -> None:
+        self._seed_retrieval(tmp_path, docs=3, queries=5)
+        baseline = {
+            **count_suites(tmp_path),
+            DATASET_HASH_KEY: dataset_sha256(tmp_path),
+        }
+        floors = tmp_path / "retrieval" / "floors.yaml"
+        floors.write_text(floors.read_text().replace("0.8", "0.1"))
+
+        assert count_suites(tmp_path)["retrieval"] == 8  # the count did not move
+        violations = check_eval_baseline(tmp_path, baseline)
+
+        assert len(violations) == 1
+        assert "dataset_sha256 drifted" in violations[0]

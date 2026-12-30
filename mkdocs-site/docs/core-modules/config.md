@@ -60,7 +60,7 @@ baselith/core/config/
 ├── platform_tenant.py    # PlatformConfig (PLATFORM_TENANT_ID: whose credentials hold platform power)
 ├── token_lifecycle.py    # TokenLifecycleConfig (JWT_REFRESH_ABSOLUTE_LIFETIME_DAYS, JWT_ACCEPT_LEGACY_SECRET_KEY, OIDC_JWKS_MAX_AGE_SECONDS, AUTH_REVOCATION_CACHE_SECONDS)
 ├── _collections.py       # csv_list — the parser every NoDecode collection field uses
-├── observability.py      # ObservabilityConfig (metric cardinality, trace exemplars)
+├── observability.py      # ObservabilityConfig (metric cardinality, trace exemplars, DB spans)
 ├── orchestration.py      # OrchestrationConfig, RouterConfig
 ├── processing.py         # ProcessingConfig (documents, web crawling, OCR, NLP)
 ├── plugins.py            # PluginConfig
@@ -74,6 +74,7 @@ baselith/core/config/
 ├── sandbox.py            # SandboxConfig (SANDBOX_* incl. cost_per_compute_second, max_* ceilings)
 ├── webhooks.py           # WebhookConfig (WEBHOOKS_ENABLED, WEBHOOK_STORE, WEBHOOK_*)
 ├── workflows.py         # WorkflowsConfig (WORKFLOWS_* : catalog, signed trigger, scheduler, limits)
+├── user_memory.py        # UserMemoryConfig (USER_MEMORY_* : switch, expiry, limits, model, backend)
 ├── knowledge.py          # KnowledgeApiConfig (KNOWLEDGE_* : API switch, exposed collections, size caps)
 ├── compliance.py        # ComplianceConfig (COMPLIANCE_* : inventory switch, registry store, Art. 5 blocking; the settings of the governance artefacts removed in 1.7 bind nothing)
 └── ...                   # cache, swarm, reasoning, world_model, etc.
@@ -250,8 +251,15 @@ value still raises `SettingsError` out of the whole settings class:
 MCP_SERVERS=weather
 
 # The only accepted form
-MCP_SERVERS='{"weather": {"command": "python", "args": ["/srv/mcp/weather_server.py"]}}'
+MCP_SERVERS='{"weather": {"command": "python", "args": ["/srv/mcp/weather_server.py"], "autonomy_category": "read_only"}}'
 ```
+
+Each `MCPServerSpec` is validated when `MCPConfig` is built. An entry that leaves
+`autonomy_category` out gets `destructive`, the most restrictive category, so a
+server whose tools only read states `read_only` as above; a value that is not one
+of `read_only`, `mutating`, `destructive`, `external_side_effect` or `self_modify`
+raises a `ValidationError` out of `MCPConfig`. See
+[MCP › `MCP_SERVERS`](mcp.md#declarative-external-server-registry-mcp_servers).
 
 Adding a `csv_list` validator to one of these would be wrong, not merely
 unnecessary: `csv_list` returns a list of strings, and the field needs a mapping.
@@ -425,6 +433,7 @@ TELEMETRY_ENABLED=false
 TELEMETRY_OTEL_ENDPOINT=http://localhost:4317
 TELEMETRY_OTEL_PROTOCOL=grpc        # or http/protobuf (endpoint port becomes 4318)
 TELEMETRY_LOGS_ENABLED=false        # OTLP log-record export, alongside stdout
+TELEMETRY_DB_SPANS_ENABLED=false    # a span per SQL statement, never its text
 # Head sampling ratio. Unset: 1.0 outside production, 0.1 when APP_ENV /
 # ENVIRONMENT resolves to production (unknown names count as production).
 # TELEMETRY_TRACES_SAMPLE_RATE=
@@ -503,6 +512,7 @@ LLM_VLLM_NATIVE_TOOLS=true           # false unless vLLM runs --enable-auto-tool
 LLM_VLLM_ENABLE_THINKING=            # false = no reasoning before the answer on every vLLM request (unset = server default)
 LLM_API_KEY=sk-...                   # Alias: LLM_OPENAI_API_KEY
 LLM_OPENAI_REASONING_EFFORT=none       # Default reasoning_effort on OpenAI requests (empty = not sent; skipped for gpt-3/gpt-4)
+LLM_OPENAI_API=chat                   # Wire API of the openai provider: chat (Chat Completions) or responses (Responses API)
 LLM_FALLBACK_STAGE_TIMEOUT=          # Per-stage bound for LLM_FALLBACK_CHAIN (unset = none)
 LLM_FALLBACK_TOTAL_TIMEOUT=          # Whole-chain wall clock (unset = LLM_REQUEST_TIMEOUT)
 LLM_ENABLE_NATIVE_TOOLS=true         # Native tool-calling in LLMService.generate() (default on)
@@ -517,6 +527,8 @@ LLM_ANTHROPIC_BACKEND=api
 LLM_ANTHROPIC_AWS_REGION=            # Bedrock region (unset = SDK's AWS_REGION)
 LLM_ANTHROPIC_VERTEX_PROJECT=        # Vertex project (unset = GOOGLE_CLOUD_PROJECT)
 LLM_ANTHROPIC_VERTEX_REGION=         # Vertex region (unset = CLOUD_ML_REGION)
+LLM_ANTHROPIC_BETAS=                 # Beta flags on every Anthropic request, comma-separated or JSON array (empty = stable endpoint)
+LLM_ANTHROPIC_EXTRA_HEADERS=         # JSON object of extra Anthropic request headers (SecretStr; empty = none)
 
 VECTORSTORE_COLLECTION_NAME=documents
 VECTORSTORE_HOST=localhost           # Alias: VECTORSTORE_QDRANT_HOST
@@ -533,6 +545,8 @@ QDRANT_PREFER_GRPC=false             # Use gRPC (VECTORSTORE_GRPC_PORT) instead 
 VECTORSTORE_TIMEOUT_SECONDS=30.0     # Per-request deadline for vector store calls
 VECTORSTORE_SEARCH_CACHE_ENABLED=true  # Cache vector search results in Redis
 VECTORSTORE_SEARCH_CACHE_TTL=300     # Cached result lifetime in seconds (>= 1)
+VECTORSTORE_HYBRID_SEARCH=false      # Match the question's words too (see Services › Hybrid Search)
+VECTORSTORE_HIERARCHICAL_CHUNKS=false  # Search small chunks, return the passage around them
 
 CHAT_SPECULATIVE_RETRIEVAL=false     # Search while the intent is classified; cancelled if not retrieval
 CHAT_HISTORY_TRIM_STEP=1             # Turns dropped at once when CHAT_MEMORY_MAX_TURNS overflows (1 = slide)
@@ -542,7 +556,8 @@ CHAT_HISTORY_TRIM_STEP=1             # Turns dropped at once when CHAT_MEMORY_MA
     `speculative_retrieval` (default `False`, env `CHAT_SPECULATIVE_RETRIEVAL`)
     starts the default intent's embedding and vector search while the classifier
     runs, keeps the result when the intent resolves to retrieval and cancels it
-    otherwise — see
+    otherwise (a follow-up under `CHAT_QUERY_CONDENSATION=llm` is not prefetched,
+    since its search text costs a model call) — see
     [Orchestration › Speculative retrieval](orchestration.md#speculative-retrieval-chat_speculative_retrieval-default-false).
     `history_trim_step` (default `1`, `ge=1`, env `CHAT_HISTORY_TRIM_STEP`) drops
     that many turns at once when the history window overflows, which keeps the
@@ -550,6 +565,19 @@ CHAT_HISTORY_TRIM_STEP=1             # Turns dropped at once when CHAT_MEMORY_MA
     it back — see
     [Chat › Conversation history and the prompt cache](chat.md#conversation-history-and-the-prompt-cache).
     Both default to the behaviour before they existed.
+
+!!! note "Hybrid search"
+    `hybrid_search` (default `False`, env `VECTORSTORE_HYBRID_SEARCH`) adds a keyword
+    search to every vector search that knows its question. New collections get a
+    keyword index while it is on; an existing one needs
+    `baselith vectorstore enable-hybrid` once, and is searched by vector until then.
+    See [Services › Hybrid Search](services.md#hybrid-search).
+
+!!! note "Hierarchical chunks"
+    `hierarchical_chunks` (default `False`, env `VECTORSTORE_HIERARCHICAL_CHUNKS`)
+    changes how documents are cut when they are **indexed**; a search recognises them
+    by itself. See [Services › Hierarchical
+    Chunking](services.md#hierarchical-chunking-small-to-big-retrieval).
 
 !!! note "Search result cache switches"
     `search_cache_enabled` (default `True`, env
@@ -563,11 +591,19 @@ CHAT_HISTORY_TRIM_STEP=1             # Turns dropped at once when CHAT_MEMORY_MA
     cache backends read `0` as "never expire". See
     [Services › Search Result Cache](services.md#search-result-cache).
 
+!!! note "What the request timeout measures"
+    `request_timeout` (default `120`, env `LLM_REQUEST_TIMEOUT`) is the longest
+    silence accepted from a provider. For a reply that is not streamed that is the
+    whole call. Anthropic replies are always read as a stream, so a long answer is
+    not cut off by it: see
+    [Services › Retry & Circuit-Breaker Layering](services.md#retry-circuit-breaker-layering).
+
 !!! note "Bounding LLM concurrency"
     `max_concurrent_requests` (default `0` = unlimited, env
     `LLM_MAX_CONCURRENT_REQUESTS`) caps simultaneously in-flight
-    (non-streaming) provider calls **per process** with a semaphore around the
-    provider round-trip. Token budgets and rate limits bound spend per
+    provider calls **per process** with a semaphore around the provider
+    round-trip: plain generation, tool and structured calls, agent turns, and
+    streams for as long as they are open. Token budgets and rate limits bound spend per
     request/minute, but nothing bounded concurrency: a burst of requests
     opened that many provider calls at once. The slot is held only for the
     provider call itself, not across retry backoff — see
@@ -579,7 +615,18 @@ CHAT_HISTORY_TRIM_STEP=1             # Turns dropped at once when CHAT_MEMORY_MA
     through the cloud's own credential chain and **require no Anthropic API
     key**; each region/project field defers to the SDK's own env resolution
     (`AWS_REGION` / `GOOGLE_CLOUD_PROJECT` / `CLOUD_ML_REGION`) when unset.
+    `anthropic_betas` (`LLM_ANTHROPIC_BETAS`) and `anthropic_extra_headers`
+    (`LLM_ANTHROPIC_EXTRA_HEADERS`, a `SecretStr`) add beta flags and gateway
+    headers to every Anthropic request; both default to empty.
     See [Services › Anthropic serving backends](services.md#anthropic-serving-backends-llm_anthropic_backend).
+
+!!! note "OpenAI wire API"
+    `openai_api` (default `"chat"`, env `LLM_OPENAI_API`) selects the API the
+    `openai` provider speaks: `chat` is Chat Completions, unchanged;
+    `responses` is the stateless Responses API (`store=false`), which also maps
+    the per-call `effort` hint to `reasoning.effort`. A fallback stage
+    `openai:<model>` follows the same setting.
+    See [Services › OpenAI Responses API](services.md#openai-responses-api-llm_openai_api).
 
 !!! note "Remote Qdrant: auth, TLS, deadline"
     `qdrant_api_key` (`SecretStr`), `qdrant_https` and
@@ -627,7 +674,8 @@ Two opt-in surfaces have their own settings classes, both read through a
 
 - `WorkflowsConfig` (`baselith/core/config/workflows.py`, `WORKFLOWS_` prefix) holds the
   catalog directory, the master secret of the inbound trigger (a `SecretStr`),
-  the scheduler switch and interval, the per-run timeout and concurrency cap, the
+  the scheduler switch (one replica runs each fire with `CACHE_BACKEND=redis`)
+  and interval, the per-run timeout and concurrency cap, the
   run-history size, the HTTP-node credentials (a `SecretStr` holding JSON, each
   credential bound to the hosts it may be sent to),
   the outbound-HTTP SSRF override, the `CODE`-node switch and
@@ -644,6 +692,14 @@ Two opt-in surfaces have their own settings classes, both read through a
 
 Every field of both is in the [generated
 reference](../getting-started/configuration.md).
+
+### User Memory Config
+
+`UserMemoryConfig` (`baselith/core/config/memory.py`, `USER_MEMORY_` prefix) holds the
+deployment's switch, the expiry (180 days unless set, always finite), how many facts are
+kept and told to the model, the model and time limit of the reading, and the backend.
+Tenants are switched on over the API, not here. See [User
+Memories](user-memories.md#turning-it-on).
 
 ---
 
@@ -703,10 +759,20 @@ ORCHESTRATOR_CREW_HANDOFF=raw                     # 'raw' | 'protected' | 'stric
 # default; replay is unchanged either way (steps are keyed by content, not by when
 # they ran), so a run recorded under one setting resumes under the other.
 ORCHESTRATOR_DURABLE_PARALLEL=false
+# Within one model turn, overlap only read-only calls and tools declared
+# concurrent=True; a call that can change something runs alone, in order.
+# false overlaps every call of the turn.
+ORCHESTRATOR_ORDERED_TOOL_CALLS=true
 # Width of each of the two dedicated pools blocking work runs on (a synchronous tool
 # call; a blocking sandbox run). Unset = cpu_count + 4, at most 32, per pool: what the
 # interpreter's default executor had, which neither pool shares any more.
 # ORCHESTRATOR_TOOL_THREADS=
+
+# With more tools than this, a 'react' run shows the model a search tool in their
+# place and loads what it finds. 0 (default) always shows every tool.
+ORCHESTRATOR_TOOL_SEARCH_ABOVE=0
+# Find them by meaning (the vector store's embedding model) and not by keyword.
+ORCHESTRATOR_TOOL_SEARCH_SEMANTIC=false
 
 # Burst limit on side-effecting tool invocations — opt-in, in-process,
 # keyed (tenant, tool); categories destructive / external_side_effect only.
@@ -822,7 +888,7 @@ has its own getter and is documented where it acts:
 | Class (getter) | Variables | Default | What it does |
 | --- | --- | --- | --- |
 | `DbPoolConfig` (`get_db_pool_config`, `db_pool.py`) | `DB_POOL_MAX_WAITING` | unset = `4 x DB_POOL_MAX_SIZE` | Requests allowed to queue for a pooled connection; the next is refused at once (`503`). `0` is unbounded. See [DB › saturation](db.md#saturation-and-the-liveness-probe) |
-| | `DB_POOL_CHECK_SKIP_SECONDS` | `0` (probe every checkout) | Trust a connection handed back less than this many seconds ago (max 60) |
+| | `DB_POOL_CHECK_SKIP_SECONDS` | `1` | Trust a connection whose last liveness probe is less than this many seconds old (max 60); `0` probes every checkout |
 | `RetentionConfig` (`get_retention_config`, `retention.py`) | `RETENTION_CHECKPOINT_DAYS`, `RETENTION_TOOL_LEDGER_DAYS`, `RETENTION_WEBHOOK_DELIVERY_DAYS`, `RETENTION_A2A_TASK_DAYS`, `RETENTION_WEBHOOK_OUTBOX_DAYS` | `0` (keep forever) | Opt-in retention of finished runtime rows; a boot warning names the tables that grow without it. See [Privacy › runtime-state retention](privacy.md#runtime-state-retention-retention_days) |
 | | `RETENTION_DELETE_BATCH_ROWS` | `5000` | Rows per `DELETE` of every retention sweep (100 to 100,000) |
 | `AuditSinkConfig` (`get_audit_sink_config`, `audit_sink.py`) | `AUDIT_BATCH_SIZE` / `AUDIT_BATCH_LINGER_MS` / `AUDIT_QUEUE_SIZE` | `64` / `0` / `10000` | Group commit of the durable audit sink. See [Audit trail › group commit](audit-trail.md#group-commit) |
@@ -1224,6 +1290,31 @@ production, declare a known non-production name in `APP_ENV` (`staging`,
 OTel `deployment.environment` resource attribute. Keep `ENVIRONMENT` itself on
 a known name too: `DEPLOYMENT_ENVIRONMENT` falls back to it, but so does the
 hardening gate.
+
+### Boolean environment flags {#boolean-environment-flags}
+
+A few dozen on/off switches are read straight from the environment rather
+than through a settings class: kill switches (`BASELITH_ORCHESTRATOR_GUARDRAILS`,
+`BASELITH_INDIRECT_SCAN_TOOL_OUTPUT`), fail-closed opt-outs
+(`BASELITH_ALLOW_UNSIGNED_IN_PROD`, `BASELITH_ALLOW_RLS_BYPASS`,
+`BASELITH_A2A_ALLOW_UNAUTHENTICATED`), `API_V1_ENABLED` and similar. They are
+parsed by one helper, `baselith.core.utils.env_flags.env_bool(name, default)`
+(a handful in the LLM, memory and indirect-injection modules still carry an
+equivalent parser of their own):
+
+| Value (case-insensitive, whitespace ignored) | Result |
+| --- | --- |
+| `1`, `true`, `yes`, `on` | `True` |
+| `0`, `false`, `no`, `off` | `False` |
+| unset or empty | the flag's default |
+| anything else | the flag's default, plus one `WARNING` naming the variable |
+
+Each call site used to carry its own truthy set, so the same spelling meant
+different things on different flags (`API_V1_ENABLED=on` unmounted `/v1`). A
+few env reads keep their own parsing on purpose: tri-state values
+(`DOCS_ENABLED`, `BASELITH_FLAG_<NAME>`), modes (`BASELITH_PLUGIN_PERMISSIONS`,
+`BASELITH_WORKFLOW_VERSION_PINNING`) and `A2A_ALLOW_INTERNAL_ENDPOINTS`, where
+an explicit value that is not truthy denies.
 
 ### Web concurrency and CPU thread pools
 
@@ -1695,7 +1786,16 @@ refused), `UPDATE_APPLY_UPDATER_RESTART_COMMAND` (the argv that restarts the
 updater itself after a core install, required for one; make it non-blocking,
 `systemctl --no-block restart`) and `UPDATE_APPLY_FINALIZE_TIMEOUT_SECONDS`
 (default `900`, 60–86400: how long a core run may stay `finalizing` before it
-is closed by what the API serves). The list settings take a JSON array or a
+is closed by what the API serves). On a Docker Compose stack
+`UPDATE_APPLY_CORE_DRIVER=compose` selects the compose driver, configured by
+`UPDATE_APPLY_COMPOSE_PROJECT`, `UPDATE_APPLY_COMPOSE_PROJECT_DIR`,
+`UPDATE_APPLY_COMPOSE_FILES` (relative to the project directory, or
+absolute) and `UPDATE_APPLY_COMPOSE_OVERRIDE` (absolute paths), `UPDATE_APPLY_COMPOSE_IMAGE` (a repository without tag or digest),
+`UPDATE_APPLY_COMPOSE_SERVICES` (default `api,worker`),
+`UPDATE_APPLY_COMPOSE_UPDATER_SERVICE`, `UPDATE_APPLY_COMPOSE_MIGRATE_SERVICE`
+(default `api`) and the pull and `up` timeouts; see
+[Plugin updates › Core updates on a Docker Compose stack](plugin-updates.md#core-updates-on-a-docker-compose-stack).
+The list settings take a JSON array or a
 comma-separated list, like `UPDATE_APPLY_RESTART_COMMAND`.
 Settings that fail to load leave the update checker running with one-click
 updates off. See

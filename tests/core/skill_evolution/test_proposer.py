@@ -122,3 +122,60 @@ async def test_generate_exception_is_fail_soft(tmp_path: Path) -> None:
         store, ManagedSkillWriter(tmp_path), generate=generate, min_occurrences=2
     )
     assert await proposer.propose() is None
+
+
+async def _refinement_lesson(store: InMemoryPatternStore, fingerprint: str) -> None:
+    for _ in range(5):
+        await store.upsert(
+            Pattern(
+                fingerprint=fingerprint,
+                kind=PatternKind.REFINEMENT,
+                title="a deliverable carries a total",
+                summary="require the total to be recomputed before delivery",
+            )
+        )
+
+
+async def test_a_refinement_lesson_is_never_proposed_as_a_skill(tmp_path: Path) -> None:
+    calls: list[str] = []
+
+    async def generate(prompt: str) -> str:
+        calls.append(prompt)
+        return VALID_SKILL
+
+    store = InMemoryPatternStore()
+    await _refinement_lesson(store, "refine-1")
+    proposer = SkillProposer(
+        store, ManagedSkillWriter(tmp_path), generate=generate, min_occurrences=2
+    )
+
+    assert await proposer.propose() is None
+    assert calls == []
+
+
+async def test_refinement_lessons_do_not_crowd_out_a_recurring_failure(
+    tmp_path: Path,
+) -> None:
+    prompts: list[str] = []
+
+    async def generate(prompt: str) -> str:
+        prompts.append(prompt)
+        return VALID_SKILL
+
+    store = InMemoryPatternStore()
+    seeded = await _seed(store, times=2, fingerprint="fp1")
+    for index in range(3):
+        await _refinement_lesson(store, f"refine-{index}")
+    proposer = SkillProposer(
+        store,
+        ManagedSkillWriter(tmp_path),
+        generate=generate,
+        min_occurrences=2,
+        max_patterns=2,
+    )
+
+    proposal = await proposer.propose()
+
+    assert proposal is not None
+    assert proposal.source_pattern_ids == [seeded.id]
+    assert "recomputed before delivery" not in prompts[0]

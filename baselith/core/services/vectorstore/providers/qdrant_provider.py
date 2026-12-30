@@ -26,12 +26,19 @@ from baselith.core.services.vectorstore._dimension import (
     assert_qdrant_dimension,
 )
 from baselith.core.services.vectorstore.exceptions import VectorStoreError
+from baselith.core.services.vectorstore.providers._qdrant_lexical import (
+    QdrantLexicalMixin,
+    lexical_collection_options,
+)
 from baselith.core.services.vectorstore.providers._qdrant_options import (
     apply_search_defaults,
     collection_options,
 )
 from baselith.core.services.vectorstore.providers._qdrant_queries import (
     is_missing_collection as _is_missing_collection,
+)
+from baselith.core.services.vectorstore.providers._qdrant_queries import (
+    scope_filter_to_tenant,
 )
 
 logger = get_logger(__name__)
@@ -40,9 +47,11 @@ logger = get_logger(__name__)
 # (tenant isolation, per-document operations). Without keyword payload
 # indexes Qdrant degrades to scanning as collections grow.
 _INDEXED_PAYLOAD_FIELDS = ("tenant_id", "document_id")
+#: Points per upsert request (see ``QdrantProvider.upsert``).
+_UPSERT_BATCH = 256
 
 
-class QdrantProvider:
+class QdrantProvider(QdrantLexicalMixin):
     """Qdrant vector store provider."""
 
     def __init__(
@@ -73,6 +82,7 @@ class QdrantProvider:
                 stalls callers despite the retry/breaker wrappers (None keeps
                 the library default)
         """
+        super().__init__()
         self.host = host
         self.port = port
         self.grpc_port = grpc_port
@@ -137,13 +147,16 @@ class QdrantProvider:
 
             distance = kwargs.get("distance", Distance.COSINE)
             on_disk_payload = kwargs.get("on_disk_payload", True)
+            lexical = lexical_collection_options() if self.wants_lexical(kwargs) else {}
 
             await self.client.create_collection(
                 collection_name=collection_name,
                 vectors_config=VectorParams(size=vector_size, distance=distance),
                 on_disk_payload=on_disk_payload,
                 **collection_options(),  # opt-in scalar quantization
+                **lexical,
             )
+            self._remember_lexical(collection_name, bool(lexical))
             await self._ensure_payload_indexes(collection_name)
             logger.info(
                 f"Created collection '{collection_name}' with size {vector_size}"
@@ -192,28 +205,37 @@ class QdrantProvider:
         Args:
             collection_name: Name of the collection
             points: List of dicts with 'id', 'vector', 'payload'
-            **kwargs: Additional parameters (wait, batch_size, etc.)
+            **kwargs: ``wait`` (default ``True``) and ``batch_size``, the
+                number of points per request (default 256).
+
+        The points go out in slices rather than as one request. One request
+        for a 2,000-chunk indexing batch is a 47 MB body, built and serialised
+        in a single uninterrupted half second on the event loop, and above the
+        32 MB a Qdrant server accepts by default. A slice that fails leaves the
+        earlier ones written: point ids are deterministic, so the retry (or the
+        caller's per-document fallback) overwrites them.
         """
         try:
             wait = kwargs.get("wait", True)
+            batch_size = max(int(kwargs.get("batch_size") or _UPSERT_BATCH), 1)
+            points = await self.points_to_store(collection_name, points)
 
-            # Convert to PointStruct
-            qdrant_points = [
-                PointStruct(
-                    id=point["id"],
-                    vector=point["vector"],
-                    payload=point.get("payload", {}),
+            for start in range(0, max(len(points), 1), batch_size):
+                await self.client.upsert(
+                    collection_name=collection_name,
+                    points=[
+                        PointStruct(
+                            id=point["id"],
+                            vector=point["vector"],
+                            payload=point.get("payload", {}),
+                        )
+                        for point in points[start : start + batch_size]
+                    ],
+                    wait=wait,
                 )
-                for point in points
-            ]
-
-            await self.client.upsert(
-                collection_name=collection_name,
-                points=qdrant_points,
-                wait=wait,
-            )
             logger.debug(f"Upserted {len(points)} points to '{collection_name}'")
         except Exception as e:
+            self.forget_lexical(collection_name)
             logger.error(f"Failed to upsert points to '{collection_name}': {e}")
             raise VectorStoreError(f"Upsert failed: {e}") from e
 
@@ -243,19 +265,7 @@ class QdrantProvider:
             query_filter = kwargs.pop("query_filter", kwargs.pop("filter", None))
 
             if tenant_id:
-                tenant_condition = FieldCondition(
-                    key="tenant_id", match=MatchValue(value=tenant_id)
-                )
-                if query_filter and isinstance(query_filter, Filter):
-                    if query_filter.must:
-                        if isinstance(query_filter.must, list):
-                            query_filter.must.append(tenant_condition)
-                        else:
-                            query_filter.must = [query_filter.must, tenant_condition]
-                    else:
-                        query_filter.must = [tenant_condition]
-                else:
-                    query_filter = Filter(must=[tenant_condition])
+                query_filter = scope_filter_to_tenant(query_filter, tenant_id)
 
             if query_filter:
                 kwargs["query_filter"] = query_filter
@@ -451,19 +461,7 @@ class QdrantProvider:
             scroll_filter = kwargs.pop("scroll_filter", kwargs.pop("filter", None))
 
             if tenant_id:
-                tenant_condition = FieldCondition(
-                    key="tenant_id", match=MatchValue(value=tenant_id)
-                )
-                if scroll_filter and isinstance(scroll_filter, Filter):
-                    if scroll_filter.must:
-                        if isinstance(scroll_filter.must, list):
-                            scroll_filter.must.append(tenant_condition)
-                        else:
-                            scroll_filter.must = [scroll_filter.must, tenant_condition]
-                    else:
-                        scroll_filter.must = [tenant_condition]
-                else:
-                    scroll_filter = Filter(must=[tenant_condition])
+                scroll_filter = scope_filter_to_tenant(scroll_filter, tenant_id)
 
             if scroll_filter:
                 kwargs["scroll_filter"] = scroll_filter

@@ -238,3 +238,35 @@ def test_seed_init_container_carries_resources() -> None:
     seed = next(c for c in containers(api) if c["name"] == "seed-from-image")
     assert seed["resources"]["requests"]["memory"]
     assert seed["resources"]["limits"]["memory"]
+
+
+# --- token identity ---------------------------------------------------------
+
+
+def _config(*args: str) -> dict[str, str]:
+    return _named(render(*args), "ConfigMap", "release-baselithcore-config")["data"]
+
+
+def test_production_tokens_are_bound_to_the_ingress_host() -> None:
+    """Without it the API of a production install refuses to start."""
+    assert _config(*PROD)["APP_BASE_URL"] == "https://api.example.com"
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("--set-string", "config.BASELITH_ALLOW_UNBOUND_JWT=true"),
+        ("--set-string", "config.APP_ENV=staging"),
+        ("--set-string", "config.AUTH_REQUIRED=false"),
+        ("--set", "ingress.hosts[0].host=*.example.com"),
+    ],
+)
+def test_the_base_url_is_derived_only_where_startup_needs_it(
+    args: tuple[str, str],
+) -> None:
+    assert "APP_BASE_URL" not in _config(*PROD, *args)
+
+
+def test_an_explicit_base_url_wins() -> None:
+    config = _config(*PROD, "--set-string", "config.APP_BASE_URL=https://a.test")
+    assert config["APP_BASE_URL"] == "https://a.test"

@@ -5,9 +5,11 @@ Core data types for the Google A2A (Agent-to-Agent) protocol.
 Based on the official A2A specification.
 """
 
+import math
 import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from enum import Enum
 from typing import Any, Union
 
@@ -189,38 +191,73 @@ def part_from_dict(data: dict[str, Any]) -> Part:
 # =============================================================================
 
 
+def _optional_str(data: dict[str, Any], key: str) -> str | None:
+    """Read an optional string member, rejecting any other type."""
+    value = data.get(key)
+    if value is not None and not isinstance(value, str):
+        raise ValueError(f"Message.{key} must be a string")
+    return value
+
+
+def _optional_str_list(data: dict[str, Any], key: str) -> list[str] | None:
+    """Read an optional list-of-strings member, rejecting any other shape."""
+    value = data.get(key)
+    if value is not None and not (
+        isinstance(value, list) and all(isinstance(v, str) for v in value)
+    ):
+        raise ValueError(f"Message.{key} must be a list of strings")
+    return None if value is None else list(value)
+
+
 @dataclass
 class Message:
     """
     A2A Message object.
 
     Represents a single communication turn between client and agent.
+
+    ``taskId`` and ``contextId`` let a peer continue a conversation: a follow-up
+    carries the ids of the task and context it belongs to. ``kind`` is always
+    ``"message"`` on the wire; a message that arrives without it still loads.
     """
 
     role: Role
     parts: list[Part]
     messageId: str = field(default_factory=lambda: str(uuid.uuid4()))
     metadata: dict[str, Any] | None = None
+    taskId: str | None = None
+    contextId: str | None = None
+    referenceTaskIds: list[str] | None = None
+    extensions: list[str] | None = None
+    kind: str = field(default="message", init=False)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to dictionary."""
         data: dict[str, Any] = {
+            "kind": self.kind,
             "role": self.role.value,
             "parts": [p.to_dict() for p in self.parts],
             "messageId": self.messageId,
         }
         if self.metadata is not None:
             data["metadata"] = self.metadata
+        for key in ("taskId", "contextId", "referenceTaskIds", "extensions"):
+            if getattr(self, key) is not None:
+                data[key] = getattr(self, key)
         return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Message":
-        """Deserialize from dictionary."""
+        """Deserialize; ``ValueError`` on an unknown role, part or id type."""
         return cls(
             role=Role(data["role"]),
             parts=[part_from_dict(p) for p in data.get("parts", [])],
             messageId=data.get("messageId", str(uuid.uuid4())),
             metadata=data.get("metadata"),
+            taskId=_optional_str(data, "taskId"),
+            contextId=_optional_str(data, "contextId"),
+            referenceTaskIds=_optional_str_list(data, "referenceTaskIds"),
+            extensions=_optional_str_list(data, "extensions"),
         )
 
     @classmethod
@@ -239,12 +276,44 @@ class Message:
 # =============================================================================
 
 
+def format_status_timestamp(epoch_seconds: float) -> str:
+    """Render epoch seconds as ISO 8601 UTC with milliseconds (``...:00.000Z``)."""
+    stamp = datetime.fromtimestamp(epoch_seconds, tz=UTC)
+    return stamp.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def parse_status_timestamp(value: Any) -> float:
+    """Read a status timestamp as epoch seconds.
+
+    Accepts what the wire has carried: an ISO 8601 string (the specification's
+    form; a missing offset means UTC), or epoch seconds as a number or numeric
+    string (older BaselithCore peers and rows persisted before the change).
+
+    Raises:
+        ValueError: If ``value`` is none of those.
+    """
+    try:
+        if isinstance(value, str):
+            try:
+                value = float(value)
+            except ValueError:
+                parsed = datetime.fromisoformat(value)
+                value = parsed.replace(tzinfo=parsed.tzinfo or UTC).timestamp()
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            if math.isfinite(value):
+                return float(value)
+    except (ValueError, OverflowError, OSError):
+        pass
+    raise ValueError(f"Invalid TaskStatus timestamp: {str(value)[:64]!r}")
+
+
 @dataclass
 class TaskStatus:
     """
-    Current status of a task.
+    Current status of a task: state, optional message, and timestamp.
 
-    Includes state, optional message, and timestamp.
+    ``timestamp`` is held as epoch seconds and serialised as the ISO 8601 string
+    the specification requires.
     """
 
     state: TaskState
@@ -255,7 +324,7 @@ class TaskStatus:
         """Serialize to dictionary."""
         data: dict[str, Any] = {
             "state": self.state.value,
-            "timestamp": self.timestamp,
+            "timestamp": format_status_timestamp(self.timestamp),
         }
         if self.message is not None:
             data["message"] = self.message.to_dict()
@@ -263,11 +332,12 @@ class TaskStatus:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "TaskStatus":
-        """Deserialize from dictionary."""
+        """Deserialize; ``ValueError`` on an unknown state or unreadable timestamp."""
+        raw = data.get("timestamp")
         return cls(
             state=TaskState(data["state"]),
             message=Message.from_dict(data["message"]) if data.get("message") else None,
-            timestamp=data.get("timestamp", time.time()),
+            timestamp=time.time() if raw is None else parse_status_timestamp(raw),
         )
 
 
