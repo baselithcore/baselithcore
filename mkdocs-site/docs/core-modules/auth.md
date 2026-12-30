@@ -618,9 +618,18 @@ verify_code_challenge(verifier, challenge, "S256")   # -> bool
 wildcards, no path-suffix tolerance — those are how open redirectors turn into
 token exfiltration. The single exemption is loopback redirection for native
 clients (RFC 8252): `http://127.0.0.1:<any port>` and `http://[::1]:<any port>`
-match on scheme, host, path and query while ignoring the port, because a CLI
-cannot reserve one in advance. The exemption never applies to a non-loopback
-host.
+match on scheme, host, path, path parameters and query while ignoring the
+port, because a CLI cannot reserve one in advance. The exemption never applies
+to a non-loopback host.
+
+Before any comparison the URI must read one way only. A browser and a URL
+parser do not always agree on where a host ends
+(`http://evil.example\@127.0.0.1/cb` is a loopback address to one and
+`evil.example` to the other), so a URI is refused with `invalid_request` when
+there is anything in it to disagree about: a backslash, whitespace or a control
+character, user information, a fragment, a port that is not a number, no
+scheme, or a form the parser does not give back unchanged (an upper-case
+scheme, for one).
 
 ### Discovery documents
 
