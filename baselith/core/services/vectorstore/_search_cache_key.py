@@ -1,4 +1,7 @@
-"""The keys of the vector-search cache: one per search, one per write generation."""
+"""The key of one search in the vector-search cache.
+
+Imported by the orchestrator at the first cached search, not at start.
+"""
 
 from __future__ import annotations
 
@@ -103,9 +106,4 @@ def _search_cache_key(
     )
 
 
-def _generation_cache_key(collection_name: str, tenant_id: str | None) -> str:
-    """Search-cache key of one (tenant, collection)'s shared write generation."""
-    return f"gen:{collection_name}:{tenant_id}"
-
-
-__all__ = ["_generation_cache_key", "_search_cache_key"]
+__all__ = ["_search_cache_key"]

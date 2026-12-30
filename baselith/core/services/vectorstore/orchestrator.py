@@ -16,10 +16,6 @@ from typing import Any, Final
 from baselith.core.context import get_current_tenant_id
 from baselith.core.models.domain import Document, SearchResult
 from baselith.core.observability.logging import get_logger
-from baselith.core.services.vectorstore._search_cache_key import (
-    _generation_cache_key,
-    _search_cache_key,
-)
 from baselith.core.services.vectorstore.chunking import PARENT_ID
 
 logger = get_logger(__name__)
@@ -43,6 +39,11 @@ _MAX_PENDING_CACHE_WRITES = 64
 #: (tenant, collection) pairs whose last generation is remembered; when full it
 #: starts over, which costs each pair one more round trip.
 _MAX_SEEN_GENERATIONS: Final = 10_000
+
+
+def _generation_cache_key(collection_name: str, tenant_id: str | None) -> str:
+    """Search-cache key of one (tenant, collection)'s shared write generation."""
+    return f"gen:{collection_name}:{tenant_id}"
 
 
 class SearchOrchestrator:
@@ -215,6 +216,11 @@ class SearchOrchestrator:
 
         cache_key = None
         if use_cache and self.search_cache and self._search_cache_enabled:
+            # On first use: a process that never searches does not load it.
+            from baselith.core.services.vectorstore._search_cache_key import (
+                _search_cache_key,
+            )
+
             key_for = partial(
                 _search_cache_key,
                 collection_name=collection_name,

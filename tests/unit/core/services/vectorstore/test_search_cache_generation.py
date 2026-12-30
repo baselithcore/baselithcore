@@ -17,6 +17,7 @@ import pytest
 from baselith.core.context import reset_tenant_context, set_tenant_context
 from baselith.core.models.domain import Document
 from baselith.core.services.vectorstore import orchestrator as orch_module
+from baselith.core.services.vectorstore._search_cache_key import _search_cache_key
 from baselith.core.services.vectorstore._stale_chunks import delete_stale_tails
 from baselith.core.services.vectorstore.service import VectorStoreService
 
@@ -191,7 +192,7 @@ async def test_generations_are_per_tenant_and_collection() -> None:
 
 def test_the_key_carries_tenant_and_generation() -> None:
     def key(tenant: str, generation: str) -> str | None:
-        return orch_module._search_cache_key(
+        return _search_cache_key(
             collection_name="kb",
             tenant_id=tenant,
             retrieval_limit=5,
