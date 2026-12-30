@@ -1,8 +1,8 @@
 """
 Boot-time warm-up of the sentence-transformer embedder.
 
-Split out of ``startup_checks.py`` (which re-exports it) to respect the module
-size cap.
+Split out of ``startup_checks.py`` to respect the module size cap, and imported
+by it only when a memory tier is in play.
 """
 
 from __future__ import annotations
@@ -25,8 +25,6 @@ async def warm_memory_embedder(resources: set[str]) -> None:
     substring, so a process that asks for nothing else is spared the model
     (and torch). ``hierarchical_memory`` embeds in-process either way.
     """
-    if not {"memory", "hierarchical_memory"} & resources:
-        return
     try:
         import asyncio
 

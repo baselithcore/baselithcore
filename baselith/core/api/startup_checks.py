@@ -12,7 +12,6 @@ from collections.abc import Callable
 
 import redis.asyncio as redis
 
-from baselith.core.api._embedder_warmup import warm_memory_embedder
 from baselith.core.api._probe_group import run_in_precedence
 from baselith.core.api._redis_posture import evicting_policy, eviction_warning
 from baselith.core.api._regulatory_startup import (
@@ -177,6 +176,18 @@ _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "[::1]", "::1"})
 
 class UnvalidatedHostConfigError(RuntimeError):
     """Production refused to start without a validated Host perimeter."""
+
+
+async def warm_memory_embedder(resources: set[str]) -> None:
+    """Warm the embedder when a memory tier may need it (``_embedder_warmup``).
+
+    The module is imported only then: a process without a memory tier has
+    nothing to warm, and does not pay for it at import time.
+    """
+    if {"memory", "hierarchical_memory"} & resources:
+        from baselith.core.api import _embedder_warmup
+
+        await _embedder_warmup.warm_memory_embedder(resources)
 
 
 def _warn_unbound_jwt_claims() -> None:

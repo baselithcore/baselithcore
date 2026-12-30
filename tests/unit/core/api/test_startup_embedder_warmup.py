@@ -70,3 +70,15 @@ async def test_an_unreadable_configuration_never_stops_the_boot(
     await warm_memory_embedder({"memory"})
 
     assert loads == []
+
+
+async def test_a_process_without_a_memory_tier_does_not_import_the_warmup(
+    monkeypatch: pytest.MonkeyPatch, loads: list[str]
+) -> None:
+    name = "baselith.core.api._embedder_warmup"
+    monkeypatch.delitem(sys.modules, name, raising=False)
+
+    await warm_memory_embedder({"postgres"})
+
+    assert name not in sys.modules
+    assert loads == []
