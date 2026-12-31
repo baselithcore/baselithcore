@@ -30,6 +30,7 @@ it replays as one chunk, through the output guard.
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 from typing import Any
@@ -152,7 +153,13 @@ async def open_stream_run(
         logger.warning(
             "stable_stream_id_reused_for_other_query run=%s; running fresh", run_id
         )
-        return StreamRun(None, MODE_FRESH, orchestrator.process_stream(query, context))
+        # Its own id, so whoever started it can still stop it or attach to it.
+        fresh_id = uuid.uuid4().hex
+        return StreamRun(
+            fresh_id,
+            MODE_FRESH,
+            orchestrator.process_stream(query, context, run_id=fresh_id),
+        )
     if existing.status == STATUS_COMPLETED:
         logger.info("stable_stream_replayed run=%s", run_id)
         return StreamRun(run_id, MODE_REPLAYED, _replay(existing))

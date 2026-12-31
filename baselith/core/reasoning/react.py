@@ -43,6 +43,9 @@ from typing import Any
 
 from baselith.core.loops.stall import StallGuard
 from baselith.core.observability.logging import get_logger
+from baselith.core.orchestration.checkpoint_scope import resolve_checkpoint
+from baselith.core.orchestration.run_inbox import RunInbox
+from baselith.core.reasoning.output_recall import output_store_for, recall_scope
 from baselith.core.reasoning.react_tools import ToolExecutionMixin
 from baselith.core.reasoning.react_types import (
     ReActResult,
@@ -233,13 +236,17 @@ class ReActAgent(ToolExecutionMixin):
             run_identity_scope,
         )
 
-        with run_identity_scope(self, run_id=run_id_of(self._checkpoint)):
+        with (
+            run_identity_scope(self, run_id=run_id_of(self._checkpoint)),
+            recall_scope(output_store_for(self._tools)),
+        ):
             return await self._run_loop(query)
 
     async def _run_loop(self, query: str) -> ReActResult:
         """The loop behind :meth:`run`, under the run's hook identity."""
         # Lazy import: react_native imports names from this module.
         from baselith.core.reasoning.react_native import (
+            _last_observation,
             resolve_native_mode,
             run_native_loop,
         )
@@ -249,6 +256,7 @@ class ReActAgent(ToolExecutionMixin):
 
         trace: list[TraceStep] = []
         messages = self._build_initial_messages(query)
+        inbox = RunInbox(resolve_checkpoint(self._checkpoint))
 
         for iteration in range(1, self.max_iterations + 1):
             # Count every reasoning pass against the per-request LoopBudget:
@@ -258,6 +266,7 @@ class ReActAgent(ToolExecutionMixin):
             budget = self._active_budget()
             if budget is not None:
                 budget.tick()
+            messages += [{"role": "user", "content": t} for t in inbox.take()]
 
             try:
                 llm_output = await self._call_llm(messages)
@@ -284,6 +293,12 @@ class ReActAgent(ToolExecutionMixin):
 
             # Check for Final Answer first
             final_match = _FINAL_ANSWER_RE.search(llm_output)
+            action_match = _ACTION_RE.search(llm_output)
+            if (final_match or not action_match) and inbox.wants_another_turn(
+                self.max_iterations - iteration, budget
+            ):
+                messages.append({"role": "assistant", "content": llm_output})
+                continue
             if final_match:
                 answer = final_match.group(1).strip()
                 trace.append(TraceStep(StepType.FINAL_ANSWER, iteration, answer))
@@ -295,7 +310,6 @@ class ReActAgent(ToolExecutionMixin):
                 )
 
             # Extract Action and execute tool
-            action_match = _ACTION_RE.search(llm_output)
             if action_match:
                 tool_name = action_match.group(1).strip()
                 tool_args_raw = action_match.group(2).strip()
@@ -353,24 +367,8 @@ class ReActAgent(ToolExecutionMixin):
         logger.warning(
             "ReAct hit max_iterations=%d without Final Answer.", self.max_iterations
         )
-        # The fallback answer is read by a *person*, not the model, so the
-        # untrusted-content envelope (which exists to tell the model what it
-        # may not obey) is stripped back off. This is the one place unwrapping
-        # is correct: the text is leaving the loop, not re-entering a prompt.
-        from baselith.core.orchestration.tool_output import unwrap_untrusted
-
-        last_obs = unwrap_untrusted(
-            next(
-                (
-                    s.content
-                    for s in reversed(trace)
-                    if s.step_type is StepType.OBSERVATION
-                ),
-                "Unable to determine a final answer within the iteration budget.",
-            )
-        )
         return ReActResult(
-            final_answer=last_obs,
+            final_answer=_last_observation(trace),
             trace=trace,
             iterations_used=self.max_iterations,
             hit_limit=True,
@@ -384,7 +382,12 @@ class ReActAgent(ToolExecutionMixin):
         from baselith.core.prompts.catalog import resolve_catalog_prompt
 
         tool_descriptions = (
-            "\n".join(f"- {t.name}: {t.description}" for t in self._tools.values())
+            # This loop lists every tool, so one that finds the others is left out.
+            "\n".join(
+                f"- {t.name}: {t.description}"
+                for t in self._tools.values()
+                if t.finder is None
+            )
             or "No tools available."
         )
 
@@ -476,15 +479,7 @@ class ReActAgent(ToolExecutionMixin):
     @staticmethod
     def format_trace(result: ReActResult) -> str:
         """Return a human-readable representation of a ReAct trace."""
-        lines = [f"=== ReAct Trace ({result.iterations_used} iterations) ==="]
-        for step in result.trace:
-            lines.append(str(step))
-        if result.hit_limit:
-            lines.append(
-                "[WARNING] Iteration limit reached — answer may be incomplete."
-            )
-        lines.append(f"\nFinal Answer: {result.final_answer}")
-        return "\n".join(lines)
+        return result.format_trace()
 
 
 __all__ = [

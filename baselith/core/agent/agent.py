@@ -47,10 +47,12 @@ from typing import TYPE_CHECKING, Any, cast
 
 from pydantic import BaseModel
 
+from baselith.core.agent._reveal import note_reveal
 from baselith.core.agent._safety import DEFAULT, collect_tools, resolve_loop_limits
 from baselith.core.agent._tool_dispatch import (
     build_tool_specs,
 )
+from baselith.core.agent._tool_ledger import resolve_ledger
 from baselith.core.agent.events import AgentEvent, Completed, Failed
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.idempotency import ToolLedger
@@ -72,7 +74,8 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 logger = get_logger(__name__)
 
 
-_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.MULTILINE)
+# The lookbehind starts a run of blanks once, not again at each of its characters.
+_FENCE_RE = re.compile(r"^```(?:json)?\s*|(?<!\s)\s+```$|```$", re.MULTILINE)
 
 #: Default per-tool-call deadline. Generous enough for a slow HTTP tool, short
 #: enough that a hung one fails the turn instead of the process.
@@ -241,9 +244,17 @@ class Agent[OutputT]:
         self._deferred.update(n for n in names if n in self._tools)
 
     def reveal_tools(self, names: Iterable[str]) -> tuple[str, ...]:
-        """Advertise deferred tools from the next model call on; the names newly shown."""
+        """Advertise deferred tools from the next model call on; the names newly shown.
+
+        Under a checkpoint the names are recorded with the call that revealed
+        them, so a resumed run reveals them again. Changing the tool list
+        between turns of one run invalidates a provider's prompt cache (and, on
+        models that carry thinking forward, can be rejected): prefer fixing the
+        advertised set with :meth:`defer_tools` before the run.
+        """
         shown = tuple(dict.fromkeys(n for n in names if n in self._deferred))
         self._deferred.difference_update(shown)
+        note_reveal(self, shown)
         return shown
 
     def _tool_specs(self) -> list[LLMToolSpec] | None:
@@ -266,36 +277,10 @@ class Agent[OutputT]:
     def _ledger(self) -> ToolLedger | None:
         """The ledger for this agent: the injected one, or the shared default.
 
-        Defaulting matters more than it looks. ``tool_ledger=None`` used to
-        mean *no ledger at all*, so a typed agent re-ran a payment or an
-        outbound webhook on every retry of the same run — the exact defect
-        :mod:`baselith.core.orchestration.idempotency` exists to prevent, absent from
-        the surface the quickstart teaches. It costs nothing when it is not
-        needed: without a stable ``run_id`` there is nothing to deduplicate
-        against, so the ledger stays untouched.
-
-        Returns:
-            The ledger, or ``None`` when one cannot be built.
+        Body in :func:`baselith.core.agent._tool_ledger.resolve_ledger`
+        (extracted for the module size cap).
         """
-        if self._tool_ledger is not None:
-            return self._tool_ledger
-        from baselith.core.orchestration.ledger_factory import (
-            DurableLedgerUnavailable,
-            get_tool_ledger,
-        )
-
-        try:
-            self._tool_ledger = get_tool_ledger()
-        except DurableLedgerUnavailable:
-            # Deliberately not swallowed. The operator asked for the durable
-            # ledger by name; answering with *no* ledger would be worse than
-            # the in-process fallback ``auto`` would have given, and the
-            # opposite of what that setting promises.
-            raise
-        except Exception as exc:
-            logger.warning(f"tool ledger unavailable, calls are not deduped: {exc}")
-            return None
-        return self._tool_ledger
+        return resolve_ledger(self)
 
     def _parse_output(self, text: str) -> OutputT:
         assert self.output_type is not None
@@ -365,6 +350,11 @@ class Agent[OutputT]:
                 available yet; the run pauses durably. Only reachable when the
                 agent was given an ``autonomy_policy``; without one the
                 approval gate is inert (see the constructor).
+
+            ``ApprovalPendingError``, ``BudgetExceededError`` and
+            ``CheckpointConflictError`` also end the run when a *tool body*
+            raises one (a nested agent that paused for approval, say): they are
+            run control, never an error observation the model is asked to retry.
         """
         from baselith.core.agent._loop import drive_run
 

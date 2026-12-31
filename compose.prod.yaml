@@ -18,6 +18,11 @@ services:
       # toolchain stays in the build stage and never ships.
       context: .
     container_name: baselith-core-api
+    # Docker sends SIGKILL 10 s after SIGTERM unless told otherwise. The API
+    # drains open streams for up to GRACEFUL_SHUTDOWN_TIMEOUT (30 s) and then
+    # tears down for up to 40 s more, so the default killed every open stream
+    # and the teardown on each redeploy.
+    stop_grace_period: 80s
     env_file: configs/.env.production
     environment:
       - APP_ENV=production
@@ -25,6 +30,12 @@ services:
       - LOG_JSON=true
       - HOST=0.0.0.0
       - PORT=8000
+      # The public URL (https://host, no trailing slash). In production the
+      # api refuses to start with AUTH_REQUIRED=true and no JWT issuer/audience
+      # (startup_checks: UnboundJWTConfigError); both are derived from this
+      # URL unless JWT_ISSUER / JWT_AUDIENCE are set in the env file, which
+      # win. It also names the deployment for plugin-update announcements.
+      - APP_BASE_URL=${APP_BASE_URL:?APP_BASE_URL must be set to the public https URL}
       - DOCKER_HOST=tcp://${SANDBOX_DOCKER_HOST:?SANDBOX_DOCKER_HOST must be set}
       - DOCKER_TLS_VERIFY=1
       - DOCKER_CERT_PATH=/certs/client
@@ -122,8 +133,16 @@ services:
     # (`openssl rand -hex 32`), or percent-encode it.
     # Passed via REDIS_ARGS (not a command override) so the image's default
     # entrypoint keeps loading the FalkorDB graph module.
+    #
+    # REDIS_APPENDONLY=yes adds the append-only file: a crash then loses about
+    # a second of writes (queued jobs, token revocations) instead of everything
+    # since the last snapshot, which can be an hour old. Set it on a NEW
+    # volume. NEVER switch it on by restarting over a volume that already
+    # holds data: Redis then starts from an empty append-only file, ignores
+    # dump.rdb and comes up with no data, the graph included. The safe order
+    # for an existing deployment is in docs/advanced/redis-tiering.md.
     environment:
-      - REDIS_ARGS=--requirepass ${REDIS_PASSWORD:?REDIS_PASSWORD must be set}
+      - REDIS_ARGS=--requirepass ${REDIS_PASSWORD:?REDIS_PASSWORD must be set} --appendonly ${REDIS_APPENDONLY:-no}
       # redis-cli reads REDISCLI_AUTH, so the healthcheck authenticates
       # without putting the password on its command line (visible in `ps`).
       - REDISCLI_AUTH=${REDIS_PASSWORD}
@@ -134,7 +153,11 @@ services:
     ports:
       - "127.0.0.1:6379:6379"
     volumes:
-      - falkordb_data:/data
+      # Not /data: the image starts Redis with `--dir /var/lib/falkordb/data`, so
+      # a volume on /data stays empty and the data dies with the container.
+      # A volume of its own name, too: the old `falkordb_data` belongs to uid 999,
+      # and root without DAC_OVERRIDE (cap_drop below) cannot write there.
+      - falkordb_state:/var/lib/falkordb/data
     networks:
       - app_net
     security_opt:
@@ -276,12 +299,21 @@ services:
     build:
       context: .
     container_name: baselith-core-worker
+    # The worker lets the job in hand finish for up to 100 s before it stops;
+    # Docker's 10 s default killed it mid-job on every redeploy.
+    stop_grace_period: 120s
     env_file: configs/.env.production
     command: python -m baselith.core.task_queue.worker
     environment:
       - APP_ENV=production
       - ENVIRONMENT=production
       - LOG_JSON=true
+      # The public URL (https://host, no trailing slash). In production the
+      # api refuses to start with AUTH_REQUIRED=true and no JWT issuer/audience
+      # (startup_checks: UnboundJWTConfigError); both are derived from this
+      # URL unless JWT_ISSUER / JWT_AUDIENCE are set in the env file, which
+      # win. It also names the deployment for plugin-update announcements.
+      - APP_BASE_URL=${APP_BASE_URL:?APP_BASE_URL must be set to the public https URL}
       - DOCKER_HOST=tcp://${SANDBOX_DOCKER_HOST:?SANDBOX_DOCKER_HOST must be set}
       - DOCKER_TLS_VERIFY=1
       - DOCKER_CERT_PATH=/certs/client
@@ -361,10 +393,15 @@ services:
     # and `user nginx;` (deploy/nginx/nginx.conf) makes it fork its workers as
     # an unprivileged user, which needs SETUID/SETGID. Without them nginx exits
     # at startup with "setgid(101) failed (1: Operation not permitted)".
+    # CHOWN: at startup the master creates its temp dirs under the
+    # /var/cache/nginx tmpfs (client_body, proxy, ...) and chowns them to the
+    # worker user; with every capability dropped that fails with
+    # "chown(...) failed (1: Operation not permitted)" and nginx exits.
     cap_add:
       - NET_BIND_SERVICE  # bind :80 as a non-root worker
       - SETGID            # master -> worker privilege drop
       - SETUID
+      - CHOWN             # temp dirs on the tmpfs -> worker user
     tmpfs:
       - /var/cache/nginx
       - /var/run
@@ -504,7 +541,7 @@ services:
     logging: *logging
 
 volumes:
-  falkordb_data:
+  falkordb_state:
   postgres_data:
   qdrant_data:
   prometheus_data:

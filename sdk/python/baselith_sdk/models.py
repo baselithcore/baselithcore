@@ -26,12 +26,22 @@ class ChatRequest(BaseModel):
 
 
 class ChatResponse(BaseModel):
-    """The agent's answer (`POST /chat`)."""
+    """The agent's answer (`POST /chat`).
+
+    A run paused for human approval is an outcome of its own, not an answer:
+    ``awaiting_approval`` is true, ``run_id`` names the run to decide and
+    resume (``decide_approval``, ``resume_run``), ``pending_approval`` carries
+    the gated ``tool_name`` and ``category``, and ``answer`` is only the pause
+    notice.
+    """
 
     answer: str
     metadata: dict[str, Any] | None = None
     sources: list[dict[str, Any]] | None = None
     conversation_id: str | None = None
+    run_id: str | None = None
+    awaiting_approval: bool = False
+    pending_approval: dict[str, Any] | None = None
 
     model_config = ConfigDict(extra="allow")
 
@@ -177,6 +187,35 @@ class RunHistoryPage(Page):
     @property
     def items(self) -> list[Any]:
         return list(self.history)
+
+
+class RunCancelResult(BaseModel):
+    """What `POST /agent/runs/{run_id}/cancel` did to the run.
+
+    ``status`` is ``cancelled`` (the run is over), ``cancel_requested`` (the
+    executing task was told to stop) or ``already_finished``.
+    """
+
+    run_id: str
+    status: str
+    delivered: str | None = None
+
+    model_config = ConfigDict(extra="allow")
+
+
+class RunMessageResult(BaseModel):
+    """What `POST /agent/runs/{run_id}/messages` stored with the run.
+
+    ``message_id`` comes back in a ``user_message`` event when the agent reads
+    the message; a run that ends without it did not. ``run_status`` is
+    ``running``, or ``awaiting_approval`` for a run that reads it once resumed.
+    """
+
+    run_id: str
+    message_id: str
+    run_status: str
+
+    model_config = ConfigDict(extra="allow")
 
 
 # --- Approvals (`/approvals`) ---

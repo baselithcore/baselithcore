@@ -636,6 +636,27 @@ side's. A failure, or a call slower than `append_timeout`, becomes
 `{"error": "<ExceptionName>"}`; a stream without `group_info` reports
 `{"error": "unsupported"}`.
 
+`bridge.oldest_queued_age()` is the seconds the head of the outbound queue has
+waited (`0.0` when it is empty), measured from the event's own timestamp. A
+queue that drains reports a small number; one whose append keeps failing reports
+a growing one, which `queued` alone does not (a bounded queue sits at its cap
+while it drops). `registered_routed_bridges()` returns a snapshot of every
+registered bridge.
+
+Registered bridges are exported to Prometheus, read when `/metrics` is scraped
+and with no I/O (the numbers come from `status()` and `oldest_queued_age()`):
+
+| Series | Meaning |
+| --- | --- |
+| `baselith_event_bridge_queued{bridge}` | Events in the outbound queue, not yet appended |
+| `baselith_event_bridge_oldest_queued_age_seconds{bridge}` | Age of the head of that queue; `0` when empty |
+| `baselith_event_bridge_healthy{bridge}` | `1` while `healthy`, `0` otherwise (also before `start()`) |
+
+`bridge` is the name the bridge was registered under, chosen by the deployment.
+A process with no registered bridge exports none of these. They are not served
+under `PROMETHEUS_MULTIPROC_DIR` — see
+[Observability](observability-module.md#runtime-state-gauges).
+
 ---
 
 ## Configuration

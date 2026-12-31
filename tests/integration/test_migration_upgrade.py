@@ -167,6 +167,22 @@ SEEDS: dict[str, dict[str, Any]] = {
             "updated_at": 1.0,
         },
     },
+    "user_memories": {
+        "key": "id",
+        "row": {
+            "id": MARKER,
+            "user_id": "u",
+            "topic": "work",
+            "content": "c",
+            "content_key": "c",
+            "created_at": 1.0,
+            "updated_at": 1.0,
+        },
+    },
+    "user_memory_settings": {
+        "key": "user_id",
+        "row": {"user_id": MARKER, "enabled": True, "updated_at": 1.0},
+    },
 }
 
 #: Tables at head that deliberately carry no seed row.

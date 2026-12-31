@@ -78,6 +78,11 @@ curl -X POST http://localhost:8000/v1/knowledge/documents \
   | `default` | Split by size (800 characters, 200 overlap) |
   | `auto` | Split by structure when `source_name` says what the text is: markdown headings (the heading path is kept as metadata) or python units; plain text falls back to `default` |
   | `qa` | One chunk per question/answer pair, embedding the question ([details](services.md#questionanswer-chunking)); refused with 422 when no pair is found |
+  | `hierarchical` | Search small chunks, return the whole passage around the match, up to 2000 characters ([details](services.md#hierarchical-chunking-small-to-big-retrieval)). `source_name` helps it follow the document's sections |
+
+  `default` means `hierarchical` when the deployment sets
+  `VECTORSTORE_HIERARCHICAL_CHUNKS`; the response says which one was used, and
+  `chunks` counts the small ones.
 
 - A document over `KNOWLEDGE_MAX_TEXT_CHARS` answers **413**.
 
@@ -135,6 +140,8 @@ curl -X POST http://localhost:8000/v1/knowledge/search \
 }
 ```
 
+- With [hybrid search](services.md#hybrid-search) on, results are in merged order while
+  `score` stays the similarity by meaning: keep the order received, do not sort by it.
 - `top_k` is 1 to 50 (default 5). `min_score` drops weaker hits. `rerank` re-scores
   the candidates with the cross-encoder, and then `score` is that model's score.
 - `count: 0` with an empty `hits` means **nothing relevant was found**. A store

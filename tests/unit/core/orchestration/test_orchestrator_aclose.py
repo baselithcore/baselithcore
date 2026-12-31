@@ -10,7 +10,18 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+import pytest
+
+from baselith.core.context import reset_user_context, set_user_context
 from baselith.core.orchestration.orchestrator import Orchestrator
+
+
+@pytest.fixture(autouse=True)
+def _known_caller():
+    """Writes are owned: an unidentified caller with no conversation is skipped."""
+    token = set_user_context("u-aclose")
+    yield
+    reset_user_context(token)
 
 
 class _SlowMemory:
@@ -41,7 +52,8 @@ async def test_aclose_waits_for_pending_writes():
 
     await orch.aclose(timeout=2.0)
 
-    assert memory.saved == ["User Query: q", "Agent Response: a"]
+    # One item per exchange (one embedding pass and one upsert).
+    assert memory.saved == ["User Query: q\nAgent Response: a"]
     assert not orch._memory_write_tasks
 
 
@@ -53,7 +65,7 @@ async def test_aclose_cancels_writes_past_the_timeout():
     await orch.aclose(timeout=0.01)
 
     assert memory.saved == []
-    assert memory.cancelled == 2
+    assert memory.cancelled == 1
     assert not orch._memory_write_tasks
 
 

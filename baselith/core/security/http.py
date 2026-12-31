@@ -35,7 +35,10 @@ class SsrfBlockingTransport(httpx.AsyncBaseTransport):
             # against request.url (see httpx._models.Response._parse_redirect_url).
             # Create a separate request for the transport with pinned URL.
             headers = httpx.Headers(request.headers)
-            headers["Host"] = host
+            # The authority as the URL names it: host plus any port that is not
+            # the scheme's own. A server that derives its URLs from Host would
+            # otherwise answer for an origin without the port.
+            headers["Host"] = request.url.netloc.decode("ascii")
             extensions = {**request.extensions, "sni_hostname": host}
             pinned_request = httpx.Request(
                 request.method,

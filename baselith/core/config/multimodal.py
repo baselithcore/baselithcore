@@ -69,7 +69,7 @@ class VisionConfig(AliasedSettings):
         description="Anthropic vision model identifier.",
     )
     google_model: str = Field(
-        default="gemini-2.0-flash", description="Google vision model identifier."
+        default="gemini-3.8-flash", description="Google vision model identifier."
     )
     ollama_model: str = Field(
         default="llava",

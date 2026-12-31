@@ -85,6 +85,10 @@ class LLMToolSpec:
             is visible to whatever renders or reviews the tool list. Neutral
             metadata only: no provider takes an ``annotations`` field on a tool
             definition today, so it is deliberately not sent on the wire.
+        deferred: Not shown to the model until the conversation loads it; see
+            :mod:`baselith.core.services.llm.deferred_tools`.
+        suggested: A deferred tool that fits the request, shown from the first
+            turn by a provider that cannot defer.
     """
 
     name: str
@@ -92,6 +96,8 @@ class LLMToolSpec:
     parameters: dict[str, Any] = field(default_factory=lambda: {"type": "object"})
     strict: bool = False
     annotations: dict[str, Any] | None = None
+    deferred: bool = False
+    suggested: bool = False
 
 
 @dataclass(slots=True)

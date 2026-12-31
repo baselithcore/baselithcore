@@ -78,6 +78,11 @@ success at generator construction and any mid-stream error was a silent no-op, s
 a failing streaming LLM call never tripped the breaker. A fully consumed stream
 records a success; a stream abandoned before completion records nothing.
 
+Closing the wrapped stream closes the generator behind it before the close
+returns (`contextlib.aclosing`). The wrapper used to drop it instead, which left
+the provider's HTTP response open, and its connection out of the pool, until the
+garbage collector finalised the generator some loop turns later.
+
 ### Answers are not outages
 
 An exception class that sets `breaker_neutral = True` is invisible to the
@@ -144,6 +149,11 @@ from baselith.core.resilience import all_circuit_breaker_stats
 for name, stats in all_circuit_breaker_stats().items():
     print(name, stats["state"], stats["failures"])
 ```
+
+The same snapshot is exported to Prometheus as
+`baselith_circuit_breaker_state{breaker}` — `0` closed, `1` half-open, `2` open —
+one series per breaker in that registry, read when `/metrics` is scraped (see
+[Metrics and Monitoring](#metrics-and-monitoring)).
 
 ---
 
@@ -360,9 +370,19 @@ async def slow_operation():
 
 ## Bulkhead
 
+!!! note "Library API — not wired by default"
+    Nothing in the framework wraps a call in a `Bulkhead`: no request path, LLM
+    call, tool call or provider is concurrency-limited by it, and
+    `RESILIENCE_BULKHEAD_MAX_CONCURRENT` changes nothing until your own code
+    builds a `Bulkhead()` without an explicit limit. How many calls a dependency
+    can take at once is a property of that dependency, so the limit is chosen
+    where the dependency is called, not by a framework-wide default.
+
 Isolates resources to prevent one component from overloading others by capping the
 number of concurrent in-flight operations. `Bulkhead(max_concurrent=None, name="default")`
-is used **directly as a decorator** (it only supports async functions):
+is used **directly as a decorator** (it only supports async functions). A limit
+below 1 raises `ValueError`: a semaphore of zero would admit nothing and every
+call would wait forever.
 
 ```python
 from baselith.core.resilience import Bulkhead
@@ -542,7 +562,7 @@ RESILIENCE_RETRY_MAX_DELAY=60.0
 RESILIENCE_RETRY_EXPONENTIAL_BASE=2.0
 RESILIENCE_RETRY_JITTER=true
 
-# Bulkhead
+# Bulkhead (read only by Bulkhead() built without max_concurrent; nothing in the framework builds one)
 RESILIENCE_BULKHEAD_MAX_CONCURRENT=10
 ```
 
@@ -560,17 +580,32 @@ BaselithCore uses these resilience patterns natively in its core providers to en
 
 ## Metrics and Monitoring
 
-`baselith/core/resilience` registers **no Prometheus metrics** of its own, and none of
-the `mas_*` series in `baselith/core/observability/metrics.py` describe breakers,
-retries, rate limiters or bulkheads. Circuit-breaker state is exposed
-programmatically instead: `CircuitBreaker.get_stats()` for one breaker
-(`name`, `state`, `failures`, `total_failures`, `successes`, `fail_max`,
-`reset_timeout`) and `all_circuit_breaker_stats()` for every registered breaker
-— see [Monitoring](#monitoring). The LLM fallback runtime reads
-`breaker.state` directly to skip providers whose circuit is `OPEN`. To chart
-breaker state, poll `all_circuit_breaker_stats()` from your own exporter, the
-way the [Task Queue page](task-queue.md#prometheus-example) does for queue
-depth.
+The module keeps no collectors of its own, and none of the `mas_*` series in
+`baselith/core/observability/metrics.py` describe retries, rate limiters or
+bulkheads. Circuit-breaker state is available programmatically —
+`CircuitBreaker.get_stats()` for one breaker (`name`, `state`, `failures`,
+`total_failures`, `successes`, `fail_max`, `reset_timeout`) and
+`all_circuit_breaker_stats()` for every registered breaker (see
+[Monitoring](#monitoring)) — and the registered breakers are exported to
+Prometheus:
+
+| Series | Meaning |
+| --- | --- |
+| `baselith_circuit_breaker_state{breaker}` | `0` closed, `1` half-open, `2` open |
+
+`breaker` is the name passed to `get_circuit_breaker` (`anthropic_provider`,
+`gemini_provider`, `vectorstore`, `tool_ledger`, `connector.<name>` for each
+configured connector): a fixed set of names, never a tenant, user or run id. A
+breaker built directly with `CircuitBreaker(...)` is not in the registry and is
+not exported.
+
+The value is computed when `/metrics` is scraped: a breaker whose
+`reset_timeout` has passed reads `1` (half-open), as it would to the next
+caller, and nothing runs between scrapes. It is not served under
+`PROMETHEUS_MULTIPROC_DIR` — see
+[Observability](observability-module.md#runtime-state-gauges). The LLM fallback
+runtime reads `breaker.state` directly to skip providers whose circuit is
+`OPEN`.
 
 ---
 

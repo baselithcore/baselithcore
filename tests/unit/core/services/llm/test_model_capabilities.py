@@ -21,6 +21,8 @@ ADAPTIVE_NO_SAMPLING = [
     "claude-opus-4-7",
     "claude-sonnet-5",
     "claude-sonnet-5-5",
+    "claude-sonnet-5-6",
+    "claude-opus-5-6",
     "claude-haiku-5-5",
 ]
 
@@ -185,6 +187,8 @@ class TestUnlistedModernIds:
             "claude-mythos-5",
             "claude-sonnet-5",
             "claude-sonnet-5-5",
+            "claude-sonnet-5-6",
+            "claude-opus-5-6",
             "claude-haiku-5-5",
         ],
     )

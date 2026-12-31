@@ -170,6 +170,10 @@ class A2AResponse:
     High-level response wrapper (legacy).
 
     For new code, prefer JSONRPCResponse.
+
+    ``error_code`` is the A2A 0.3.0 code, so it can be compared with
+    :class:`~baselith.core.a2a.protocol.ErrorCode` whichever generation of peer
+    answered; ``raw_error_code`` is the number the peer actually sent.
     """
 
     success: bool
@@ -177,6 +181,7 @@ class A2AResponse:
     error_code: int | None = None
     error_message: str | None = None
     latency_ms: float = 0.0
+    raw_error_code: int | None = None
 
     @classmethod
     def from_message(cls, msg: A2AMessage, latency_ms: float = 0.0) -> A2AResponse:

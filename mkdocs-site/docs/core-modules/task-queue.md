@@ -55,7 +55,9 @@ baselith/core/task_queue/
 ├── scheduler.py    # TaskScheduler, get_task_scheduler, enqueue_task, schedule_task
 ├── status.py       # TaskTracker, TaskStatus, TaskInfo, get_task_tracker, helpers
 ├── monitor.py      # WorkerMonitor, WorkerInfo, QueueInfo, get_worker_monitor
-├── dead_letter.py  # DeadLetterQueue, DeadLetterRecord, get_dead_letter_queue, dead_letter_handler
+├── dead_letter.py  # DeadLetterQueue, DeadLetterRecord, get_dead_letter_queue, dead_letter_handler, job_killed_handler
+├── job_death.py    # JobKilledError: how a killed job ended, and what to queue after it
+├── job_loop.py     # run_in_job_loop, job_loop: the event loop a job runs its async code on
 ├── trace_context.py # W3C traceparent propagation across the queue boundary
 ├── cron.py         # CronExpression — pure-stdlib 5-field cron parser
 ├── worker.py       # Worker process entry point
@@ -87,6 +89,12 @@ from baselith.core.task_queue import (
 )
 ```
 
+Importing the package imports neither `redis` nor `rq`: both are imported on
+the first use of the queue (`get_queue_redis_connection()`, `get_queue()`). The
+package is on the API's import path (the workflow scheduler reads
+`CronExpression` from it), and an API process that never enqueues a job has no
+use for either.
+
 !!! warning "API surface"
     There is **no** `enqueue`, `TaskPriority`, `Job`, `TaskTracker`,
     `TaskScheduler`, or `WorkerMonitor` exported at the package level. The
@@ -114,6 +122,7 @@ the current tenant id into the job metadata.
     `"default"` is another tenant's rows, so the worker instead binds
     [`system_tenant_scope()`](../advanced/multi-tenancy.md#system-tenant-scope)
     around the job — no tenant id is set at all.
+    rq 2 and rq 3 are both supported.
 
 ```python
 from baselith.core.task_queue import enqueue_task, schedule_task
@@ -329,6 +338,37 @@ full = get_job_status(job_id)
 
 ---
 
+### Running async code in a job
+
+A job is a plain function. To run a coroutine in it, use `run_in_job_loop`, not
+`asyncio.run`:
+
+```python
+from baselith.core.task_queue.job_loop import run_in_job_loop
+
+
+def rebuild_report(report_id: str) -> int:
+    return run_in_job_loop(_rebuild(report_id))
+```
+
+It closes the async database pools the job opened before the loop ends. With
+`asyncio.run` a job that finishes while the pool is still opening connections never
+returns: a pool worker takes the loop's cancellation for a failed connection and tries
+again, and the job stays "running" until its timeout kills it. A pool that was already
+open is left alone.
+
+Several coroutines that should share one loop, and so one pool, go through `job_loop()`:
+
+```python
+from baselith.core.task_queue.job_loop import job_loop
+
+with job_loop() as runner:
+    for path in paths:
+        runner.run(_ingest(path))
+```
+
+---
+
 ## Async Agent Runs (`/agent/async`)
 
 The queue machinery (RQ workers, TaskTracker, dead-letter, webhooks) long
@@ -349,6 +389,10 @@ key reads the principal's user when no user context is bound
 (see [Chat › Conversation History](chat.md#conversation-history)). Two users who
 post the same `conversation_id` therefore get two separate conversations, and a
 user's queued turns continue the same conversation as their `POST /chat` turns.
+
+With [user memories](user-memories.md) on, the user's message is read for them before the
+job's event loop closes: after the result is published, for at most
+`USER_MEMORY_TIMEOUT_SECONDS`. A failure there is logged and does not fail the job.
 
 A queued run is **not** under the per-request cost ceilings
 (`AGENT_MAX_TOKENS`, the graph query and hop limits): `CostControlMiddleware`
@@ -394,18 +438,48 @@ Lifecycle on the worker:
    `running`. Only the attempt that exhausts the budget — or a job enqueued
    without retries — marks `failed` and emits `agent.failed`. Pollers should
    stop on `completed`, `failed` or `cancelled` only.
-5. **Every attempt is the same durable run.** The run id is derived from the
+5. **A run that pauses for human approval is not completed.** When the
+   checkpointed run stops at an approval gate, the job records the status
+   `awaiting_approval` (message `Agent run <run_id> is awaiting approval`)
+   with the result `{answer, metadata, awaiting_approval: true, run_id,
+   pending_approval: {tool_name, category}}` — `answer` is only the pause
+   notice — and emits `agent.awaiting_approval` with the same fields.
+   `agent.completed` is never emitted for a pause. The job itself has ended,
+   so it stops counting against its tenant's
+   [in-flight cap](#admission-control-task_queue_max_queue_depth-task_queue_max_tenant_inflight).
+   Decide with `POST /approvals/{run_id}/decision` and resume with
+   `POST /approvals/{run_id}/resume`; that route resumes the run in the
+   request, returns its result, and reports it on the task (`completed`,
+   `failed`, or paused again) with the matching webhook. If that resume is
+   interrupted, the recovery sweep finishes the run and reports it the same way.
+6. **Every attempt is the same durable run.** The run id is derived from the
    RQ job id (`agent_job_run_id(job_id)`), so a retry resumes the run's
    checkpoint — completed tool and LLM steps replay, the tool ledger matches
    the effects the failed attempt caused — instead of starting over, and a
    retry of a run that already completed returns its recorded answer (see
    [stable run ids](orchestration.md#stable-run-ids-for-chat-requests-and-queued-jobs)).
-6. **A worker that dies mid-run still reports.** The API's recovery sweep may
+7. **A worker that dies mid-run still reports.** The API's recovery sweep may
    finish the run first; the run carries a `task_queue.agent_run` completion
    notifier, so the sweep calls `notify_resumed_run`, which marks the
-   TaskTracker `completed` / `failed` and emits the same terminal webhook.
+   TaskTracker `completed` / `failed` (or `awaiting_approval`, with
+   `agent.awaiting_approval`, when the resumed run paused) and emits the same
+   terminal webhook.
    Delivery is at-least-once: a later RQ retry of the job returns the recorded
    answer and notifies again.
+8. **A killed run is `failed` only when nothing will run it again.** A job killed
+   from outside (out of memory, node lost) cannot mark its own task, which used
+   to stay `running` until its record expired. Until then the status does not
+   change; it becomes `failed`, with `agent.failed`, as soon as one of these is
+   true and RQ has no retry left:
+
+   | Situation | Who marks the task `failed` |
+   |---|---|
+   | The recovery sweep gave the run up: silent for `ORCHESTRATOR_RECOVERY_STALE_AFTER_SECONDS` (30 minutes) | The sweep, also with `ORCHESTRATOR_CHECKPOINT_RESUME_ON_STARTUP=false` |
+   | No sweep can see the run: checkpoints off or in memory, killed before the first checkpoint, or both sweeps off | A small follow-up job (`settle_dead_agent_run`) that the worker queues when it finds the job dead |
+
+   A task that already ended (completed, cancelled) is never changed. The
+   follow-up job reads the checkpoint settings of the **worker**, so give the
+   worker and the API the same ones.
 
 Both routes call the synchronous queue/tracker clients through
 `asyncio.to_thread`, so a slow Redis never blocks the event loop. Query length
@@ -423,7 +497,8 @@ calling process becomes a `WorkerSupervisor` over `N` child workers:
 - **Stop signals reach every worker.** Kubernetes signals PID 1 only; the
   supervisor forwards SIGTERM/SIGINT to each child, where RQ runs its warm
   shutdown (a second signal is RQ's cold shutdown). It then joins them for at
-  most `stop_timeout` (100 s, inside the chart's 120 s worker grace),
+  most `stop_timeout` (100 s, inside the chart's 120 s worker grace and the
+  compose files' `stop_grace_period: 120s`),
   terminates what is still running and finally kills it, so the pod always
   exits instead of hanging until SIGKILL.
 - **A dead worker is replaced.** A child that exits while the supervisor is
@@ -434,6 +509,20 @@ calling process becomes a `WorkerSupervisor` over `N` child workers:
   task-queue `socket_connect_timeout` and `health_check_interval`. Its
   `socket_timeout` is left to RQ, which raises it to `dequeue_timeout + 10` so
   the blocking dequeue (BLPOP) is never cut short.
+- **Job imports are loaded once, before the first job.** RQ forks a work horse
+  per job, and the job modules import their dependencies inside their functions
+  (so that the API process, which only enqueues, does not load the agent stack).
+  Left to the job, those imports were repeated in every fork and discarded with
+  it. Each worker process (the calling one when `N == 1`, every child
+  otherwise) now calls `preload()` (`baselith/core/task_queue/jobs/__init__.py`)
+  before it starts taking jobs: it imports the job modules and what they import
+  on first use, then calls `gc.freeze()`, so that a collection in a work horse
+  does not touch, and so copy, the pages it shares with the worker. Measured
+  locally: 8 of 8 modules preloaded, 142 more modules and 121 ms once in the
+  worker, after which a forked child imports no further module (0.1 ms). A
+  module that fails to import is logged as `worker_preload_failed` and skipped:
+  the worker still starts, and the job that needs the module imports it on
+  demand.
 
 ### Usage a job bills
 
@@ -515,9 +604,18 @@ RQ keeps failed jobs in a per-queue `FailedJobRegistry` that expires after
 `failure_ttl` (7 days). The DLQ adds a **durable** store for jobs that exhaust
 their retries, with failure context and first-class replay.
 
-The worker wires it automatically: `start_worker()` registers
-`dead_letter_handler` as an RQ exception handler, so any job that fails with no
-retries left is recorded — RQ's normal handling still runs.
+The worker wires it automatically. A job with no retries left is recorded when:
+
+| What happened | Recorded by | `error` in the record |
+|---|---|---|
+| The job raised | `dead_letter_handler` | The exception's message, or its class name when it has none |
+| The job's process died (out of memory, a crash in native code, the time limit) | `job_killed_handler` | `The process running the job was killed by SIGKILL (often out of memory)`, the exit code, or that it ended without a result |
+| The whole worker died with the job in flight (node lost, container killed) | `dead_letter_handler`, called by the next worker's maintenance pass | `AbandonedJobError` |
+
+The third case is noticed late: RQ waits for the job's heartbeat to expire, and a running
+worker looks for such jobs about every ten minutes. It needs rq 2 or later: rq 1 only moves
+the job to its failed registry. RQ's normal handling still runs in all three. A job stopped
+on request is not recorded.
 
 ```python
 from baselith.core.task_queue import get_dead_letter_queue

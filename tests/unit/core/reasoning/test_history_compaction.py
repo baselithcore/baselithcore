@@ -161,3 +161,75 @@ def test_effective_tool_timeout_none_without_budget_or_cap():
 
 if __name__ == "__main__":  # pragma: no cover
     pytest.main([__file__, "-v"])
+
+
+# ---------------------------------------------------------------------------
+# low-water mark
+# ---------------------------------------------------------------------------
+
+
+SHORT = "observation " * 100  # many entries fit the budget
+
+
+def _rewrites(turns: int, monkeypatch, low_water: str | None) -> tuple[int, int]:
+    """Run a growing history through compaction; (prefix rewrites, largest size)."""
+    from baselith.core.utils.tokens import estimate_tokens
+
+    if low_water is None:
+        monkeypatch.delenv("BASELITH_REACT_HISTORY_LOW_WATER", raising=False)
+    else:
+        monkeypatch.setenv("BASELITH_REACT_HISTORY_LOW_WATER", low_water)
+    history: list[str] = []
+    rewrites = 0
+    largest = 0
+    for turn in range(turns):
+        before = list(history)
+        history = compact_history(
+            [*history, f"{turn}: {SHORT}"], max_tokens=6000, keep_recent=2
+        )
+        # A cache holds a prefix: any earlier entry that changed invalidates it.
+        if history[: len(before)] != before:
+            rewrites += 1
+        largest = max(largest, sum(estimate_tokens(entry) for entry in history))
+    return rewrites, largest
+
+
+def test_the_default_trims_back_to_the_budget_and_no_further(monkeypatch):
+    from baselith.core.reasoning import history as module
+
+    monkeypatch.delenv("BASELITH_REACT_HISTORY_LOW_WATER", raising=False)
+    assert module.history_low_water() == 1.0
+    assert module._trim_target(8000) == 8000
+
+
+def test_a_low_water_mark_leaves_the_prefix_alone_between_passes(monkeypatch):
+    every_turn, _ = _rewrites(80, monkeypatch, None)
+    in_steps, largest = _rewrites(80, monkeypatch, "0.6")
+
+    # Trimming to the budget rewrites the history on nearly every turn once it
+    # is full; trimming below it buys several untouched turns per pass.
+    assert every_turn > 40
+    assert in_steps * 4 <= every_turn
+    # The budget is still the ceiling: what is sent never exceeds it.
+    assert largest <= 6000
+
+
+def test_a_low_water_mark_applies_to_messages_too(monkeypatch):
+    monkeypatch.setenv("BASELITH_REACT_HISTORY_LOW_WATER", "0.5")
+    messages = [{"role": "system", "content": "sys"}, {"role": "user", "content": "q"}]
+    messages += [{"role": "assistant", "content": f"{i} {SHORT}"} for i in range(40)]
+    total = sum(len(m["content"]) for m in compact_messages(messages, max_tokens=4000))
+
+    monkeypatch.setenv("BASELITH_REACT_HISTORY_LOW_WATER", "1.0")
+    at_budget = sum(
+        len(m["content"]) for m in compact_messages(messages, max_tokens=4000)
+    )
+    assert total < at_budget
+
+
+@pytest.mark.parametrize("raw", ["0", "-1", "1.5", "nan", "soon", ""])
+def test_an_unusable_low_water_mark_means_the_budget(monkeypatch, raw):
+    from baselith.core.reasoning import history as module
+
+    monkeypatch.setenv("BASELITH_REACT_HISTORY_LOW_WATER", raw)
+    assert module.history_low_water() == 1.0

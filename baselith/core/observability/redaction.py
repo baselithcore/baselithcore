@@ -220,12 +220,24 @@ def _mask_text(value: str) -> str:
         return _mask_text_unfiltered(value)
     if "@" in value:
         value = _EMAIL_REGEX.sub(_mask_email, value)
-    lowered = value.lower()
-    if any(keyword in lowered for keyword in _CREDENTIAL_NEEDLES):
+    if _contains_any(value.lower(), _CREDENTIAL_NEEDLES):
         return _mask_credentials(value, _CREDENTIALS_REGEX, _REDACTED)
-    if any(prefix in value for prefix in _TOKEN_PREFIXES):
+    if _contains_any(value, _TOKEN_PREFIXES):
         return _JWT.sub(_REDACTED, value)
     return value
+
+
+def _contains_any(text: str, needles: Iterable[str]) -> bool:
+    """Whether any of ``needles`` occurs in ``text``.
+
+    A plain loop on purpose: this runs for every string of every log record,
+    and ``any()`` over a generator spends more on resuming the generator than
+    on the substring tests themselves.
+    """
+    for needle in needles:
+        if needle in text:
+            return True
+    return False
 
 
 def _redact_value(value: Any) -> Any:

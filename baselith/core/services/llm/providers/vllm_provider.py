@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from typing import Any
 
 from pydantic import SecretStr
@@ -45,7 +46,12 @@ from baselith.core.services.llm.errors import map_provider_exception
 from baselith.core.services.llm.exceptions import LLMProviderError, describe_exception
 from baselith.core.services.llm.images import GeneratedImage
 from baselith.core.services.llm.messages import Message
-from baselith.core.services.llm.providers._openai_request import request_kwargs
+from baselith.core.services.llm.providers._openai_request import (
+    first_delta,
+    prompt_messages,
+    request_kwargs,
+    stream_chat_chunks,
+)
 from baselith.core.services.llm.providers._vllm_routing import VLLMRoutingMixin
 from baselith.core.services.llm.providers.openai_provider import OpenAIProvider
 from baselith.core.services.llm.reasoning_text import (
@@ -138,10 +144,10 @@ def _thinking_off(kwargs: dict[str, Any]) -> bool:
     return template.get("enable_thinking") is False
 
 
-def _reasoning_of(delta: Any) -> str | None:
+def _reasoning_of(delta: dict[str, Any]) -> str | None:
     """The reasoning a parsing server streams in its own delta field."""
     for name in ("reasoning_content", "reasoning"):
-        value = getattr(delta, name, None)
+        value = delta.get(name)
         if isinstance(value, str) and value:
             return value
     return None
@@ -382,16 +388,10 @@ class VLLMProvider(VLLMRoutingMixin, OpenAIProvider):
         client = self._client_for(await self._endpoint_for(model))
         kwargs = _with_default_thinking(kwargs, self._enable_thinking)
         try:
-            system_prompt = kwargs.get("system", "")
-            messages: list[dict[str, str]] = []
-            if system_prompt:
-                messages.append({"role": "system", "content": system_prompt})
-            messages.append({"role": "user", "content": prompt})
-            stream = await client.chat.completions.create(
+            chunks = stream_chat_chunks(
+                client,
                 model=model,
-                messages=messages,
-                stream=True,
-                stream_options={"include_usage": True},
+                messages=prompt_messages(prompt, kwargs.get("system", "")),
                 **request_kwargs(kwargs),
             )
             from baselith.core.config.services import get_llm_config
@@ -402,19 +402,23 @@ class VLLMProvider(VLLMRoutingMixin, OpenAIProvider):
             )
             tokens = estimate_tokens(prompt)
             billed: int | None = None
-            async for chunk in stream:
-                if chunk.choices:
-                    delta = chunk.choices[0].delta
-                    # A server that parses reasoning streams it apart: the
-                    # content is clean, so nothing is held back from here on.
-                    held = guard.passthrough() if _reasoning_of(delta) else ""
-                    text = held + guard.feed(str(getattr(delta, "content", "") or ""))
-                    if text:
-                        tokens += estimate_tokens(text)
-                        yield text, tokens
-                total = getattr(getattr(chunk, "usage", None), "total_tokens", None)
-                if isinstance(total, int) and total > 0:
-                    billed = total
+            # Closed with this generator: a consumer that stops early releases
+            # the connection at once instead of whenever it is collected.
+            async with aclosing(chunks):
+                async for chunk in chunks:
+                    delta = first_delta(chunk)
+                    if delta is not None:
+                        # A server that parses reasoning streams it apart: the
+                        # content is clean, so nothing is held back from here on.
+                        held = guard.passthrough() if _reasoning_of(delta) else ""
+                        text = held + guard.feed(str(delta.get("content") or ""))
+                        if text:
+                            tokens += estimate_tokens(text)
+                            yield text, tokens
+                    usage = chunk.get("usage")
+                    total = usage.get("total_tokens") if isinstance(usage, dict) else 0
+                    if isinstance(total, int) and total > 0:
+                        billed = total
             tail = guard.finish()
             if tail:
                 tokens += estimate_tokens(tail)

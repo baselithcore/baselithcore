@@ -95,3 +95,7 @@ The framework is structured in distinct layers:
 2. **[Quick Start](quickstart.md)** - Launch the system
 3. **[First Plugin](first-plugin.md)** - Create a plugin
 4. **[Architecture](../architecture/overview.md)** - Deep dive into the design
+
+Evaluating the framework rather than installing it? See
+[Compared to Other Frameworks](comparison.md) and
+[Licensing in Brief](licensing.md).

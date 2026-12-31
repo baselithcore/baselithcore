@@ -457,6 +457,7 @@ dependencies = [
     { name = "opentelemetry-exporter-otlp" },
     { name = "opentelemetry-instrumentation-fastapi" },
     { name = "opentelemetry-instrumentation-httpx" },
+    { name = "opentelemetry-instrumentation-logging" },
     { name = "opentelemetry-instrumentation-redis" },
     { name = "opentelemetry-sdk" },
     { name = "opentelemetry-semantic-conventions" },
@@ -562,6 +563,7 @@ web = [
 [package.dev-dependencies]
 dev = [
     { name = "beautifulsoup4" },
+    { name = "google-genai" },
     { name = "hypothesis" },
     { name = "ipython" },
     { name = "libcst" },
@@ -586,6 +588,7 @@ docs = [
 ]
 test = [
     { name = "beautifulsoup4" },
+    { name = "google-genai" },
     { name = "hypothesis" },
     { name = "libcst" },
     { name = "pypdf" },
@@ -618,7 +621,7 @@ requires-dist = [
     { name = "docling", marker = "extra == 'documents'", specifier = ">=2.132.0,<3" },
     { name = "email-validator", marker = "extra == 'plugin-compat'", specifier = ">=2.1.0" },
     { name = "fastapi", specifier = ">=0.140.13,<0.200" },
-    { name = "google-genai", marker = "extra == 'gemini'", specifier = ">=1.16.0,<2.0" },
+    { name = "google-genai", marker = "extra == 'gemini'", specifier = ">=1.16.0,<4.0" },
     { name = "httpx", specifier = ">=0.27.0,<1.0" },
     { name = "huggingface-hub", marker = "extra == 'huggingface'", specifier = ">=0.20.0" },
     { name = "jsonschema", specifier = ">=4.23.0" },
@@ -635,6 +638,7 @@ requires-dist = [
     { name = "opentelemetry-exporter-otlp", specifier = ">=1.21.0" },
     { name = "opentelemetry-instrumentation-fastapi", specifier = ">=0.64b0" },
     { name = "opentelemetry-instrumentation-httpx", specifier = ">=0.64b0" },
+    { name = "opentelemetry-instrumentation-logging", specifier = ">=0.64b0" },
     { name = "opentelemetry-instrumentation-redis", specifier = ">=0.64b0" },
     { name = "opentelemetry-sdk", specifier = ">=1.21.0" },
     { name = "opentelemetry-semantic-conventions", specifier = ">=0.42b0" },
@@ -651,7 +655,7 @@ requires-dist = [
     { name = "pyautogui", marker = "extra == 'computer-use'", specifier = ">=0.9.54" },
     { name = "pydantic-settings", specifier = ">=2.0.0" },
     { name = "pyjwt", specifier = ">=2.14.0,<3.0" },
-    { name = "pypdf", marker = "extra == 'documents'", specifier = ">=6.21.4" },
+    { name = "pypdf", marker = "extra == 'documents'", specifier = ">=7.2.0" },
     { name = "pytesseract", marker = "extra == 'ocr'", specifier = ">=0.3.13" },
     { name = "python-docx", marker = "extra == 'documents'", specifier = ">=1.2.0,<2" },
     { name = "python-dotenv", specifier = ">=1.0.0" },
@@ -682,12 +686,13 @@ provides-extras = ["browser", "documents", "ocr", "mineru", "web", "qdrant", "ra
 [package.metadata.requires-dev]
 dev = [
     { name = "beautifulsoup4", specifier = ">=4.14.2" },
+    { name = "google-genai", specifier = ">=1.16.0,<4.0" },
     { name = "hypothesis", specifier = ">=6.100" },
     { name = "ipython", specifier = ">=8.0.0" },
     { name = "libcst", specifier = ">=1.5.0" },
     { name = "mypy", specifier = "==2.3.0" },
     { name = "pre-commit", specifier = ">=3.5.0" },
-    { name = "pypdf", specifier = ">=6.21.4" },
+    { name = "pypdf", specifier = ">=7.2.0" },
     { name = "pytest", specifier = ">=7.4.0" },
     { name = "pytest-asyncio", specifier = ">=0.21.0" },
     { name = "pytest-cov", specifier = ">=4.1.0" },
@@ -704,9 +709,10 @@ dev = [
 docs = [{ name = "zensical", specifier = "==0.0.51" }]
 test = [
     { name = "beautifulsoup4", specifier = ">=4.14.2" },
+    { name = "google-genai", specifier = ">=1.16.0,<4.0" },
     { name = "hypothesis", specifier = ">=6.100" },
     { name = "libcst", specifier = ">=1.5.0" },
-    { name = "pypdf", specifier = ">=6.21.4" },
+    { name = "pypdf", specifier = ">=7.2.0" },
     { name = "pytest", specifier = ">=7.4.0" },
     { name = "pytest-asyncio", specifier = ">=0.21.0" },
     { name = "pytest-cov", specifier = ">=4.1.0" },
@@ -2100,11 +2106,11 @@ wheels = [
 
 [[package]]
 name = "graphql-core"
-version = "3.2.11"
+version = "3.2.14"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/4d/90/f2aff026ab4aebd80eb71905106a0885f4cfde85dcf965543f45bed0d9ee/graphql_core-3.2.11.tar.gz", hash = "sha256:e7e156d10beb127cab5c89ff0da71416fc73d27c484a4757d3b2d35633774802", size = 528407, upload-time = "2026-06-05T13:45:22.915Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/9f/55/3f86cc857125e0a9d4ddf7a85a54c69d8c6436cd3c4e360ab6c4686140b8/graphql_core-3.2.14.tar.gz", hash = "sha256:efec124d951f2997e8f28bb9f056d0a3b4b11dce720e2225723ec20fac570af5", size = 610310, upload-time = "2026-11-06T21:41:59.878Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/00/15/b92b4e1d88d02c6eff9733c9eea21846ab435cc4d813d84ccc5d335955df/graphql_core-3.2.11-py3-none-any.whl", hash = "sha256:0b3e35ff41e9adba53021ab0cef475eb18f57c7f53f0f2ca55567fbf3c537ea0", size = 214879, upload-time = "2026-06-05T13:45:21.245Z" },
+    { url = "https://files.pythonhosted.org/packages/5d/b8/c45a999940326178a32cc3ba7c88f7c661d0cff9399e78cb3898f9e96387/graphql_core-3.2.14-py3-none-any.whl", hash = "sha256:fb0eaaad81c558325f037a79dab7c6dd568cd17196030fb5c46fc4996948cc42", size = 279946, upload-time = "2026-11-06T21:41:58.085Z" },
 ]
 
 [[package]]
@@ -4274,6 +4280,20 @@ wheels = [
 ]
 
 [[package]]
+name = "opentelemetry-instrumentation-logging"
+version = "0.66b2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "opentelemetry-api" },
+    { name = "opentelemetry-instrumentation" },
+    { name = "opentelemetry-semantic-conventions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/23/2f/900c10a10c780f06c0e90e885e5fdcb95f93a91efbd73d3b87d11c6ac72a/opentelemetry_instrumentation_logging-0.66b2.tar.gz", hash = "sha256:a94210291ae10395ad617c2b69bd7c2e10f77818b8beac11368460f47c370eb1", size = 20350, upload-time = "2026-10-29T17:38:34.161Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/6d/52/1f18b14487fa599f96537b2550c7096f824216fedeeb03fdb7f0f67db847/opentelemetry_instrumentation_logging-0.66b2-py3-none-any.whl", hash = "sha256:6141bc09a7868235172748e8a2cd9806549d742b4f5019ce2a571e8c157e5e7d", size = 15926, upload-time = "2026-10-29T17:37:36.938Z" },
+]
+
+[[package]]
 name = "opentelemetry-instrumentation-redis"
 version = "0.66b2"
 source = { registry = "https://pypi.org/simple" }
@@ -5276,11 +5296,11 @@ wheels = [
 
 [[package]]
 name = "pypdf"
-version = "6.21.4"
+version = "7.4.2"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/1e/e1/ec8f4d155c997c45917153a5521e60d6ee6389d68abdcbc8e44e564caffc/pypdf-6.21.4.tar.gz", hash = "sha256:c8817e3f888d47a087872ded69812c1ef30cacb871d6e053e0c00bbaf0bc2163", size = 7109255, upload-time = "2026-10-28T17:00:54.81Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/34/eb/29d0fc2724ebf0d78be78e6d3f48b2eb3bb44440136b666a0becc2ce99b9/pypdf-7.4.2.tar.gz", hash = "sha256:f1051628b0743fbbb547b7d2a2cfac8a66dafd038605502b8a0f5fd815ce9f59", size = 7301874, upload-time = "2026-12-19T09:25:11.256Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/3f/4b/77e8ad4ac42c9d93600f40541a50e9feb3a61d2bbee2d76f659346072051/pypdf-6.21.4-py3-none-any.whl", hash = "sha256:33e4fb41ca352810eb4e9838aa0d82d6888a5f8bf682f43e99cce5faa666255c", size = 410430, upload-time = "2026-10-28T17:00:53.146Z" },
+    { url = "https://files.pythonhosted.org/packages/22/9e/d1dfa9f3fe72390050fff365c34137aab93f9d46771046fdd33ba0281ada/pypdf-7.4.2-py3-none-any.whl", hash = "sha256:50c057d2928b337757944aff50d9da4f72666381f9f94f3684f490f1380bd3f7", size = 441183, upload-time = "2026-12-19T09:25:08.781Z" },
 ]
 
 [[package]]

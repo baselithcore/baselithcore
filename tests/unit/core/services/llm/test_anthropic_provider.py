@@ -6,6 +6,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from tests.unit.core.services.llm.anthropic_fakes import stream_of
+
 
 class TestAnthropicProviderInit:
     """Tests for AnthropicProvider initialization."""
@@ -51,6 +53,7 @@ class TestAnthropicProviderGenerate:
         """Verify generate returns tuple of content and tokens."""
         mock_client = MagicMock()
         mock_client.messages.create = AsyncMock()
+        mock_client.messages.stream = stream_of(mock_client.messages.create)
         mock_response = MagicMock()
 
         # Mock content block
@@ -87,6 +90,7 @@ class TestAnthropicProviderGenerate:
         """Verify generate handles json_mode via system prompt or instructions."""
         mock_client = MagicMock()
         mock_client.messages.create = AsyncMock()
+        mock_client.messages.stream = stream_of(mock_client.messages.create)
         mock_response = MagicMock()
         mock_block = MagicMock()
         mock_block.type = "text"
@@ -185,6 +189,7 @@ class TestAnthropicProviderPromptCache:
     def _mock_client():
         mock_client = MagicMock()
         mock_client.messages.create = AsyncMock()
+        mock_client.messages.stream = stream_of(mock_client.messages.create)
         mock_response = MagicMock()
         block = MagicMock()
         block.type = "text"

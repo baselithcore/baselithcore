@@ -1,4 +1,4 @@
-"""The tool-authored part of a failure observation.
+"""What a tool's failure means to the loop: the words the model reads, and when it is no failure.
 
 A failed tool call reaches the model as runtime narration (``Error executing
 '<tool>': ...``), deliberately outside the untrusted envelope: it is the loop
@@ -18,15 +18,28 @@ model's reading of what failed are unchanged.
 
 from __future__ import annotations
 
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
+from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.tool_output import (
+    escape_untrusted_markers,
     sanitize_tool_output,
     truncate_tool_output,
     wrap_untrusted,
 )
 
-__all__ = ["MAX_FAILURE_CHARS", "failure_fragment"]
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from baselith.core.orchestration.idempotency import ToolLedger
+
+logger = get_logger(__name__)
+
+__all__ = [
+    "MAX_FAILURE_CHARS",
+    "control_flow_errors",
+    "failure_fragment",
+    "failure_observation",
+    "release_claim",
+]
 
 #: Longest tool-authored failure text kept (characters, before the cut marker).
 #: A reason a model can act on fits in a sentence or two; the rest of a body is
@@ -59,3 +72,65 @@ def failure_fragment(tool_name: str, text: str, *, fallback: str = "") -> str:
     return wrap_untrusted(
         sanitize_tool_output(bounded, source=tool_name), source=tool_name
     )
+
+
+def failure_observation(name: str, exc: Exception) -> str:
+    """``Error executing '<tool>': <what it said>``, the tool's words sealed.
+
+    The prefix and the tool name are the runtime's and stay outside the
+    envelope; the exception message is the tool's (an HTTP tool may put the
+    remote response body in it), so it is bounded, scanned and enveloped.
+    """
+    return (
+        f"Error executing '{escape_untrusted_markers(name)}': "
+        f"{failure_fragment(name, str(exc), fallback=type(exc).__name__)}"
+    )
+
+
+def control_flow_errors() -> tuple[type[BaseException], ...]:
+    """The exceptions that steer a run, which a tool body must never absorb.
+
+    A tool that raises one of these is not reporting that it failed: the run
+    has to stop, or pause, and the loop is the one that knows how.
+
+    * ``ApprovalPendingError`` -- a nested gate paused the run durably for a
+      human; absorbing it would let the run carry on, and the next recorded
+      step would write ``running`` over the persisted ``awaiting_approval``.
+    * ``BudgetExceededError`` -- a cap was hit; the run's budget is the caller's
+      to enforce, not the tool's to report as an error the model may retry.
+    * ``CheckpointConflictError`` -- another executor owns the run; every
+      further write from this copy would clobber the newer state.
+
+    The gate in front of a call already lets all three out. This is the same
+    rule for the call itself. Imported on use, so the loop modules stay cheap.
+    Note that ``ApprovalPendingError`` is an ``OSError`` (``PermissionError``):
+    a handler for these must come before any ``except OSError`` retry.
+
+    Returns:
+        The exception classes, for an ``except`` clause.
+    """
+    from baselith.core.orchestration.autonomy import ApprovalPendingError
+    from baselith.core.orchestration.checkpoint_errors import CheckpointConflictError
+    from baselith.core.orchestration.limits import BudgetExceededError
+
+    return (ApprovalPendingError, BudgetExceededError, CheckpointConflictError)
+
+
+async def release_claim(ledger: ToolLedger, key: str, cause: BaseException) -> None:
+    """Free the ledger claim of a call that run control cut short.
+
+    The effect did not land, and the run will be resumed: leaving the claim
+    ``in_flight`` would make the resume read its own interrupted call as one
+    some other executor is still running, and refuse it. Best effort -- a
+    ledger that cannot be written must not replace the exception the caller is
+    about to see.
+
+    Args:
+        ledger: The ledger that holds the claim.
+        key: The claim's key.
+        cause: The control-flow exception that interrupted the call.
+    """
+    try:
+        await ledger.fail(key, f"interrupted: {type(cause).__name__}")
+    except Exception as exc:
+        logger.warning(f"tool ledger could not release an interrupted call: {exc}")

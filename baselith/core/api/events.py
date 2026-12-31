@@ -20,6 +20,7 @@ class EventType(str, Enum):
     TOOL_CALL = "tool_call"  # System calling a tool
     TOOL_RESULT = "tool_result"  # Result of a tool call
     MEMORY = "memory"  # Memory update (stored/recalled)
+    USER_MESSAGE = "user_message"  # The agent read a message its user sent mid-run
     HUMAN_REQUEST = "human"  # Request for human intervention
     RESPONSE_CHUNK = "chunk"  # Streaming text chunk
     RESPONSE_FINAL = "final"  # Final complete response

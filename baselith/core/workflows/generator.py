@@ -40,7 +40,7 @@ __all__ = [
 
 #: Longest description accepted.
 MAX_REQUEST_CHARS = 4000
-_FENCE = re.compile(r"```(?:ya?ml)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+_FENCE = re.compile(r"```(?:ya?ml)?[^\S\n]*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 _SLUG = re.compile(r"[^a-z0-9]+")
 
 _SYSTEM = """You write workflow definitions for the Baselith workflow engine.

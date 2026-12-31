@@ -38,6 +38,25 @@ class TestApplyStopReason:
     def test_openai_length_finish_reason_also_marks_truncation(self):
         assert apply_stop_reason(LLMResult(stop_reason="length")).truncated is True
 
+    def test_context_window_exceeded_marks_truncation(self):
+        # Claude 4.5+: the context window, not the output cap, ended the turn.
+        # The answer is cut off all the same and must not pass as complete.
+        result = apply_stop_reason(
+            LLMResult(text="partial", stop_reason="model_context_window_exceeded")
+        )
+        assert result.truncated is True
+        assert result.text == "partial"
+
+    def test_context_window_exceeded_is_logged_on_the_plain_text_path(self, caplog):
+        from baselith.core.services.llm.providers._anthropic_response import (
+            check_stop_reason,
+        )
+
+        response = SimpleNamespace(stop_reason="model_context_window_exceeded")
+        with caplog.at_level("WARNING"):
+            check_stop_reason(response, model="claude-opus-5", kwargs={})
+        assert "llm_response_truncated" in caplog.text
+
     def test_refusal_raises_with_category_and_explanation(self):
         result = LLMResult(
             stop_reason="refusal",

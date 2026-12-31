@@ -109,6 +109,11 @@ model produced `float32`); serializing a vector went from 21 µs to 0.2 µs and
 parsing it from 14 µs to 0.4 µs. A hit is a writable `float32` `numpy` array
 (`numpy` is imported on first use).
 
+The codec is also available as two functions, `encode_vector` and
+`decode_vector`, for a cache that keeps its own key scheme: the vector store's
+index-time embedding cache uses them (see
+[Services](services.md#vectorstore-structure), *Embedding Cache*).
+
 A JSON document never starts with `0x00`, so the format is self-describing, and the
 reader still accepts a JSON entry. The embedder writes under a **versioned key
 prefix** (`<CACHE_REDIS_PREFIX>:embed:v2:<dim>`), so entries an earlier release wrote
@@ -140,6 +145,11 @@ The behaviour is tuned by `early_refresh_beta` — the constructor kwarg, or the
 # Turn XFetch off (default is 1.0)
 BASELITH_CACHE_XFETCH_BETA=0
 ```
+
+Early refresh is only safe for a value the caller can recompute. The chat
+pipeline's conversation-history cache cannot be, so it is built with
+`early_refresh_beta=0.0` and the env var does not apply to it — see
+[Chat › Conversation History](chat.md#conversation-history).
 
 Independently, each written entry's TTL is jittered by up to +10% so entries
 created in the same burst do not all lapse at once.
@@ -225,6 +235,18 @@ minus the prompt. Entries are bucketed per tenant *and* namespace, so the same
 prompt under a different system prompt or model never hits another
 configuration's answer. Direct callers can pass their own `namespace=` to
 `set` / `get_similar` / `get_similar_with_score` the same way.
+
+`LLMService` skips the semantic cache entirely, for both lookup and store,
+when the prompt embeds retrieved or external content. It detects this by the
+untrusted-content envelope (`<untrusted_tool_output …>`), which the RAG
+handler, the chat prompt builder and the history renderer put around retrieved
+chunks, earlier turns and tool output. Such a prompt is mostly shared context
+and only a little question. Two different questions over the same chunks
+therefore match each other on the fingerprint tier (Jaccard above 0.8) and on
+the embedding tier (an audit measured a cosine of 0.97), and the second
+question would be served the first one's answer. The exact-match response
+cache keys on the whole prompt, context included, so it still serves a verbatim
+repeat. The check is in `baselith/core/services/llm/_semantic_scope.py`.
 
 !!! tip "Multi-Tenant Isolation"
     All LLM caching mechanisms (both exact-match `TTLCache` and `SemanticLLMCache`) automatically namespace their keys with the current `tenant_id` to prevent cross-tenant data leakage.

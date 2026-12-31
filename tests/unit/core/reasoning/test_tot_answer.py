@@ -14,6 +14,7 @@ from baselith.core.config.reasoning import ReasoningConfig
 from baselith.core.orchestration.handlers.reasoning import ReasoningHandler
 from baselith.core.orchestration.limits import BudgetExceededError
 from baselith.core.reasoning.tot.answer import (
+    _FALLBACK_TEMPLATE,
     NO_SOLUTION,
     clean_steps,
     compose_answer,
@@ -182,3 +183,17 @@ async def test_a_search_with_no_path_falls_back_to_its_solution():
 
     assert result["response"] == NO_SOLUTION
     assert result["metadata"]["answer"] == "thought"
+
+
+def test_the_embedded_copy_is_the_packaged_prompt():
+    """The fallback served when the registry is down must not lag the catalog."""
+    from importlib import resources
+
+    packaged = (
+        resources.files("baselith.core.prompts")
+        .joinpath("catalog/tot_answer.md")
+        .read_text(encoding="utf-8")
+    )
+    body = packaged.split("---\n", 2)[2]
+
+    assert body.strip() == _FALLBACK_TEMPLATE.strip()

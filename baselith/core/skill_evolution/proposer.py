@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Awaitable, Callable
+from typing import Final
 
 from baselith.core.observability.logging import get_logger
 from baselith.core.plugins.declarative import split_frontmatter
@@ -30,6 +31,7 @@ from baselith.core.plugins.skill_lint import missing_sections, split_sections
 from baselith.core.skill_evolution.store import PatternStore
 from baselith.core.skill_evolution.types import (
     Pattern,
+    PatternKind,
     PatternStatus,
     SkillProposal,
 )
@@ -44,6 +46,11 @@ from baselith.core.skill_evolution.writer import ManagedSkillWriter
 logger = get_logger(__name__)
 
 __all__ = ["SkillProposer"]
+
+#: The kinds a skill is compiled from: how a task fails and how it is done
+#: well. A ``refinement`` lesson is about editing a configuration, written for
+#: the authors of a later refinement, so it never becomes a skill.
+_SKILL_KINDS: Final = (PatternKind.FAILURE_MODE, PatternKind.STRATEGY)
 
 _INSTRUCTIONS = """\
 You are compiling recurring agent execution patterns into one reusable skill.
@@ -298,12 +305,17 @@ class SkillProposer:
         return None
 
     async def _select_candidates(self) -> list[Pattern]:
-        patterns = await self._store.list_patterns(
-            status=PatternStatus.CANDIDATE, limit=self._max_patterns
-        )
+        # One listing per kind, in the store: a kind that is not skill material
+        # must not use up the limit of the ones that are.
+        patterns: list[Pattern] = []
+        for kind in _SKILL_KINDS:
+            patterns += await self._store.list_patterns(
+                kind=kind, status=PatternStatus.CANDIDATE, limit=self._max_patterns
+            )
+        patterns.sort(key=lambda p: (p.occurrences, p.updated_at), reverse=True)
         return [
             p
-            for p in patterns
+            for p in patterns[: self._max_patterns]
             if p.occurrences >= self._min_occurrences and not self._cooling_down(p.id)
         ]
 

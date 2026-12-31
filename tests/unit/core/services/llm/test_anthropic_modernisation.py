@@ -9,6 +9,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from tests.unit.core.services.llm.anthropic_fakes import stream_of
+
 MODERN = "claude-opus-5"
 LEGACY = "claude-haiku-4-5"
 
@@ -31,7 +33,9 @@ def _text_response(text="ok", stop_reason="end_turn"):
 def _client(response=None):
     client = MagicMock()
     client.messages.create = AsyncMock(return_value=response or _text_response())
+    client.messages.stream = stream_of(client.messages.create)
     client.beta.messages.create = AsyncMock(return_value=response or _text_response())
+    client.beta.messages.stream = stream_of(client.beta.messages.create)
     return client
 
 

@@ -17,7 +17,6 @@ Kept out of ``loader.py`` to respect the 500-line module cap.
 from __future__ import annotations
 
 import importlib.util
-import os
 import site
 import sysconfig
 from collections.abc import Iterable
@@ -51,8 +50,9 @@ def is_entry_point_discovery_enabled() -> bool:
     Returns:
         False only when ``BASELITH_DISABLE_PLUGIN_ENTRY_POINTS`` is truthy.
     """
-    raw = os.environ.get(_DISABLE_ENV, "").strip().lower()
-    return raw not in ("1", "true", "yes", "on")
+    from baselith.core.utils.env_flags import env_bool
+
+    return not env_bool(_DISABLE_ENV, False)
 
 
 def find_manifest(plugin_dir: Path) -> Path | None:

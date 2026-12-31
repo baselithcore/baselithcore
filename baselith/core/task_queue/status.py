@@ -29,9 +29,15 @@ class TaskStatus(str, Enum):
     COMPLETED = "completed"
     FAILED = "failed"
     CANCELLED = "cancelled"
+    #: The job ended with its run paused for human approval; the run (not the
+    #: job) finishes after a decision and a resume.
+    AWAITING_APPROVAL = "awaiting_approval"
 
 
 _TERMINAL = frozenset({TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED})
+#: Statuses after which the job no longer holds a worker: its tenant's
+#: in-flight slot is released (a paused run waits on a human, not the queue).
+_RELEASES_SLOT = _TERMINAL | {TaskStatus.AWAITING_APPROVAL}
 
 
 def _tenant_cap_enabled() -> bool:
@@ -144,7 +150,7 @@ class TaskTracker:
             pipe.hset(self._key(task_id), mapping=data)
             pipe.expire(self._key(task_id), self.ttl)
             pipe.execute()
-        if status in _TERMINAL and _tenant_cap_enabled():
+        if status in _RELEASES_SLOT and _tenant_cap_enabled():
             self._release_inflight(task_id)
 
     def _release_inflight(self, task_id: str) -> None:
@@ -208,6 +214,11 @@ class TaskTracker:
         if status is None or status.get("tenant_id") != tenant_id:
             return None
         return status
+
+    def is_over(self, task_id: str) -> bool:
+        """Whether the task already has a final status."""
+        status = (self.get_status(task_id) or {}).get("status")
+        return any(status == final.value for final in _TERMINAL)
 
     def mark_started(self, task_id: str, message: str = "Task started") -> None:
         """Mark task as started."""

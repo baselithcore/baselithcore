@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from collections.abc import Callable
 from datetime import UTC, datetime
 from enum import Enum
@@ -118,7 +119,7 @@ class PluginLifecycleHooks:
         hooks = self._hooks[hook_type].get(plugin_name, set())
         for hook in hooks:
             try:
-                if asyncio.iscoroutinefunction(hook):
+                if inspect.iscoroutinefunction(hook):
                     await hook(*args, **kwargs)
                 else:
                     hook(*args, **kwargs)

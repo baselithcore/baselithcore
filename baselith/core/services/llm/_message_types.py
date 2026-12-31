@@ -90,11 +90,14 @@ class ToolResultBlock:
         is_error: True when the call failed. Providers that model it natively
             (Anthropic) receive the flag; the rest get it in the text, because
             a failure the model cannot see is a failure it will not correct.
+        loaded_tools: Names of the deferred tools this result makes available
+            (see :mod:`baselith.core.services.llm.deferred_tools`).
     """
 
     tool_use_id: str
     content: str
     is_error: bool = False
+    loaded_tools: tuple[str, ...] = ()
 
 
 @dataclass(slots=True)

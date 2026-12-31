@@ -33,6 +33,7 @@ if TYPE_CHECKING:  # pragma: no cover - the eager view, for type checkers
     )
     from .loop import OptimizationLoop
     from .optimizer import OptimizationSuggestion, PromptOptimizer, TuneResult
+    from .refinement import ContrastiveRefiner, RefinementReport
     from .tune_gate import (
         TuneEvaluator,
         TuneGateDecision,
@@ -46,6 +47,7 @@ _EXPORTS: Final[dict[str, str]] = {
     "Candidate": "evolution",
     "CandidateArchive": "evolution",
     "CompiledPrompt": "compile",
+    "ContrastiveRefiner": "refinement",
     "EvaluatorFactory": "compile",
     "EvolutionBudget": "evolution",
     "EvolutionEngine": "evolution",
@@ -54,6 +56,7 @@ _EXPORTS: Final[dict[str, str]] = {
     "OptimizationSuggestion": "optimizer",
     "PromptOptimizer": "optimizer",
     "RedisCache": "caching",
+    "RefinementReport": "refinement",
     "ReflectiveMutator": "evolution",
     "SemanticCache": "caching",
     "SupportsEvalRun": "compile",
@@ -78,6 +81,7 @@ __all__ = [
     "Candidate",
     "CandidateArchive",
     "CompiledPrompt",
+    "ContrastiveRefiner",
     "EvaluatorFactory",
     "EvolutionBudget",
     "EvolutionEngine",
@@ -86,6 +90,7 @@ __all__ = [
     "OptimizationSuggestion",
     "PromptOptimizer",
     "RedisCache",
+    "RefinementReport",
     "ReflectiveMutator",
     "SemanticCache",
     "SupportsEvalRun",

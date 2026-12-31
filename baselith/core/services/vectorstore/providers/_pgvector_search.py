@@ -11,7 +11,26 @@ from __future__ import annotations
 import re
 from typing import Any
 
-__all__ = ["bind_vector_once", "fetch_in_transaction"]
+__all__ = [
+    "EXTVERSION_SQL",
+    "bind_vector_once",
+    "fetch_in_transaction",
+    "version_tuple",
+]
+
+#: Release of the installed ``vector`` extension.
+EXTVERSION_SQL = "SELECT extversion FROM pg_extension WHERE extname = 'vector'"
+
+
+def version_tuple(raw: str) -> tuple[int, ...]:
+    """``"0.8.1"`` -> ``(0, 8, 1)``; non-numeric parts end the tuple."""
+    parts: list[int] = []
+    for piece in raw.split("."):
+        if not piece.isdigit():
+            break
+        parts.append(int(piece))
+    return tuple(parts)
+
 
 #: Placeholders in a statement built with positional ``%s``.
 _PLACEHOLDER = re.compile(r"%s")

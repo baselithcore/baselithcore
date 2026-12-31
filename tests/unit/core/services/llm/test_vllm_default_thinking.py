@@ -36,6 +36,27 @@ def _fresh_breakers():
     _close()
 
 
+def _text_stream(client, chunks=(), error=None):
+    """Fake the SDK seam the text stream reads; returns the ``create`` mock.
+
+    ``chat.completions.with_streaming_response.create(...)`` is a context
+    manager: the request goes out on entry (where a refused one raises), and
+    ``parse`` hands back the stream of chunks, each a decoded JSON object.
+    """
+
+    async def _stream():
+        for chunk in chunks:
+            yield chunk
+
+    response = MagicMock()
+    response.parse = AsyncMock(return_value=_stream())
+    create = MagicMock()
+    create.return_value.__aenter__.return_value = response
+    create.return_value.__aenter__.side_effect = error
+    client.chat.completions.with_streaming_response.create = create
+    return create
+
+
 def _completion(text: str = "ok") -> MagicMock:
     response = MagicMock()
     response.choices = [MagicMock()]
@@ -127,12 +148,12 @@ class TestProviderRequests:
             yield chunk
 
         client, provider = await self._provider(False)
-        client.chat.completions.create.return_value = _chunks()
+        create = _text_stream(client, [{"choices": [{"delta": {"content": "x"}}]}])
         with patch(_SDK) as sdk:
             sdk.AsyncOpenAI.return_value = client
             async for _ in provider.generate_stream("hi", "qwen"):
                 pass
-        assert client.chat.completions.create.await_args.kwargs["extra_body"] == _OFF
+        assert create.call_args.kwargs["extra_body"] == _OFF
 
         client, provider = await self._provider(False)
         client.chat.completions.create.return_value = _chunks()
@@ -198,10 +219,10 @@ class TestStreamingStaysLiveWithThinkingOff:
     async def _texts(self, enable_thinking, method: str) -> list[str]:
         from baselith.core.services.llm.messages import Message
 
+        pieces = ("Ciao", " dal", " modello.")
         client = AsyncMock()
-        client.chat.completions.create.return_value = _stream_of(
-            "Ciao", " dal", " modello."
-        )
+        client.chat.completions.create.return_value = _stream_of(*pieces)
+        _text_stream(client, [{"choices": [{"delta": {"content": p}}]} for p in pieces])
         provider = VLLMProvider(
             api_base="http://gpu:8000", enable_thinking=enable_thinking
         )

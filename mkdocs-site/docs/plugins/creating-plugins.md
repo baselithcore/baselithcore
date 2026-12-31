@@ -593,14 +593,21 @@ If your plugin owns tables, create them in `init_schema()` — never in
 class MyPlugin(Plugin):
     async def init_schema(self, config: dict | None = None) -> None:
         """Create this plugin's tables. Runs at deploy time, as their owner."""
-        async with get_connection() as conn, conn.cursor() as cursor:
+        async with get_async_cursor() as cursor:
             await cursor.execute(
                 "CREATE TABLE IF NOT EXISTS myplugin_notes ("
                 "  id BIGSERIAL PRIMARY KEY,"
                 "  tenant_id TEXT NOT NULL,"
                 "  body TEXT NOT NULL)"
             )
+            await cursor.execute(tenant_isolation_ddl(["myplugin_notes"]))
 ```
+
+`get_async_cursor` (`baselith.core.db.connection`) is the framework's pool. Do not
+open one of your own: only the shared pool tells PostgreSQL which tenant a
+connection works for, and [the policy](../advanced/multi-tenancy.md#plugin-table-policies)
+added by `tenant_isolation_ddl` needs that. `persistence.py` in
+`baselith/plugins/example-plugin/` is a complete store to copy.
 
 Run it with `baselith plugin schema-init` (every enabled plugin) or
 `baselith plugin schema-init --plugin my-plugin`. Leave the method out entirely

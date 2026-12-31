@@ -20,12 +20,13 @@ from baselith.core.reasoning.react_tool_gate import gate_denial
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from baselith.core.agent.agent import Agent
+    from baselith.core.orchestration.idempotency import ToolLedger
     from baselith.core.reasoning.react import ToolDefinition
     from baselith.core.services.llm.tool_calling import ToolCall
 
 logger = get_logger(__name__)
 
-__all__ = ["EMPTY_RESULT_NOTE", "ledger_keys", "replayed"]
+__all__ = ["EMPTY_RESULT_NOTE", "ledger_keys", "replayed", "resolve_ledger"]
 
 #: Stands in for a tool that succeeded and returned nothing to show.
 EMPTY_RESULT_NOTE = "(tool returned no output)"
@@ -59,6 +60,44 @@ def ledger_keys(
         run_id, call.name, call.arguments, occurrence, tenant_id=tenant_id
     )
     return key, derive_idempotency_key(run_id, step, call.name, call.arguments)
+
+
+def resolve_ledger(agent: Agent) -> ToolLedger | None:
+    """The ledger for ``agent``: the injected one, or the shared default.
+
+    Defaulting matters more than it looks. ``tool_ledger=None`` used to
+    mean *no ledger at all*, so a typed agent re-ran a payment or an
+    outbound webhook on every retry of the same run — the exact defect
+    :mod:`baselith.core.orchestration.idempotency` exists to prevent, absent from
+    the surface the quickstart teaches. It costs nothing when it is not
+    needed: without a stable ``run_id`` there is nothing to deduplicate
+    against, so the ledger stays untouched.
+
+    Args:
+        agent: The owning agent; the resolved ledger is cached on it.
+
+    Returns:
+        The ledger, or ``None`` when one cannot be built.
+    """
+    if agent._tool_ledger is not None:
+        return agent._tool_ledger
+    from baselith.core.orchestration.ledger_factory import (
+        DurableLedgerUnavailable,
+        get_tool_ledger,
+    )
+
+    try:
+        agent._tool_ledger = get_tool_ledger()
+    except DurableLedgerUnavailable:
+        # Deliberately not swallowed. The operator asked for the durable
+        # ledger by name; answering with *no* ledger would be worse than
+        # the in-process fallback ``auto`` would have given, and the
+        # opposite of what that setting promises.
+        raise
+    except Exception as exc:
+        logger.warning(f"tool ledger unavailable, calls are not deduped: {exc}")
+        return None
+    return agent._tool_ledger
 
 
 def replayed(tool_name: str, key: str, held: Any) -> tuple[str, bool]:

@@ -18,7 +18,7 @@ baselith/core/nlp/
 
 ## spaCy Pipeline
 
-The spaCy integration uses a **lazy, cached loader** — the model is only loaded on first use and cached for the lifetime of the process.
+The spaCy integration uses a **lazy, cached loader** — the model is only loaded on first use and cached for the lifetime of the process. The library itself is imported at that moment too, because it brings torch with it: a process that reads no document pays for neither.
 
 ```python
 from baselith.core.nlp.spacy_utils import get_spacy_pipeline, is_spacy_available, extract_spacy_metadata
@@ -183,6 +183,7 @@ the semantic router, the MCP knowledge-base tool) call
 `baselith.core.nlp.roles.aencode_query(embedder, text)`, which uses `encode_query`
 when the embedder's class defines it and `encode` otherwise (custom embedders,
 test doubles), awaiting an async method and offloading a sync one.
+`aencode(embedder, texts)` does the same for the indexed side.
 
 The model id is in the key because the Redis prefix only carries the embedding
 **dimension**. Keying on the text alone made two models of the same width share
@@ -287,5 +288,8 @@ runtime (an image built with `ML_RUNTIME=remote`) a different served
 always requires `BASELITH_EMBEDDING_DIM == VECTORSTORE_EMBEDDING_DIM` — both
 checked on first use, before a vector is written or searched. The reranker
 stand-in scores every pair: past `BASELITH_RERANK_MAX_CANDIDATES` it calls the
-service once per chunk, preserving order. See
+service once per chunk, preserving order. `numpy` is imported inside the
+embedding and `predict` calls that use it, so importing
+`baselith.core.nlp._remote`, and booting an application that uses the remote
+embedder, does not load it. See
 [Inference Services](../advanced/inference-services.md).

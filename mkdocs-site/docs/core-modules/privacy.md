@@ -106,6 +106,64 @@ memory). It exports and erases the durable run state of a subject:
   (`load_many`) instead of one query per run (up to 1,000), and the export reads
   the replica when `DB_REPLICA_URL` is set (the erasure's lookups never do).
 
+Independently of any plugin, the application startup
+(`start_regulatory_subsystems`, via `register_memory_provider`) registers
+`AgentMemoryDataProvider` (name `agent_memory`,
+`baselith/core/privacy/memory_provider.py`) when `PRIVACY_ENABLED` is set **and**
+memory persistence is on (`MEMORY_PERSISTENCE_ENABLED`, default on). With
+`CHAT_LONG_TERM_MEMORY_ENABLED` the orchestrator writes one item per exchange —
+the question and the answer, verbatim — into the `agent_memory` collection of the
+vector store; without this provider an export or an erasure reported a complete
+result while that log stayed behind. It follows whichever vector backend is
+configured, Qdrant or pgvector.
+
+- **Subject mapping** — the `subject_id` is matched exactly against
+  `memory_scope == "user:<subject_id>"`, the owner the orchestrator stamps for an
+  authenticated caller. An anonymous caller's items carry `conversation:<id>`, an id
+  the *client* chose, so nothing ties them to a person: they are unreachable by a
+  subject request (a tenant purge removes them), the same class as a run with no
+  recorded user. Items with no `memory_scope` are shared tenant knowledge and are
+  never touched.
+- **Tenant-scoped** — every read and the delete are bound to the ambient tenant,
+  the one the vector service itself applies, so one tenant's admin never reaches
+  another tenant's items.
+- **Export** — `{"memories": [...], "truncated": bool}`; each record carries the
+  point `id`, `document_id`, `chunk_index`/`chunk_count` (a long exchange is stored
+  as several points), `type`, `kind`, `content`, `created_at` and the remaining
+  payload as `metadata`. At most 1000 points, with `truncated: true` beyond that.
+  An absent collection is an empty export.
+- **Erasure** — the points are counted, deleted by exact `memory_scope` and tenant,
+  and the collection's search cache is invalidated so a deleted memory is not
+  recalled from it. The count is of points, not of exchanges. An unreachable vector
+  store raises, so the service lists the provider under `failed` (and an export
+  shows `{"error": "export_failed"}`) instead of reporting `0`. A write still in
+  flight when the erasure runs can land after it; erase once the user's requests
+  have drained.
+- **The scroll filter is typed.** The Qdrant provider's `scroll` merges the tenant
+  condition into a `Filter` it is given and replaces anything else with the tenant
+  condition alone, so a dict filter is silently dropped there and a "scoped" read
+  returns the whole tenant. The provider builds a typed `Filter` whenever
+  `qdrant_client` is installed (a dict only without it, where Qdrant cannot be the
+  backend; pgvector accepts either), and re-checks the scope and tenant of every
+  point it reads before exporting or counting it, so a backend that ignores the
+  filter cannot widen the answer.
+- **Not offered** — retention (the sweep is cross-tenant and the vector service's
+  scroll is not), rectification, restriction and tenant-limited export (the vector
+  service has no payload update). The service reports a provider lacking an
+  optional right as unsupported or skipped rather than hiding it.
+- **Behaviour change.** A deployment that already sets `PRIVACY_ENABLED=true` and
+  runs chat memory now sees `agent_memory` in its export bundles and erase reports,
+  and an unreachable vector store appears as a failed provider. That is the
+  corrected outcome of a provider that was missing, not a new failure.
+
+### `UserMemoryDataProvider` (name `user_memories`)
+
+Registered with `PRIVACY_ENABLED` when [user memories](user-memories.md) are on, or
+Postgres is (rows outlive the feature's switch). It exports, erases, restricts and applies
+retention. A restriction is kept apart from the user's own pause, so neither lifts the
+other. An erasure removes both, and leaves the moment it happened for two days, so that a
+message still being read is not stored after it.
+
 ## Erasure coverage
 
 What `erase_subject` and the tenant purge actually reach, so a clean report is
@@ -119,11 +177,13 @@ not read as more than it is.
 | `tool_invocations` | yes, through the runs found | yes | the ledger has a `run_id`, no user |
 | SQLite checkpoint file | yes, runs that recorded a user | **no** (reported) | the purge reads Postgres tables |
 | In-memory checkpoint store | this process only | **no** (reported) | one store per worker |
+| `user_memories`, `user_memory_settings` | yes (`user_id`) | yes | `user_memories` provider; the tenant's own switch goes with the tenant purge |
 | `chat_feedback` | no (conversation-keyed) | yes | retention sweeps it |
 | Chat-history cache | **no** | Redis keyspace yes; local cache **no** (reported) | see below |
 | Data-subject request register | no | **no** (reported) | kept as accountability evidence (Art. 12(3)) |
 | Audit trail | no | **no** (reported) | append-only by design; `AUDIT_RETENTION_DAYS` governs it |
-| pgvector / Qdrant points | no | yes (`delete_by_filter` on `tenant_id`) | a failure **blocks** the purge |
+| pgvector / Qdrant points, `agent_memory` collection | yes, items of a `user:` scope | yes (`delete_by_filter` on `tenant_id`) | `agent_memory` provider; a failure **blocks** the purge |
+| pgvector / Qdrant points, `conversation:` scope and every other collection | **no** (a client-chosen conversation id names no subject) | yes (`delete_by_filter` on `tenant_id`) | a failure **blocks** the purge |
 
 The honest gaps:
 
@@ -189,12 +249,13 @@ the deployment actually runs on Postgres that nothing trims.
 | `RETENTION_WEBHOOK_DELIVERY_DAYS` | `success` / `failed` delivery records older than N days | `pending` deliveries |
 | `RETENTION_A2A_TASK_DAYS` | `completed` / `canceled` / `failed` / `rejected` tasks not updated for N days | `submitted`, `working`, `input-required`, `auth-required`, `unknown` |
 | `RETENTION_WEBHOOK_OUTBOX_DAYS` | `dead` outbox entries older than N days | `pending` (delivered ones are removed on delivery) |
+| `USER_MEMORY_RETENTION_DAYS` | [user memories](user-memories.md) not said again for N days (default 180, never 0; only while `USER_MEMORY_ENABLED`) | those of a person under a destruction hold |
 | `RETENTION_DELETE_BATCH_ROWS` | rows per `DELETE` statement of **every** sweep above and the privacy and tenant-purge ones (default 5,000) | |
 
 Terminal states are named positively in each statement, so a state added later
 is kept until someone decides it is finished. The same `RetentionScheduler`
 (`baselith.core.privacy.scheduler`) runs both sweeps once a day: it starts when
-either the privacy horizon *or* any `RETENTION_*_DAYS` is set, runs the privacy
+the privacy horizon *or* any `RETENTION_*_DAYS` is set, or `USER_MEMORY_ENABLED` is, runs the privacy
 sweep only when its horizon is on, and the runtime sweep
 (`baselith.core.privacy.runtime_retention.sweep_runtime_retention`) as the `system`
 maintenance identity. One failing table is recorded and does not stop the others; a
@@ -601,7 +662,8 @@ opens it, whatever the process umask says.
 !!! note "Wiring real stores"
     The relational store is wired by default via `PostgresDataProvider` (see
     [Built-in providers](#built-in-providers)). `DictDataProvider` (in-memory)
-    remains the reference implementation used in tests. Other stores — vector
-    memory (Qdrant), cache (Redis), the memory hierarchy — register against the
-    same Protocol; their subject-identity mapping is a per-store decision and is
-    not yet wired.
+    remains the reference implementation used in tests. Chat memory in the vector
+    store is wired through `AgentMemoryDataProvider` (see
+    [Built-in providers](#built-in-providers)). Other stores — cache (Redis), the
+    memory hierarchy — register against the same Protocol; their subject-identity
+    mapping is a per-store decision and is not yet wired.

@@ -9,6 +9,7 @@ delegations over a standardized wire format.
 Based on JSON-RPC 2.0 as per Google A2A specification.
 """
 
+import re
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
@@ -102,7 +103,9 @@ class ErrorCode:
     """
     Standard A2A error codes.
 
-    Based on JSON-RPC 2.0 standard codes plus A2A-specific codes.
+    Based on JSON-RPC 2.0 standard codes plus the A2A-specific codes of the
+    0.3.0 specification (section 8.2). ``TIMEOUT`` and ``CAPABILITY_NOT_FOUND``
+    are BaselithCore's own and sit outside the range the specification uses.
     """
 
     # JSON-RPC 2.0 standard errors
@@ -112,15 +115,65 @@ class ErrorCode:
     INVALID_PARAMS = -32602
     INTERNAL_ERROR = -32603
 
-    # A2A specific errors (Server error range: -32099 to -32000)
+    # A2A 0.3.0 specification errors (server error range: -32099 to -32000)
     AGENT_UNAVAILABLE = -32000
-    TIMEOUT = -32001
-    CAPABILITY_NOT_FOUND = -32002
-    TASK_NOT_FOUND = -32003
-    TASK_NOT_CANCELABLE = -32004
-    UNSUPPORTED_OPERATION = -32005
-    CONTENT_TYPE_NOT_SUPPORTED = -32006
-    PUSH_NOTIFICATION_NOT_SUPPORTED = -32007
+    TASK_NOT_FOUND = -32001
+    TASK_NOT_CANCELABLE = -32002
+    PUSH_NOTIFICATION_NOT_SUPPORTED = -32003
+    UNSUPPORTED_OPERATION = -32004
+    CONTENT_TYPE_NOT_SUPPORTED = -32005
+    INVALID_AGENT_RESPONSE = -32006
+    AUTHENTICATED_EXTENDED_CARD_NOT_CONFIGURED = -32007
+
+    # BaselithCore-only, used by the in-process legacy wrapper. They used to be
+    # -32001 / -32002, which are the specification's task-not-found and
+    # task-not-cancelable.
+    TIMEOUT = -32050
+    CAPABILITY_NOT_FOUND = -32051
+
+
+#: What BaselithCore servers put on the wire before the table above matched the
+#: specification: ``(legacy code, pattern of the message sent with it, spec
+#: code)``. Those servers numbered the A2A errors from -32003, so three of their
+#: codes mean something else under the specification. The message is what tells
+#: the two apart; a code is only reinterpreted when its message is one the older
+#: server produced.
+_LEGACY_BASELITH_ERRORS: tuple[tuple[int, re.Pattern[str], int], ...] = (
+    (-32003, re.compile(r"^Task not found"), ErrorCode.TASK_NOT_FOUND),
+    (
+        -32004,
+        re.compile(r"^Task .+ is already in terminal state"),
+        ErrorCode.TASK_NOT_CANCELABLE,
+    ),
+    (
+        -32007,
+        re.compile(r"^Push notifications are not supported by this agent"),
+        ErrorCode.PUSH_NOTIFICATION_NOT_SUPPORTED,
+    ),
+)
+
+
+def canonical_error_code(code: int, message: str | None = None) -> int:
+    """Return the A2A 0.3.0 code for an error a peer reported.
+
+    A spec-conformant peer's code is returned unchanged. A code that an older
+    BaselithCore server used for a *different* error (see
+    ``_LEGACY_BASELITH_ERRORS``) is translated when ``message`` is the text that
+    server sent with it, so a client can compare against :class:`ErrorCode`
+    whichever generation of peer it talks to.
+
+    Args:
+        code: The ``error.code`` the peer sent.
+        message: The ``error.message`` it sent with it, if any.
+
+    Returns:
+        The specification's code for the error.
+    """
+    if message:
+        for legacy_code, pattern, spec_code in _LEGACY_BASELITH_ERRORS:
+            if code == legacy_code and pattern.match(message):
+                return spec_code
+    return code
 
 
 # =============================================================================
@@ -158,6 +211,14 @@ class JSONRPCError:
             message=data["message"],
             data=data.get("data"),
         )
+
+    @property
+    def canonical_code(self) -> int:
+        """The A2A 0.3.0 code for this error, whichever generation of peer sent it.
+
+        ``code`` stays the wire value; see :func:`canonical_error_code`.
+        """
+        return canonical_error_code(self.code, self.message)
 
     # Factory methods for common errors
     @classmethod
@@ -199,7 +260,7 @@ class JSONRPCError:
 
     @classmethod
     def push_notification_not_supported(cls) -> "JSONRPCError":
-        """Create push-notification-not-supported error (A2A -32007)."""
+        """Create push-notification-not-supported error (A2A -32003)."""
         return cls(
             ErrorCode.PUSH_NOTIFICATION_NOT_SUPPORTED,
             "Push notifications are not supported by this agent",
@@ -246,10 +307,15 @@ class JSONRPCRequest:
         context_id: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> "JSONRPCRequest":
-        """Create a message/send request."""
+        """Create a message/send request.
+
+        ``context_id`` goes on the message, where the specification puts it
+        (``MessageSendParams`` has no ``contextId``); a context the message
+        already carries is kept. The caller's dict is not modified.
+        """
+        if context_id and not message.get("contextId"):
+            message = {**message, "contextId": context_id}
         params: dict[str, Any] = {"message": message}
-        if context_id:
-            params["contextId"] = context_id
         if metadata:
             params["metadata"] = metadata
         return cls(method=A2AMethod.MESSAGE_SEND.value, params=params)
@@ -354,4 +420,5 @@ __all__ = [
     "JSONRPCRequest",
     "JSONRPCResponse",
     "MessageType",
+    "canonical_error_code",
 ]

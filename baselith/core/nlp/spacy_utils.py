@@ -17,18 +17,6 @@ from baselith.core.observability.logging import get_logger
 
 logger = get_logger(__name__)
 
-_spacy_module: Any | None = None
-_LanguageType: type[Any] | None = None
-
-try:  # pragma: no cover - import guard for environments without spaCy
-    import spacy as _spacy_internal
-    from spacy.language import Language as _LanguageInternal
-
-    _spacy_module = _spacy_internal
-    _LanguageType = _LanguageInternal
-except ModuleNotFoundError:  # pragma: no cover - handled at runtime
-    pass
-
 
 @lru_cache(maxsize=1)
 def get_spacy_pipeline() -> Any | None:
@@ -38,7 +26,11 @@ def get_spacy_pipeline() -> Any | None:
     if not proc_config.enable_spacy_documents:
         return None
 
-    if _spacy_module is None:
+    # Not at module level: baselith.core.nlp is on the import path of every process,
+    # and spaCy imports torch (about 100 MB) as soon as it is loaded.
+    try:
+        import spacy
+    except ModuleNotFoundError:
         logger.warning(
             "spaCy library is not available. Install the package to enable NLP features."
         )
@@ -47,7 +39,7 @@ def get_spacy_pipeline() -> Any | None:
     model_name = proc_config.spacy_model
 
     try:
-        nlp = _spacy_module.load(model_name)
+        nlp = spacy.load(model_name)
     except OSError as exc:
         fallback_language = proc_config.spacy_fallback_language or (
             model_name.split("_", 1)[0] if model_name else "en"
@@ -56,7 +48,7 @@ def get_spacy_pipeline() -> Any | None:
             f"Model '{model_name}' not available ({exc}). Attempting fallback with blank pipeline '{fallback_language}'."
         )
         try:
-            nlp = _spacy_module.blank(fallback_language)
+            nlp = spacy.blank(fallback_language)
             if not nlp.has_pipe("sentencizer"):
                 nlp.add_pipe("sentencizer")
         except Exception as blank_exc:  # pragma: no cover - rare fallback

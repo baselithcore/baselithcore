@@ -85,14 +85,9 @@ def _warn_missing_trusted_hosts() -> None:
     downgrades the check to an ERROR log. Outside production the check is
     silent.
     """
-    import os
+    from baselith.core.utils.env_flags import env_bool
 
-    allow_unvalidated = os.getenv("BASELITH_ALLOW_UNVALIDATED_HOST", "").lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
+    allow_unvalidated = env_bool("BASELITH_ALLOW_UNVALIDATED_HOST", False)
     try:
         from baselith.core.config import get_security_config
 
@@ -184,24 +179,15 @@ class UnvalidatedHostConfigError(RuntimeError):
 
 
 async def warm_memory_embedder(resources: set[str]) -> None:
-    """Warm the sentence-transformer embedder off the event loop.
+    """Warm the embedder when a memory tier may need it (``_embedder_warmup``).
 
-    When a memory tier is in play, the embedder's lazy first-load is a
-    multi-second synchronous model load that would otherwise stall *every*
-    in-flight request the first time a recall/RAG path touches it after
-    boot. Best-effort: a failure keeps the lazy path as fallback.
+    The module is imported only then: a process without a memory tier has
+    nothing to warm, and does not pay for it at import time.
     """
-    if not {"memory", "hierarchical_memory"} & resources:
-        return
-    try:
-        import asyncio
+    if {"memory", "hierarchical_memory"} & resources:
+        from baselith.core.api import _embedder_warmup
 
-        from baselith.core.nlp.models import get_embedder
-
-        await asyncio.to_thread(get_embedder)
-        logger.info("🧠 Embedder warmed at startup")
-    except Exception as exc:
-        logger.warning("Embedder warmup skipped: %s", exc)
+        await _embedder_warmup.warm_memory_embedder(resources)
 
 
 def _warn_unbound_jwt_claims() -> None:
@@ -218,14 +204,9 @@ def _warn_unbound_jwt_claims() -> None:
     escape hatch instead of a silent default. Outside production, or with
     auth disabled, the check only warns.
     """
-    import os
+    from baselith.core.utils.env_flags import env_bool
 
-    allow_unbound = os.getenv("BASELITH_ALLOW_UNBOUND_JWT", "").lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
+    allow_unbound = env_bool("BASELITH_ALLOW_UNBOUND_JWT", False)
     try:
         from baselith.core.config import get_security_config
 

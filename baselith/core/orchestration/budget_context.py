@@ -187,6 +187,11 @@ class RequestGate:
         """The request's durable checkpoint, which turns a missing channel into a pause."""
         return self._context.get("checkpoint")
 
+    @property
+    def contract_validator(self) -> Any | None:
+        """The request's tool contract, which an agent built inside it inherits."""
+        return self._context.get("contract_validator")
+
 
 _request_gate: ContextVar[RequestGate | None] = ContextVar(
     "baselith_request_gate", default=None

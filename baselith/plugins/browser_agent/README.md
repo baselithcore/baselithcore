@@ -7,6 +7,7 @@ Official BaselithCore plugin for browser automation.
 - autonomous browser agent based on Playwright
 - MCP tools for navigation, click, typing and task execution
 - visual reasoning via `VisionService`
+- reads what the user adds to the run while it works (`POST /agent/runs/{run_id}/messages`), once per step
 
 ## Compatibility
 

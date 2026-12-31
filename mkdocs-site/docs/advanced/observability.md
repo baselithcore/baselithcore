@@ -160,7 +160,9 @@ TELEMETRY_OTEL_PROTOCOL=grpc
 # Unset: 1.0 outside production, 0.1 when APP_ENV/ENVIRONMENT is production.
 # TELEMETRY_TRACES_SAMPLE_RATE=1.0
 
-# Push OTel-native metrics over OTLP (independent of Prometheus /metrics)
+# Push OTel-native metrics over OTLP: only what the OpenTelemetry
+# instrumentors record (HTTP server/client), NOT the Prometheus series
+# (see "Metrics over OTLP" below for what carries what)
 TELEMETRY_METRICS_ENABLED=false
 
 # Ship log records over OTLP as well as to stdout
@@ -178,8 +180,10 @@ SERVICE_VERSION=                    # service.version (defaults to package versi
     Provider configuration is centralized in `baselith/core/observability/otel.py`:
     a rich `Resource` (`service.name/version/namespace/instance.id`,
     `deployment.environment`), a `ParentBased(TraceIdRatio)` sampler, OTLP
-    span + metric + log export, FastAPI/HTTPX/Redis/psycopg
-    auto-instrumentation, and W3C TraceContext+Baggage propagation — installed
+    span + metric + log export, FastAPI/HTTPX/Redis auto-instrumentation
+    (SQL statements with `TELEMETRY_DB_SPANS_ENABLED=true`, see
+    [Database › SQL spans](../core-modules/db.md#sql-spans-telemetry_db_spans_enabled)),
+    and W3C TraceContext+Baggage propagation — installed
     idempotently on startup and flushed on shutdown. The homegrown `Tracer`
     spans bridge into this provider, so custom spans reach the collector too.
     All three signals share one `Resource`, so a backend can join a log line to
@@ -242,6 +246,112 @@ Access UI: `http://localhost:16686`
     to the one that was shut down. Metric push cannot be re-armed after shutdown:
     the second setup logs a warning and leaves metrics off.
 
+### Metrics over OTLP
+
+Two metric pipelines exist and they are **not** mirrors of each other.
+
+- **`/metrics` (Prometheus, always on).** Every series the framework and the
+  plugins define with `prometheus_client`: the `http_*` request series, the
+  `mas_*` series (chat, LLM errors, guardrails, ...), the LLM
+  `gen_ai_client_token_usage`, `gen_ai_client_operation_duration_seconds` and
+  `gen_ai_client_cost_usd_total` series, the evaluation and update counters,
+  the runtime gauges (`baselith_db_pool_*`, `baselith_circuit_breaker_state`,
+  `baselith_event_bridge_*`) and any plugin metric (see
+  [Creating Custom Metrics](#creating-custom-metrics)).
+- **OTLP metric push (`TELEMETRY_METRICS_ENABLED=true`).** A `MeterProvider`
+  with a periodic OTLP exporter, installed before the instrumentors run. The
+  application code itself records **nothing** through the OpenTelemetry metrics
+  API, so what leaves is what the installed instrumentors record: the HTTP
+  server metrics of the FastAPI instrumentor (with the instrumentation
+  releases in the current lock: `http.server.duration`,
+  `http.server.active_requests` and `http.server.response.size`; with
+  `OTEL_SEMCONV_STABILITY_OPT_IN=http` the stable
+  `http.server.request.duration` and `http.server.response.body.size`
+  instead, and `http/dup` emits both families) and the HTTP client metrics of
+  the HTTPX instrumentor. The exact names are the instrumentation package's,
+  not ours. Probe and scrape paths (`/health`, `/health/ready`, `/metrics`) are
+  excluded, as they are for spans.
+
+| Series | `/metrics` | OTLP push |
+| ------ | :--------: | :-------: |
+| `http_requests_total`, `http_request_duration_seconds`, `http_requests_in_progress` | yes | no |
+| `gen_ai_client_*` (tokens, duration, cost by tenant) | yes | no |
+| `mas_*` (chat, LLM errors, guardrails), evaluation, update and plugin series | yes | no |
+| `baselith_db_pool_*`, `baselith_circuit_breaker_state`, `baselith_event_bridge_*` | yes (single-process mode only) | no |
+| `http.server.*` / `http.client.*` from the OpenTelemetry instrumentors | no | yes |
+
+None of the Prometheus series is forwarded to OTLP by the application. The
+HTTP traffic is described by both pipelines under different names
+(`http_request_duration_seconds` against `http.server.duration`), so a backend
+that receives both counts every request twice: ingest one of the two families.
+The runtime gauges are left out of the multiprocess aggregate on purpose
+(`PROMETHEUS_MULTIPROC_DIR`, below), so a Collector that scrapes a
+multi-worker deployment does not see them either.
+
+**Getting the Prometheus series into an OTLP backend.** Run an OpenTelemetry
+Collector with the `prometheus` receiver scraping `/metrics` and an OTLP
+exporter. This covers every core and plugin series, reads the same aggregate a
+Prometheus server would (so multiprocess mode keeps working), and adds nothing
+to the application process:
+
+```yaml title="otel-collector.yaml"
+receivers:
+  prometheus:
+    config:
+      scrape_configs:
+        - job_name: baselith-core        # becomes the service.name resource attribute
+          metrics_path: /metrics
+          scrape_interval: 15s
+          static_configs:
+            - targets: ["api:8000"]
+          # /metrics wants the admin basic auth by default (METRICS_AUTH_REQUIRED).
+          # Leave this block out only if you set METRICS_AUTH_REQUIRED=false on a
+          # network that only the Collector can reach.
+          basic_auth:
+            username: admin
+            password_file: /etc/otelcol/secrets/admin_password
+
+processors:
+  batch: {}
+
+exporters:
+  otlp:
+    endpoint: otel-backend:4317          # your OTLP/gRPC backend; use tls: for https
+
+service:
+  pipelines:
+    metrics:
+      receivers: [prometheus]
+      processors: [batch]
+      exporters: [otlp]
+```
+
+Notes on the recipe:
+
+- `job_name` becomes `service.name` on the exported metrics. The application's
+  own `service.name` is `baselith-core`, so using that job name lets a backend
+  join the scraped metrics to the traces and logs of the same service.
+- The Collector accepts the Prometheus scrape syntax as is, but it expands
+  `$` as an environment reference: write a literal `$` as `$$`. Reading the
+  password from a file (`password_file`) keeps it out of the Collector's
+  configuration, which is why the recipe uses it.
+- Metric names arrive as exposed (`http_requests_total`, not
+  `http.server.*`), and labels stay labels. The `tenant` label is already
+  bounded at the source: only tenants in `METRICS_TENANT_LABEL_ALLOWLIST` appear
+  by id, every other tenant collapses to `other`.
+- With `TELEMETRY_METRICS_ENABLED=true` on the application **and** this
+  Collector, route only one of the two HTTP families to the backend (see
+  above). The usual choice is to leave `TELEMETRY_METRICS_ENABLED=false` and
+  push traces and logs from the application while the Collector carries the
+  metrics.
+
+!!! note "Not verified here"
+    The recipe follows the Collector's documented `prometheus` receiver and
+    `otlp` exporter configuration; it has not been run against a live
+    Collector in this repository's tests. Newer Collector releases also spell
+    the exporter `otlp_grpc`; use `otlphttp` with the HTTP port (4318) instead
+    if your backend only takes OTLP/HTTP.
+
 ### LLM observability backends (OpenInference)
 
 Backends like **Arize Phoenix** read OpenInference attribute names
@@ -286,17 +396,26 @@ Metrics are numerical values aggregated over time. They are ideal for monitoring
 ### Built-in metrics
 
 The framework pre-defines its Prometheus instruments in
-`baselith/core/observability/metrics.py`. **All built-in metric names use the `mas_`
-prefix** (e.g. `mas_chat_requests_total`, `mas_llm_latency_seconds`,
-`mas_plugin_call_latency_seconds`). Import and use them directly:
+`baselith/core/observability/metrics.py`. **The framework's own metric names use
+the `mas_` prefix** (e.g. `mas_chat_requests_total`, `mas_llm_errors_total`);
+LLM call latency, tokens and cost use the OTel Gen AI semantic-convention names
+(`gen_ai_client_operation_duration_seconds`, `gen_ai_client_token_usage`,
+`gen_ai_client_cost_usd_total`). Import and use them directly:
 
 ```python
 from baselith.core.observability.metrics import (
-    CHAT_REQUESTS_TOTAL,       # mas_chat_requests_total
-    LLM_LATENCY_SECONDS,       # mas_llm_latency_seconds
-    LLM_FALLBACK_SERVED_TOTAL, # mas_llm_fallback_served_total
+    CHAT_REQUESTS_TOTAL,        # mas_chat_requests_total
+    GEN_AI_OPERATION_DURATION,  # gen_ai_client_operation_duration_seconds
+    LLM_ERRORS_TOTAL,           # mas_llm_errors_total
+    LLM_FALLBACK_SERVED_TOTAL,  # mas_llm_fallback_served_total
 )
 ```
+
+`LLM_LATENCY_SECONDS`, `LLM_REQUESTS_TOTAL`, `LLM_TOKENS_TOTAL` and eleven other
+constants that nothing ever incremented are deprecated since 1.10 (removed in
+2.0): reading one warns and registers it on first access, and they no longer
+appear on a scrape otherwise. The list and the replacements are in
+[Observability › Prometheus Metrics](../core-modules/observability-module.md#prometheus-metrics).
 
 Guardrail layers are instrumented too — `mas_guardrail_blocks_total`,
 `mas_guardrail_redactions_total`, `mas_guardrail_latency_seconds` (all
@@ -316,6 +435,14 @@ One-click update runs add `baselith_update_run_total{subject,outcome}`,
 `baselith_update_rollback_failed_runs{subject}`, swept from the run store by
 the API workers (the updater is not scraped). See
 [Plugin Updates › Metric and alerts](../core-modules/plugin-updates.md#metric-and-alerts).
+
+Saturation and dependency health are exported as gauges read at scrape time:
+`baselith_db_pool_{size,in_use,waiting,max_size}{pool}` for the database pool,
+`baselith_circuit_breaker_state{breaker}` (`0` closed, `1` half-open, `2` open)
+for the registered circuit breakers, and
+`baselith_event_bridge_{queued,oldest_queued_age_seconds,healthy}{bridge}` for
+routed event bridges. They are not served under `PROMETHEUS_MULTIPROC_DIR`; see
+[Observability › Runtime state gauges](../core-modules/observability-module.md#runtime-state-gauges).
 
 ### HTTP RED metrics (automatic)
 
@@ -464,14 +591,34 @@ SENTRY_TRACES_SAMPLE_RATE=0.1
 SENTRY_PROFILES_SAMPLE_RATE=0.0
 ```
 
-The SDK is initialized with `send_default_pii=False` and a `before_send`
-scrubber that redacts sensitive request headers (`Authorization`, `Cookie`,
+sentry-sdk 2 and 3 are both supported. The SDK is initialized without personal
+data (`send_default_pii=False` on 2, the equivalent `data_collection` switches on
+3: no user identity, cookies, query data, job arguments or model inputs and
+outputs) and with a `before_send` scrubber that redacts sensitive request headers (`Authorization`, `Cookie`,
 `X-API-Key`, …) and any keys whose name contains a credential keyword
 (`password`, `pwd`, `token`, `secret`, `api_key`, `private_key`, `jwt`,
 `session`, …) from request payloads, contexts, extras, and exception frame
 variables before transmission. It reads the same keyword list as log masking
 (see [Log masking](../core-modules/observability-module.md#log-masking)), so a
 name masked in the logs is masked in Sentry too.
+
+On sentry-sdk 3, `SENTRY_PROFILES_SAMPLE_RATE` is drawn once per process instead
+of once per transaction: with `0.1`, one worker process in ten profiles all of its
+traces.
+
+Sentry's integrations for the model SDKs and agent libraries (OpenAI, Anthropic,
+Google Gen AI, Cohere, Hugging Face, LangChain, LangGraph, Pydantic AI) are not
+enabled: turning one on imports the SDK it patches, about 90 MiB on a deployment
+that uses neither OpenAI nor Anthropic. Model calls are traced by the framework's
+own telemetry.
+
+In frame variables one rule is added: a local whose name contains `header`
+(`headers`, `extra_headers`, `auth_header`, …) is replaced whole. The headers a
+request to a model gateway carries are named by whoever runs the gateway, so a
+header's name says nothing about whether its value is a credential, and the frame
+that builds a provider request is the one an upstream failure captures. The
+headers of the inbound request are not affected: they are still scrubbed name by
+name and stay readable.
 
 ### Advanced Usage
 
@@ -488,7 +635,7 @@ async def risky_operation():
         await do_work()
     except Exception as e:
         # Extra context for Sentry
-        with sentry_sdk.configure_scope() as scope:
+        with sentry_sdk.new_scope() as scope:
             scope.set_tag("operation_type", "critical")
             sentry_sdk.capture_exception(e)
 
@@ -688,6 +835,17 @@ rule_files:
   - 'slo-rules.yml'
 ```
 
+The Helm chart's `PrometheusRule` (`prometheusRule.enabled`) carries the
+deployment-level alerts. Its two LLM alerts read only series the code emits:
+`BaselithcoreLlmErrorRatio` divides `mas_llm_errors_total` (budget and quota
+refusals excluded) by those failures plus
+`gen_ai_client_operation_duration_seconds_count`, and
+`BaselithcoreLlmServedByFallback` divides `mas_llm_fallback_served_total` by
+that `_count`; embedding calls are excluded from both. A test
+(`tests/unit/test_alert_rule_metrics.py`) fails the build when any rule, in the
+chart or in `deploy/prometheus/`, names a metric the code does not register and
+emit.
+
 The Helm chart's `PrometheusRule` also ships an update-notice group built on
 `baselith_update_available`: `BaselithcoreUpdateAvailable` (info, `for: 1h`) and
 `BaselithcoreSecurityUpdateAvailable` (warning, `for: 5m`), plus two alerts on
@@ -806,7 +964,7 @@ LOG_MASKING_ENABLED=true
 TELEMETRY_ENABLED=true
 TELEMETRY_OTEL_ENDPOINT=http://jaeger:4317
 TELEMETRY_TRACES_SAMPLE_RATE=0.1   # 0.0–1.0 head sampling (the production default when unset)
-TELEMETRY_METRICS_ENABLED=false    # OTLP metric push (Prometheus /metrics always on)
+TELEMETRY_METRICS_ENABLED=false    # OTLP push of the instrumentors' HTTP metrics only (Prometheus /metrics always on)
 TELEMETRY_LOGS_ENABLED=false       # OTLP log push (stdout logging always on)
 TELEMETRY_OTEL_PROTOCOL=grpc       # or http/protobuf (endpoint port becomes 4318)
 TELEMETRY_CONSOLE_EXPORT=false
@@ -844,7 +1002,10 @@ SENTRY_PROFILES_SAMPLE_RATE=0.0   # off by default; raise per investigation
     (`baselith.core.observability._multiproc`): it is **created when
     missing** (a fresh container used to die at import with a bare
     `FileNotFoundError` from `prometheus_client`); the **previous run's
-    `*.db` files are removed once, by the supervising process** — the image
+    metric files are removed once, by the supervising process** (only files
+    named as `prometheus_client` names them, `counter_<pid>.db`,
+    `histogram_<pid>.db`, `summary_<pid>.db`, `gauge_<mode>_<pid>.db`; another
+    `.db` file kept in that directory is not touched) — the image
     `CMD`, `python backend.py` and `baselith run` do it before any worker
     exists, a worker never does, because it would erase its siblings' files —
     so a restarted container does not resume the old counters; and a worker

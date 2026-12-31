@@ -27,6 +27,7 @@ would silently match nothing.
 
 from __future__ import annotations
 
+import re
 from typing import Any, ClassVar
 
 from baselith.core.observability.logging import get_logger
@@ -41,11 +42,13 @@ logger = get_logger(__name__)
 __all__ = [
     "LLMClientError",
     "LLMConnectionError",
+    "LLMContextOverflowError",
     "LLMRateLimitError",
     "LLMRefusalError",
     "LLMServerError",
     "LLMTimeoutError",
     "RETRYABLE_ERRORS",
+    "is_context_overflow",
     "is_retryable",
     "map_provider_exception",
     "safe_error_text",
@@ -56,6 +59,9 @@ __all__ = [
 # can answer with a window far longer than any request is willing to wait;
 # honouring it verbatim would pin a worker for minutes.
 MAX_HONOURED_RETRY_AFTER_SECONDS = 120.0
+
+# How much of an error body is read to classify it: a body can be megabytes.
+_MAX_CLASSIFIED_CHARS = 4096
 
 
 class LLMRateLimitError(RateLimitError):
@@ -125,6 +131,16 @@ class LLMClientError(LLMProviderError):
         self.status_code = status_code
 
 
+class LLMContextOverflowError(LLMClientError):
+    """The conversation does not fit the model's context window.
+
+    A client error like any other for retries, failover and the breaker (the
+    same request gets the same answer), and the one a caller can do something
+    about: a shorter conversation may fit
+    (:mod:`baselith.core.reasoning.overflow_recovery`).
+    """
+
+
 class LLMRefusalError(LLMProviderError):
     """The model declined to answer (``stop_reason == "refusal"``).
 
@@ -172,6 +188,41 @@ RETRYABLE_ERRORS: tuple[type[Exception], ...] = (
 #: not know. Kept narrow on purpose — this is the heuristic that used to be
 #: the *only* signal.
 _RATE_LIMIT_MARKERS = ("429", "rate limit", "too many")
+
+
+#: How providers say that a prompt is too long. Each pattern names the context
+#: or the prompt's token count, so a 400 about an output cap, an image or a
+#: string field does not match.
+_CONTEXT_OVERFLOW_RE = re.compile(
+    r"context[ _-](?:length|window|size)[ _-](?:is )?exceeded"
+    r"|(?:maximum|max|available) context (?:length|window|size|limit)"
+    r"|exceeds? (?:the )?(?:model'?s? )?context (?:length|window|limit)"
+    r"|longer than the (?:maximum model|(?:model's )?(?:maximum )?context) length"
+    r"|(?:prompt|input) (?:is )?too long"
+    r"|too many (?:input|prompt) tokens"
+    r"|input tokens exceed the configured limit"
+    r"|input token count .{0,40}exceeds the maximum number of tokens"
+    r"|maximum input length is .{0,20}tokens"
+    r"|`inputs` tokens \+ `max_new_tokens` must be",
+    re.IGNORECASE,
+)
+
+
+def is_context_overflow(status: int | None, text: str) -> bool:
+    """Whether a rejected request was rejected for its length.
+
+    Args:
+        status: The HTTP status, when there was one.
+        text: The provider's error code and message.
+
+    Returns:
+        True for a 413, and for a 400 or 422 whose text says so.
+    """
+    if status == 413:
+        return True
+    if status not in (None, 400, 422):
+        return False
+    return _CONTEXT_OVERFLOW_RE.search(text[:_MAX_CLASSIFIED_CHARS]) is not None
 
 
 def is_retryable(exc: BaseException) -> bool:
@@ -246,6 +297,31 @@ def _status_code(exc: BaseException) -> int | None:
     return status
 
 
+#: The status each Anthropic error type stands for. An error that ends a stream
+#: arrives after the ``200`` that opened it, so the type in the event is the only
+#: place that says whether it was a throttle, an outage or a bad request.
+_STREAM_ERROR_STATUS: dict[str, int] = {
+    "invalid_request_error": 400,
+    "authentication_error": 401,
+    "billing_error": 402,
+    "permission_error": 403,
+    "not_found_error": 404,
+    "request_too_large": 413,
+    "rate_limit_error": 429,
+    "api_error": 500,
+    "timeout_error": 504,
+    "overloaded_error": 529,
+}
+
+
+def _stream_error_status(exc: BaseException) -> int | None:
+    """The status an error event inside a ``200`` stream stands for."""
+    body = getattr(exc, "body", None)
+    error = body.get("error") if isinstance(body, dict) else None
+    kind = error.get("type") if isinstance(error, dict) else None
+    return _STREAM_ERROR_STATUS.get(kind) if isinstance(kind, str) else None
+
+
 def safe_error_text(exc: BaseException) -> str:
     """A description of *exc* that can never carry a body, prompt or header.
 
@@ -294,13 +370,17 @@ def map_provider_exception(
     names = _class_names(exc)
 
     # Timeout before connection: both SDKs nest APITimeoutError under
-    # APIConnectionError, so the broader check would swallow it.
-    if "APITimeoutError" in names or isinstance(exc, TimeoutError):
+    # APIConnectionError, so the broader check would swallow it. The SDKs wrap
+    # what fails before the response; while a stream is read, httpx's own
+    # classes come through (``TimeoutException`` under ``TransportError``).
+    if names & {"APITimeoutError", "TimeoutException"} or isinstance(exc, TimeoutError):
         return LLMTimeoutError(message)
-    if "APIConnectionError" in names:
+    if names & {"APIConnectionError", "TransportError"}:
         return LLMConnectionError(message)
 
     status = _status_code(exc)
+    if status is not None and status < 400:
+        status = _stream_error_status(exc)
     if status == 429 or "RateLimitError" in names:
         return LLMRateLimitError(
             message,
@@ -310,6 +390,8 @@ def map_provider_exception(
     if status is not None:
         if status >= 500:
             return LLMServerError(message, status_code=status)
+        if is_context_overflow(status, str(exc)):
+            return LLMContextOverflowError(message, status_code=status)
         if status >= 400:
             return LLMClientError(message, status_code=status)
     return LLMProviderError(message)

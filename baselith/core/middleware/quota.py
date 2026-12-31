@@ -36,6 +36,10 @@ that cannot answer is a ``503`` with ``Retry-After`` (fail closed, but
 honestly): the alternative, letting the exception out, was a ``500`` built
 outside the observability layers.
 
+One call is never metered: a user stopping a run they started
+(``POST /agent/runs/{run_id}/cancel``). It ends spending, and refusing it to
+whoever has no units left would leave the run that used them up going.
+
 The middleware sees HTTP scopes only. A long-lived connection (the chat
 WebSocket) takes its units through :func:`consume_quota_turn` and gives them back
 through :func:`refund_quota_turn`: the same store calls, the same
@@ -46,6 +50,7 @@ turn instead of once per request.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -70,6 +75,9 @@ logger = get_logger(__name__)
 #: may well have done (and billed) the work before failing.
 REFUNDED_STATUSES: frozenset[int] = frozenset({401, 403, 404, 405, 409, 429, 503})
 
+#: The end user's cancel, under any version prefix or mount path.
+_CANCEL_PATH = re.compile(r"/agent/runs/[^/]+/cancel\Z")
+
 #: ``Retry-After`` for a quota store that could not answer.
 _STORE_DOWN_RETRY_AFTER = 5
 
@@ -89,6 +97,11 @@ class QuotaTicket:
     user_id: str
     tenant_id: str
     when: datetime
+
+
+def _stops_a_run(scope: Scope, path: str) -> bool:
+    """Whether the request is a user's cancel of their own run."""
+    return scope.get("method") == "POST" and bool(_CANCEL_PATH.search(path))
 
 
 def _seconds_to_window_end(window: QuotaWindow, when: datetime) -> int:
@@ -187,7 +200,8 @@ class QuotaMiddleware:
         if scope["type"] != "http" or not get_quota_config().enabled:
             await self.app(scope, receive, send)
             return
-        if scope.get("path", "") in self._EXEMPT_PATHS:
+        path = scope.get("path", "")
+        if path in self._EXEMPT_PATHS or _stops_a_run(scope, path):
             await self.app(scope, receive, send)
             return
 

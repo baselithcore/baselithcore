@@ -40,6 +40,7 @@ from baselith.core.orchestration.tool_output import (
     truncate_tool_output,
     wrap_untrusted,
 )
+from baselith.core.reasoning.output_recall import keep_cut_output
 from baselith.core.reasoning.react_failure import failure_fragment
 from baselith.core.reasoning.react_schema import (  # noqa: F401  (re-export)
     _accepts_extra_kwargs,
@@ -295,10 +296,12 @@ def render_observation(tool_name: str, result: Any) -> tuple[str, bool]:
 
 def _wrap(tool_name: str, text: str) -> str:
     """Bound, scan and envelope one piece of tool-controlled text."""
-    return wrap_untrusted(
-        sanitize_tool_output(truncate_tool_output(text), source=tool_name),
-        source=tool_name,
+    shown = truncate_tool_output(text)
+    sealed = wrap_untrusted(
+        sanitize_tool_output(shown, source=tool_name), source=tool_name
     )
+    note = "" if shown is text else keep_cut_output(tool_name, text)
+    return f"{note}\n{sealed}\n{note}" if note else sealed
 
 
 async def dispatch_post_hook(

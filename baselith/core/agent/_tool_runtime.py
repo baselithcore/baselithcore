@@ -12,9 +12,10 @@ executor already had and the typed loop did not:
   tool that never returned pinned the agent forever. The cap is shrunk to the
   ambient :class:`~baselith.core.orchestration.limits.LoopBudget`'s remaining wall clock
   so a tool cannot outlive the request whose result it is computing.
-* **Overlapped.** A provider emits every call of a multi-tool turn before
-  seeing any result, so those calls are independent by construction. Running
-  them one at a time paid the sum of their latencies instead of the slowest.
+* **Overlapped, in order.** A provider emits every call of a multi-tool turn
+  before seeing any result. Calls that cannot disturb each other overlap, so the
+  turn pays the slowest and not the sum; a call with effects keeps its place in
+  the order (:mod:`baselith.core.reasoning.tool_ordering`).
 
 The gates stay strictly sequential ahead of execution: approval and budget
 refusals are fail-closed and abort the turn, so a tool later in the turn must
@@ -39,6 +40,12 @@ import inspect
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
+from baselith.core.agent._nested import (
+    bind_call_scope,
+    calling_agent,
+    draw_call_scope,
+)
+from baselith.core.agent._reveal import capture_reveals
 from baselith.core.agent._tool_dispatch import gate_tool_call, run_prepared_call
 from baselith.core.orchestration.call_keys import CallOccurrences
 from baselith.core.orchestration.durable_fanout import (
@@ -46,6 +53,7 @@ from baselith.core.orchestration.durable_fanout import (
     run_durable_fanout,
 )
 from baselith.core.reasoning.react_tools import MAX_PARALLEL_TOOL_CALLS
+from baselith.core.reasoning.tool_ordering import overlap_groups
 from baselith.core.utils.concurrency import run_tool_call
 from baselith.core.utils.fanout import Halt, run_fanout
 
@@ -123,8 +131,9 @@ async def invoke_tool(
         return await result if inspect.isawaitable(result) else result
 
     # ``asyncio.timeout(None)`` is a no-op deadline: one path, not two.
-    async with asyncio.timeout(effective_tool_timeout(agent)):
-        return await _run()
+    with calling_agent(agent, definition):
+        async with asyncio.timeout(effective_tool_timeout(agent)):
+            return await _run()
 
 
 async def execute_tool_calls(
@@ -194,30 +203,35 @@ async def execute_tool_calls(
                 checkpoint.next_occurrence(call.name, dict(call.arguments or {}))
                 for _, _, call, _ in runnable
             ]
-            overlapped = await run_durable_fanout(
-                checkpoint,
-                [
-                    partial(
-                        _checkpointed_unit,
-                        agent,
-                        checkpoint,
-                        definition,
-                        call,
-                        run_id=run_id,
-                        step=step_offset + position,
-                        tenant_id=tenant_id,
-                        run_arguments=run_arguments,
-                        hook_context=context,
-                        occurrence=occurrence,
-                        gate=gate,
-                    )
-                    for (position, definition, call, run_arguments), occurrence in zip(
-                        runnable, drawn, strict=True
-                    )
-                ],
-            )
-            for (position, *_), outcome in zip(runnable, overlapped, strict=True):
-                outcomes[position] = outcome
+            units = list(zip(runnable, drawn, strict=True))
+            for group in overlap_groups(units, lambda unit: unit[0][1]):
+                overlapped = await run_durable_fanout(
+                    checkpoint,
+                    [
+                        partial(
+                            _checkpointed_unit,
+                            agent,
+                            checkpoint,
+                            definition,
+                            call,
+                            run_id=run_id,
+                            step=step_offset + position,
+                            tenant_id=tenant_id,
+                            run_arguments=run_arguments,
+                            hook_context=context,
+                            occurrence=occurrence,
+                            gate=gate,
+                        )
+                        for (
+                            position,
+                            definition,
+                            call,
+                            run_arguments,
+                        ), occurrence in group
+                    ],
+                )
+                for (unit, _), outcome in zip(group, overlapped, strict=True):
+                    outcomes[unit[0]] = outcome
         else:
             for position, definition, call, run_arguments in runnable:
                 outcomes[position] = await _run_checkpointed(
@@ -260,23 +274,23 @@ async def execute_tool_calls(
             counter.next(call.name, call.arguments) for _, _, call, _ in runnable
         ]
         # A hard failure of one call cancels the others and waits for them.
-        results = await run_fanout(
-            [
-                partial(
-                    _one,
-                    definition,
-                    call,
-                    run_arguments,
-                    step_offset + position,
-                    occurrence,
-                )
-                for (position, definition, call, run_arguments), occurrence in zip(
-                    runnable, drawn_occurrences, strict=True
-                )
-            ]
-        )
-        for (position, *_), outcome in zip(runnable, results, strict=True):
-            outcomes[position] = outcome
+        plain = list(zip(runnable, drawn_occurrences, strict=True))
+        for group in overlap_groups(plain, lambda unit: unit[0][1]):
+            results = await run_fanout(
+                [
+                    partial(
+                        _one,
+                        definition,
+                        call,
+                        run_arguments,
+                        step_offset + position,
+                        occurrence,
+                    )
+                    for (position, definition, call, run_arguments), occurrence in group
+                ]
+            )
+            for (unit, _), outcome in zip(group, results, strict=True):
+                outcomes[unit[0]] = outcome
 
     return [outcome if outcome is not None else ("", True) for outcome in outcomes]
 
@@ -332,6 +346,8 @@ async def _run_checkpointed(
     if occurrence is None:
         occurrence = checkpoint.next_occurrence(call.name, arguments)
     drawn = occurrence
+    # Drawn on every pass, a replayed call included (see ``draw_call_scope``).
+    call_scope = draw_call_scope(definition, checkpoint, call.name, arguments)
 
     async def _execute() -> dict[str, Any]:
         if gate is None:
@@ -340,18 +356,24 @@ async def _run_checkpointed(
             return await _prepared()
 
     async def _prepared() -> dict[str, Any]:
-        observation, is_error = await run_prepared_call(
-            agent,
-            definition,
-            call,
-            run_id=run_id,
-            step=step,
-            occurrence=drawn,
-            tenant_id=tenant_id,
-            run_arguments=run_arguments,
-            hook_context=hook_context,
-        )
-        return {"observation": observation, "is_error": is_error}
+        with capture_reveals(agent) as revealed, bind_call_scope(call_scope):
+            observation, is_error = await run_prepared_call(
+                agent,
+                definition,
+                call,
+                run_id=run_id,
+                step=step,
+                occurrence=drawn,
+                tenant_id=tenant_id,
+                run_arguments=run_arguments,
+                hook_context=hook_context,
+            )
+        record: dict[str, Any] = {"observation": observation, "is_error": is_error}
+        if revealed:
+            # Kept with the call that revealed them, so a replay of this step
+            # (which does not run the body) reveals them again.
+            record["revealed"] = list(dict.fromkeys(revealed))
+        return record
 
     # The key stays the model's arguments (a resumed run asks for the same
     # call again); what is stored is what the tool received, so a value a
@@ -366,5 +388,9 @@ async def _run_checkpointed(
         **stored,
     )
     if isinstance(recorded, dict):
+        if recorded.get("revealed"):
+            # A no-op for a live call (its body already did), a reveal for a
+            # replayed one: the next turn is offered what the recorded run saw.
+            agent.reveal_tools(recorded["revealed"])
         return str(recorded.get("observation", "")), bool(recorded.get("is_error"))
     return str(recorded), False

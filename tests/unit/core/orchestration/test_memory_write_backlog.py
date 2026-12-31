@@ -10,11 +10,22 @@ import asyncio
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
+from baselith.core.context import reset_user_context, set_user_context
 from baselith.core.orchestration.mixins import _memory_write
 from baselith.core.orchestration.mixins._memory_write import (
     drain_memory_writes,
     schedule_memory_write,
 )
+
+
+@pytest.fixture(autouse=True)
+def _known_caller():
+    """Writes are owned: an unidentified caller with no conversation is skipped."""
+    token = set_user_context("u-backlog")
+    yield
+    reset_user_context(token)
 
 
 class _BlockedMemory:

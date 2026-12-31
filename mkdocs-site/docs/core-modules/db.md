@@ -47,7 +47,8 @@ time.
 
 Connections and cursors are obtained through context-manager helpers. There
 is no public `get_pool()` — the pools (`_get_pool` / `_get_async_pool`) are
-internal and opened lazily on first use.
+internal and opened lazily on first use. Threads that ask for the sync pool at
+the same moment, as background workers do at boot, share the one that gets built.
 
 ```python
 from baselith.core.db.connection import (
@@ -74,6 +75,11 @@ close_pool()
 await close_async_pool()
 ```
 
+The async pool must be closed on the event loop that opened it, before that loop ends;
+otherwise the process can hang on exit. The API does it at shutdown and the task queue's jobs
+do it through [`run_in_job_loop`](task-queue.md#running-async-code-in-a-job). A script of
+yours that calls `asyncio.run` awaits `close_async_pool()` as its last step.
+
 Both `get_cursor` and `get_async_cursor` accept an optional keyword-only
 `row_factory` (e.g. `psycopg.rows.dict_row`).
 
@@ -86,6 +92,51 @@ a health endpoint can't trigger a connection. Keys are the pool roles:
 `primary`, `primary_async`, `replica`, `replica_async`. Stats are best-effort
 telemetry: a pool whose counters cannot be read is skipped and logged at
 `debug` as `pool_stats_unavailable` with its role, never raised.
+
+The same numbers are exported to Prometheus, read **when `/metrics` is
+scraped** and not before — no timer, nothing kept between scrapes, and a scrape
+never imports the database layer or opens a pool. Each series carries one label,
+`pool` (the role above), and only pools that were built appear:
+
+| Series | Meaning |
+| --- | --- |
+| `baselith_db_pool_size{pool}` | Connections the pool holds, idle or lent out |
+| `baselith_db_pool_in_use{pool}` | Connections not idle: lent out, or being opened |
+| `baselith_db_pool_waiting{pool}` | Requests queued for a connection right now |
+| `baselith_db_pool_max_size{pool}` | The ceiling (`DB_POOL_MAX_SIZE`) |
+
+`in_use / max_size` close to 1 with `waiting` above 0 is saturation; the queue
+ends in `TooManyRequests` at `DB_POOL_MAX_WAITING` (next section). Under
+`PROMETHEUS_MULTIPROC_DIR` (several workers) these series are not served — see
+[Observability](observability-module.md#runtime-state-gauges).
+
+### SQL spans (`TELEMETRY_DB_SPANS_ENABLED`)
+
+Off by default. With `TELEMETRY_ENABLED=true` and this flag on, every statement
+the pools' cursors execute becomes a `CLIENT` span under the span that is open
+(`baselith/core/db/_spans.py`), so a slow request shows which query it waited
+for. A span is opened only when the current one is recorded: a request the
+sampler dropped, a background poll and a process without the OTel SDK add none.
+
+| Attribute | Example |
+| --- | --- |
+| span name, `db.query.summary` | `SELECT documents` |
+| `db.system.name` | `postgresql` |
+| `db.operation.name` | `SELECT` |
+| `db.collection.name` | `documents` (absent when the statement names no table plainly, such as a `WITH`, or names one that is not a plain identifier) |
+| `error.type`, `db.response.status_code` | `UniqueViolation`, `23505` (failures only) |
+
+The statement text, its parameters and PostgreSQL's error message are never
+exported: a plugin may inline a value, and an error message quotes the row that
+failed. A table name is exported only as `table` or `schema.table`, each part up
+to 63 letters, digits, underscores and spaces: a quoted name can hold any text,
+a caller's included, so one of any other shape is left out and the span is named
+by its operation alone. The spans around the statement (the agent step, the tool
+call, the request) follow the same rule for the error, see
+[Observability › Database errors on a span](observability-module.md#database-errors-on-a-span).
+The contributed `opentelemetry-instrumentation-psycopg` follows its own
+rules on statement text, so it is not installed while this flag is on. `COPY`
+and server-side cursors are not covered.
 
 ### Saturation and the liveness probe
 
@@ -100,15 +151,20 @@ included.
 
 With `DB_POOL_CHECK` on (the default), the pool probes a connection with a
 round trip every time it hands one out, so a failover is found by the pool and not
-by the first query of each connection. `DB_POOL_CHECK_SKIP_SECONDS` (default `0`:
-probe every checkout) trusts a connection that was **handed back less than that
-many seconds ago**: its hand-back is stamped by the pool's `reset` hook
-(`baselith.core.db._pool_check.RecentUseCheck`) and the probe is skipped inside the
-window. Under load every pooled connection is recent, so after a failover the
-first query on each of them fails instead of the probe; the damage is bounded by
-the window and by the pool size. Keep it at one or two seconds, and only where
-the probe is a measured cost. A connection the pool has never lent out is always
+by the first query of each connection. `DB_POOL_CHECK_SKIP_SECONDS` (default `1`;
+`0` probes every checkout) trusts a connection that **answered the probe less than that
+many seconds ago** (`baselith.core.db._pool_check.RecentUseCheck`), so each connection is
+probed at most once per window however busy it is. After a failover, the first query
+on a connection probed inside the window fails instead of the probe; the damage is
+bounded by the window and by the pool size. Without it every checkout costs two round trips
+instead of one, on a busy service almost always for a connection used milliseconds
+ago. Keep it at one or two seconds. A connection the pool has never lent out is always
 probed.
+
+Do not give these pools a `reset` hook. psycopg then returns every connection through a
+worker task of the event loop that opened the pool; a process that calls `asyncio.run`
+more than once, as a background job does, loses those connections when the first loop
+ends, and later checkouts wait until `DB_POOL_TIMEOUT`.
 
 ### Bounded deletes (`delete_in_batches`)
 
@@ -232,7 +288,8 @@ system-tenant escape already in the predicate, `online_eval_results`
 (online evaluation verdicts, migration `013_online_eval_results`) and
 `mcp_tasks` (durable MCP task handles, migration `015_mcp_tasks`) and
 `webhook_outbox` (the webhook transactional outbox, migration
-`016_webhook_outbox`), born the same way. `agent_checkpoint_history` joins them
+`016_webhook_outbox`), born the same way, as are `user_memories` and
+`user_memory_settings` ([User Memories](user-memories.md), migration `020_user_memories`). `agent_checkpoint_history` joins them
 through migration `017_checkpoint_history_tenant`: it keeps a full copy of the run
 state per version and had **no `tenant_id` column**, so no policy could cover it
 and the tenant purge never found it. The migration adds the column (existing
@@ -289,6 +346,9 @@ In **production** a bypass **refuses the boot** — a deployment that believes t
 database is isolating tenants and is wrong has no other moment to find out.
 Outside production, or with `BASELITH_ALLOW_RLS_BYPASS=true` (an auditable
 escape hatch, like `BASELITH_ALLOW_UNVALIDATED_HOST`), it logs at ERROR instead.
+The flag is read by the shared boolean parser, so `on`, `yes` and `1` also
+work, and an unrecognised value keeps it off with a warning
+([Configuration › Boolean environment flags](config.md#boolean-environment-flags)).
 With `DB_RLS_ENABLED` off the check is a no-op: nothing was claimed, so there is
 nothing to contradict.
 
@@ -821,15 +881,27 @@ Checked with `EXPLAIN (ANALYZE, BUFFERS)` against a seeded
 | Query | Index |
 | ----- | ----- |
 | Feedback list / analytics (`tenant_id = ? [AND timestamp >= ?] ORDER BY timestamp DESC LIMIT`) | `idx_chat_feedback_tenant_timestamp` |
+| Feedback analytics by question (`tenant_id = ? GROUP BY query`) | none on `query`, on purpose (see below) |
 | Document rollup (`… AND sources IS NOT NULL`) | `idx_chat_feedback_tenant_sources` (partial) |
 | Interactions by session | `idx_interactions_tenant_session_ts` |
 | Webhook deliveries per tenant | `ix_webhook_deliveries_tenant_created` |
 | Webhook outbox claim (due `pending` rows, oldest first) | `ix_webhook_outbox_due` (partial, migration 016) |
+| Webhook outbox depth gauge and retention of `dead` rows | `ix_webhook_outbox_dead` (partial on `created_at`, migration 022) |
 | Webhook retention sweep (`created_at < ?`, all tenants) | `ix_webhook_deliveries_created_at` (migration 012; before it the sweep read the whole composite index) |
 | Online-evaluation retention sweep (`created_at < ?`, all tenants) | `ix_online_eval_results_created_at` (migration 013) |
 | MCP task-handle prune (`tenant_id = ? AND expires_at <= ?`) | `ix_mcp_tasks_tenant_expires` (migration 015) |
+| User memories of a person, latest first / one row per fact | `ux_user_memories_owner_content` (unique, migration 020) |
+| User-memory retention sweep (`updated_at < ?`, all tenants) | `ix_user_memories_updated_at` (migration 020) |
 | Tool-ledger retention sweep | `ix_tool_invocations_created_at`, via a redundant `created_at` bound (see below) |
 | Checkpoint run listing (`tenant_id = ?`) | `idx_agent_checkpoints_resumable` |
+
+`chat_feedback.query` is deliberately **not** indexed either. It holds a question
+of up to 8,000 characters and a btree entry cannot exceed 2,704 bytes, so until
+migration `021_drop_feedback_query_idx` feedback on a long question passed
+validation and then failed to insert. No statement looks a question up by its
+text, and the analytics grouping chose the same plan with and without the two
+indexes that migration drops. Do not index a column of free text whole: use a
+digest or a bounded prefix.
 
 `updated_at` is deliberately **not** indexed on `tool_invocations` or
 `agent_checkpoints`: it is rewritten on every tool completion and every
@@ -846,6 +918,16 @@ checkpoint run listing appends its filters only when given instead of the
 could only answer with a seq scan, and strips `steps`, `trajectory`,
 `plugin_data` and `answer` server-side (a 500-run page went from 427 kB to
 94 kB on the wire).
+
+The time tests in the `WHERE` clauses of the user-memory retention sweep and of
+the webhook outbox read `now()`, not `clock_timestamp()`. Both are the database
+clock, but `clock_timestamp()` is volatile, so a comparison against it cannot
+use an index. Measured on Postgres 16: the user-memory retention sweep
+over 500,000 rows went from a sequential scan (26,501 buffers, 124 ms) to a
+bitmap scan of `ix_user_memories_updated_at` (9,012 buffers, 6 ms), and the
+webhook outbox claim with 300,000 pending rows, none of them due, from 23,899
+buffers (89.7 ms) to 3 (0.02 ms); see
+[Webhooks › Transactional outbox](webhooks.md#transactional-outbox-webhook_outbox_enabled).
 
 To override the limit for specific long-running operations (e.g. migrations), run the following inside that transaction:
 

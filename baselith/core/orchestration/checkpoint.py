@@ -305,6 +305,11 @@ class CheckpointManager(ApprovalGateMixin, LeaseHolder, ScopeHost):
         """
         return self._occurrences.next(tool_name, args)
 
+    def is_recorded(self, tool_name: str, args: Any) -> bool:
+        """Whether the next ``(tool_name, args)`` step would replay, claiming nothing."""
+        occurrence = self._occurrences.peek(tool_name, args)
+        return call_step_key(tool_name, args, occurrence) in self.checkpoint.steps
+
     async def run_step(
         self,
         tool_name: str,

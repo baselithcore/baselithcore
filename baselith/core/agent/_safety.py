@@ -26,7 +26,6 @@ those gaps while keeping the old behaviour one explicit argument away:
 
 from __future__ import annotations
 
-import inspect
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, Final
 
@@ -73,23 +72,18 @@ def collect_tools(
         tools: Plain callables or explicit ``ToolDefinition``s.
 
     Returns:
-        The tools by name, in declaration order.
+        The tools by name, in declaration order, then ``search_tools`` when
+        some of them are searchable.
     """
     from baselith.core.reasoning.react import ToolDefinition
 
-    by_name: dict[str, ToolDefinition] = {}
-    for tool in tools:
-        definition = (
-            tool
-            if isinstance(tool, ToolDefinition)
-            else ToolDefinition(
-                name=tool.__name__,
-                fn=tool,
-                description=inspect.getdoc(tool) or tool.__name__,
-            )
-        )
-        by_name[definition.name] = definition
-    return by_name
+    definitions = [ToolDefinition.of(tool) for tool in tools]
+    by_name = {definition.name: definition for definition in definitions}
+    if not any(definition.searchable for definition in definitions):
+        return by_name
+    from baselith.core.reasoning.tool_search import with_tool_search
+
+    return with_tool_search(by_name)
 
 
 def default_loop_limits(max_iterations: int) -> LoopLimits:

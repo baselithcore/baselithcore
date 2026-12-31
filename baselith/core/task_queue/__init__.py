@@ -5,13 +5,19 @@ Interfaces and conveniences for the asynchronous background job system.
 Enables asynchronous and scheduled task execution using Redis and RQ.
 """
 
-from typing import Any, Optional
+from __future__ import annotations
 
-from redis import BlockingConnectionPool, Redis
-from rq import Queue
+from typing import TYPE_CHECKING, Any, Optional
 
 from baselith.core.config import get_task_queue_config
 from baselith.core.task_queue.cron import CronExpression
+
+if TYPE_CHECKING:
+    # Imported where they are used: this package is on the API's import path
+    # (the workflow scheduler reads its cron helper) and a ready API that
+    # never enqueues a job has no use for redis-py's blocking pool or RQ.
+    from redis import Redis
+    from rq import Queue
 
 # Global connection cache
 _redis_conn: Redis | None = None
@@ -25,6 +31,8 @@ def get_queue_redis_connection() -> Redis:
     """Get Redis connection for task queue."""
     global _redis_conn
     if _redis_conn is None:
+        from redis import BlockingConnectionPool, Redis
+
         config = get_task_queue_config()
         # Single source of truth for the queue URL: producers (this
         # connection) and consumers (baselith.core.task_queue.worker) MUST resolve the
@@ -54,6 +62,8 @@ def get_queue_redis_connection() -> Redis:
 
 def get_queue(name: str = "default") -> Queue:
     """Get a queue by name."""
+    from rq import Queue
+
     conn = get_queue_redis_connection()
     return Queue(name, connection=conn)
 

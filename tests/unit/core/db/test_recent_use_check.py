@@ -1,4 +1,4 @@
-"""The liveness-probe shortcut trusts only a connection handed back moments ago."""
+"""The liveness-probe shortcut trusts only a connection it verified moments ago."""
 
 from __future__ import annotations
 
@@ -27,37 +27,38 @@ def _check(skip: float = 2.0) -> tuple[RecentUseCheck, list[object], _Clock]:
     return RecentUseCheck(probed.append, skip, clock=clock), probed, clock
 
 
-def test_a_connection_never_stamped_is_always_probed() -> None:
+def test_a_connection_never_probed_is_probed() -> None:
     check, probed, _ = _check()
     conn = _Conn()
     check.check(conn)
     assert probed == [conn]
 
 
-def test_a_connection_handed_back_moments_ago_is_trusted() -> None:
+def test_a_connection_probed_moments_ago_is_trusted() -> None:
     check, probed, clock = _check(skip=2.0)
     conn = _Conn()
-    check.stamp(conn)
+    check.check(conn)
     clock.now += 1.9
     check.check(conn)
-    assert probed == [] and check.skipped == 1
+    assert probed == [conn] and check.skipped == 1
 
 
-def test_a_connection_idle_past_the_window_is_probed_again() -> None:
+def test_a_busy_connection_is_still_probed_once_per_window() -> None:
     check, probed, clock = _check(skip=2.0)
     conn = _Conn()
-    check.stamp(conn)
-    clock.now += 2.0  # the window is exclusive: exactly the limit is probed
-    check.check(conn)
-    assert probed == [conn] and check.probed == 1
+    for _ in range(9):  # one checkout every half second, for four seconds
+        check.check(conn)
+        clock.now += 0.5
+    # The window is exclusive: at exactly 2 s the connection is probed again.
+    assert probed == [conn] * 3 and check.skipped == 6
 
 
-def test_the_stamp_is_per_connection() -> None:
+def test_the_trust_is_per_connection() -> None:
     check, probed, _ = _check()
     fresh, other = _Conn(), _Conn()
-    check.stamp(fresh)
+    check.check(fresh)
     check.check(other)
-    assert probed == [other]
+    assert probed == [fresh, other]
 
 
 def test_a_failing_probe_still_raises_so_the_pool_discards_the_connection() -> None:
@@ -65,19 +66,23 @@ def test_a_failing_probe_still_raises_so_the_pool_discards_the_connection() -> N
         raise ConnectionError("terminating connection due to administrator command")
 
     check = RecentUseCheck(_dead, 2.0)
-    with pytest.raises(ConnectionError):
-        check.check(_Conn())
+    conn = _Conn()
+    for _ in range(2):  # a failed probe earns no trust
+        with pytest.raises(ConnectionError):
+            check.check(conn)
 
 
-def test_the_stamp_does_not_keep_a_connection_alive() -> None:
+def test_the_record_does_not_keep_a_connection_alive() -> None:
     import gc
 
-    check, _, _ = _check()
+    # A probe that records its argument would itself keep the connection.
+    check = RecentUseCheck(lambda _conn: None, 2.0)
     conn = _Conn()
-    check.stamp(conn)
+    check.check(conn)
+    assert len(check._verified) == 1
     del conn
     gc.collect()
-    assert len(check._returned) == 0
+    assert len(check._verified) == 0
 
 
 async def test_the_async_form_awaits_an_async_probe() -> None:
@@ -89,6 +94,5 @@ async def test_the_async_form_awaits_an_async_probe() -> None:
     check = RecentUseCheck(_probe, 2.0)
     conn = _Conn()
     await check.acheck(conn)
-    await check.astamp(conn)
     await check.acheck(conn)
     assert calls == [conn]  # the second checkout was within the window

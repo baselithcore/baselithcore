@@ -59,12 +59,15 @@ are masked in logs, tracebacks and error reporting.
 A variable that resembles a setting without matching one binds nothing and is
 silently ignored; `baselith config env` reports those.
 
-## Thinking-mode settings for models served by vLLM
+## Backend-specific request settings split out of `services.py`
 
-Declared in `baselith.core.config._llm_vllm`.
+Declared in `baselith.core.config._llm_ext`.
 
 | Variable | Type | Default | Description |
 | --- | --- | --- | --- |
+| `LLM_ANTHROPIC_BETAS` | `Annotated[list[str], NoDecode]` | `[]` | Anthropic beta feature flags sent on every request (comma-separated or a JSON array, e.g. 'files-api-2025-04-14,context-1m-2025-08-07'). When set, requests go through the SDK's beta Messages endpoint with these flags in the anthropic-beta header; empty (the default) keeps the stable endpoint and sends no beta header. Per-call betas are merged on top. Anthropic provider only. |
+| `LLM_ANTHROPIC_EXTRA_HEADERS` :material-key: | `SecretStr \| None` | *empty* | Extra HTTP headers added to every Anthropic request, as a JSON object of string values (e.g. '{"X-Gateway-Route": "team-a"}'): gateway routing, cost attribution. Held as a secret because values may be gateway credentials; never logged. Empty (the default) adds none. Anthropic provider only. |
+| `LLM_OPENAI_API` | `Literal['chat', 'responses']` | `chat` | Wire API the openai provider uses: 'chat' (Chat Completions, the default and the long-standing behaviour) or 'responses' (the Responses API: stateless calls with store=false, reasoning items replayed verbatim, the per-call effort hint mapped to reasoning.effort). A fallback stage 'openai:&lt;model>' follows the same setting. A custom LLM_API_BASE must serve /v1/responses. Agent turns are not streamed in 'responses' mode. openai provider only. |
 | `LLM_VLLM_ENABLE_THINKING` | `bool \| None` | *empty* | Whether a thinking model served by vLLM (Qwen3) reasons before it answers, sent as chat_template_kwargs.enable_thinking on every request. false is faster and cheaper; true forces it on. Unset leaves the server's own default. A call that sets enable_thinking itself keeps its choice. |
 
 ## General Application Configuration
@@ -216,10 +219,15 @@ Declared in `baselith.core.config.chat`.
 | `CHAT_ENABLE_RESPONSE_CACHE` | `bool` | `True` | Deprecated, no effect: nothing reads it; the chat answer cache is CHAT_RESPONSE_CACHE_ENABLED |
 | `CHAT_FINAL_TOP_K` | `int` | `5` | Final number of documents after reranking |
 | `CHAT_HISTORY_TRIM_STEP` | `int` | `1` | Turns of conversation history dropped at once when the window (CHAT_MEMORY_MAX_TURNS) overflows. 1 slides it one turn per request; a larger value keeps the start of the history fixed between drops so a provider's prompt cache can read it back. |
-| `CHAT_INITIAL_SEARCH_K` | `int` | `20` | Initial number of documents to retrieve |
+| `CHAT_INITIAL_SEARCH_K` | `int` | `20` | Deprecated, no effect: nothing reads it; the default retrieval handler asks the store for CHAT_FINAL_TOP_K chunks and the vector store widens its own candidate pool when re-ranking |
 | `CHAT_LONG_TERM_MEMORY_ENABLED` | `bool` | `False` | Give the chat Orchestrator an AgentMemory so runs recall past interactions and write new ones back. Off by default: it adds an embedding + store round-trip per request. Distinct from CHAT_MEMORY_ENABLED, which governs per-conversation history. |
 | `CHAT_MAX_HISTORY_LENGTH` | `int` | `10` | Deprecated, no effect: nothing reads it; conversation history is sized by CHAT_MEMORY_MAX_TURNS |
-| `CHAT_RERANKER_MODEL` | `str` | `cross-encoder/ms-marco-MiniLM-L-6-v2` | Reranker model name |
+| `CHAT_MIN_RELEVANCE_SCORE` | `float` | `0.0` | Relevance floor of the default retrieval handler: retrieved chunks scoring below it are dropped before the prompt is built, and when none is left the answer is the fixed 'no relevant documents' message with no model call. 0.0 turns it off. The score compared is the one the vector store returns: the re-ranker's when CHAT_ENABLE_RERANKING is on and the model answered, the vector similarity otherwise, so the value is specific to your re-ranker and embedding model (measure it with scripts/run_retrieval_evals.py --embedder real). Set CHAT_QUERY_CONDENSATION too: a floor applied to a bare follow-up question ('and the second one?') drops everything. |
+| `CHAT_QUERY_CONDENSATION` | `Literal['off', 'concat', 'llm']` | `off` | How the default retrieval handler builds the search text of a follow-up question. 'off' searches with the question as typed. 'concat' appends the previous user question (never an answer) to a short question (CHAT_QUERY_CONDENSATION_MAX_WORDS) when the conversation has history. 'llm' asks a model to rewrite the question into a standalone search query: one extra, small call per follow-up turn (CHAT_QUERY_CONDENSATION_MODEL, CHAT_QUERY_CONDENSATION_TIMEOUT_SECONDS), and on any failure the question is searched as typed. The prompt keeps the user's own words. |
+| `CHAT_QUERY_CONDENSATION_MAX_WORDS` | `int` | `12` | Questions longer than this many whitespace-separated words are treated as standalone and searched as typed (CHAT_QUERY_CONDENSATION=concat or llm) |
+| `CHAT_QUERY_CONDENSATION_MODEL` | `str` | *empty* | Model for the query rewrite call (CHAT_QUERY_CONDENSATION=llm). Empty uses the deployment default, or the 'classification' tier when LLM_ROUTING_ENABLED; a per-plugin policy pin still decides the provider. |
+| `CHAT_QUERY_CONDENSATION_TIMEOUT_SECONDS` | `float` | `5.0` | Seconds the query rewrite may take (CHAT_QUERY_CONDENSATION=llm) before the question is searched as typed. The rewrite sits on the critical path of every follow-up, so keep it short. |
+| `CHAT_RERANKER_MODEL` | `str` | `cross-encoder/ms-marco-MiniLM-L-6-v2` | Reranker model name. Left unset while a rerank server is configured (BASELITH_RERANK_URL, remote backend), it resolves to the served model (BASELITH_RERANK_MODEL) |
 | `CHAT_RERANK_MAX_CANDIDATES` | `int` | `50` | Maximum number of candidates to rerank |
 | `CHAT_SERVICE_CONFIG_FILE` | `str \| None` | *empty* | Path to an external YAML/JSON chat config file |
 | `CHAT_SERVICE_FACTORY` | `str \| None` | *empty* | Import path to a custom chat service factory |
@@ -242,7 +250,7 @@ Declared in `baselith.core.config.db_pool`.
 
 | Variable | Type | Default | Description |
 | --- | --- | --- | --- |
-| `DB_POOL_CHECK_SKIP_SECONDS` | `float` | `0.0` | With DB_POOL_CHECK on, skip the liveness probe (one round trip per checkout) for a connection handed back to the pool less than this many seconds ago. 0, the default, probes every checkout. Under load every pooled connection is 'recent', so a database failover is then noticed by the first query on each connection instead of by the probe: keep it small (1-2 s) and only where the probe is a measured cost. |
+| `DB_POOL_CHECK_SKIP_SECONDS` | `float` | `1.0` | With DB_POOL_CHECK on, skip the liveness probe (one round trip per checkout) for a connection that answered it less than this many seconds ago. 0 probes every checkout. The first query on a connection that died within the window fails instead of the probe finding it, so a database failover costs at most one failed query per busy connection: keep it small (1-2 s). |
 | `DB_POOL_MAX_WAITING` | `int \| None` | *empty* | Requests allowed to queue for a pooled connection when all are in use; one more is refused at once (503 with Retry-After) instead of waiting out DB_POOL_TIMEOUT. Unset means 4 x DB_POOL_MAX_SIZE, which an ordinary burst never reaches; 0 removes the bound, so every request waits its full timeout however deep the queue. |
 
 ## Evaluation configuration (`EVAL_`)
@@ -430,7 +438,7 @@ Declared in `baselith.core.config.mcp`.
 | `MCP_LIST_PAGE_SIZE` | `int` | `100` | Maximum entries returned by one tools/list, resources/list or resources/templates/list page; the client pages on with `nextCursor`. |
 | `MCP_MAX_TOOL_RESULT_BYTES` | `int` | `1048576` | Upper bound on the serialized size of one `tools/call` result. A larger result is truncated with an explicit notice rather than refused: the call succeeded, and the model is told what it is missing. 0 disables the cap; any other value must clear MIN_TOOL_RESULT_BYTES, the cost of the truncation envelope itself. |
 | `MCP_OAUTH_MAX_RESPONSE_BYTES` | `int` | `262144` |  |
-| `MCP_OAUTH_TIMEOUT_SECONDS` | `float` | `15.0` | OAuth client (baselith.core.mcp.oauth_client): per-call deadline and response cap for discovery, registration and token requests. |
+| `MCP_OAUTH_TIMEOUT_SECONDS` | `float` | `15.0` | OAuth client (baselith.core.mcp.oauth_client): per-call deadline and response cap for discovery, registration and token requests. A library for callers that run the interactive authorization flow and hand the token to MCPClient(auth=...); no startup path calls it (MCP_SERVERS entries connect without credentials). |
 | `MCP_POOL_IDLE_SECONDS` | `float` | `300.0` |  |
 | `MCP_POOL_MAX_CLIENTS` | `int` | `64` | Per-key client pool (baselith.core.mcp.keyed_pool): live clients kept at once, and how long an unused one survives before it is closed. |
 | `MCP_RAG_DEFAULT_TOP_K` | `int` | `5` |  |
@@ -472,6 +480,13 @@ Declared in `baselith.core.config.memory`.
 | `SUPERMEMORY_MIN_SCORE` | `float` | `0.0` | Minimum relevance score threshold for search results |
 | `SUPERMEMORY_SEARCH_LIMIT` | `int` | `5` | Default number of results returned per memory search query |
 | `SUPERMEMORY_TIMEOUT_SECONDS` | `float` | `10.0` | Per-request timeout (seconds) for Supermemory API calls. Without it an unresponsive endpoint would stall memory operations indefinitely. |
+| `USER_MEMORY_BACKEND` | `Literal['auto', 'postgres', 'memory']` | `auto` | Where memories are kept: auto uses Postgres when it is enabled, else the process (lost on restart, for development). |
+| `USER_MEMORY_ENABLED` | `bool` | `False` | Make the feature available: mounts its routes and lets a tenant switch it on. Nothing is learned for a tenant that has not. To retire the feature, switch the tenants off and leave this on until the stored memories have expired: the sweep that deletes them runs with it. |
+| `USER_MEMORY_MAX_PER_USER` | `int` | `100` | Memories kept per user. A new one past the limit replaces the one stated longest ago. |
+| `USER_MEMORY_MODEL` | `str` | *empty* | Model that reads the messages. Empty uses the deployment's default. One call per message, so a small model saves most. |
+| `USER_MEMORY_RECALL_LIMIT` | `int` | `30` | Memories given to the model with each request, the most recently stated first. |
+| `USER_MEMORY_RETENTION_DAYS` | `int` | `180` | Delete a memory this many days after the user last stated it. A shorter value applies to the memories already stored. There is no value that keeps them forever. |
+| `USER_MEMORY_TIMEOUT_SECONDS` | `float` | `60.0` | How long reading one message may take. It runs after the answer, so it delays nobody; past it the message is not learned from. |
 
 ## Schemas for the multimodal and adaptation services
 
@@ -484,7 +499,7 @@ Declared in `baselith.core.config.multimodal`.
 | `VISION_ANTHROPIC_API_KEY` :material-key:<br>also accepts `ANTHROPIC_API_KEY` | `SecretStr \| None` | *empty* | Each provider credential accepts the prefixed name first and the bare vendor name as a fallback. A plain `alias` would REPLACE the `env_prefix`, so `VISION_ANTHROPIC_API_KEY` — the name the template and the docs advertise — would silently bind nothing. |
 | `VISION_ANTHROPIC_MODEL` | `str` | `claude-opus-5` | Anthropic vision model identifier. |
 | `VISION_GOOGLE_API_KEY` :material-key:<br>also accepts `GOOGLE_API_KEY` | `SecretStr \| None` | *empty* |  |
-| `VISION_GOOGLE_MODEL` | `str` | `gemini-2.0-flash` | Google vision model identifier. |
+| `VISION_GOOGLE_MODEL` | `str` | `gemini-3.8-flash` | Google vision model identifier. |
 | `VISION_OLLAMA_HOST`<br>also accepts `OLLAMA_HOST` | `str` | `http://localhost:11434` |  |
 | `VISION_OLLAMA_MODEL` | `str` | `llava` | Ollama vision model tag (e.g. 'llava', 'llava:7b', 'llama3.2-vision'). |
 | `VISION_OPENAI_API_KEY` :material-key:<br>also accepts `OPENAI_API_KEY` | `SecretStr \| None` | *empty* |  |
@@ -518,7 +533,7 @@ Declared in `baselith.core.config.multimodal`.
 | `VOICE_TTS_MODEL` | `str` | `tts-1` | TTS model name sent to the server. |
 | `VOICE_TTS_VOICE` | `str` | `alloy` | Default TTS voice for compatible servers. |
 
-## Observability configuration (metric cardinality and trace exemplars)
+## Observability configuration (metric cardinality, exemplars, DB spans)
 
 Declared in `baselith.core.config.observability`.
 
@@ -526,6 +541,7 @@ Declared in `baselith.core.config.observability`.
 | --- | --- | --- | --- |
 | `METRICS_EXEMPLARS_ENABLED` | `bool` | `True` | Attach the current trace_id to histogram observations as an OpenMetrics exemplar, linking a latency bucket to its trace. |
 | `METRICS_TENANT_LABEL_ALLOWLIST` | `Annotated[set[str], NoDecode]` | *computed* | Comma-separated tenant ids broken out individually on tenant-labelled metrics. Every other tenant collapses to 'other'. Empty (default) collapses all of them, keeping cardinality at one extra series. |
+| `TELEMETRY_DB_SPANS_ENABLED` | `bool` | `False` | Record a client span per SQL statement of a sampled request: the operation, the table and the SQLSTATE, never the statement text, its parameters or the error message. |
 
 ## Orchestration and routing configuration (`ORCHESTRATOR_`, `ROUTER_`)
 
@@ -533,6 +549,7 @@ Declared in `baselith.core.config.orchestration`.
 
 | Variable | Type | Default | Description |
 | --- | --- | --- | --- |
+| `ORCHESTRATOR_AGENT_TOOL_MAX_DEPTH` | `int` | `3` | Deployment ceiling on how deeply agents may be nested through agent_tool(): an agent that calls an agent that calls an agent... Counted below the agent that started the run, so 3 allows three levels of nested agents. A wrapper's own max_depth can lower it, never raise it past this; a call that would go deeper is refused with an error the calling model can read, not an exception. Inert unless agent_tool() is used. |
 | `ORCHESTRATOR_CHECKPOINT_BACKEND` | `str` | `auto` | Checkpoint store backend: 'postgres', 'sqlite', 'memory', or 'auto' (postgres when Postgres storage is enabled, else memory). 'sqlite' gives durable runs from a single file, with no Postgres — for development, air-gapped or single-node deployments. |
 | `ORCHESTRATOR_CHECKPOINT_ENABLED` | `bool` | `True` | Wire a checkpoint store into the chat orchestrator: runs persist resumable checkpoints, approval gates pause durably and the /approvals API is mounted. |
 | `ORCHESTRATOR_CHECKPOINT_HISTORY_ENABLED` | `bool` | `False` | Also append an immutable snapshot of the checkpoint at every version (time-travel / state history; requires checkpoint_enabled). |
@@ -555,6 +572,7 @@ Declared in `baselith.core.config.orchestration`.
 | `ORCHESTRATOR_HITL_CALLBACK_THREADS` | `int` | `8` | Worker threads for blocking human-in-the-loop callbacks. They run on a dedicated pool, never the interpreter default one: a callback waits on a person, and a timed-out one never returns its thread, so sharing would starve short latency-critical tasks. |
 | `ORCHESTRATOR_LOOP_MAX_SECONDS` | `float` | `600.0` | Wall-clock deadline in seconds for one orchestrated request; also shrinks per-tool/LLM timeouts so a single slow call cannot outlive it. 0 disables the deadline. |
 | `ORCHESTRATOR_LOOP_MAX_TOKENS` | `int` | `400000` | Cumulative token cap (input + output, every LLM call) for one orchestrated request. 0 disables the cap. |
+| `ORCHESTRATOR_ORDERED_TOOL_CALLS` | `bool` | `True` | Within one model turn, overlap only the tool calls that cannot disturb each other: read-only tools, and tools declared concurrent=True. A call with effects (or of a tool that declares no category) waits for the calls before it and holds back the ones after it. Off, every call of a turn overlaps. |
 | `ORCHESTRATOR_RECOVERY_RESUME_AFTER_SECONDS` | `float` | `300.0` | Minimum progress silence before the recovery sweep re-enters a 'running' checkpoint that carries no lease (written by a store without lease support, or before the upgrade). A leased run is re-entered only once its lease has expired, whatever its silence. |
 | `ORCHESTRATOR_RECOVERY_STALE_AFTER_SECONDS` | `float` | `1800.0` | Progress-silence threshold after which a 'running' checkpoint is marked failed by the stale-run sweep. |
 | `ORCHESTRATOR_RECOVERY_STALE_SWEEP_ENABLED` | `bool` | `True` | With checkpoint_resume_on_startup off, still sweep every recovery_sweep_interval_seconds and mark 'running' checkpoints silent for recovery_stale_after_seconds as failed, so runs orphaned by a crash are visible instead of 'running' forever. Nothing is resumed. With resume on, the recovery cycle already includes this sweep. |
@@ -563,6 +581,8 @@ Declared in `baselith.core.config.orchestration`.
 | `ORCHESTRATOR_TOOL_RATE_LIMIT_ENABLED` | `bool` | `False` | Enforce a sliding-window burst limit on side-effecting tool invocations (categories destructive/external_side_effect), keyed (tenant, tool). In-process; off by default. |
 | `ORCHESTRATOR_TOOL_RATE_LIMIT_MAX_CALLS` | `int` | `30` | Invocations allowed per (tenant, tool) inside one window. |
 | `ORCHESTRATOR_TOOL_RATE_LIMIT_WINDOW_SECONDS` | `float` | `60.0` | Sliding-window length in seconds for the tool rate limit. |
+| `ORCHESTRATOR_TOOL_SEARCH_ABOVE` | `int` | `0` | With more tools than this, a 'react' run shows the model a 'search_tools' tool in their place and loads the ones it finds, so their definitions are not sent with every call. Needs a provider with native tool calling. 0 (default) always shows every tool; 10 to 20 is a reasonable value with several MCP servers mounted. Turn on ORCHESTRATOR_TOOL_SEARCH_SEMANTIC too when people write in another language than the tool descriptions. |
+| `ORCHESTRATOR_TOOL_SEARCH_SEMANTIC` | `bool` | `False` | Rank the searched tools by meaning, with the embedding model of the vector store, instead of by keyword. Needed when people write in another language than the tool descriptions. The model loads on the first such run; when it cannot, the ranking is by keyword. |
 | `ORCHESTRATOR_TOOL_THREADS` | `int \| None` | *empty* | Worker threads of each dedicated pool a blocking tool call (a synchronous tool of the agent or ReAct loop, a workflow TOOL node) and a blocking sandbox run execute on. Unset sizes both like the interpreter's default pool (cpu_count + 4, at most 32). They never use that default pool: a burst of one-second tools there delays every short infrastructure call in the process (DNS, audit appends) by the length of the queue. |
 | `ROUTER_MAX_CANDIDATES` | `int` | `5` | Maximum number of agents to return |
 | `ROUTER_RETRIEVAL_LIMIT` | `int` | `50` | Number of entities to retrieve from vector store (N >> K) |
@@ -585,6 +605,17 @@ Declared in `baselith.core.config.plugin_update_apply`.
 | `UPDATE_APPLY_APPROVAL_TTL_SECONDS` | `int` | `24 * 3600` | Expiry of approval requests created without their own window |
 | `UPDATE_APPLY_BACKUP_COMMAND` | `Annotated[list[str], NoDecode]` | *computed* | argv (JSON list or comma-separated) run before a core install; no shell; a core install is refused without it |
 | `UPDATE_APPLY_BACKUP_TIMEOUT_SECONDS` | `int` | `1800` | Timeout of the backup command |
+| `UPDATE_APPLY_COMPOSE_FILES` | `Annotated[list[str], NoDecode]` | *computed* | Compose files of the stack, in order (JSON list or comma-separated; a relative path is under UPDATE_APPLY_COMPOSE_PROJECT_DIR); the override file is added after them |
+| `UPDATE_APPLY_COMPOSE_IMAGE` | `str` | *empty* | Image repository of the release (e.g. ghcr.io/acme/app), without tag or digest; the signed manifest supplies the digest |
+| `UPDATE_APPLY_COMPOSE_MIGRATE_SERVICE` | `str` | `api` | Service whose one-off container runs the migrations on the release image; must be one of UPDATE_APPLY_COMPOSE_SERVICES (only those are switched to it) |
+| `UPDATE_APPLY_COMPOSE_OVERRIDE` | `Path \| None` | *empty* | Absolute path of the override file the updater writes (the image of each service); include it in every manual docker compose command of the stack |
+| `UPDATE_APPLY_COMPOSE_PROJECT` | `str` | *empty* | Docker Compose project name (docker compose -p) |
+| `UPDATE_APPLY_COMPOSE_PROJECT_DIR` | `Path \| None` | *empty* | Absolute project directory; the updater must see it at the same path as the host does |
+| `UPDATE_APPLY_COMPOSE_PULL_TIMEOUT_SECONDS` | `int` | `1800` | Timeout of the image pull |
+| `UPDATE_APPLY_COMPOSE_SERVICES` | `Annotated[list[str], NoDecode]` | *computed* | Services that run the release image and are recreated by a core install |
+| `UPDATE_APPLY_COMPOSE_UPDATER_SERVICE` | `str` | *empty* | The updater's own service: it gets the release image in the override and is recreated by UPDATE_APPLY_UPDATER_RESTART_COMMAND |
+| `UPDATE_APPLY_COMPOSE_UP_TIMEOUT_SECONDS` | `int` | `600` | Timeout of docker compose up when the services are recreated |
+| `UPDATE_APPLY_CORE_DRIVER` | `Literal['host', 'compose']` | `host` | How a core install is applied: host (a git checkout under systemd) or compose (a Docker Compose stack, switched to the release's signed image digest) |
 | `UPDATE_APPLY_CORE_ENABLED` | `bool` | `False` | One-click core (distribution) installs on this host; needs UPDATE_APPLY_ENABLED too |
 | `UPDATE_APPLY_ENABLED` | `bool` | `False` | Kill switch: one-click plugin updates on this host |
 | `UPDATE_APPLY_FINALIZE_TIMEOUT_SECONDS` | `int` | `900` | How long a core run may stay finalizing (the updater restarting onto the new version) before it is closed: succeeded when the API serves the target, else failed with finalize_timeout |
@@ -752,7 +783,7 @@ Declared in `baselith.core.config.resilience`.
 | --- | --- | --- | --- |
 | `RESILIENCE_API_RATE_LIMIT` | `int` | `100` | Deprecated, no effect: only the default of get_api_limiter(), which nothing in the framework calls; HTTP request limits are RATE_LIMIT_USER_PER_MINUTE and RATE_LIMIT_ADMIN_PER_MINUTE |
 | `RESILIENCE_API_RATE_WINDOW` | `int` | `60` | Deprecated, no effect: pairs with RESILIENCE_API_RATE_LIMIT; the HTTP rate-limit window is RATE_LIMIT_WINDOW_SECONDS |
-| `RESILIENCE_BULKHEAD_MAX_CONCURRENT` | `int` | `10` | Default max concurrent operations |
+| `RESILIENCE_BULKHEAD_MAX_CONCURRENT` | `int` | `10` | Concurrency limit used by baselith.core.resilience.Bulkhead() when it is built without max_concurrent. Read only there: the framework wraps no call in a Bulkhead, so no request path is limited by it and changing it affects only code that builds one (a value below 1 is refused) |
 | `RESILIENCE_CB_FAIL_MAX` | `int` | `5` | Number of failures before opening circuit |
 | `RESILIENCE_CB_HALF_OPEN_MAX` | `int` | `1` | Max requests in half-open state |
 | `RESILIENCE_CB_RESET_TIMEOUT` | `int` | `60` | Seconds before trying half-open state |
@@ -925,14 +956,14 @@ Declared in `baselith.core.config.services`.
 | `LLM_HUGGINGFACE_DTYPE` | `str` | `auto` | Torch dtype for local models (auto, float16, bfloat16, float32) |
 | `LLM_HUGGINGFACE_LOCAL` | `bool` | `False` | Use local transformers instead of HuggingFace Inference API |
 | `LLM_HUGGINGFACE_TRUST_REMOTE_CODE` | `bool` | `False` | Trust remote code when loading HuggingFace models |
-| `LLM_MAX_CONCURRENT_REQUESTS` | `int` | `0` | Max concurrent LLM provider calls per process (0 = unlimited). Env: LLM_MAX_CONCURRENT_REQUESTS via the LLM_ prefix. |
+| `LLM_MAX_CONCURRENT_REQUESTS` | `int` | `0` | Max concurrent LLM provider calls per process, agent turns and open streams included (0 = unlimited). Env: LLM_MAX_CONCURRENT_REQUESTS via the LLM_ prefix. |
 | `LLM_MAX_TOKENS` | `int \| None` | *empty* | Maximum tokens to generate |
 | `LLM_MODEL` | `str` | `llama3.2` | Model name to use |
 | `LLM_OLLAMA_API_BASE` | `str \| None` | *empty* | Dedicated Ollama endpoint. Set it when Ollama is NOT the default provider but a per-plugin LLM policy pins some plugin to it: LLM_API_BASE belongs to the default provider, and handing it to Ollama would aim those calls at the wrong server. Falls back to LLM_API_BASE (only when LLM_PROVIDER=ollama), then OLLAMA_HOST, then `http://localhost:11434`. |
 | `LLM_OPENAI_REASONING_EFFORT` | `str \| None` | *empty* | Default reasoning_effort for every OpenAI request (none, low, medium, high); empty sends nothing. Skipped for gpt-3/gpt-4 models. |
 | `LLM_PREFLIGHT` | `Literal['auto', 'off', 'warn', 'strict']` | `auto` | Startup LLM posture check: 'auto' (default) fails startup in a production environment and warns elsewhere, 'warn' always logs, 'strict' always fails, 'off' skips. Never calls a hosted provider. |
 | `LLM_PROVIDER` | `Literal['openai', 'ollama', 'huggingface', 'anthropic', 'gemini', 'vllm']` | `ollama` | LLM provider (openai, ollama, huggingface, anthropic, gemini, or vllm) |
-| `LLM_REQUEST_TIMEOUT` | `float` | `120.0` | Total per-request timeout (seconds) for provider SDK calls |
+| `LLM_REQUEST_TIMEOUT` | `float` | `120.0` | Seconds a provider call may stay silent before it is given up. It bounds the whole wait for a reply that is not streamed; Anthropic replies are always read as a stream, so a long answer is not cut off. |
 | `LLM_ROUTING_ENABLED` | `bool` | `False` | Enable cost-aware model routing by task category. |
 | `LLM_ROUTING_MAX_COST_PER_1K_USD` | `float \| None` | *empty* | Budget cap for routed calls: when the routed model's approximate cost per 1K tokens exceeds it, the priciest model in the policy pool that fits is used instead (cheapest if none fits). Empty disables the cap. |
 | `LLM_ROUTING_POLICY` | `str` | *empty* | JSON object mapping task category to model id (e.g. '{"planning": "gpt-4o", "classification": "gpt-4o-mini"}'). Empty uses the built-in default policy. |
@@ -1083,11 +1114,13 @@ Declared in `baselith.core.config.vectorstore`.
 | `VECTORSTORE_EMBEDDING_MODEL` | `str` | `BAAI/bge-m3` | Embedding model name |
 | `VECTORSTORE_EMBEDDING_TOKEN_USAGE_ENABLED` | `bool` | `False` | Record gen_ai.usage.input_tokens on embedding spans. Costs an extra tokenizer pass per cache miss; off by default. |
 | `VECTORSTORE_GRPC_PORT` | `int` | `6334` | Vector store gRPC port |
+| `VECTORSTORE_HIERARCHICAL_CHUNKS` | `bool` | `False` | Index documents as small chunks that bring back the whole passage around them (up to 2000 characters): matches are more precise and answers get full context. About twice the vectors, and longer prompts for the same number of results. Applies to documents indexed from then on; both kinds can share a collection. |
 | `VECTORSTORE_HNSW_EF_CONSTRUCTION` | `int` | `64` | HNSW build-time candidate list size (pgvector 'ef_construction'); must be >= 2 * hnsw_m. |
 | `VECTORSTORE_HNSW_EF_SEARCH` | `int` | `40` | HNSW query-time candidate list size, applied as SET LOCAL hnsw.ef_search per search. 0 leaves the server default alone and skips the enclosing transaction. |
 | `VECTORSTORE_HNSW_ITERATIVE_SCAN` | `Literal['off', 'strict_order', 'relaxed_order']` | `strict_order` | pgvector >= 0.8 'hnsw.iterative_scan' for filtered searches (tenant/payload filters, score threshold): keep walking the graph until LIMIT matching rows are found. 'strict_order' keeps exact distance order; 'relaxed_order' trades order for speed; 'off' restores post-filtering, which can return far fewer than LIMIT hits. Ignored on pgvector &lt; 0.8. |
 | `VECTORSTORE_HNSW_M` | `int` | `16` | HNSW graph connectivity (pgvector 'm'); build-time. |
 | `VECTORSTORE_HOST`<br>also accepts `VECTORSTORE_QDRANT_HOST` | `str` | `localhost` | Vector store server host |
+| `VECTORSTORE_HYBRID_SEARCH` | `bool` | `False` | Search by keyword as well as by vector whenever the question is known, and merge the two rankings, so error codes, names and other exact words are found. New collections get a keyword index (Qdrant sparse vector / pgvector >= 0.7 table); add one to an existing collection with 'baselith vectorstore enable-hybrid'. |
 | `VECTORSTORE_PORT` | `int` | `6333` | Vector store HTTP/REST port |
 | `VECTORSTORE_PROVIDER` | `Literal['qdrant', 'pgvector']` | `qdrant` | Vector store provider: 'qdrant' (dedicated vector DB) or 'pgvector' (PostgreSQL + vector extension, reuses the shared pool). |
 | `VECTORSTORE_QDRANT_HNSW_EF` | `int` | `0` | Qdrant query-time HNSW candidate list size ('hnsw_ef'), applied to every search. 0 leaves Qdrant's default. |
@@ -1116,6 +1149,7 @@ Declared in `baselith.core.config.webhooks`.
 | `WEBHOOK_OUTBOX_POLL_SECONDS` | `float` | `2.0` | Seconds between polls when the outbox is empty. |
 | `WEBHOOK_RETRY_BACKOFF_SECONDS` | `float` | `1.0` | Base backoff (seconds); exponential with jitter between attempts. |
 | `WEBHOOK_SIGNATURE_TOLERANCE_SECONDS` | `int` | `300` | Signature freshness window enforced by verify_signature (seconds). |
+| `WEBHOOK_STANDARD_HEADERS` | `bool` | `False` | Also send the Standard Webhooks headers (webhook-id, webhook-timestamp, webhook-signature) next to X-Baselith-Signature, so any Standard Webhooks library can verify a delivery. Additive: the legacy header is unchanged. |
 | `WEBHOOK_STORE` | `Literal['memory', 'postgres']` | `memory` | Where endpoints and delivery records live. "memory" is process-local: lost on restart and invisible to other replicas and to the RQ worker. "postgres" needs migration 011 applied. |
 | `WEBHOOK_TIMEOUT_SECONDS` | `float` | `10.0` | Deadline of one delivery attempt (seconds): connect, TLS, request and the response headers, all together. The response body is never read. |
 
@@ -1134,7 +1168,7 @@ Declared in `baselith.core.config.workflows`.
 | `WORKFLOWS_MAX_CONCURRENT_RUNS` | `int` | `8` | Runs in flight at once in this process; further starts answer 429. |
 | `WORKFLOWS_RUN_HISTORY_SIZE` | `int` | `500` | Finished runs kept for GET /workflows/runs/{id} (process-local, oldest evicted first). |
 | `WORKFLOWS_RUN_TIMEOUT_SECONDS` | `float` | `300.0` | Wall-clock limit of one run started through the API, a trigger or MCP. |
-| `WORKFLOWS_SCHEDULER_ENABLED` | `bool` | `False` | Run catalog workflows that carry a cron `schedule` inside this process. Leave it off on all but one replica, or each replica fires the schedule. |
+| `WORKFLOWS_SCHEDULER_ENABLED` | `bool` | `False` | Run catalog workflows that carry a cron `schedule` inside this process. With CACHE_BACKEND=redis it may be on everywhere: one replica runs each fire. Without it, turn it on in one process only. |
 | `WORKFLOWS_SCHEDULER_INTERVAL_SECONDS` | `float` | `30.0` |  |
 | `WORKFLOWS_TRIGGER_SECRET` :material-key: | `SecretStr \| None` | *empty* | Shared secret of the inbound trigger (POST /workflows/{id}/trigger). Unset means the trigger answers 503: an unsigned trigger is never served. |
 | `WORKFLOWS_TRIGGER_TOLERANCE_SECONDS` | `int` | `300` | Oldest X-Baselith-Signature timestamp a trigger accepts, in seconds (replay window). A repeated signature inside the window is refused too. |
@@ -1177,4 +1211,4 @@ baselith config env        # unknown or misspelled variables in the environment
 baselith doctor            # connectivity and configuration diagnostics
 ```
 
-775 settings documented.
+809 settings documented.

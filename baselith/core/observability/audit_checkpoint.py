@@ -394,8 +394,12 @@ class ChainCheckpointer:
             when it already matches *or when the chain contradicts it*: those
             numbers stay as evidence for the next verification to report.
         """
+        # Two scalar subqueries, one seek each: SQLite answers a lone MIN or
+        # MAX from the end of the key, and reads every row when asked for both
+        # in one aggregate. This runs on every group commit.
         bounds = self._conn.execute(
-            "SELECT MIN(seq) AS lo, MAX(seq) AS hi FROM audit_log"
+            "SELECT (SELECT MIN(seq) FROM audit_log) AS lo, "
+            "(SELECT MAX(seq) FROM audit_log) AS hi"
         ).fetchone()
         if bounds["hi"] is None:
             return stored

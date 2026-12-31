@@ -26,6 +26,9 @@ baselith/core/observability/
 ├── genai_semconv.py  # OTel GenAI attribute names, one place (+ deprecation aliases)
 ├── telemetry.py  # Thread-safe event counters + Prometheus export
 ├── metrics.py    # Prometheus metrics definitions
+├── _deprecated_metrics.py  # never-emitted metrics, registered on first (warned) access
+├── _llm_error_metric.py    # mas_llm_errors_total, counted when an exception leaves an LLM span
+├── _runtime_stats.py       # scrape-time gauges: DB pool, circuit breakers, routed event bridges (loaded on first scrape)
 ├── audit.py      # AuditLogger — typed audit events to pluggable sinks
 ├── self_modify.py  # audit_self_modification — one record shape for self-modifications
 ├── cache.py      # Observability cache helpers
@@ -146,6 +149,28 @@ Sharing it is what lets a span opened under another tracer's span remain
 its child, and what lets an agents map attribute a model call to the agent
 that made it.
 
+### Database errors on a span
+
+A span that ends on an exception normally records the exception's message, and
+the bridged OTel span an `exception` event with the message and the stack trace.
+A database driver's message quotes the row it refused (`Key (email)=(…) already
+exists`), and a tracing backend is read, kept and erased on other terms than the
+database. So when the exception is a database error, or was raised from or
+while handling one (`baselith/core/observability/_span_errors.py`), the span
+carries the class and the SQLSTATE only:
+
+| | Any other exception | A database error in the chain |
+| --- | --- | --- |
+| Status description, `exception` event message | `str(exc)` | `UniqueViolation (SQLSTATE 23505)`: the class of the exception that reached the span and the code of the database error (`(database)` when the driver gave no code) |
+| OTel span | `record_exception(exc)`: message and stack trace | `error.type` set to the class name; no exception event |
+
+A database error is an exception with a string `sqlstate`, or one defined by
+`psycopg`, `psycopg2`, `psycopg_pool` or `asyncpg`; the chain is the one a
+printed traceback shows (`raise ... from`, or the exception being handled),
+followed for eight links. An exception of your own raised from a driver error
+is treated the same way: its message is not exported either. Logs are not affected: the message
+is logged as before, through [log masking](#log-masking).
+
 ### The OTel backbone (`otel.py`)
 
 `setup_telemetry()` installs, **idempotently**:
@@ -163,12 +188,20 @@ that made it.
   burning CPU on every batch.
 - An optional **`MeterProvider`** (`TELEMETRY_METRICS_ENABLED=true`) pushing
   OTel-native metrics over OTLP — independent of the Prometheus `/metrics`
-  scrape, which is always available.
+  scrape, which is always available. Nothing in the framework records through
+  the OpenTelemetry metrics API, so the push carries the instrumentors' own HTTP
+  metrics only; none of the Prometheus series reaches it. To ship those over
+  OTLP, scrape `/metrics` with a Collector (see
+  [Observability › Metrics over OTLP](../advanced/observability.md#metrics-over-otlp)).
 - An optional **`LoggerProvider`** (`TELEMETRY_LOGS_ENABLED=true`, see
   "Log export over OTLP" below) shipping log records as the third signal, on
   the same `Resource` as traces and metrics.
-- **Auto-instrumentation** for FastAPI, HTTPX, Redis and (opportunistically)
-  psycopg — the *what* and *how* of it living in `otel_instrumentation.py`, so
+- **Auto-instrumentation** for FastAPI, HTTPX and Redis. SQL statements get
+  spans from the framework's own cursors with `TELEMETRY_DB_SPANS_ENABLED=true`
+  (see [Database](db.md#sql-spans-telemetry_db_spans_enabled)); with it off,
+  `opentelemetry-instrumentation-psycopg` is used if you install it yourself (no
+  extra pulls it in) — the
+  *what* and *how* of it living in `otel_instrumentation.py`, so
   `otel.py` keeps to provider configuration. The FastAPI instrumentor skips `/health`, `/health/ready` and
   `/metrics` (anchored regexes, so a route merely *containing* "health" is
   still traced): probes and scrapes hit every pod every 10–30 s and carry no
@@ -240,6 +273,10 @@ The correlation data was already being produced: the `add_otel_context`
 processor stamps `trace_id`/`span_id` on every entry. What changes is that the
 backend receives those as structured fields it already understands, instead of
 having to re-parse them out of a scraped file through a second storage path.
+
+The handler comes from `opentelemetry-instrumentation-logging`, a dependency of the
+core: the SDK deprecated its own and dropped it in 1.46. Releases before and after
+that one both work.
 
 The exporter's handler maps a structlog record onto the OpenTelemetry log data
 model (`otel_log_records.py`) rather than shipping the event dict as one body:
@@ -581,29 +618,57 @@ When `prometheus-client` is installed, all counters are automatically exported t
 
 ## Prometheus Metrics
 
-Pre-defined metrics exposed at `/metrics` (Prometheus scrape endpoint). All
-metrics use the `mas_` prefix (defined in `baselith/core/observability/metrics.py`):
+Pre-defined metrics exposed at `/metrics` (Prometheus scrape endpoint). The
+framework's own metrics use the `mas_` prefix; the LLM call metrics follow the
+OTel Gen AI semantic conventions (`gen_ai_client_*`). All are defined in
+`baselith/core/observability/metrics.py`:
 
 | Metric                            | Type      | Description                       |
 | --------------------------------- | --------- | -------------------------------- |
 | `mas_chat_requests_total`         | Counter   | Chat requests received           |
 | `mas_chat_request_latency_seconds`| Histogram | Chat request latency             |
-| `mas_llm_requests_total`          | Counter   | LLM calls issued                 |
-| `mas_llm_tokens_total`            | Counter   | LLM tokens consumed              |
-| `mas_llm_latency_seconds`         | Histogram | LLM call latency                 |
+| `gen_ai_client_operation_duration_seconds` | Histogram | Duration of an LLM (or embedding) call that returned, by `gen_ai_provider_name`, `gen_ai_request_model`, `gen_ai_operation_name`; its `_count` is the number of successful calls (a cache hit records nothing) |
+| `gen_ai_client_token_usage`       | Histogram | Tokens per call, by `gen_ai_token_type` (`input`, `output`, `cache_read`, `cache_write`) |
+| `gen_ai_client_cost_usd_total`    | Counter   | Estimated USD cost per provider, model and tenant |
+| `mas_llm_errors_total`            | Counter   | LLM calls that ended in an exception after any fallback chain, by `model` and `error_type` (the exception class; budget and quota refusals appear under their own names) |
 | `mas_llm_fallback_served_total`   | Counter   | Calls answered by a fallback stage |
-| `mas_retrieval_latency_seconds`   | Histogram | Vector retrieval latency         |
-| `mas_rerank_latency_seconds`      | Histogram | Reranker latency                 |
 | `mas_indexed_documents_current`   | Gauge     | Documents currently indexed      |
-| `mas_agent_steps_total`           | Counter   | Agent loop steps                 |
 | `mas_memory_writes_dropped_total` | Counter   | Post-response memory writes dropped because the background backlog (1024) was full |
-| `mas_auth_requests_total`         | Counter   | Auth requests                    |
 | `mas_usage_sink_failures_total`   | Counter   | Billed-turn reports a registered usage sink failed to accept, labelled `sink` (a lost ledger write) |
 | `mas_privacy_retention_sweeps_total` | Counter | Retention sweeps by `outcome`: `ok`, `failed` (a provider raised, expired data may remain) or `error` (the sweep itself raised); alert on anything but `ok` |
 
 This is a representative subset — see `metrics.py` for the full set
-(rerank cache hits/misses, indexing runs, plugin load/call, agent tool
-calls, feedback, etc.).
+(indexing runs, feedback, guardrails, online evaluation, HTTP RED, etc.).
+
+`mas_llm_errors_total` is counted by the tracer, not by the call paths: every
+LLM call runs inside a `chat <model>` span carrying `gen_ai.operation.name`,
+and when an exception leaves such a span `_llm_error_metric.py` increments the
+counter once (a nested LLM span leaves it to the outer one, and an embedding
+or tool span is not an LLM call). The LLM error ratio is therefore
+`mas_llm_errors_total / (mas_llm_errors_total + gen_ai_client_operation_duration_seconds_count{gen_ai_operation_name!="embeddings"})`,
+which is what the Helm chart's `BaselithcoreLlmErrorRatio` alert evaluates.
+`BaselithcoreLlmServedByFallback` divides `mas_llm_fallback_served_total` by
+the same `_count`.
+
+### Deprecated metrics (registered, never emitted)
+
+Fourteen metrics were registered for several releases without any code
+incrementing them: `mas_rerank_requests_total`, `mas_rerank_latency_seconds`,
+`mas_rerank_cache_hit_total`, `mas_rerank_cache_miss_total`,
+`mas_retrieval_latency_seconds`, `mas_llm_requests_total`,
+`mas_llm_tokens_total`, `mas_llm_latency_seconds`, `mas_plugin_load_total`,
+`mas_plugin_call_latency_seconds`, `mas_agent_steps_total`,
+`mas_agent_tool_calls_total`, `mas_auth_requests_total` and
+`mas_auth_token_validation_seconds`. The label-less ones showed up on every
+scrape as a permanent `0`. Since 1.10 they are no longer registered at import
+and are deprecated for removal in 2.0: reading the constant
+(`metrics.LLM_REQUESTS_TOTAL`, …) still works, warns with a
+`DeprecationWarning` and registers the collector on first access. Use
+`GEN_AI_OPERATION_DURATION` (its `_count`) instead of `LLM_REQUESTS_TOTAL` and
+`LLM_LATENCY_SECONDS`, and `GEN_AI_TOKEN_USAGE` instead of `LLM_TOKENS_TOTAL`.
+The others have no replacement metric; rerank and retrieval volume is counted
+by `baselith_events_total{name="rerank.requests"}` and
+`{name="retrieval.requests"}`.
 
 ### Multiprocess mode
 
@@ -611,11 +676,14 @@ With several uvicorn workers (`PROMETHEUS_MULTIPROC_DIR` set) every process
 writes its metrics to mmap files in that directory and `/metrics` aggregates
 them. `metrics.py` creates the directory before the first metric exists, and
 `_multiproc.py` keeps it tidy: `clear_stale_multiprocess_files()` removes the
-previous run's files (main process only, never the caller's own),
+previous run's files (main process only, never the caller's own, and only files
+named the way `prometheus_client` names them, such as `counter_12.db` or
+`gauge_livesum_12.db`: any other file in the directory, `.db` or not, is left alone),
 `reap_dead_worker_gauges()` drops the `live*` gauge files of workers that no
 longer run (called by the lifespan of each starting worker), and counters and
 histograms of dead workers are deliberately kept. `http_requests_in_progress`
-uses `multiprocess_mode="livesum"`. Operator-facing detail:
+uses `multiprocess_mode="livesum"`. The [runtime state gauges](#runtime-state-gauges)
+are not part of this mode. Operator-facing detail:
 [Observability › Metrics](../advanced/observability.md).
 
 ### Guardrail metrics
@@ -666,6 +734,55 @@ A sustained non-zero `rate(mas_eval_online_failures_total{stage="fleet"}[10m])`
 means the fleet monitor cannot reach Redis and is announcing nothing. A sustained non-zero `rate(mas_eval_online_dropped_total[5m])` means
 `EVAL_ONLINE_QUEUE_SIZE`/`EVAL_ONLINE_WORKERS` are too small for the sample
 rate (or the judge is slow).
+
+### Runtime state gauges
+
+State that other subsystems already keep, exported by one custom collector that
+reads it **when Prometheus scrapes**: no timer, no background task, no value
+kept between scrapes, nothing running when nobody asks. The collector
+(`_RuntimeStatsCollector` in `metrics.py`) is registered at import and declares
+no fixed names, so registering it reads nothing; the code it calls
+(`_runtime_stats.py`) is imported on the first scrape and is not on the startup
+path.
+
+A scrape is passive. Each source is looked up in the modules the process has
+already imported and skipped when absent, so a scrape never imports psycopg,
+opens a pool or touches the network; a source that fails costs its own series
+for that scrape and nothing else. Every label is a fixed or operator-chosen
+name, never a tenant, user or run id.
+
+| Series | Labels | Meaning |
+| ------ | ------ | ------- |
+| `baselith_db_pool_size` | `pool` | Connections the database pool holds, idle or lent out |
+| `baselith_db_pool_in_use` | `pool` | Connections not idle: lent out, or being opened |
+| `baselith_db_pool_waiting` | `pool` | Requests queued for a connection right now |
+| `baselith_db_pool_max_size` | `pool` | Configured ceiling (`DB_POOL_MAX_SIZE`) |
+| `baselith_circuit_breaker_state` | `breaker` | `0` closed, `1` half-open, `2` open |
+| `baselith_event_bridge_queued` | `bridge` | Events in a routed bridge's outbound queue, not yet appended |
+| `baselith_event_bridge_oldest_queued_age_seconds` | `bridge` | Seconds the head of that queue has waited; `0` when empty |
+| `baselith_event_bridge_healthy` | `bridge` | `1` while the bridge runs without append or consume failures |
+
+`pool` is `primary`, `primary_async`, `replica` or `replica_async` and only
+pools that were built appear; `breaker` is a `get_circuit_breaker` name;
+`bridge` is the name a routed bridge was registered under. A process with no
+pool, breaker or bridge exports no series for it. Detail per subsystem:
+[Database](db.md#pool-observability),
+[Resilience](resilience.md#metrics-and-monitoring),
+[Events](events.md).
+
+The webhook outbox backlog is a plain gauge rather than a scrape-time read,
+because it takes a `COUNT` on the database: the relay publishes
+`baselith_webhook_outbox_rows{state}` (see
+[Webhooks](webhooks.md#transactional-outbox-webhook_outbox_enabled)), and it
+is served under `PROMETHEUS_MULTIPROC_DIR` too.
+
+!!! warning "Not served under `PROMETHEUS_MULTIPROC_DIR`"
+    With several workers `/metrics` serves a registry rebuilt from the workers'
+    files, which has no place for a collector that reads live in-process state
+    (the `process_*` series are absent there for the same reason). A scrape
+    that landed on one worker would report that worker's pool alone, and the
+    value would change with whichever worker answered, so the series are left
+    out rather than served misleadingly.
 
 ### Update-notice metric
 
@@ -725,6 +842,14 @@ that arrive together share one transaction and one `fsync`
 (`AUDIT_BATCH_SIZE`, `AUDIT_BATCH_LINGER_MS`, `AUDIT_QUEUE_SIZE`, with back-pressure
 when the queue is full); see [Group commit](audit-trail.md#group-commit).
 
+Each group commit brings the truncation checkpoint up to the chain
+(`reconcile` in `baselith/core/observability/audit_checkpoint.py`), which starts by
+reading the chain's bounds. They are read with two scalar subqueries,
+`(SELECT MIN(seq) FROM audit_log)` and `(SELECT MAX(seq) FROM audit_log)`, each
+an index seek. A single `SELECT MIN(seq), MAX(seq)` returns the same two numbers,
+but SQLite answers it by scanning the table: measured on 300,000 rows in an
+in-memory SQLite, the read went from 5.5 ms to 0.005 ms per group commit.
+
 The tool path has three members of `AuditEventType`. `TOOL_INVOKE`
 (`tool.invoke`) and `TOOL_BLOCKED` (`tool.blocked`) are written by the
 orchestration enforcement chokepoint, one per gated tool call.
@@ -736,7 +861,10 @@ is `tool_hooks.args`, `success` says whether the views are granted and
 the request during which the grant happened to be resolved did not decide
 it, so the registry builds the `AuditEvent` itself with `user_id="system"`
 and no tenant and hands it to `AuditLogger.log_event`, which does not fill
-in the request-bound identity the way `log` does. The full list of events
+in the request-bound identity the way `log` does. A run has two:
+`RUN_CANCEL` (`run.cancel`) and `RUN_MESSAGE` (`run.message`), one per request to
+stop it or to [tell it something](orchestration.md#a-message-from-the-user), refused
+ones included; the message's id and length are recorded, its text is not. The full list of events
 and their sources is in
 [Audit Trail › What gets recorded](audit-trail.md#what-gets-recorded).
 
@@ -886,7 +1014,9 @@ of 17 µs on an ordinary line, 20 µs instead of 320 µs on a traceback. The
 keyword test is a lowercase substring match, which equals the regexes'
 case-insensitive match only for ASCII text (`re.IGNORECASE` also folds `ſ`, `ı`
 and the Kelvin sign onto ASCII letters), so a string with any non-ASCII
-character always takes every pass.
+character always takes every pass. The keyword and prefix tests are a plain loop
+over the needles rather than `any()` over a generator expression: the result is
+the same, and a record that holds no secret spends less on the test itself.
 
 | Form in the message | Logged as |
 |---|---|
@@ -949,6 +1079,13 @@ userinfo from a connection string, including a username-only token
 everything up to the authority's last `@`, for scheme-relative URLs
 (`//user:pw@host`) as well. Anything that is not a `str` comes back as
 `[REDACTED]`.
+
+Text that arrives from outside the process is escaped before it is logged by
+`sanitize_log_value` (`baselith/core/utils/logsafe.py`, see
+[Security › Log Injection](../advanced/security.md#log-injection-untrusted-values-in-log-lines)).
+A value whose characters are all printable once the newline family is escaped,
+which is nearly every value, is returned as it is; only a value that holds a
+non-printable character is rebuilt character by character.
 
 ## URL masking
 

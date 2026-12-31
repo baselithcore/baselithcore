@@ -106,10 +106,18 @@ class TestSearchKnowledgeBase:
         self, embedder: Any
     ) -> None:
         """Forwarding the literal would search a collection called "default"."""
+        from baselith.core.config.knowledge import KnowledgeApiConfig
+
         search = AsyncMock(return_value=[])
-        with patch(
-            "baselith.core.services.vectorstore.service.get_vectorstore_service",
-            return_value=_store(search=search),
+        with (
+            patch(
+                "baselith.core.services.vectorstore.service.get_vectorstore_service",
+                return_value=_store(search=search),
+            ),
+            patch(
+                "baselith.core.config.knowledge.get_knowledge_config",
+                return_value=KnowledgeApiConfig(KNOWLEDGE_COLLECTIONS="notes"),
+            ),
         ):
             await _builtin_tools.search_knowledge_base("q")
             await _builtin_tools.search_knowledge_base("q", collection="notes")

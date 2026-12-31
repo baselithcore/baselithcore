@@ -81,6 +81,10 @@ jobs:
       TRUSTED_HOSTS: '["127.0.0.1","localhost"]'
       BASELITH_API_KEY: perf-smoke-key
       API_KEYS_USER: '["perf-smoke-key"]'
+      # Every Locust user shares that one key, and the default is 60 requests a
+      # minute per key: the run would measure 429s. Same value as
+      # benchmarks/http_bench.py - the limiter still runs, it never refuses.
+      RATE_LIMIT_USER_PER_MINUTE: "1000000000"
       # Chat goes through the real OpenAI provider path to the stub below.
       LLM_PROVIDER: openai
       LLM_API_KEY: perf-smoke-stub
@@ -95,7 +99,10 @@ jobs:
           python-version: "3.12"
           cache: pip
       - name: Install
-        run: pip install -e ".[load]"
+        # qdrant: only the search is stood in for. The service around it still
+        # builds its Qdrant client, and without the package every chat answers
+        # 200 with an error text and never reaches the model.
+        run: pip install -e ".[load,qdrant]"
       - name: Apply migrations
         # The app also migrates at boot, but doing it here fails the job on a
         # broken migration instead of leaving a backend that answers /health

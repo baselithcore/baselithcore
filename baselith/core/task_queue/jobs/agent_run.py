@@ -9,6 +9,11 @@ request on a worker, tracks its lifecycle in the TaskTracker (poll via
 of polling. Webhook delivery is best-effort — a webhook outage never fails
 a finished run.
 
+A run that pauses for human approval is neither: the job records the status
+``awaiting_approval`` (its result carries ``run_id`` and ``pending_approval``)
+and emits ``agent.awaiting_approval``. ``agent.completed`` keeps meaning the
+run produced its answer.
+
 Failure is terminal only on the last attempt. The scheduler enqueues with
 RQ ``Retry`` (``TASK_QUEUE_DEFAULT_RETRY_COUNT``), so an attempt that raises
 while the job still has ``retries_left`` is recorded as the non-terminal
@@ -29,6 +34,11 @@ before (or instead of) an RQ retry. The run carries a completion notifier
 :func:`notify_resumed_run`: the TaskTracker and the terminal webhook are
 updated exactly as a normal completion would. Delivery is at-least-once — a
 later RQ retry of the same job returns the recorded answer and notifies again.
+
+A failure is reported only when nothing will run the job again: neither RQ
+(:func:`_failure_is_final`) nor the recovery sweep. A job whose process was
+killed cannot say so itself, see
+:mod:`baselith.core.task_queue.jobs.agent_run_death`.
 """
 
 from __future__ import annotations
@@ -37,15 +47,20 @@ import asyncio
 from typing import Any
 
 from rq import get_current_job
+from rq.exceptions import NoSuchJobError
+from rq.job import Job, JobStatus
 
 from baselith.core.context import get_current_tenant_id
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.run_completion import COMPLETION_NOTIFY_KEY
+from baselith.core.task_queue.job_loop import job_loop
 
 logger = get_logger(__name__)
 
 AGENT_COMPLETED_EVENT = "agent.completed"
 AGENT_FAILED_EVENT = "agent.failed"
+#: The run paused for human approval: not a completion, not a failure.
+AGENT_AWAITING_APPROVAL_EVENT = "agent.awaiting_approval"
 
 
 def _get_tracker() -> Any:
@@ -77,20 +92,61 @@ def agent_job_run_id(job_id: str) -> str:
     return derive_run_id("agent-job", job_id)
 
 
+def _failure_is_final(tracker: Any, task_id: str) -> bool:
+    """Whether a failure found outside the job is the last word on it.
+
+    It is not when the task already ended (completed, cancelled), nor while RQ
+    holds another attempt: that attempt resumes the run and reports the outcome.
+    """
+    if tracker.is_over(task_id):
+        return False
+    from baselith.core.task_queue import get_queue_redis_connection
+
+    try:
+        job = Job.fetch(task_id, connection=get_queue_redis_connection())
+    except NoSuchJobError:
+        return True
+    # A tuple: older rq returns a plain string, equal to the member but not
+    # found in a set of them.
+    return job.get_status(refresh=False) not in (
+        JobStatus.QUEUED,
+        JobStatus.SCHEDULED,
+        JobStatus.DEFERRED,
+        JobStatus.STARTED,
+    )
+
+
+async def report_failed_run(tracker: Any, task_id: str, error: str) -> None:
+    """Mark the task failed and emit the terminal webhook."""
+    await asyncio.to_thread(tracker.mark_failed, task_id, error)
+    await _emit(AGENT_FAILED_EVENT, {"task_id": task_id, "error": error})
+
+
 async def notify_resumed_run(spec: dict[str, Any], result: dict[str, Any]) -> None:
-    """Report a run the recovery sweep finished on behalf of a dead job.
+    """Report a run the recovery sweep finished, or gave up on, for a dead job.
 
     Registered as the ``task_queue.agent_run`` completion notifier (see
     :mod:`baselith.core.orchestration.run_completion`).
     """
     task_id = str(spec.get("task_id", ""))
-    if not task_id or result.get("awaiting_approval"):
-        return  # not terminal: the approval resume finishes it later
+    if not task_id:
+        return
     tracker = _get_tracker()
+    if result.get("awaiting_approval"):
+        # Not terminal: the approval resume finishes it later.
+        paused = _pause_payload(
+            str(result.get("response", "")),
+            dict(result.get("metadata") or {}),
+            result.get("run_id"),
+            result.get("pending_approval"),
+        )
+        await asyncio.to_thread(_mark_awaiting_approval, tracker, task_id, paused)
+        await _emit(AGENT_AWAITING_APPROVAL_EVENT, {"task_id": task_id, **paused})
+        return
     if result.get("error"):
-        error = str(result.get("response", "agent run failed"))
-        await asyncio.to_thread(tracker.mark_failed, task_id, error)
-        await _emit(AGENT_FAILED_EVENT, {"task_id": task_id, "error": error})
+        if await asyncio.to_thread(_failure_is_final, tracker, task_id):
+            error = str(result.get("response", "agent run failed"))
+            await report_failed_run(tracker, task_id, error)
         return
     payload = {
         "answer": result.get("response", ""),
@@ -103,6 +159,33 @@ async def notify_resumed_run(spec: dict[str, Any], result: dict[str, Any]) -> No
         message="Agent run completed (resumed by recovery)",
     )
     await _emit(AGENT_COMPLETED_EVENT, {"task_id": task_id, **payload})
+
+
+def _pause_payload(
+    answer: str, metadata: dict[str, Any], run_id: Any, pending: Any
+) -> dict[str, Any]:
+    """The task result of a run paused for approval (the answer is the notice)."""
+    return {
+        "answer": answer,
+        "metadata": metadata,
+        "awaiting_approval": True,
+        "run_id": str(run_id) if run_id is not None else None,
+        "pending_approval": dict(pending) if isinstance(pending, dict) else None,
+    }
+
+
+def _mark_awaiting_approval(
+    tracker: Any, task_id: str, payload: dict[str, Any]
+) -> None:
+    """Record the paused run on the job: ``awaiting_approval``, with its run id."""
+    from baselith.core.task_queue.status import TaskStatus
+
+    tracker.set_status(
+        task_id,
+        TaskStatus.AWAITING_APPROVAL,
+        message=f"Agent run {payload.get('run_id')} is awaiting approval",
+        result=payload,
+    )
 
 
 async def _emit(event: str, data: dict[str, Any]) -> None:
@@ -172,6 +255,13 @@ def run_agent_task(
                 }
             },
         )
+        if getattr(response, "awaiting_approval", False) is True:
+            return _pause_payload(
+                response.answer,
+                dict(response.metadata or {}),
+                response.run_id,
+                response.pending_approval,
+            )
         return {
             "answer": response.answer,
             "metadata": dict(response.metadata or {}),
@@ -188,25 +278,50 @@ def run_agent_task(
                     AGENT_FAILED_EVENT, {"task_id": job_id, "error": str(exc)}
                 )
             raise
-        await _notify(AGENT_COMPLETED_EVENT, {"task_id": job_id, **payload})
+        paused = payload.get("awaiting_approval") is True
+        event = AGENT_AWAITING_APPROVAL_EVENT if paused else AGENT_COMPLETED_EVENT
+        await _notify(event, {"task_id": job_id, **payload})
         return payload
 
-    try:
-        result = asyncio.run(_run_and_notify())
-    except Exception as exc:
-        if retries_left:
-            tracker.mark_retrying(job_id, str(exc), retries_left)
+    with job_loop() as runner:
+        try:
+            result = runner.run(_run_and_notify())
+        except Exception as exc:
+            if retries_left:
+                tracker.mark_retrying(job_id, str(exc), retries_left)
+            else:
+                tracker.mark_failed(job_id, str(exc))
+            raise
+        if result.get("awaiting_approval") is True:
+            _mark_awaiting_approval(tracker, job_id, result)
         else:
-            tracker.mark_failed(job_id, str(exc))
-        raise
-    tracker.mark_completed(job_id, result=result, message="Agent run completed")
+            tracker.mark_completed(job_id, result=result, message="Agent run completed")
+        # The result is out; what the run left in the background needs this loop.
+        _finish_learning(runner)
     return result
 
 
+def _finish_learning(runner: asyncio.Runner) -> None:
+    """Let the message of this run be read for user memories before the loop closes."""
+    from baselith.core.config.memory import get_user_memory_config
+
+    config = get_user_memory_config()
+    if not config.enabled:
+        return
+    from baselith.core.services.user_memory.background import drain_learning
+
+    try:
+        runner.run(drain_learning(config.timeout_seconds))
+    except Exception as exc:  # the job itself succeeded
+        logger.warning("user_memory_drain_failed: %s", type(exc).__name__)
+
+
 __all__ = [
+    "AGENT_AWAITING_APPROVAL_EVENT",
     "AGENT_COMPLETED_EVENT",
     "AGENT_FAILED_EVENT",
     "agent_job_run_id",
     "notify_resumed_run",
+    "report_failed_run",
     "run_agent_task",
 ]

@@ -191,17 +191,37 @@ def test_an_ollama_deployment_loads_no_other_provider_sdk_at_startup() -> None:
     )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "sentry_sdk.init() auto-enables its OpenAI and Anthropic integrations, which "
-        "import both SDKs on a deployment that uses neither (~2 400 modules, ~90 MiB). "
-        "Disable the LLM-SDK integrations in baselith.core.observability.sentry."
-    ),
-)
 def test_configuring_sentry_does_not_pull_in_provider_sdks() -> None:
     """Error tracking must not decide which model providers are loaded."""
     result = _started_app(SENTRY_DSN="https://key@o0.ingest.sentry.io/1")
 
     held = [m for m in FORBIDDEN_AFTER_LIFESPAN if m in result["heavy_loaded"]]  # type: ignore[operator]
     assert not held, f"SENTRY_DSN set on an Ollama deployment loaded {held}"
+
+
+def test_blind_selection_loads_on_first_use_not_with_the_evaluation_package() -> None:
+    """The app imports the evaluation package at startup; it judges nothing then.
+
+    Blind selection brings the prompt catalog and the typed-generation stack
+    (49 modules when it was imported by the package itself), which a process
+    that only samples flows never needs.
+    """
+    module = "baselith.core.evaluation.blind_selection"
+    probe = (
+        "import sys\n"
+        "import baselith.core.evaluation as evaluation\n"
+        f"print({module!r} in sys.modules)\n"
+        "evaluation.select_blind, evaluation.BlindChoice, evaluation.DecidedBy\n"
+        f"print({module!r} in sys.modules)\n"
+        "print('select_blind' in dir(evaluation))\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        text=True,
+        cwd=REPO_ROOT,
+        timeout=120,
+        check=True,
+    )
+
+    assert result.stdout.split() == ["False", "True", "True"]

@@ -1,7 +1,8 @@
 """Redis primitives behind :class:`baselith.core.middleware.idempotency.IdempotencyMiddleware`.
 
 Extracted to keep the middleware module under the 500-line cap. Holds the
-atomic replay-or-lock step, the in-flight lock keep-alive, and the unverified
+atomic replay-or-lock step, the in-flight lock keep-alive, the pause taken while
+Redis is down, and the unverified
 ``exp`` reader the replay TTL is capped with; the middleware itself owns key derivation, capture and store.
 """
 
@@ -9,8 +10,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import time
 from typing import Any
 
+from baselith.core.middleware._quiet_log import warn_at_most_once_a_minute
+from baselith.core.middleware._sliding_window import CIRCUIT_OPEN_SECONDS
 from baselith.core.observability.logging import get_logger
 from baselith.core.utils import jsoncodec
 
@@ -20,6 +24,11 @@ logger = get_logger(__name__)
 #: cannot block a key for long; :func:`keep_lock_alive` re-arms it every third
 #: of that while the handler runs.
 MAX_LOCK_TTL = 300
+
+#: Consecutive storage failures before :class:`StoreOutage` pauses the asking. More
+#: than one, unlike the rate limiter: a request that skips this layer may execute a
+#: duplicate, so a single dropped connection must not switch the protection off.
+FAILURES_TO_PAUSE = 3
 
 # Atomic replay-or-lock step, ONE round trip: hand back the stored response if
 # there is one, otherwise claim the in-flight lock (SET NX EX). This used to be
@@ -95,6 +104,42 @@ async def keep_lock_alive(redis: Any, lock_key: str, lock_ttl: int) -> None:
             logger.debug("idempotency_lock_refresh_failed: %s", type(exc).__name__)
 
 
+class StoreOutage:
+    """Leaves a dead Redis alone for a few seconds instead of asking every time.
+
+    The layer is fail-open, but learning that Redis is gone costs a request its
+    whole connect timeout. After :data:`FAILURES_TO_PAUSE` failures in a row the
+    store is not asked for ``CIRCUIT_OPEN_SECONDS``; the next request then tries
+    again, and one more failure starts another pause.
+    """
+
+    def __init__(self) -> None:
+        self._failures = 0
+        self._retry_at = 0.0
+
+    @property
+    def pausing(self) -> bool:
+        """Whether the store should not be asked right now."""
+        return time.monotonic() < self._retry_at
+
+    def failed(self, exc: Exception) -> None:
+        """Count a failure; from the third in a row, pause the asking."""
+        self._failures += 1
+        warn_at_most_once_a_minute(
+            logger,
+            "idempotency_redis_down",
+            "Idempotency store unreachable (%s): keyed requests run without "
+            "duplicate protection",
+            type(exc).__name__,
+        )
+        if self._failures >= FAILURES_TO_PAUSE:
+            self._retry_at = time.monotonic() + CIRCUIT_OPEN_SECONDS
+
+    def over(self) -> None:
+        """The store answered: start counting afresh."""
+        self._failures = 0
+
+
 def jwt_exp(token: str) -> float | None:
     """Read the ``exp`` claim of a compact JWS without verifying it.
 
@@ -118,8 +163,10 @@ def jwt_exp(token: str) -> float | None:
 
 
 __all__ = [
+    "FAILURES_TO_PAUSE",
     "MAX_LOCK_TTL",
     "REPLAY_OR_LOCK_LUA",
+    "StoreOutage",
     "jwt_exp",
     "keep_lock_alive",
     "replay_or_lock",

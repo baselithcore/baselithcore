@@ -50,6 +50,17 @@ def _queue(name="documents"):
     return types.SimpleNamespace(name=name)
 
 
+class TestExecutionRecord:
+    """rq 3 calls ``perform_job(job, queue, execution)``; rq 2 passes two."""
+
+    @pytest.mark.parametrize("extra", [(), ("execution-record",)])
+    def test_it_reaches_rq_untouched(self, worker, extra):
+        job, queue = _job(), _queue()
+        with patch.object(Worker, "perform_job", return_value=True) as base:
+            assert worker.perform_job(job, queue, *extra) is True
+        base.assert_called_once_with(job, queue, *extra)
+
+
 class TestConsumerSpan:
     def test_a_consumer_span_wraps_the_job(self, worker, otel_sdk):
         exporter, _provider = otel_sdk

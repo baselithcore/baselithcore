@@ -42,8 +42,12 @@ def sanitize_log_value(value: object, *, max_length: int = DEFAULT_MAX_LENGTH) -
     stripped = stripped.replace("\r", "\\x0d")
     # Everything else non-printable (NUL, ANSI escapes, unicode line separators)
     # is escaped generically so the evidence survives in the log line.
-    escaped = "".join(
-        char if char.isprintable() else _escape(char) for char in stripped
+    # Nearly every value is already clean, and asking the whole string is far
+    # cheaper than walking it one character at a time to find that out.
+    escaped = (
+        stripped
+        if stripped.isprintable()
+        else "".join(char if char.isprintable() else _escape(char) for char in stripped)
     )
     limit = max(1, max_length)
     if len(escaped) <= limit:

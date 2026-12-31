@@ -20,7 +20,9 @@ where no LLM provider is reachable, so chat failures do not swamp the run.
 
 Chat needs a model. The scheduled smoke run gives it a deterministic one - the
 stub in ``benchmarks/fake_llm.py`` behind ``python -m benchmarks.serve`` - so
-the numbers are the framework's, not a provider's. Locally::
+the numbers are the framework's, not a provider's. Locally (``benchmarks.serve``
+also needs the ``qdrant`` extra, and ``RATE_LIMIT_USER_PER_MINUTE`` raised: every
+simulated user shares one API key)::
 
     python -m benchmarks.fake_llm --port 8099 &
     LLM_PROVIDER=openai LLM_API_KEY=x LLM_API_BASE=http://127.0.0.1:8099/v1 \
@@ -52,6 +54,10 @@ _SKIP_CHAT = os.getenv("BASELITH_PERF_SKIP_CHAT", "").strip().lower() in {
     "yes",
 }
 
+# A turn whose retrieval failed is still a 200: the API answers with this text.
+# Counted as a success, a run in which no chat ever reached the model looks fast.
+_ERROR_ANSWER = "An error occurred"
+
 
 class BaselithUser(HttpUser):
     """A synthetic API client mixing health, chat, and feedback traffic."""
@@ -74,7 +80,7 @@ class BaselithUser(HttpUser):
     def chat(self) -> None:
         if _SKIP_CHAT:
             return
-        self.client.post(
+        with self.client.post(
             f"{_API_PREFIX}/chat",
             json={
                 # Unique, so it misses the answer caches and costs a model call.
@@ -82,8 +88,12 @@ class BaselithUser(HttpUser):
                 "conversation_id": self._conversation_id,
             },
             headers=self._headers,
+            catch_response=True,
             name="POST /chat",
-        )
+        ) as response:
+            # Any other status keeps Locust's own verdict.
+            if response.status_code == 200 and _ERROR_ANSWER in response.text:
+                response.failure("the answer is an error message")
 
     @task(5)
     def chat_stream(self) -> None:
@@ -93,6 +103,7 @@ class BaselithUser(HttpUser):
         started = time.perf_counter()
         ttft_ms: float | None = None
         finished = False
+        failed_answer = False
         with self.client.post(
             f"{_API_PREFIX}/chat/stream",
             json={
@@ -107,6 +118,7 @@ class BaselithUser(HttpUser):
             try:
                 for raw in response.iter_lines():
                     line = raw.decode("utf-8", "replace") if raw else ""
+                    failed_answer = failed_answer or _ERROR_ANSWER in line
                     if "[DONE]" in line:
                         finished = True
                     elif ttft_ms is None and line.startswith("data:"):
@@ -119,6 +131,9 @@ class BaselithUser(HttpUser):
             response.request_meta["response_time"] = (
                 time.perf_counter() - started
             ) * 1000
+            if failed_answer:
+                response.failure("the answer is an error message")
+                return
             if response.status_code == 200 and ttft_ms is not None and finished:
                 response.success()
             else:

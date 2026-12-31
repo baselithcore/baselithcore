@@ -77,11 +77,13 @@ A2A_RATE_LIMIT_WINDOW_SECONDS = 60
 #: bounded. ``0`` disables the cap.
 DEFAULT_A2A_MAX_BODY_BYTES = 1024 * 1024
 
-# Server-error range (-32099..-32000) codes for the two guards. The values
-# already taken by baselith.core.a2a.protocol.ErrorCode are avoided so a peer can tell
-# a throttle apart from a task lookup failure.
+# Server-error range (-32099..-32000) codes for the perimeter guards. The values
+# taken by baselith.core.a2a.protocol.ErrorCode are avoided so a peer can tell
+# a throttle or a refusal apart from a task lookup failure. The unauthorized
+# code used to be -32001, which the specification assigns to task-not-found.
 A2A_ERROR_RATE_LIMITED = -32008
 A2A_ERROR_PAYLOAD_TOO_LARGE = -32009
+A2A_ERROR_UNAUTHORIZED = -32010
 A2A_ERROR_AGENT_UNAVAILABLE = -32000
 
 
@@ -241,6 +243,7 @@ __all__ = [
     "A2A_ERROR_AGENT_UNAVAILABLE",
     "A2A_ERROR_PAYLOAD_TOO_LARGE",
     "A2A_ERROR_RATE_LIMITED",
+    "A2A_ERROR_UNAUTHORIZED",
     "A2A_RATE_LIMIT_WINDOW_SECONDS",
     "DEFAULT_A2A_MAX_BODY_BYTES",
     "DEFAULT_A2A_RATE_LIMIT_PER_MINUTE",

@@ -64,6 +64,10 @@ BLOCKER_TEXT: dict[ApplyBlocker, str] = {
     "checkout: the core is updated by hand here.",
     ApplyBlocker.CORE_TOO_OLD: "The installed core is older than the release "
     "allows to upgrade from: install an intermediate release first.",
+    ApplyBlocker.COMPOSE_UNCONFIGURED: "The Docker Compose updater is not fully "
+    "configured (UPDATE_APPLY_COMPOSE_*).",
+    ApplyBlocker.DIGEST_UNAVAILABLE: "The signed release names no container image "
+    "digest: follow the upgrade instructions.",
     ApplyBlocker.RUN_ACTIVE: "Another run is in progress.",
 }
 

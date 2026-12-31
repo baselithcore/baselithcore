@@ -8,7 +8,16 @@ and can degrade output by making the model second-guess settled reasoning.
 This module maps a coarse *effort level* (or an explicit token budget) onto a
 provider thinking configuration. It is opt-in: callers pass ``effort=`` or
 ``thinking_budget=`` through to a provider; when neither is given, nothing is
-applied and behaviour is unchanged.
+sent and the **provider default** applies — which on the 5.x Claude families
+is adaptive thinking at the family's default effort, not "no thinking".
+
+An explicit ``effort="off"`` is different from passing nothing. Where omitting
+``thinking`` already means no thinking (Opus 4.8/4.7 and older), it still
+sends nothing. Where omission means "think" (the 5.x families, flagged
+``thinking_on_by_default``) it sends the minimal legal configuration instead:
+no ``thinking`` param and ``output_config.effort = "low"``. Those families
+reject ``{"type": "disabled"}`` (or, on Sonnet 5.5, accept only a
+``between_tools`` form with constraints), so the lowest tier is the floor.
 
 Which *shape* that configuration takes is now a per-family question, answered
 by :mod:`baselith.core.services.llm.model_capabilities`: the newest Claude families
@@ -82,7 +91,8 @@ class ThinkingPlan:
         max_tokens: Visible-output cap, grown to leave answer head-room above
             a legacy thinking budget.
         effort: The resolved tier, when the caller asked by tier rather than
-            by raw budget.
+            by raw budget. :attr:`EffortLevel.OFF` on a disabled plan records
+            an *explicit* off request, as opposed to no request at all.
     """
 
     enabled: bool
@@ -102,7 +112,9 @@ class ThinkingPlan:
             ``thinking: {"type": "adaptive"}`` (+ ``output_config.effort``) or
             the legacy ``{"type": "enabled", "budget_tokens": N}`` with the
             neutral ``temperature`` that form requires. Never a temperature on
-            a family that rejects sampling parameters.
+            a family that rejects sampling parameters. An explicit off on a
+            family that thinks by default renders ``output_config.effort =
+            "low"`` and no ``thinking`` key.
         """
         # ``resolve_thinking`` grows ``max_tokens`` to leave answer head-room
         # above the budget, with no idea which model it is for; a family with a
@@ -110,10 +122,18 @@ class ThinkingPlan:
         kwargs: dict[str, Any] = {
             "max_tokens": clamp_max_tokens(model, self.max_tokens)
         }
+        caps = capabilities_for(model)
         if not self.enabled:
+            if self.effort is EffortLevel.OFF and caps.thinking_on_by_default:
+                # Sending nothing here would run adaptive thinking at the
+                # family's default effort (medium or high) — an "off" call
+                # thinking harder than a "low" one. ``disabled`` is a 400 on
+                # these families, so the lowest tier is the floor.
+                tier = clamp_effort(model, EffortLevel.LOW.value)
+                if tier is not None:
+                    kwargs["output_config"] = {"effort": tier}
             return kwargs
 
-        caps = capabilities_for(model)
         if caps.thinking_mode is ThinkingMode.NONE:
             return kwargs
 
@@ -184,6 +204,39 @@ def effort_for_category(task_category: str | None) -> EffortLevel | None:
     return DEFAULT_EFFORT_BY_TASK_CATEGORY.get(task_category.strip().lower())
 
 
+def resolve_effort(
+    config: object, effort: str | None, task_category: str | None
+) -> str | None:
+    """The effort tier a call should carry to its provider: one rule, every path.
+
+    An explicit *effort* always wins. Otherwise, when
+    ``LLMConfig.thinking_enabled`` is set, the tier is derived from
+    *task_category*. The text, structured, message and streaming paths of
+    :class:`~baselith.core.services.llm.service.LLMService` all resolve through
+    here, so the same call cannot think harder on one path than on another.
+
+    Only a real ``True`` enables the derivation: a test double whose every
+    attribute answers truthily must not switch a feature on.
+
+    Args:
+        config: The service's ``LLMConfig`` (read for ``thinking_enabled``).
+        effort: The caller's tier, if any (``off``/``low``/.../``max``).
+        task_category: The caller's task category hint, if any.
+
+    Returns:
+        The tier to send, or ``None`` when the call carries no request for one
+        (no ``effort`` kwarg reaches the provider, so its default applies — on
+        the 5.x Claude families that default is adaptive thinking). A category
+        that maps to OFF returns ``"off"``, never ``None``: the provider
+        renders an explicit off as the minimal thinking its family allows,
+        where dropping the kwarg would think at the family's default effort.
+    """
+    if effort is not None or getattr(config, "thinking_enabled", False) is not True:
+        return effort
+    derived = effort_for_category(task_category)
+    return str(derived.value) if derived is not None else None
+
+
 def budget_for_effort(level: EffortLevel) -> int:
     """Return the thinking token budget for a tier (0 when off)."""
     return _EFFORT_BUDGETS[level]
@@ -216,9 +269,11 @@ def resolve_thinking(
         max_tokens: The caller's requested visible-output budget.
 
     Returns:
-        ThinkingPlan: ``enabled=False`` (no thinking) when no budget resolves,
-        otherwise a plan whose ``max_tokens`` is grown to leave answer head-room
-        above the thinking budget.
+        ThinkingPlan: ``enabled=False`` when no budget resolves (its ``effort``
+        is :attr:`EffortLevel.OFF` when the caller asked for off explicitly,
+        ``None`` when they asked for nothing), otherwise a plan whose
+        ``max_tokens`` is grown to leave answer head-room above the thinking
+        budget.
     """
     budget = 0
     level = _coerce_effort(effort)
@@ -232,7 +287,12 @@ def resolve_thinking(
         budget = budget_for_effort(level)
 
     if budget <= 0:
-        return ThinkingPlan(enabled=False, budget_tokens=0, max_tokens=max_tokens)
+        return ThinkingPlan(
+            enabled=False,
+            budget_tokens=0,
+            max_tokens=max_tokens,
+            effort=EffortLevel.OFF if level is EffortLevel.OFF else None,
+        )
 
     required = budget + _ANSWER_HEADROOM_TOKENS
     return ThinkingPlan(

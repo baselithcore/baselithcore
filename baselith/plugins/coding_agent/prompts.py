@@ -43,17 +43,24 @@ _LT = r"(?:<|&lt;|&#0*60;|&#x0*3c;)"
 _GT = r"(?:>|&gt;|&#0*62;|&#x0*3e;)"
 _WORD = _IN.join("data")
 #: Anything that reads as a fence marker in :func:`_view`: three or more brackets, whatever the
-#: case, spacing, lookalike characters, HTML entities, hidden characters or line breaks.
+#: case, spacing, lookalike characters, HTML entities, hidden characters or line breaks. A run of
+#: brackets that is no marker matches too, without ``mark``: consumed whole, it is read once and
+#: not again from each of its brackets, which took time quadratic in its length.
 _FENCE_OPEN = re.compile(
-    rf"{_LT}(?:{_GAP}{_LT}){{2,}}{_GAP}{_WORD}(?![a-z0-9_])", re.IGNORECASE
+    rf"(?P<mark>{_LT}(?:{_GAP}{_LT}){{2,}}+{_GAP}{_WORD}(?![a-z0-9_]))|{_LT}(?:{_GAP}{_LT})*+",
+    re.IGNORECASE,
 )
 _FENCE_CLOSE = re.compile(
-    rf"(?<![a-z0-9_]){_WORD}{_GAP}{_GT}(?:{_GAP}{_GT}){{2,}}", re.IGNORECASE
+    rf"(?P<mark>(?<![a-z0-9_]){_WORD}{_GAP}{_GT}(?:{_GAP}{_GT}){{2,}})", re.IGNORECASE
 )
 #: Brackets at the very start or end of the data: next to the real fence they would make
 #: ``<<<DATA`` + ``>>>`` read as a close, or ``<<<`` + ``DATA>>>`` as an open.
-_EDGE_OPEN = re.compile(rf"(?:{_LT}{_GAP}){{3,}}\Z", re.IGNORECASE)
-_EDGE_CLOSE = re.compile(rf"\A{_GAP}{_GT}(?:{_GAP}{_GT}){{2,}}", re.IGNORECASE)
+_EDGE_OPEN = re.compile(
+    rf"(?P<mark>(?:{_LT}{_GAP}){{3,}}+\Z)|(?:{_LT}{_GAP})++", re.IGNORECASE
+)
+_EDGE_CLOSE = re.compile(
+    rf"\A(?P<mark>{_GAP}{_GT}(?:{_GAP}{_GT}){{2,}})", re.IGNORECASE
+)
 #: The longest file name, language or other label quoted inline in a prompt.
 LABEL_CHARS = 200
 
@@ -73,7 +80,7 @@ def _view(text: str) -> str:
 def defuse(text: str) -> str:
     """``text`` with every spelling of a fence marker replaced by :data:`DEFUSED`."""
     for pattern in (_FENCE_OPEN, _FENCE_CLOSE, _EDGE_OPEN, _EDGE_CLOSE):
-        spans = [m.span() for m in pattern.finditer(_view(text)) if m.end() > m.start()]
+        spans = [m.span("mark") for m in pattern.finditer(_view(text)) if m["mark"]]
         for start, end in reversed(spans):
             text = text[:start] + DEFUSED + text[end:]
     return text

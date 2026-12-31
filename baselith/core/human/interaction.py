@@ -275,7 +275,7 @@ class HumanIntervention:
         callback = self.callback
         if callback is None:  # pragma: no cover - guarded by the caller
             return None
-        if asyncio.iscoroutinefunction(callback):
+        if inspect.iscoroutinefunction(callback):
             return await callback(request)
         result = await run_hitl_callback(partial(callback, request))
         if inspect.isawaitable(result):

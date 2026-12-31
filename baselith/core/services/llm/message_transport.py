@@ -19,11 +19,10 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any, cast
 
+from baselith.core.services.llm.deferred_tools import offered_tools
 from baselith.core.services.llm.messages import (
-    CONVERGENCE_NUDGE,
     Message,
-    ToolResultBlock,
-    render_as_prompt,
+    render_for_completion,
 )
 from baselith.core.services.llm.tool_calling import (
     LLMResult,
@@ -124,19 +123,13 @@ async def generate_over_messages(
             ),
         )
 
-    transcript = render_as_prompt(history)
-    if any(
-        isinstance(block, ToolResultBlock)
-        for message in history
-        for block in message.content
-    ):
-        transcript = f"{transcript}\n\n{CONVERGENCE_NUDGE}"
+    transcript = render_for_completion(history)
     return cast(
         "LLMResult",
         await service.generate(
             transcript,
             model=model,
-            tools=specs,
+            tools=offered_tools(specs, history),
             response_format=response_format,
             system_prompt=system,
             task_category=task_category,

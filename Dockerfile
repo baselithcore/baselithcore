@@ -45,7 +45,7 @@
 # so it must run on the *target* architecture — a builder pinned to the build
 # host would ship amd64 .so files inside the arm64 image of a multi-arch push.
 # The release workflow builds each platform on a runner of that architecture.
-FROM python:3.12-slim@sha256:78387bc3881b8273120a12ebe6c1ab22b018ccc2c9adf565ae1ac9b536e184ea AS deps
+FROM python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14 AS deps
 
 WORKDIR /app
 
@@ -364,7 +364,9 @@ for repo in sorted(cache.glob("models--*")):
     if pickled.is_symlink():
         blob = pickled.resolve()
         pickled.unlink()
-        blob.unlink()
+        # missing_ok: two snapshots can link the same blob, so a second pass
+        # (or a re-run of this layer on a warm cache) finds it already gone.
+        blob.unlink(missing_ok=True)
     print(f"[docker] {repo.name}: model.safetensors linked into main; no pickled copy left")
 
 # The invariant, checked rather than assumed: every weight blob in the cache is
@@ -381,7 +383,8 @@ for repo in sorted(cache.glob("models--*")):
     orphans += [
         blob
         for blob in (repo / "blobs").iterdir()
-        if blob.stat().st_size > 50 * 2**20 and blob.resolve() not in reachable
+        # exists(): a dangling entry (a blob unlinked above) has no size to stat.
+        if blob.exists() and blob.stat().st_size > 50 * 2**20 and blob.resolve() not in reachable
     ]
 if orphans:
     print(
@@ -451,7 +454,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 # ============================================================
 # Stage 3: runtime (default target)
 # ============================================================
-FROM python:3.12-slim@sha256:78387bc3881b8273120a12ebe6c1ab22b018ccc2c9adf565ae1ac9b536e184ea AS runtime
+FROM python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14 AS runtime
 
 WORKDIR /app
 
@@ -651,13 +654,13 @@ COPY --chown=appuser:appuser configs/ configs/
 COPY --chown=appuser:appuser templates/ templates/
 
 # --- Precompile the application bytecode ---
-# pip already ships .pyc for site-packages, but baselith/core/ and baselith/plugins/ arrive as
-# source, so every worker — and every restart during a rolling deploy — would
+# pip already ships .pyc for site-packages, but the baselith/ tree (the facade
+# included, which every import of the package runs first) arrives as source, so every worker — and every restart during a rolling deploy — would
 # recompile them on boot. checked-hash .pyc files stay valid regardless of
 # mtimes and are re-validated against the source, so a bind-mounted edit in
 # development is never served from a stale cache.
 RUN python -m compileall -q --invalidation-mode checked-hash \
-    /app/backend.py /app/baselith/core /app/baselith/plugins
+    /app/backend.py /app/baselith
 
 # --- Writable runtime directories ---
 RUN mkdir -p data logs documents qdrant_data \

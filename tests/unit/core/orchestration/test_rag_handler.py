@@ -90,5 +90,6 @@ async def test_standard_rag_handler_flow():
 
         result = await handler.handle("query", {})
         assert result["response"] == "Answer"
-        assert result["sources"] == ["1"]
+        assert result["sources"] == [{"source": "1", "document_id": "1", "score": 0.9}]
+        assert result["_grounding_context"].startswith("Source [1]:")
         assert result["metadata"]["rerank_used"] is True

@@ -156,11 +156,19 @@ class ChatResponse(BaseModel):
     """
     Agent response model.
     Contains the answer, metadata, and optional sources.
+
+    A run paused for human approval is an outcome of its own, not an answer:
+    ``awaiting_approval`` is true, ``run_id`` names the run to decide and
+    resume (``/approvals/{run_id}``), ``pending_approval`` carries the gated
+    ``tool_name`` and ``category``, and ``answer`` is only the pause notice.
     """
 
     answer: str
     metadata: dict[str, Any] | None = None
     sources: list[dict[str, Any]] | None = None
     conversation_id: str | None = None
+    awaiting_approval: bool = False
+    run_id: str | None = None
+    pending_approval: dict[str, Any] | None = None
 
     model_config = ConfigDict(extra="allow")

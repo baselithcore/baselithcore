@@ -1,16 +1,41 @@
 """Re-entering one interrupted run: the eligibility test and the resume itself.
 
 Split out of :mod:`baselith.core.orchestration.recovery` for the module size cap.
+
+Two rules keep a resumed run from coming back forever:
+
+* **A catalog workflow run is not a chat query.** Its checkpoint (intent
+  ``workflow:<id>``, the JSON input as ``query``) is handed to the workflow
+  runtime's own resume path, never to ``orchestrator.process``. When no
+  workflow runtime runs in this process (``WORKFLOWS_ENABLED`` off) the run is
+  failed with that reason; while the runtime is enabled but not started yet it
+  is left for the next sweep.
+* **A failed resume must end the run.** When the re-entered run comes back as
+  an error but its checkpoint is still ``running`` with no live lease (no
+  handler for its intent, the input guard refused its query), the checkpoint
+  is failed with that error, instead of staying ``running`` and being
+  re-entered by every later sweep. A workflow run whose resume left its
+  checkpoint ``running`` (the workflow no longer checkpoints) is failed the
+  same way.
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from baselith.core.observability.logging import get_logger
-from baselith.core.orchestration.checkpoint import STATUS_RUNNING, CheckpointStore
-from baselith.core.orchestration.checkpoint_errors import CheckpointLeaseHeldError
-from baselith.core.orchestration.checkpoint_lease import lease_is_live
+from baselith.core.orchestration.checkpoint import (
+    STATUS_FAILED,
+    STATUS_RUNNING,
+    CheckpointStore,
+)
+from baselith.core.orchestration.checkpoint_errors import (
+    CheckpointConflictError,
+    CheckpointLeaseHeldError,
+)
+from baselith.core.orchestration.checkpoint_lease import lease_is_live, was_yielded
 from baselith.core.orchestration.checkpoint_projection import RunState
 from baselith.core.orchestration.run_completion import notify_resumed_completion
 
@@ -19,10 +44,15 @@ logger = get_logger(__name__)
 __all__ = ["resume_eligible", "resume_one"]
 
 
-async def _process_as_tenant(orchestrator: Any, checkpoint: Any, run_id: str) -> Any:
-    """Re-enter ``process(..., resume=True)`` bound to the run's tenant.
+#: Longest reason copied from a run's own answer onto its failed checkpoint.
+_MAX_REASON_CHARS = 300
 
-    The ambient tenant contextvar is set for the duration of the call (so
+
+@contextmanager
+def _as_tenant(checkpoint: Any) -> Iterator[str | None]:
+    """Bind the run's tenant for the block; yields it (``None`` when unscoped).
+
+    The ambient tenant contextvar is set for the duration of the resume (so
     tenant-scoped storage, memory and plugin seams see the right owner) and
     restored afterwards, success or failure — a sweep resumes many runs and
     must not leak one run's tenant into the next.
@@ -30,18 +60,114 @@ async def _process_as_tenant(orchestrator: Any, checkpoint: Any, run_id: str) ->
     from baselith.core.context import reset_tenant_context, set_tenant_context
 
     tenant_id = getattr(checkpoint, "tenant_id", None)
-    context: dict[str, Any] = {"tenant_id": tenant_id} if tenant_id else {}
     token = set_tenant_context(tenant_id) if tenant_id else None
     try:
+        yield tenant_id
+    finally:
+        if token is not None:
+            reset_tenant_context(token)
+
+
+async def _process_as_tenant(orchestrator: Any, checkpoint: Any, run_id: str) -> Any:
+    """Re-enter ``process(..., resume=True)`` bound to the run's tenant."""
+    with _as_tenant(checkpoint) as tenant_id:
+        context: dict[str, Any] = {"tenant_id": tenant_id} if tenant_id else {}
         return await orchestrator.process(
             checkpoint.query or "",
             context=context,
             run_id=run_id,
             resume=True,
         )
-    finally:
-        if token is not None:
-            reset_tenant_context(token)
+
+
+async def _fail_if_unfinished(
+    store: CheckpointStore, run_id: str, reason: str
+) -> str | None:
+    """Fail a run its resume left ``running``; the recorded error, or ``None``.
+
+    Judged on the fresh row: a run that finished, paused, is owned by a live
+    lease, or was handed back by a draining replica is left alone.
+    """
+    from baselith.core.db.connection import system_tenant_scope
+
+    with system_tenant_scope():
+        fresh = await store.load(run_id)
+        if (
+            fresh is None
+            or fresh.status != STATUS_RUNNING
+            or lease_is_live(fresh)
+            or was_yielded(fresh)
+        ):
+            return None
+        fresh.status = STATUS_FAILED
+        fresh.error = f"resume_unfinished: {reason[:_MAX_REASON_CHARS]}"
+        try:
+            await store.save(fresh)
+        except CheckpointConflictError:
+            return None  # it moved after we read it: someone else has it
+    logger.warning("recovery_run_failed_unfinished run=%s reason=%s", run_id, reason)
+    return fresh.error
+
+
+def _error_reason(result: Any) -> str | None:
+    """The error a resumed run returned (``None`` for an answer)."""
+    if isinstance(result, dict) and result.get("error"):
+        return str(result.get("response") or "the resumed run returned an error")
+    return None
+
+
+def _workflow_intent_prefix() -> str:
+    from baselith.core.workflows.runtime import INTENT_PREFIX
+
+    return INTENT_PREFIX
+
+
+async def _resume_workflow_run(
+    store: CheckpointStore, checkpoint: Any, run_id: str
+) -> tuple[str, str | None]:
+    """Hand a catalog workflow run to the workflow runtime's resume path."""
+    from baselith.core.config.workflows import get_workflows_config
+    from baselith.core.workflows.runtime import (
+        RuntimeBusyError,
+        UnknownRunError,
+        UnknownWorkflowError,
+    )
+    from baselith.core.workflows.service import get_workflow_service
+
+    service = get_workflow_service()
+    if service is None:
+        if get_workflows_config().enabled:
+            # Enabled but not started yet (boot order): the next sweep has it.
+            return "skipped", None
+        error = await _fail_if_unfinished(
+            store,
+            run_id,
+            "a workflow run cannot resume: WORKFLOWS_ENABLED is off in this process",
+        )
+        return ("failed", error) if error else ("skipped", None)
+    try:
+        with _as_tenant(checkpoint):
+            record = await service.runtime.resume(run_id)
+    except (CheckpointLeaseHeldError, RuntimeBusyError, UnknownRunError):
+        # Claimed elsewhere, no free run slot, or gone: the next sweep decides.
+        return "skipped", None
+    except UnknownWorkflowError as exc:
+        error = await _fail_if_unfinished(
+            store, run_id, f"workflow {exc} is no longer in the catalog"
+        )
+        return "failed", error or f"workflow {exc} is no longer in the catalog"
+    except Exception as exc:
+        logger.warning("recovery_failed run=%s error=%s", run_id, exc)
+        return "failed", str(exc)
+    error = await _fail_if_unfinished(
+        store,
+        run_id,
+        f"the workflow run ended {record.status} without updating its checkpoint",
+    )
+    if error:
+        return "failed", error
+    logger.info("recovery_resumed_workflow run=%s status=%s", run_id, record.status)
+    return "resumed", None
 
 
 def resume_eligible(
@@ -96,6 +222,8 @@ async def resume_one(
         or lease_is_live(checkpoint)
     ):
         return "skipped", None
+    if (checkpoint.intent or "").startswith(_workflow_intent_prefix()):
+        return await _resume_workflow_run(store, checkpoint, run_id)
     try:
         # Re-enter under the run's *own* tenant. Without this the
         # resumed run inherited whatever ambient tenant the boot sweep
@@ -105,11 +233,17 @@ async def resume_one(
         # memory / plugin seams) and the explicit context entry are
         # set, because the guard compares the two.
         result = await _process_as_tenant(orchestrator, checkpoint, run_id)
-        logger.info("recovery_resumed run=%s", run_id)
+        # No handler for the intent, or the input guard refused the query: the
+        # run came back as an error without ending, so end it here rather than
+        # let every later sweep re-enter it.
+        reason = _error_reason(result)
+        error = await _fail_if_unfinished(store, run_id, reason) if reason else None
+        if error is None:
+            logger.info("recovery_resumed run=%s", run_id)
         # A queued job's poller and webhook subscribers learn the
         # outcome as if the job itself had finished the run.
         await notify_resumed_completion(checkpoint, result)
-        return "resumed", None
+        return ("failed", error) if error else ("resumed", None)
     except CheckpointLeaseHeldError:
         # Another worker claimed it between our read and our claim.
         logger.debug("recovery_skip_claimed run=%s", run_id)

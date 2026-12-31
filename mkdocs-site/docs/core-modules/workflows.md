@@ -26,11 +26,13 @@ baselith/core/workflows/
 ├── serialization.py  # YAML/JSON loading and export (hardened)
 ├── catalog.py        # WorkflowCatalog — named definitions, directory-backed
 ├── runtime.py        # WorkflowRuntime — limits, history, approval pauses
+├── runtime_executor.py # Executor factory for catalog runs + run_budget (per-run LoopBudget)
 ├── triggers.py       # Inbound trigger signature verification (single-use, keyed on the parsed signature; shared across workers with CACHE_BACKEND=redis; verify_async keeps the shared claim off the event loop)
 ├── service.py        # WorkflowService — catalog + runtime + scheduler + MCP sync
 ├── mcp_tools.py      # Catalog workflows as MCP tools
 ├── adapters.py       # CrewNodeAdapter / ColonyNodeAdapter — multi-agent primitives behind the AGENT-node contract
 ├── schedule.py       # WorkflowScheduler — in-process cron scheduling
+├── schedule_guard.py # RedisFireGuard — one replica runs each scheduled fire
 ├── versioning.py     # Pins a definition to a durable run
 ├── durable.py        # Durable node visits: one step per visit + the visit's child scope
 ├── parallel.py       # PARALLEL fan-out: overlapped, cancel-on-failure, or sequential in a durable run
@@ -400,6 +402,12 @@ keep-alive, and a capped response. Loopback, private, link-local and reserved
 targets are refused unless `WORKFLOWS_HTTP_ALLOW_INTERNAL` is set (local
 development only).
 
+A client is created for each execution, so no connection is shared between two
+executions. The TLS context it verifies with is built once per process and
+reused: the default certificate store is no longer read again, on the event
+loop, for every node execution. A client supplied as the `http_client` service
+is used as it is.
+
 Credentials never live in a definition. A node names one
 (`credential: crm`) and the operator maps the name to the headers to send *and the
 hosts they are for*:
@@ -720,6 +728,7 @@ code it calls.
 | **Cycles / evaluation loops** | Traversal is iterative, so a CONDITION edge looping back to an earlier node (generate → evaluate → refine) executes correctly; `WorkflowExecutor(max_steps=...)` (default 1000) fails a loop that never converges |
 | **Fail-fast**           | A failed node (after its retries) is recorded then re-raised, halting the run (status `FAILED`) |
 | **Context propagation** | Each node reads upstream output via `context.get_last_output()`; non-condition/parallel nodes follow the first outgoing edge |
+| **Run budget**          | A catalog run (`WorkflowRuntime`: workflows API, trigger, scheduler, MCP tool) is charged against its own `LoopBudget` from `run_budget()` in `runtime_executor.py`. That budget enforces the orchestrator's default dollar, token and wall-clock caps on the run's LLM calls. A run started inside an orchestrated request charges that request's budget instead. See [Workflow Catalog › Run budget](workflow-catalog.md#run-budget) |
 
 ### Durable execution (checkpoint replay)
 
@@ -994,6 +1003,15 @@ Design points, all verified behavior:
   slot (`RuntimeBusyError`, `WORKFLOWS_MAX_CONCURRENT_RUNS`) the run is not a
   failure: no `on_failure` event is emitted and the workflow is due again at
   the next pass.
+- **One replica per fire, when they share a guard** — pass
+  `fire_guard=RedisFireGuard(client, prefix=...)`
+  (`baselith/core/workflows/schedule_guard.py`; the client has to decode its
+  replies) to every scheduler of the same workflows. The one that takes the
+  workflow's lock runs the fire and records the instant it served up to; the
+  others move on, or wait if the run is still going. Without a guard, the
+  default, every scheduler runs every fire. The workflow catalog builds one
+  when `CACHE_BACKEND=redis`; its guarantees are in
+  [Workflow Catalog › Scheduling](workflow-catalog.md#scheduling).
 - **Reschedules before executing** — each entry's next fire time is computed
   *before* its run starts, so a long or crashing run cannot stall or
   double-fire the schedule.

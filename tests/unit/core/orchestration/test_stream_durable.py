@@ -224,7 +224,9 @@ async def test_a_reused_id_with_another_query_runs_fresh(monkeypatch) -> None:
     handler.model = _Model([_answer("a"), _answer("b")])
     await _drain((await open_stream_run(orch, "first", {}, "stream-4")).source)
     opened = await open_stream_run(orch, "second", {}, "stream-4")
-    assert (opened.mode, opened.run_id) == (MODE_FRESH, None)
+    # Under an id of its own: never the one the other query recorded.
+    assert opened.mode == MODE_FRESH
+    assert opened.run_id and opened.run_id != "stream-4"
     assert await _drain(opened.source) == ["b "]
 
 

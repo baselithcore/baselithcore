@@ -10,7 +10,6 @@ Mounted only when ``WEBHOOKS_ENABLED`` is set, so it adds no surface by default.
 
 from __future__ import annotations
 
-import secrets as _secrets
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -25,7 +24,10 @@ from baselith.core.observability.logging import get_logger
 from baselith.core.security.cleartext import InsecureCredentialTransportError
 from baselith.core.security.ssrf import SsrfError
 from baselith.core.webhooks.service import get_webhook_service
-from baselith.core.webhooks.signing import reserved_header_names
+from baselith.core.webhooks.signing import (
+    generate_signing_secret,
+    reserved_header_names,
+)
 from baselith.plugins.api_routers.schemas import (
     WebhookDeleted,
     WebhookDeliveryPage,
@@ -111,7 +113,7 @@ async def create_webhook(
     """Register a webhook endpoint (requires ``webhooks:write``)."""
     _enforce(request, "webhooks:write")
     tenant_id = get_current_tenant_id()
-    secret = f"whsec_{_secrets.token_urlsafe(32)}"
+    secret = generate_signing_secret()
     service = get_webhook_service()
     try:
         endpoint = await service.register_endpoint(

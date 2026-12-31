@@ -36,11 +36,13 @@ from baselith.core.resilience import retry
 from baselith.core.services.llm._accounting import account_turn, record_usage_cost
 from baselith.core.services.llm._deadline import await_within_deadline
 from baselith.core.services.llm._message_stream import can_stream_turn, stream_attempt
+from baselith.core.services.llm._provider_call import in_provider_slot
 from baselith.core.services.llm._telemetry import (
     gen_ai_provider_for,
     report_tokens_to_middleware,
 )
 from baselith.core.services.llm.cost_control import estimate_tokens_async
+from baselith.core.services.llm.deferred_tools import offered_tools, tools_for_turn
 from baselith.core.services.llm.errors import (
     RETRYABLE_ERRORS,
     LLMRefusalError,
@@ -54,15 +56,16 @@ from baselith.core.services.llm.exceptions import (
     StreamInterruptedError,
 )
 from baselith.core.services.llm.messages import (
-    CONVERGENCE_NUDGE,
     Message,
     ToolResultBlock,
     ToolUseBlock,
     render_as_prompt,
+    render_for_completion,
 )
 from baselith.core.services.llm.model_capabilities import configured_max_tokens
 from baselith.core.services.llm.rate_limit import acquire_llm_call_slot
 from baselith.core.services.llm.stop_reasons import STOP_REFUSAL, apply_stop_reason
+from baselith.core.services.llm.thinking import resolve_effort
 from baselith.core.services.llm.tool_calling import (
     LLMResult,
     LLMToolSpec,
@@ -154,12 +157,15 @@ async def _messages_with_retry(
     # Popped, never forwarded: it is the caller's callback, not a provider
     # parameter. Streaming is decided per stage (fallback clones included).
     on_text = kwargs.pop("on_text", None)
+    kwargs["tools"] = tools_for_turn(provider, model, kwargs.get("tools"), messages)
     try:
         if on_text is not None and can_stream_turn(service, kwargs):
             return await stream_attempt(service, messages, model, on_text, **kwargs)
         # Bounded by the ambient LoopBudget's remaining wall-clock time.
         return await await_within_deadline(
-            provider.generate_messages(messages, model, **kwargs)
+            in_provider_slot(
+                service, lambda: provider.generate_messages(messages, model, **kwargs)
+            )
         )
     except StreamInterruptedError:
         # Text already reached the caller: never retried, never re-sent.
@@ -190,6 +196,7 @@ async def _degrade_to_prompt(
     temperature: float | None,
     max_tokens: int | None,
     allow_refusal: bool,
+    effort: str | None = None,
 ) -> LLMResult:
     """Send the conversation as a transcript through the structured path.
 
@@ -207,9 +214,8 @@ async def _degrade_to_prompt(
         "llm_messages_degraded_to_prompt",
         extra={"model": model, "provider": service.config.provider},
     )
-    transcript = render_as_prompt(messages)
-    if any(isinstance(block, ToolResultBlock) for m in messages for block in m.content):
-        transcript = f"{transcript}\n\n{CONVERGENCE_NUDGE}"
+    tools = offered_tools(tools, messages)
+    transcript = render_for_completion(messages)
     return await generate_structured(
         service,
         transcript,
@@ -221,6 +227,7 @@ async def _degrade_to_prompt(
         temperature=temperature,
         max_tokens=max_tokens,
         allow_refusal=allow_refusal,
+        effort=effort,
     )
 
 
@@ -238,6 +245,7 @@ async def generate_messages(
     task_category: str | None = None,
     allow_refusal: bool = False,
     on_text: Callable[[str], None] | None = None,
+    effort: str | None = None,
 ) -> LLMResult:
     """Generate one turn from a neutral conversation history.
 
@@ -262,6 +270,12 @@ async def generate_messages(
             ``supports_streaming_tools`` (and ``LLM_STREAM_AGENT_TEXT`` on);
             every other path ignores it and returns the whole turn at once, so
             a caller must still handle a turn that never called it.
+        effort: Optional extended-thinking tier (off/low/medium/high/xhigh/
+            max). Resolved exactly like ``generate_response``: explicit wins,
+            else derived from ``task_category`` when ``thinking_enabled`` is
+            set. Sent to the provider as an ``effort`` kwarg — also on the
+            degraded transcript path and to every fallback-chain stage;
+            providers without a thinking API ignore it.
 
     Returns:
         LLMResult: text and/or structured tool calls with usage, and
@@ -281,6 +295,7 @@ async def generate_messages(
 
     resolved_model = service._resolve_model(model, task_category)
     max_tokens = configured_max_tokens(max_tokens, service.config)
+    effort = resolve_effort(service.config, effort, task_category)
     if not supports_message_api(service, tool_use=_involves_tools(messages, tools)):
         return await _degrade_to_prompt(
             service,
@@ -293,6 +308,7 @@ async def generate_messages(
             temperature=temperature,
             max_tokens=max_tokens,
             allow_refusal=allow_refusal,
+            effort=effort,
         )
 
     tracer = get_tracer("llm-service")
@@ -306,6 +322,8 @@ async def generate_messages(
         "gen_ai.baselith.turns": len(messages),
         "gen_ai.baselith.structured": response_format is not None,
     }
+    if effort is not None:
+        span_attributes["gen_ai.baselith.thinking_effort"] = effort
 
     with tracer.start_span(
         f"chat {resolved_model}", attributes=span_attributes
@@ -325,7 +343,9 @@ async def generate_messages(
 
         # Estimated from the transcript: the pre-call middleware ledger only
         # needs a size, and the provider's metered split replaces it below.
-        input_tokens = await estimate_tokens_async(render_as_prompt(messages))
+        input_tokens = await estimate_tokens_async(
+            render_as_prompt(messages), resolved_model
+        )
         report_tokens_to_middleware(input_tokens, model="input")
         if service.cost_tracker:
             service.cost_tracker.track_tokens(input_tokens, model="input")
@@ -335,6 +355,8 @@ async def generate_messages(
             extra["temperature"] = temperature
         if max_tokens is not None:
             extra["max_tokens"] = max_tokens
+        if effort is not None:
+            extra["effort"] = effort
         if allow_refusal:
             extra["allow_refusal"] = True
         # What the caller has been shown so far: the basis of the estimate
@@ -354,7 +376,7 @@ async def generate_messages(
         started = time.perf_counter()
         # Overwritten below by whichever stage answers; pre-seeded so the
         # refusal handler can attribute the turn without a NameError.
-        serving_provider = service.config.provider
+        serving_provider: str = service.config.provider
         serving_model = resolved_model
         try:
             # Through the fallback chain, never straight at the provider: with
@@ -419,7 +441,8 @@ async def generate_messages(
                 result=LLMResult(
                     text=partial or None,
                     stop_reason="error",
-                    tokens_used=input_tokens + await estimate_tokens_async(partial),
+                    tokens_used=input_tokens
+                    + await estimate_tokens_async(partial, serving_model),
                 ),
                 input_tokens=input_tokens,
                 started=started,

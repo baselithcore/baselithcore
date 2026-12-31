@@ -10,7 +10,15 @@ from __future__ import annotations
 
 import pytest
 
-from baselith.core.observability.redaction import redact_secrets, safe_snippet
+from baselith.core.observability.redaction import (
+    redact_secrets,
+    redact_text,
+    redact_url_credentials,
+    redact_value,
+    safe_snippet,
+)
+
+_JWT = "eyJhbGciOi.eyJzdWIiOi.c2lnbmF0dXJl"
 
 
 class TestKnownSecrets:
@@ -106,3 +114,50 @@ class TestSafeSnippet:
     def test_reads_at_most_4096_chars(self):
         out = safe_snippet("a" * 4096 + " token=leak", limit=10_000)
         assert out == "a" * 4096
+
+
+class TestTextForStorage:
+    """``redact_text``: what a stored query or answer goes through."""
+
+    def test_emails_and_credentials_are_both_masked(self):
+        assert (
+            redact_text("write to maria@example.com, password=hunter22")
+            == "write to mar***@example.com, password=[REDACTED]"
+        )
+
+    def test_custom_mask(self):
+        assert redact_text("password=hunter22", mask="***") == "password=***"
+
+
+class TestLogValue:
+    """``redact_value``: the pass every structured log field goes through."""
+
+    def test_a_token_with_no_credential_word_around_it(self):
+        assert redact_value(f"got {_JWT} back") == "got [REDACTED] back"
+
+    def test_a_bearer_token_outside_ascii_text(self):
+        assert redact_value(f"è arrivato {_JWT}") == "è arrivato [REDACTED]"
+
+    @pytest.mark.parametrize("blank", [None, ""])
+    def test_an_absent_credential_is_not_reported_as_one(self, blank):
+        assert redact_value({"password": blank}) == {"password": blank}
+
+    @pytest.mark.parametrize(
+        "text", ['{"password": null}', "password=None", 'password=""']
+    )
+    def test_an_absent_value_in_text_is_kept(self, text):
+        assert redact_value(text) == text
+
+
+class TestUnparseableUrl:
+    """A URL ``urlsplit`` refuses may still carry a password."""
+
+    @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            ("redis://u:pw@host:port/0", "redis://host:port/0"),
+            ("//u:pw@host:port/0", "//host:port/0"),
+        ],
+    )
+    def test_userinfo_is_dropped(self, url, expected):
+        assert redact_url_credentials(url) == expected

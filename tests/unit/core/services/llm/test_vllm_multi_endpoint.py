@@ -95,21 +95,23 @@ async def test_streaming_is_routed_too():
     from baselith.core.services.llm.providers.vllm_provider import VLLMProvider
 
     async def chunks():
-        yield SimpleNamespace(
-            choices=[
-                SimpleNamespace(
-                    delta=SimpleNamespace(content="ok", reasoning_content=None)
-                )
-            ],
-            usage=None,
-        )
+        yield {
+            "choices": [{"delta": {"content": "ok", "reasoning_content": None}}],
+            "usage": None,
+        }
 
     seen: list[str] = []
 
     def factory(**kwargs):
         seen.append(kwargs["base_url"])
+        # The SDK seam of the text stream: ``with_streaming_response.create``
+        # is a context manager whose response ``parse``s into the chunks.
+        response = MagicMock()
+        response.parse = AsyncMock(return_value=chunks())
+        create = MagicMock()
+        create.return_value.__aenter__.return_value = response
         client = AsyncMock()
-        client.chat.completions.create.return_value = chunks()
+        client.chat.completions.with_streaming_response.create = create
         return client
 
     with patch(_SDK) as sdk, patch(_PROBE, _catalog):

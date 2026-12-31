@@ -19,6 +19,7 @@ from baselith.core.services.llm.errors import (
     LLMTimeoutError,
 )
 from baselith.core.services.llm.usage import Usage
+from tests.unit.core.services.llm.anthropic_fakes import stream_of
 
 MODERN = "claude-opus-5"
 
@@ -67,6 +68,7 @@ def _message(text="ok", stop_reason="end_turn", usage=None, stop_details=None):
 def _anthropic(create=None, stream=None):
     client = MagicMock()
     client.messages.create = create or AsyncMock(return_value=_message())
+    client.messages.stream = stream_of(client.messages.create)
     if stream is not None:
         client.messages.stream = stream
     with patch(

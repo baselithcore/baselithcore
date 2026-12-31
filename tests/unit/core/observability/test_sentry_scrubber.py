@@ -107,6 +107,35 @@ def test_scrubs_thread_frame_vars() -> None:
     assert frame_vars["n"] == 1
 
 
+def test_a_local_that_holds_outgoing_headers_is_replaced_whole() -> None:
+    """A gateway header is named by its operator: the name proves nothing."""
+    frames = [
+        {
+            "vars": {
+                "headers": {"x-routing": "team-a", "cf-aig-route": "s3cr3t"},
+                "extra": {"extra_headers": {"x-upstream": "s3cr3t"}, "n": 2},
+                "calls": [{"default_headers": {"x-upstream": "s3cr3t"}}],
+                "model": "some-model",
+            }
+        }
+    ]
+    event = {
+        "exception": {"values": [{"stacktrace": {"frames": frames}}]},
+        "request": {"headers": {"User-Agent": "curl", "Authorization": "Bearer x"}},
+    }
+    out = _scrub(event)
+    assert "s3cr3t" not in repr(out)
+    seen = out["exception"]["values"][0]["stacktrace"]["frames"][0]["vars"]
+    assert seen["headers"] == "[REDACTED]"
+    assert seen["extra"] == {"extra_headers": "[REDACTED]", "n": 2}
+    assert seen["model"] == "some-model"
+    # The inbound request's headers stay readable, name by name.
+    assert out["request"]["headers"] == {
+        "User-Agent": "curl",
+        "Authorization": "[REDACTED]",
+    }
+
+
 def test_handles_missing_or_empty_payload() -> None:
     assert _scrub({}) == {}
     assert _scrub({"request": {}}) == {"request": {}}

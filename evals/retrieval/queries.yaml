@@ -1,0 +1,76 @@
+# Queries for the deterministic retrieval gate. kind:
+#   lexical   identifier / code / setting name: a keyword leg should win
+#   semantic  a paraphrase that shares word stems, not the words: a fuzzy leg should win
+#   followup  a short question that only makes sense after `history`
+#   offtopic  nothing in the corpus answers it (relevant is empty)
+- {query_id: lx-err-4417, kind: lexical, query: "ERR-4417", relevant: [err-4417]}
+- {query_id: lx-err-4471, kind: lexical, query: "what does ERR-4471 mean", relevant: [err-4471]}
+- {query_id: lx-err-4147, kind: lexical, query: "ERR-4147", relevant: [err-4147]}
+- {query_id: lx-pn-7731a, kind: lexical, query: "is PN-7731-A compatible with the 2U chassis", relevant: [part-7731b]}
+- {query_id: lx-pn-7713c, kind: lexical, query: "PN-7713-C", relevant: [part-7713]}
+- {query_id: lx-rc3, kind: lexical, query: "v3.2.1-rc3 regression", relevant: [release-rc4]}
+- {query_id: lx-idle-timeout, kind: lexical, query: "max_idle_timeout", relevant: [cfg-pool]}
+- {query_id: lx-idle-conn, kind: lexical, query: "max_idle_conn default", relevant: [cfg-pool]}
+- {query_id: lx-e5203, kind: lexical, query: "E-5203", relevant: [it-e5203]}
+- {query_id: lx-e5230, kind: lexical, query: "errore E-5230", relevant: [it-e5230]}
+- {query_id: sm-refund, kind: semantic, query: "How do I get a refund for an order I returned?", relevant: [refund-policy]}
+- {query_id: sm-rimborso, kind: semantic, query: "come posso ottenere il rimborso di un ordine", relevant: [it-rimborsi]}
+- {query_id: sm-delivery, kind: semantic, query: "how quickly will my parcel be delivered", relevant: [shipping]}
+- {query_id: sm-consegna, kind: semantic, query: "in quanti giorni arriva la consegna", relevant: [it-spedizioni]}
+- {query_id: sm-password, kind: semantic, query: "I forgot my password, how do I recover it", relevant: [password-reset]}
+- {query_id: sm-authenticator, kind: semantic, query: "enable an authenticator app for signing in", relevant: [two-factor]}
+- {query_id: sm-guest-lease, kind: semantic, query: "how long does a guest client keep its lease", relevant: [guest-network]}
+- {query_id: sm-sso-validity, kind: semantic, query: "how long is a single sign-on assertion valid", relevant: [sso-setup]}
+- {query_id: sm-ripristino, kind: semantic, query: "come ripristino una copia della configurazione", relevant: [it-backup]}
+- query_id: fu-refund-time
+  kind: followup
+  query: "and how long does it take?"
+  relevant: [refund-policy]
+  history:
+    - {user: "How can I get a refund for my order?", assistant: "Request it within thirty days of purchase."}
+- query_id: fu-err-fix
+  kind: followup
+  query: "how do I fix it?"
+  relevant: [err-4417]
+  history:
+    - {user: "What does ERR-4417 mean?", assistant: "The gateway rejected the certificate of an upstream backend."}
+- query_id: fu-part-chassis
+  kind: followup
+  query: "and which chassis does it fit?"
+  relevant: [part-7731b]
+  history:
+    - {user: "What is PN-7731-B?", assistant: "A replacement fan module."}
+- query_id: fu-rimborso-tempi
+  kind: followup
+  query: "e quanto tempo ci vuole?"
+  relevant: [it-rimborsi]
+  history:
+    - {user: "Come richiedo il rimborso di un ordine?", assistant: "Entro trenta giorni dall'acquisto."}
+- query_id: fu-e5203-fix
+  kind: followup
+  query: "come si risolve?"
+  relevant: [it-e5203]
+  history:
+    - {user: "Cosa significa l'errore E-5203?", assistant: "La licenza del gateway è scaduta."}
+- query_id: fu-tracking
+  kind: followup
+  query: "and is there tracking?"
+  relevant: [shipping]
+  history:
+    - {user: "How fast is express delivery?", assistant: "Most European cities the next morning."}
+- query_id: fu-guest-bandwidth
+  kind: followup
+  query: "what is the bandwidth limit?"
+  relevant: [guest-network]
+  history:
+    - {user: "Tell me about the guest network.", assistant: "It is isolated from the management network."}
+- query_id: fu-lost-device
+  kind: followup
+  query: "what if I lose the device?"
+  relevant: [two-factor]
+  history:
+    - {user: "How do I set up two-factor authentication?", assistant: "Enrol an authenticator application."}
+- {query_id: off-capital, kind: offtopic, query: "what is the capital of Australia", relevant: []}
+- {query_id: off-tiramisu, kind: offtopic, query: "give me a recipe for tiramisu", relevant: []}
+- {query_id: off-elefante, kind: offtopic, query: "quanto pesa un elefante africano", relevant: []}
+- {query_id: off-photosynthesis, kind: offtopic, query: "explain how photosynthesis works in plants", relevant: []}

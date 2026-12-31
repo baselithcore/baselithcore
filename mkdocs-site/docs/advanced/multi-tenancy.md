@@ -322,14 +322,14 @@ and creates a `tenant_isolation` policy on every tenant-scoped table;
 `010_system_tenant_rls_exemption.py` widens the predicate across all seven.
 `011_webhooks.py` creates `webhook_endpoints` and `webhook_deliveries` with the
 widened policy (system-tenant escape included) from the start, as do
-`013_online_eval_results.py`, `015_mcp_tasks.py` and `016_webhook_outbox.py` for
-their tables, and `017_checkpoint_history_tenant.py` gives
+`013_online_eval_results.py`, `015_mcp_tasks.py`, `016_webhook_outbox.py` and
+`020_user_memories.py` for their tables, and `017_checkpoint_history_tenant.py` gives
 `agent_checkpoint_history` (a full copy of the run state per version) the tenant
 column and policy it never had. The
 current list — `interactions`, `feedback`, `chat_feedback`, `agent_patterns`,
 `a2a_tasks`, `agent_checkpoints`, `agent_checkpoint_history`, `mcp_tasks`,
-`online_eval_results`, `tool_invocations`, `webhook_deliveries`,
-`webhook_endpoints`, `webhook_outbox` — lives in
+`online_eval_results`, `tool_invocations`, `user_memories`, `user_memory_settings`,
+`webhook_deliveries`, `webhook_endpoints`, `webhook_outbox` — lives in
 `baselith.core.db.ddl.RLS_PROTECTED_TABLES`.
 
 The policy is symmetric: for an ordinary tenant a row is visible, **and may be
@@ -398,7 +398,12 @@ Three limits, stated rather than hidden:
   but the database has no policy to fall back on, and none can read a payload key.
   The tenant purge removes them with `delete_by_filter(key="tenant_id")`, not with
   a policy. Use Qdrant with per-tenant collections, or a tenant column of your own,
-  where that is not enough.
+  where that is not enough. The same holds for the keyword table of a collection
+  (`lexical_v1_<collection>`, [hybrid search](../core-modules/services.md#hybrid-search)):
+  it holds hashes of words and the `tenant_id` of each chunk, no text, and its rows
+  are deleted with the chunks they describe. Every keyword query filters on that
+  column; the per-tenant salt on the hashes only spreads the words and separates no
+  one.
 - **A check that could not run is not a check that passed.** In production, if the
   database was unreachable at boot, the process is *unverified*: the first working
   pool checkout re-probes, and `GET /health/ready` answers `503` until a probe finds
@@ -491,10 +496,11 @@ its own idempotent `init_schema()`, and gives it the **same** policy from
 `baselith.core.db.rls_policy` rather than a hand-written copy that drifts:
 
 ```python
+from baselith.core.db.connection import get_async_cursor
 from baselith.core.db.rls_policy import tenant_isolation_ddl
 
 async def init_schema(self, config: dict | None = None) -> None:
-    async with get_connection() as conn, conn.cursor() as cursor:
+    async with get_async_cursor() as cursor:
         await cursor.execute(MY_TABLES_DDL)
         await cursor.execute(tenant_isolation_ddl(["myplugin_notes"]))
 ```

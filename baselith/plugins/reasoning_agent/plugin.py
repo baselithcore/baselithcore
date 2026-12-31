@@ -13,6 +13,7 @@ from baselith.core.orchestration.checkpoint_scope import (
     resolve_checkpoint,
 )
 from baselith.core.plugins import AgentPlugin
+from baselith.core.reasoning.tot.answer import compose_answer
 
 from .agent import ReasoningAgent
 
@@ -95,6 +96,9 @@ class ReasoningAgentPlugin(AgentPlugin):
 MAX_REASONING_STEPS = 10
 MAX_BRANCHING_FACTOR = 5
 
+#: What a turn answers when the search found no thought at all.
+NO_SOLUTION = "No solution found."
+
 
 def _bounded_int(value: Any, default: int, ceiling: int) -> int:
     """Coerce ``value`` to an int in ``[1, ceiling]``, else use ``default``."""
@@ -150,14 +154,25 @@ class ReasoningFlowHandler:
             MAX_BRANCHING_FACTOR,
         )
 
-        result = await self._solve(context, query, max_steps, branching_factor)
+        identity = {
+            "query": hashlib.sha256(query.encode("utf-8")).hexdigest()[:16],
+            "max_steps": max_steps,
+            "branching_factor": branching_factor,
+        }
+        checkpoint = resolve_checkpoint(context.get("checkpoint"))
+        scope = checkpoint and checkpoint.scope("reasoning_agent", identity)
 
-        # Ensure result specific format if needed by orchestrator,
-        # but generic dict is fine. we might want to standardize keys.
+        result = await self._solve(context, query, identity, scope)
+        answer, source = await self._answer(query, result, identity, scope)
+
+        # The orchestrator reads the answer from ``response`` (the flow-handler
+        # contract); ``content`` stays for callers that read it from here.
         return {
             "type": "reasoning_result",
-            "content": result.get("best_solution", "No solution found."),
+            "response": answer,
+            "content": answer,
             "metadata": {
+                "answer": source,
                 "steps": result.get("steps", []),
                 "tree_visualization": result.get("tree_visualization", ""),
             },
@@ -167,8 +182,8 @@ class ReasoningFlowHandler:
         self,
         context: dict[str, Any],
         query: str,
-        max_steps: int,
-        branching_factor: int,
+        identity: dict[str, Any],
+        scope: Any | None,
     ) -> dict[str, Any]:
         """The search, recorded as one checkpoint step when the run has a checkpoint.
 
@@ -181,21 +196,14 @@ class ReasoningFlowHandler:
         async def search() -> dict[str, Any]:
             return await self.agent.solve(
                 problem_description=query,
-                max_steps=max_steps,
-                branching_factor=branching_factor,
+                max_steps=identity["max_steps"],
+                branching_factor=identity["branching_factor"],
                 # Gates each model-written [EXECUTE] like any other tool.
                 enforcement_context=context,
             )
 
-        checkpoint = resolve_checkpoint(context.get("checkpoint"))
-        if checkpoint is None:
+        if scope is None:
             return await search()
-        identity = {
-            "query": hashlib.sha256(query.encode("utf-8")).hexdigest()[:16],
-            "max_steps": max_steps,
-            "branching_factor": branching_factor,
-        }
-        scope = checkpoint.scope("reasoning_agent", identity)
 
         async def recorded_search() -> dict[str, Any]:
             with bind_checkpoint(scope):
@@ -205,3 +213,34 @@ class ReasoningFlowHandler:
             "solve", identity, recorded_search, category="reasoning"
         )
         return result
+
+    async def _answer(
+        self,
+        query: str,
+        result: dict[str, Any],
+        identity: dict[str, Any],
+        scope: Any | None,
+    ) -> tuple[str, str]:
+        """The text the person reads, and where it came from.
+
+        The search ends on a thought (one step of plan), not on an answer, so the
+        answer is written from the path that led to it, as the core
+        ``complex_reasoning`` handler does and under the same
+        ``TOT_ANSWER_SYNTHESIS`` switch. Recorded as its own step, so a resumed run
+        does not pay for it again.
+        """
+        from baselith.core.config.reasoning import get_reasoning_config
+
+        thought = str(result.get("best_solution") or NO_SOLUTION)
+        if not get_reasoning_config().answer_synthesis:
+            return thought, "thought"
+
+        async def write() -> list[str]:
+            return list(await compose_answer(self.agent.llm_service, query, result))
+
+        text, source = (
+            await write()
+            if scope is None
+            else await scope.run_step("answer", identity, write, category="reasoning")
+        )
+        return (text, source) if text else (thought, "thought")

@@ -31,16 +31,16 @@ class DbPoolConfig(AliasedSettings):
         "its full timeout however deep the queue.",
     )
     check_skip_seconds: float = Field(
-        default=0.0,
+        default=1.0,
         alias="DB_POOL_CHECK_SKIP_SECONDS",
         ge=0,
         le=60,
         description="With DB_POOL_CHECK on, skip the liveness probe (one round "
-        "trip per checkout) for a connection handed back to the pool less than "
-        "this many seconds ago. 0, the default, probes every checkout. Under load "
-        "every pooled connection is 'recent', so a database failover is then "
-        "noticed by the first query on each connection instead of by the probe: "
-        "keep it small (1-2 s) and only where the probe is a measured cost.",
+        "trip per checkout) for a connection that answered it less than "
+        "this many seconds ago. 0 probes every checkout. The first query on a "
+        "connection that died within the window fails instead of the probe "
+        "finding it, so a database failover costs at most one failed query per "
+        "busy connection: keep it small (1-2 s).",
     )
 
 

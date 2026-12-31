@@ -7,7 +7,9 @@ and one run history.
 
 * **Limits.** At most ``max_concurrent_runs`` runs are in flight; the next one
   is refused (:class:`RuntimeBusyError`) rather than queued without bound. Each
-  run has a wall-clock timeout.
+  run has a wall-clock timeout and a per-run loop budget (dollar, token and
+  wall-clock caps on its LLM calls, see :func:`~.runtime_executor.run_budget`);
+  a run started inside an orchestrated request charges that request's budget.
 * **History.** The newest ``run_history_size`` runs are kept in memory for
   ``GET /workflows/runs/{id}``. It is process-local by design; the checkpoint
   store is the durable record for runs that pause.
@@ -20,11 +22,11 @@ and one run history.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -33,8 +35,9 @@ from baselith.core.observability.logging import get_logger
 
 from .builder import NodeType, WorkflowDefinition
 from .catalog import WorkflowCatalog
-from .executor import ExecutionStatus, WorkflowExecutor, WorkflowResult
+from .executor import ExecutionStatus, WorkflowResult
 from .run_gate import gate_needs_checkpoint, run_gate_kwargs
+from .runtime_executor import ExecutorFactory, default_executor_factory, run_budget
 
 logger = get_logger(__name__)
 
@@ -56,8 +59,6 @@ COMPLETED = "completed"
 FAILED = "failed"
 TIMED_OUT = "timed_out"
 AWAITING_APPROVAL = "awaiting_approval"
-
-ExecutorFactory = Callable[[], WorkflowExecutor]
 
 
 class UnknownWorkflowError(LookupError):
@@ -121,105 +122,6 @@ def contains_human_gate(workflow: WorkflowDefinition, _depth: int = 0) -> bool:
             ):
                 return True
     return False
-
-
-def _http_credentials(config: WorkflowsConfig) -> dict[str, dict[str, Any]]:
-    """Parse ``WORKFLOWS_HTTP_CREDENTIALS``; an entry that is not valid is dropped.
-
-    Each entry is ``{"hosts": [...], "headers": {...}}``. One without hosts is
-    not repaired into "any host": it is left out and named in the log, so a node
-    that uses it fails instead of sending the secret somewhere unintended.
-    """
-    if config.http_credentials is None:
-        return {}
-    try:
-        data = json.loads(config.http_credentials.get_secret_value())
-    except ValueError:
-        logger.error("workflows_http_credentials_invalid: not valid JSON")
-        return {}
-    if not isinstance(data, dict):
-        logger.error(
-            "workflows_http_credentials_invalid: expected "
-            '{name: {"hosts": [...], "headers": {...}}}'
-        )
-        return {}
-    valid: dict[str, dict[str, Any]] = {}
-    for name, entry in data.items():
-        hosts = entry.get("hosts") if isinstance(entry, dict) else None
-        headers = entry.get("headers") if isinstance(entry, dict) else None
-        if (
-            isinstance(hosts, list)
-            and hosts
-            and all(isinstance(h, str) and h.strip() for h in hosts)
-            and isinstance(headers, dict)
-            and headers
-            and all(
-                isinstance(k, str) and isinstance(v, str) for k, v in headers.items()
-            )
-        ):
-            valid[str(name)] = {"hosts": hosts, "headers": headers}
-        else:
-            # `name` is the operator-chosen label of the entry (the key in
-            # WORKFLOWS_HTTP_CREDENTIALS), never a header value or a secret; the
-            # rule matches on the word "credential" in the event name. The
-            # `hosts` and `headers` contents are deliberately not logged.
-            # nosemgrep: python.lang.security.audit.logging.logger-credential-leak.python-logger-credential-disclosure
-            logger.error(
-                "workflows_http_credential_dropped name=%s: it needs a non-empty "
-                "'hosts' list and a non-empty 'headers' mapping of strings",
-                name,
-            )
-    return valid
-
-
-def default_executor_factory(config: WorkflowsConfig | None = None) -> ExecutorFactory:
-    """Executor factory for catalog runs.
-
-    Plugin tools are exposed to TOOL nodes only when they declare
-    ``category: read_only``. Anything that can change state needs an explicit
-    registry from the embedder (``WorkflowRuntime(executor_factory=...)``): a
-    definition uploaded through the API must not gain the reach of every
-    installed plugin.
-    """
-    cfg = config or get_workflows_config()
-
-    def _factory() -> WorkflowExecutor:
-        return WorkflowExecutor(
-            tools=_read_only_plugin_tools(),
-            services={"http_credentials": _http_credentials(cfg)},
-        )
-
-    return _factory
-
-
-def _read_only_plugin_tools() -> dict[str, Callable[..., Any]]:
-    try:
-        from baselith.core.di import ServiceRegistry
-        from baselith.core.plugins import PluginRegistry
-
-        if not ServiceRegistry.has(PluginRegistry):
-            return {}
-        plugins = ServiceRegistry.get(PluginRegistry).get_all()
-    except Exception as exc:
-        logger.debug("workflow_plugin_tools_unavailable: %s", exc)
-        return {}
-    tools: dict[str, Callable[..., Any]] = {}
-    for plugin in plugins:
-        if not plugin.is_initialized():
-            continue
-        try:
-            definitions = plugin.get_mcp_tools()
-        except Exception as exc:
-            logger.warning("workflow_plugin_tools_failed: %s", exc)
-            continue
-        for tool in definitions:
-            if (
-                tool.get("category") == "read_only"
-                and tool.get("handler")
-                and tool.get("name")
-            ):
-                tools[tool["name"]] = tool["handler"]
-    return tools
 
 
 class WorkflowRuntime:
@@ -385,7 +287,7 @@ class WorkflowRuntime:
         run_id: str | None = None,
         resume: bool = False,
     ) -> tuple[RunRecord, WorkflowResult | None]:
-        """Run once. The caller has already reserved an in-flight slot."""
+        """Run once, under the run's budget. The caller reserved an in-flight slot."""
         from baselith.core.orchestration.autonomy import ApprovalPendingError
         from baselith.core.orchestration.checkpoint import CheckpointLeaseHeldError
         from baselith.core.orchestration.checkpoint_principal import RunPrincipalScope
@@ -397,8 +299,14 @@ class WorkflowRuntime:
         manager = None
         result: WorkflowResult | None = None
         identity = RunPrincipalScope()
+        bound = contextlib.ExitStack()
         try:
-            manager = await self._open_checkpoint(workflow, input_data, record, resume)
+            # The run's dollar/token/wall-clock caps (see run_budget): every LLM
+            # call of its nodes is charged here, or to an enclosing run's budget.
+            budget, owned = bound.enter_context(run_budget())
+            manager = await self._open_checkpoint(
+                workflow, input_data, record, resume, budget if owned else None
+            )
             if resume and manager is not None:
                 # The run continues under the identity it started with.
                 checkpoint = manager.checkpoint
@@ -440,6 +348,7 @@ class WorkflowRuntime:
             await self._fail_checkpoint(manager, record.error)
         finally:
             identity.release()
+            bound.close()
             self._inflight -= 1
             if manager is not None:
                 await manager.end_attempt()
@@ -458,7 +367,14 @@ class WorkflowRuntime:
         input_data: Any,
         record: RunRecord,
         resume: bool,
+        budget: Any | None = None,
     ) -> Any | None:
+        """Open (or claim, on ``resume``) the run's checkpoint when it needs one.
+
+        ``budget`` is the run's own budget: its counters are saved with the
+        checkpoint and restored on resume. ``None`` (the run charges an
+        enclosing budget) records a detached snapshot holder instead.
+        """
         if not contains_human_gate(workflow) and not gate_needs_checkpoint(
             self._config, workflow
         ):
@@ -474,7 +390,7 @@ class WorkflowRuntime:
             json.dumps(input_data, default=str),
             {},
             f"{INTENT_PREFIX}{workflow.id}",
-            LoopBudget(),
+            budget if budget is not None else LoopBudget(),
             record.run_id,
             resume,
         )

@@ -15,6 +15,856 @@ v0.4.0 module moves, see the [Migration Guide](migration-guide.md).
 
 ---
 
+## Tool calls that change something run in order
+
+What a running deployment can notice. Item 1 may make some turns slower.
+
+1. **In a turn with several tool calls, only read-only calls overlap.** A write and a read
+   asked for in the same turn used to run together, so the read could return the old value.
+   Now a call that can change something waits for the ones before it and holds back the
+   ones after it. **A tool that declares no `category`, such as a plain function in
+   `Agent(tools=[...])`, counts as one that can change something**, so several of them in one
+   turn now take the sum of their times. If they only read, declare
+   `category="read_only"`; if they are independent, `concurrent=True`.
+   `ORCHESTRATOR_ORDERED_TOOL_CALLS=false` restores the earlier behaviour.
+2. **A conversation too long for the model no longer ends the run.** The agent loops shorten
+   it and send it again, at most three times. The new `LLMContextOverflowError` is a
+   `LLMClientError`, so code that catches the latter keeps working.
+3. **An agent can read the part of a tool output that was cut**, if you give it
+   `tool_output_reader()`. Nothing changes without it.
+
+See [Agent › How a tool call runs](../core-modules/agent.md#how-a-tool-call-runs).
+
+---
+
+## Long Anthropic answers are no longer cut off, the LLM cap covers agents
+
+What a running deployment can notice. Only item 2 may ask something of you.
+
+1. **An Anthropic answer may take longer than `LLM_REQUEST_TIMEOUT`.** A turn that needed
+   more than 120 s to write was cut off, billed, and sent again, up to three times. The
+   timeout now measures how long the API stays silent. A turn still being written after ten
+   minutes is given up and not repeated. If a synchronous `POST /chat` can take that long,
+   the read timeout of your proxy (180 s in ours) is now what ends it: raise it, or use
+   `/chat/stream`.
+2. **`LLM_MAX_CONCURRENT_REQUESTS` now counts tool calls and agent turns.** It covered only
+   plain generation, so an agent run ignored it. It is off by default. **If you set it,
+   check that the number is right for agents too**; when it is too low, calls queue, and a
+   request whose time runs out in the queue ends with `BudgetExceededError`.
+3. **A database connection probed less than a second ago is not probed again**
+   (`DB_POOL_CHECK_SKIP_SECONDS`, was `0`, now `1`). That is one round trip less per
+   checkout on a busy service. After a failover, a connection probed in the last second fails
+   its first query instead of being replaced quietly. Set `0` for the earlier behaviour.
+4. **`values-production.yaml` sets `database.poolMaxSize: 10`** (was the default, 20): the
+   overlay asked PostgreSQL for 440 connections at full scale-out and now asks for 220.
+   Your own value still wins.
+5. **While Redis is down, a request with an `Idempotency-Key` no longer waits two seconds.**
+   After three failures in a row the check is skipped for three seconds at a time. Such
+   requests already ran without duplicate protection.
+6. **A plugin's bundles with a content digest in their name are cached for a year** by the
+   browser (`assets/index-Bx3kQ9_a.js`). Files without one are revalidated as before.
+7. **Migration `022_outbox_dead_index`** adds an index on the dead-lettered webhook events. It
+   is built without blocking writes.
+
+---
+
+## Short background jobs no longer hang after their work
+
+A document, indexing or agent job that finished while the database pool was still opening its
+connections stayed "running" until its timeout killed it, although its work was done. Such a job
+now closes its pool and returns.
+
+- Each job opens its own connections and closes them at the end; it no longer leaves them to
+  the exit of its process.
+- **If your own job calls `asyncio.run` and uses the database, replace it** with
+  `baselith.core.task_queue.job_loop.run_in_job_loop`, which has the same behaviour otherwise.
+
+See [Task queue › Running async code in a job](../core-modules/task-queue.md#running-async-code-in-a-job).
+
+---
+
+## Killed background jobs reach the dead-letter queue
+
+A job whose process was killed (out of memory, a crash in native code) or whose worker died
+with it was marked failed in rq and never appeared in the dead-letter queue. Now it does,
+once its retries are used up, with the reason in `error`.
+
+- **The dead-letter count can go up after the upgrade.** Those jobs failed before too. An
+  alert on the count may need a new threshold.
+- **Check a killed job before you replay it.** One that ran out of memory will do so again.
+- **Jobs lost earlier are still in rq's failed registry** until `TASK_QUEUE_FAILURE_TTL`
+  (7 days) runs out.
+- **A killed `POST /agent/async` run now ends as `failed`**, with the `agent.failed` webhook,
+  once neither the queue nor the recovery sweep will run it again. Its status used to stay
+  `running`. Give the worker and the API the same `ORCHESTRATOR_CHECKPOINT_*` and
+  `ORCHESTRATOR_RECOVERY_*` settings: the worker reads them to know whether a sweep exists.
+
+See [Task queue › Dead-Letter Queue](../core-modules/task-queue.md#dead-letter-queue-dlq).
+
+---
+
+## New releases of rq, sentry-sdk and OpenTelemetry work again
+
+**Only for installations that resolve their own dependencies** (`pip install baselith-core`).
+The published image and `uv sync` use the lockfile and were not affected.
+
+1. **rq 3: every background job failed before it started.** Jobs that failed this way are in
+   rq's failed registry (`rq requeue --all --queue <name>`), not in the dead-letter queue.
+2. **sentry-sdk 3: error tracking stayed off**, with one `Failed to initialize Sentry SDK`
+   line in the log at start.
+3. **opentelemetry-sdk 1.46 with `TELEMETRY_LOGS_ENABLED=true`: telemetry stopped starting**,
+   traces and metrics included. The log handler now comes from
+   `opentelemetry-instrumentation-logging`, a new dependency. If you install with
+   `--no-deps`, add it.
+4. **Sentry no longer loads its integrations for model SDKs.** With `SENTRY_DSN` set, a
+   process saves about 90 MiB, and Sentry traces no longer hold spans for OpenAI, Anthropic
+   or agent-library calls. The framework's own telemetry still traces them.
+
+---
+
+## Copy the FalkorDB data out before you recreate its container
+
+**Every Compose deployment that runs FalkorDB.** Do this before anything that recreates the
+container: this upgrade, `docker compose down`, a change to its environment.
+
+The compose files mounted the volume on `/data`, but the image keeps its files in
+`/var/lib/falkordb/data`. The volume stayed empty and the knowledge graph, the job queue
+and the token revocations lived inside the container: a restart kept them, recreating the
+container deleted them. The volume is now mounted where the data is. The new mount starts
+empty, so carry the data over **with the old files still in place**:
+
+```bash
+export COMPOSE_FILE=compose.prod.yaml
+alias stack='docker compose --env-file configs/.env.production'
+
+# 1. Before updating the checkout: stop the writers, save, copy out
+stack stop api worker
+stack exec falkordb redis-cli DBSIZE          # write the numbers down
+stack exec falkordb redis-cli GRAPH.LIST
+stack exec falkordb redis-cli SAVE
+stack cp falkordb:/var/lib/falkordb/data ./falkordb-backup
+ls -l ./falkordb-backup/dump.rdb              # must exist, and not be empty
+
+# 2. Update the checkout, set APP_BASE_URL (next section), then fill the new
+#    volume before Redis starts
+stack stop falkordb
+stack create falkordb
+stack cp ./falkordb-backup/. falkordb:/var/lib/falkordb/data/
+stack up -d falkordb
+stack exec falkordb redis-cli DBSIZE          # the same numbers
+stack exec falkordb redis-cli GRAPH.LIST
+
+# 3. Start the rest
+stack up -d
+```
+
+With `compose.yaml` and `docker-compose.core.yml` the service is called `redis`, and the
+steps are the same. In `compose.prod.yaml` the volume has a new name, `falkordb_state`.
+**Check your backups**: a job that archived the old volume, or copied `/data/dump.rdb`,
+saved nothing.
+
+---
+
+## The production stack needs a public URL, and the gateway starts
+
+Only for `compose.prod.yaml` and the Helm chart.
+
+1. **`APP_BASE_URL` is required by `compose.prod.yaml`.** With `AUTH_REQUIRED=true` the API
+   already refused to start in production without a JWT issuer and audience; the stack now
+   says so before it starts anything. Set it to the public URL (`https://host`, no trailing
+   slash). Values you already have in `JWT_ISSUER` and `JWT_AUDIENCE` still win.
+2. **The Helm chart sets `APP_BASE_URL` from the first ingress host**, only for
+   `APP_ENV=production` with `AUTH_REQUIRED=true`. A release that starts today because
+   `BASELITH_ALLOW_UNBOUND_JWT` is in its Secret or `extraEnv` now gets bound tokens, and
+   its users sign in again once. Put that flag under `config` to keep the old behaviour.
+3. **The nginx gateway gets the `CHOWN` capability**, without which it exits at startup, and
+   resolves the API again after its container is recreated instead of answering 502.
+4. **Do not set `REDIS_APPENDONLY=yes` on a volume that holds data** before reading
+   [how to switch it on](redis-tiering.md#turning-on-the-append-only-file): restarted that
+   way, Redis comes up empty.
+
+---
+
+## Scheduled workflows run on one replica
+
+Only with `WORKFLOWS_SCHEDULER_ENABLED=true` and `CACHE_BACKEND=redis`. Each process with
+the scheduler on ran every schedule, so it had to be on in one only. The processes now
+agree through Redis and one of them runs each fire.
+
+- You may turn the scheduler on in every replica. Do it after the roll-out: a process on
+  the older release does not ask and still runs everything.
+- While Redis cannot be reached, **no scheduled run starts**, also with a single replica.
+  The workflow stays due and runs once when Redis is back.
+- With `CACHE_BACKEND=local` nothing changes: keep it on in one process.
+
+See [Scheduling](../core-modules/workflow-catalog.md#scheduling).
+
+---
+
+## Feedback on a long question is stored
+
+Migration `021_drop_feedback_query_idx` drops two indexes on `chat_feedback` that refused
+a question over about 2,700 bytes: the feedback passed validation and then failed. No
+query of ours used them. Dropping them needs an exclusive lock for a moment and does not
+depend on the size of the table. If a query **of yours** looks feedback up by its exact
+text, give it an index on `md5(query)`. A downgrade does not put the two back.
+
+---
+
+## An MCP server that only reads must say so; a release needs its version in the tree
+
+Changes a running deployment can notice. The first four ask something of some
+operators; check them before the roll-out. Items 5 and 6 concern only a deployment
+that ran a build of this release before it was tagged.
+
+1. **A declared MCP server that states no `autonomy_category` is now `destructive`.**
+   Before, an `MCP_SERVERS` entry without the key was `read_only`, so its tools ran
+   unasked. Now they are gated like destructive tools: under a supervised or
+   semi-autonomous policy every one needs approval. **Add `"autonomy_category": "read_only"` to each server whose
+   tools only read.** A value that is not one of the five categories now fails when the
+   configuration is loaded; before, it loaded and every call of that server's tools
+   failed. See [MCP › `MCP_SERVERS`](../core-modules/mcp.md#declarative-external-server-registry-mcp_servers).
+2. **An ambiguous MCP server name offers no tools to a `react` run.** The tools of the
+   mounted servers are named `<server>__<tool>`. A server whose name, with `-` read as
+   `_`, contains `__` or ends in `_` (`a__b`, `db-`) is refused, and a server whose name
+   maps to the same prefix as an earlier one (`my-db` after `my_db`) is skipped; both
+   log `mcp_mounted_server_skipped`. Before, such a pair could answer for each other's
+   tools. **Rename the server in `MCP_SERVERS`.** See
+   [MCP › Wire names](../core-modules/mcp.md#wire-names).
+3. **An MCP tool name that a server lists more than once is withheld, every copy.** It
+   is not listed, not pinned, not offered for approval, and a call to it is refused;
+   `mcp_tool_name_ambiguous` is logged. Before, an unpinned duplicate was served.
+   Nothing to do on a server that names each tool once. See
+   [MCP › Tool metadata and pinning](../core-modules/mcp.md#tool-metadata-and-pinning).
+4. **The built-in MCP knowledge tools reach only exposed collections.**
+   `search_knowledge_base` and `index_document` accept `default` or a collection listed
+   in `KNOWLEDGE_COLLECTIONS`; any other name returns an error and reads or writes
+   nothing. Before, any name was used as given. **List in `KNOWLEDGE_COLLECTIONS` the
+   collections your MCP clients name.** `top_k` is capped at 50, and `index_document`
+   refuses metadata that carries a key the store owns (`tenant_id`, `document_id`,
+   `ingestion_chunks`, …). See
+   [MCP › The bundled tools](../core-modules/mcp.md#the-bundled-tools-call-the-real-services).
+5. **Pre-release builds only — pgvector with hybrid search: run
+   `baselith vectorstore enable-hybrid` once more per collection.** Keyword search on
+   pgvector is new in this release, and its table stores each chunk's tenant, which
+   every keyword query filters on. A table created by an earlier build of this release
+   has no such column and is not used: the collection is searched by vector until the
+   command has run. It adds the column, fills it from the stored payload, and indexes
+   the chunks written meanwhile; nothing is embedded again. A chunk rewritten between
+   the two runs keeps its earlier keywords until it is written again. Qdrant is not
+   affected. See [Services › Hybrid Search](../core-modules/services.md#hybrid-search).
+6. **Pre-release builds only — user memories saved with a link stay.** A candidate
+   fact that contains a link is no longer kept (see
+   [user memories](../core-modules/user-memories.md#what-is-kept)), but facts stored by
+   an earlier build are not checked again; a user deletes them with `DELETE /memories`.
+7. **A user may hold 8 run feeds open per replica.** One more
+   `GET /agent/runs/{run_id}/events` answers `429` `too_many_feeds` with
+   `Retry-After: 5`. A client that opens a feed per run should close the ones it no
+   longer shows, and retry on `429`. The admin `GET /runs/{run_id}/events` is
+   unchanged. See [REST › Stop or follow your own run](../api/rest.md#stop-or-follow-your-own-run).
+8. **An A2UI `action` no longer accepts a URL.** `Button.action` and `Form.action` are
+   event names: 1 to 128 characters of `A-Z a-z 0-9 _ . : - /`, no scheme, no leading
+   `//`. Before, any string of up to 128 characters passed. A blueprint that carries
+   `https://…` or `orders:refund` there now fails validation; use `orders.refund` or
+   `orders/refund`. `id` is capped at 128 characters, `metadata` and `payload` at 16 KiB
+   of JSON and 8 levels. See [A2A › A2UI](../core-modules/a2a.md#whitelisted-components).
+9. **A nested agent answers to the request's tool contract.** A typed `Agent` built
+   inside an orchestrated request, or run as an agent tool of another agent, inherits
+   the `allowed_tools` / `must_not` of that request or of that agent, whatever
+   autonomy policy it carries. Before, it had no contract and could call a tool
+   the request itself would have been refused. A handler whose agent needs other tools
+   lists them in the request's contract, or gives the agent a contract of its own. See
+   [Agent › Inside an orchestrated request](../core-modules/agent.md#inside-an-orchestrated-request).
+10. **A span that fails on a database error carries its class and SQLSTATE only**
+    (`UniqueViolation (SQLSTATE 23505)`), with no exception event. Before, the driver's
+    message, which quotes row values, and the stack trace were exported. An alert or a
+    trace search on the message text of such spans needs the SQLSTATE instead; logs are
+    unchanged. See
+    [Observability › Database errors on a span](../core-modules/observability-module.md#database-errors-on-a-span).
+11. **Releases, for whoever cuts them.** A release is refused unless the version it
+    computes is already the one in `baselith/core/_version.py`: set it in a pull request
+    first ([Publishing](publishing.md#1-versioning-is-automatic)). The release image is
+    built without a layer cache, so each release is a cold build
+    ([Deployment › Release pipeline](deployment.md#release-pipeline)).
+
+---
+
+## A tool-list reviewer sees the MCP tools whose contract changed
+
+Only for a deployment that registers an MCP [tool-list
+reviewer](../core-modules/mcp.md#tool-list-review). A tool that changed after it was
+pinned was dropped before the reviewers ran, so the reviewer could not show the change
+to anyone, and approving the new contract there did not bring the tool back until a
+restart.
+
+- The reviewers now receive the changed tool. It is **still withheld**, whatever they
+  allow, and still refused by name.
+- To bring it back, a reviewer that records a person's approval names the tool in the new
+  `ToolListReview.approved`. A reviewer that does not set it changes nothing, and
+  `client.approve_tool(name)` works as before.
+- A name listed twice is now withheld whole when a reviewer is registered, also when one
+  copy matches the pin. That copy was listed before, and its calls were refused.
+
+---
+
+## The assistant can remember what users say about themselves
+
+Off by default, and off for every tenant until an administrator turns it on. Migration
+`020_user_memories` creates two empty tables; it locks nothing. Before you turn it on:
+
+1. **Tell the users of the tenant.** Personal data is kept for `USER_MEMORY_RETENTION_DAYS`
+   (180) after it was last said. See [User Memories](../core-modules/user-memories.md).
+2. **Expect one more model call per message**, after the answer. `USER_MEMORY_MODEL` picks
+   a cheaper model for it.
+3. **Finish the roll-out first**, and run the migration before it.
+4. **With an identity provider, check how it marks machine tokens**, so that a client's
+   messages are not taken for [a person's](../core-modules/user-memories.md#what-the-user-can-do).
+
+Turning it on also starts the daily retention scheduler, if nothing else had.
+
+---
+
+## Documents can be searched in small pieces and answered from whole passages
+
+Off by default. `VECTORSTORE_HIERARCHICAL_CHUNKS=true`, or `chunking: "hierarchical"`
+for one document of the [knowledge API](../core-modules/knowledge-api.md). No migration
+is involved. Before you turn it on:
+
+1. **Finish the roll-out first.** A replica on the older release finds these chunks but
+   serves the small piece alone.
+2. **Lower `CHAT_FINAL_TOP_K`** (5 by default) to 2 or 3. A result is a passage of up to
+   2,000 characters instead of a chunk of up to 800, so five of them send about 2.5
+   times the text to the model.
+3. **Documents already indexed stay as they are** until indexed again: run a full
+   indexing, not an incremental one. Expect about twice the vectors.
+
+Measurements: [Hierarchical
+chunking](../core-modules/services.md#hierarchical-chunking-small-to-big-retrieval).
+
+Three things change with the setting off too:
+
+- **A source document that got shorter no longer keeps its old ending.** The indexing
+  service overwrote the first chunks and left the others searchable. The leftovers of
+  earlier runs go away when the document is indexed again after being removed from the
+  sources, or with a rebuild of the collection.
+- **Heading paths of `chunking=auto` are right when a document skips levels.** Two `##`
+  sections with no `#` above them were recorded one inside the other.
+- **Metadata may not use `parent_chunk_id`, `parent_chunk_first` or
+  `parent_chunk_text`**: the knowledge API refuses them, other callers have them dropped.
+
+---
+
+## Agents can search for their tools instead of being shown them all
+
+Off by default: a run is shown every tool, as before. To turn it on for orchestrated
+`react` runs, set `ORCHESTRATOR_TOOL_SEARCH_ABOVE` (10 to 20 is reasonable with several
+MCP servers mounted); an agent built in code uses `searchable(...)`. Before you do:
+
+1. **Set `ORCHESTRATOR_TOOL_SEARCH_SEMANTIC=true` when people write in another language
+   than the tool descriptions.** The keyword ranking finds little for them. The first
+   such run in each process loads the vector store's embedding model.
+2. **Add `search_tools` to the `allowed_tools` of your contracts.** Without it a run
+   under such a contract keeps showing every tool, and says so in the log.
+3. **A search spends one iteration and one tool call** of the run's budget.
+4. **Finish the roll-out first.** A replica on the older release that resumes a run which
+   has loaded tools does not find its recorded turns and asks the model again.
+
+Details and measurements: [Tools found by
+searching](../core-modules/agent.md#tools-found-by-searching).
+
+---
+
+## Document search can match words as well as meaning
+
+Off by default (`VECTORSTORE_HYBRID_SEARCH=false`): a deployment that does not set it
+searches as before. To turn it on:
+
+1. **Roll this release out to every replica first**, then set the variable. A replica
+   on the older release writes chunks without their keywords.
+2. **Run `baselith vectorstore enable-hybrid` once per existing collection.** Nothing
+   is embedded again. Until then the collection is searched by vector, with a warning
+   in the log. Qdrant needs server 1.18 for this step (the shipped compose files run
+   1.19), Postgres needs pgvector 0.7.
+3. **Results are no longer sorted by `score`**, which stays the cosine similarity. A
+   client of `POST /knowledge/search` that sorts or cuts by score itself undoes the
+   merge; keep the order received.
+4. **With pgvector a search uses two pool connections** and each collection gains a
+   table, `lexical_v1_<collection>`, of about 1.6 kB per chunk of 110 words. Dropping a
+   `vs_<collection>` table by hand now needs that one dropped first.
+
+One more read reaches the vector store even with the setting off: before a write, and
+at most every 30 seconds per collection, the process checks whether the collection has
+a keyword index, so that the index stays current whichever replica writes.
+
+---
+
+## Users can send a message to a run while it works
+
+1. **A new route for end users**, `POST /agent/runs/{run_id}/messages`
+   (`chat:write`), mounted with the `/runs` routes when
+   `ORCHESTRATOR_CHECKPOINT_ENABLED` is on (the default). It serves only the identity
+   that started the run. Unlike the cancel it is metered: the message leads to work.
+2. **An agent may take more turns than before**, within the same limits: an answer
+   given while a message waits is held back for one more turn when the loop has an
+   iteration left. A run nobody writes to behaves as it did.
+3. **A new run event, `user_message`**, carries `message_id` and nothing else. A
+   client that rejects unknown event types must learn it; the SDKs keep an unknown
+   type as a plain event.
+4. **The text is personal data at rest.** It is stored in the run's checkpoint, next
+   to the query, and leaves with it (retention, erasure). It is not logged and not in
+   the audit trail, which gains `run.message`.
+5. **With `BASELITH_RUN_EVENTS_BRIDGE=redis` the text crosses Redis** once, on the
+   pub/sub channel `control:run:<run_id>`, to reach the replica that executes the run;
+   it is not kept there. Whatever can publish to that Redis could already cancel a
+   run and can now speak to it as its user. Without the bridge a run on another
+   replica answers `409`. During a rolling upgrade a replica on the older release
+   ignores the message, and the sender gets the same `409`.
+
+---
+
+## A run's event feed catches up after a disconnect
+
+Only a deployment with `BASELITH_RUN_EVENTS_BRIDGE=redis` is affected.
+
+1. **Run progress is kept in Redis for 24 hours.** Each run gets one stream,
+   `run:events:<run_id>`, of at most about 1000 small entries (tool names, step
+   numbers and ids; never arguments, results, answers or error texts).
+   `BASELITH_RUN_EVENTS_LOG_TTL_SECONDS` changes how long, and `0` restores the
+   previous behaviour, with nothing stored.
+2. **`GET /runs/{run_id}/events` and `GET /agent/runs/{run_id}/events` open with
+   the progress frames that follow `Last-Event-ID`**, or with all those kept when
+   it is absent. A client that attached late used to receive only what came next,
+   and a finished run used to answer with a single frame. A consumer that counts
+   frames, or assumes the first one is the outcome, must read until the terminal
+   event.
+3. **The outcome of a finished or paused run keeps the id of its live event** when
+   the log still knows it, instead of `synthetic:<run_id>:<status>`.
+   `replayed_from_checkpoint: true` marks it in both cases.
+4. **Events reach Redis in the order they were published.** Two events of a run
+   published back to back could arrive swapped.
+
+---
+
+## Users can stop and follow the runs they started
+
+1. **Two routes for end users**, mounted with the `/runs` routes when
+   `ORCHESTRATOR_CHECKPOINT_ENABLED` is on (the default):
+   `POST /agent/runs/{run_id}/cancel` (`chat:write`) and
+   `GET /agent/runs/{run_id}/events` (`chat:read`). They serve only the identity
+   that started the run; everyone else gets the `404` of an unknown run. The admin
+   `/runs` routes keep their credentials and answers. A deployment that shares one
+   API key between people shares its runs between them.
+2. **`POST /chat/stream` answers with `X-Baselith-Run-Id`** when checkpointing is
+   on, and the header is exposed to browsers. A request without an
+   `Idempotency-Key` is now checkpointed under a `chat-…` id chosen before it
+   starts, instead of one generated later.
+3. **Streamed runs publish `run_started` and their terminal event.** A client of
+   `GET /runs/{run_id}/events` that followed a streamed run saw its tool steps and
+   then keepalives for good.
+4. **A quiet event feed re-reads the checkpoint** once per
+   `SSE_HEARTBEAT_SECONDS`, one indexed read per open feed, so it ends when the run
+   does even if another replica executed it.
+5. **`ChatStream.run_id` and `StreamRun.run_id`** are set for a fresh run too, when
+   a checkpoint store keeps it. `None` used to mean "no `Idempotency-Key`".
+
+---
+
+## SQL spans, webhook backlog, `models/` ids, and empty Claude vision answers
+
+1. **A Gemini id with the API's `models/` prefix is priced as the bare id.**
+   `models/gemini-3.8-flash` found no row and was charged at the punitive
+   unknown-model rate (or refused under
+   `BASELITH_UNKNOWN_MODEL_COST_POLICY=reject`). Recorded costs and budget use
+   drop for a deployment that configures the prefixed form.
+2. **A Claude vision answer that carries no text is an error.** A complete
+   response made only of non-text blocks used to come back as `success=True`
+   with empty `content`; `analyze()` now reports `success=False` and names the
+   `stop_reason`.
+3. **SQL statements can be traced.** `TELEMETRY_DB_SPANS_ENABLED=true` adds a span
+   per statement to a sampled trace. It is off by default, and while it is on an
+   installed `opentelemetry-instrumentation-psycopg` is not activated.
+4. **The SDKs type run events.** Python yields subclasses of `RunEvent`, so a
+   check on the exact class (`type(event) is RunEvent`) no longer matches; use
+   `isinstance`. The frames on the wire are unchanged.
+5. **New series `baselith_webhook_outbox_rows{state}`**, published by the outbox
+   relay when `WEBHOOK_OUTBOX_ENABLED` is on. Nothing else changes.
+
+---
+
+## Online-evaluation lessons have an owner; credentials stay out of `repr`
+
+1. **A lesson learned from online evaluation is owned by the exchange it came
+   from.** The online-evaluation worker rebound the tenant but not the user, and
+   `EVALUATION_COMPLETED` named no conversation, so the learning service stored
+   its "lesson learned" and "best practice" items with no `memory_scope`. Each
+   quotes the user's query or the answer, and every caller of the tenant could
+   recall it. They are now stamped `user:<id>` (or `conversation:<id>` for an
+   anonymous caller), so they stay out of other owners' recall, and for an
+   authenticated caller a subject erasure request reaches them. Items stored
+   before the upgrade keep no owner; nothing rewrites them.
+2. **Two payloads gain a key.** `FLOW_COMPLETED` carries `user_id` when an
+   authenticated caller owns the flow, and `EVALUATION_COMPLETED` carries
+   `conversation_id`. A subscriber of either ignores a key it does not read.
+3. **Four credential holders no longer print their key.** `VoiceOverrides`,
+   the ElevenLabs and OpenAI-compatible voice call targets and
+   `TokenExchangeRequest` showed an API key or a subject token in `repr()`, and so
+   in a traceback, a log line or Sentry's captured variables. The field is hidden
+   from `repr` and nothing else changes: the attribute, the constructor and
+   equality are as before. A test now fails on any new credential-named `str`
+   field in a dataclass or model under `baselith/core` that is neither a
+   `SecretStr` nor hidden.
+
+---
+
+## OpenAI rows are priced, and cost figures for some models change
+
+1. **The current OpenAI models have rows.** The table held four OpenAI rows, so
+   `gpt-5.5`, `gpt-5.4`, the `gpt-6.x` families and the rest billed at
+   `UNKNOWN_PRICE` (100 USD per million tokens), which under the default policy
+   closes a tenant or per-run budget at once. They now price at OpenAI's
+   Standard list; see [Models, Pricing](../core-modules/models.md#pricing) for
+   the rows.
+2. **`gpt-4o` and `gpt-4o-mini` cost more on a cached prompt.** Their cache read
+   is half the input rate, and the table derived a tenth, so the cached part of
+   a prompt was billed five-fold low. A turn of 200 fresh, 20,000 cached and 500
+   output tokens now reports about three times the cost it did on `gpt-4o`, which
+   is the real figure; a tenant cap on it is reached earlier. `gpt-4.1` was
+   affected the same way, at 2.5-fold on the cached part.
+3. **A prompt over 272,000 tokens bills the Long card** on the models that publish
+   one (`gpt-5.4` and later, `gpt-6.x`): input about twice the short rate and
+   output one and a half times. Short prompts are unchanged.
+4. **Four dated OpenAI ids have rows.** `gpt-4o-2024-08-06`,
+   `gpt-4o-mini-2024-07-18`, `gpt-4.1-2025-04-14` and `gpt-4.1-mini-2025-04-14`
+   price as their alias; they used to bill at `UNKNOWN_PRICE`. Any other dated
+   id (`gpt-4o-2024-11-20`, `gpt-5.5-2026-04-23`) still has no row, because
+   snapshots of one family have been priced apart, so configure the alias; your
+   own code can price a snapshot by passing `table=`. A fine-tuned `ft:` id has
+   none either: it bills on its own card.
+5. **`gemini-4-argon` carries the Carbon rates**, the rate Google bills its
+   requests at since the 2026-12-15 shutdown. The other Google rows were read
+   again and did not change. `PRICING_AS_OF` is now `2026-12-22`.
+6. **What this does not cover:** Fast, Ultrafast and regional processing on
+   OpenAI are dearer than the rows and are not modelled, so a call on them is
+   under-estimated. No call was made to either vendor; the rows come from
+   their published lists.
+
+---
+
+## The Gemini SDK range reaches google-genai 3.x
+
+1. **`baselith-core[gemini]` accepts `google-genai>=1.16.0,<4.0`.** The upper
+   bound was `<2.0`, which kept the extra from installing next to a package that
+   needs a newer SDK. The lock does not move: it stays on 1.75.0, so an image
+   or CI run built from `uv.lock` is unchanged. A deployment that installs from
+   the range resolves the newest release inside it.
+2. **The client names its API version.** google-genai 3.0 changed the SDK's
+   default from `v1beta` to `v1`. The provider now sends `api_version="v1beta"`
+   (`GEMINI_API_VERSION`), the version 1.x and 2.x used, so the API that answers
+   does not change with the SDK release. Nothing changes for a deployment that
+   stays on 1.x or 2.x. The provider was checked offline against 1.16, 1.30,
+   1.75, 2.34 and 3.12; make one live call before moving production onto 2.x or
+   3.x. See [Services](../core-modules/services.md).
+3. **The `test` dependency group includes `google-genai`.** The test that checks
+   the provider against the SDK's real types used to be skipped in CI because
+   nothing installed the package; it now runs. A contributor who installs the
+   group gets five more packages (`google-genai`, `google-auth`, `pyasn1`,
+   `pyasn1-modules`, `tenacity`), all already in the lock.
+
+---
+
+## Follow-up questions can be rewritten by a model
+
+1. **`CHAT_QUERY_CONDENSATION=llm`.** Off by default; `off` and `concat` behave
+   as before. With `llm`, a short question asked in the middle of a conversation
+   (at most `CHAT_QUERY_CONDENSATION_MAX_WORDS` words, with history) is
+   rewritten by one small model call into a standalone search query, and that
+   text is what is embedded and re-ranked. The answer prompt still carries the
+   question as the user typed it. The value used to be refused at startup, so a
+   deployment that set it to see what happens now starts, and makes one extra
+   call per follow-up.
+2. **Two settings bound the call.** `CHAT_QUERY_CONDENSATION_MODEL` (empty: the
+   deployment default, or the `classification` tier with routing on) and
+   `CHAT_QUERY_CONDENSATION_TIMEOUT_SECONDS` (default `5`, above `0` and at most
+   `60`). The call is capped at 96 output tokens and runs at temperature 0. The
+   history it reads is sealed as untrusted data like any replayed turn.
+3. **It fails open.** A timeout, a provider or budget error, or a reply that is
+   not one printable line of at most 512 characters leaves the question to be
+   searched as typed. The counters `rag.condense_llm`, `rag.condense_rejected`
+   and `rag.condense_failed` say which happened.
+4. **Speculative retrieval skips these turns.** With `CHAT_SPECULATIVE_RETRIEVAL`
+   on, a follow-up in `llm` mode is searched when the handler runs rather than
+   ahead of the intent classifier, because a prefetch the request then cancels
+   would have paid for the rewrite. First turns and long questions are still
+   prefetched. Measure the added latency before enabling it. See
+   [Orchestration](../core-modules/orchestration.md#retrieval-policy-relevance-floor-and-query-condensation).
+
+---
+
+## The Google vision default is a current, priced model
+
+1. **`VISION_GOOGLE_MODEL` defaults to `gemini-3.8-flash`.** The default was
+   `gemini-2.0-flash`, which Google shut down on 2026-06-01 and which has no
+   price row, so a deployment that never set the variable either failed on the
+   call or billed it at `UNKNOWN_PRICE`. A deployment that sets
+   `VISION_GOOGLE_MODEL` is unaffected. One that relied on the default now
+   calls `gemini-3.8-flash`; set the variable to keep a different model, and
+   check `is_priced(model_id)` first so its calls are costed. The built-in
+   Anthropic fallback in `VisionService.DEFAULT_MODELS` follows the configured
+   default (`claude-opus-5`) instead of a retired Sonnet. See
+   [Services](../core-modules/services.md).
+2. **A tenant filter is merged into a copy.** `QdrantProvider.search`,
+   `scroll`, `query_points` and `query_points_groups` used to add the
+   `tenant_id` condition to the caller's own `Filter` object, so a filter reused
+   across scroll pages, calls or retries grew one more condition each time.
+   They now merge into a copy and the caller's filter is left as it was; the
+   query that reaches Qdrant is the same. See
+   [Services](../core-modules/services.md).
+3. **`asyncio.iscoroutinefunction` is replaced by `inspect.iscoroutinefunction`**
+   in the plugin and lifecycle hooks, the event bus, the retry decorators, the
+   shutdown callbacks and the human-interaction callback. The first is
+   deprecated from Python 3.14. A synchronous hook, an `async def` hook and a
+   `functools.partial` of either are classified as before.
+
+---
+
+## A run can be cancelled and re-attached; a tool body can stop a run; the A2A wire follows spec 0.3.0; webhooks can carry the standard headers
+
+1. **`POST /runs/{run_id}/cancel`.** An operator (admin Basic Auth, like
+   `/approvals`) can now stop a run. It answers `200` with `cancelled` or
+   `already_finished`, or `202` with `cancel_requested` when the run executes
+   in this process or, with `BASELITH_RUN_EVENTS_BRIDGE=redis`, on another
+   replica. Without the bridge a run executing elsewhere answers `409`. Other
+   errors are `401`, `404`, `422` and `503`. A cancelled run is stored as
+   `failed` with `error: cancelled`, so no store or SDK enum changes, and the
+   call writes a `run.cancel` audit event. The stop is `asyncio` cancellation
+   of the executing task: a tool running on a worker thread finishes and its
+   result is discarded, and a remote MCP tool is not told to stop. See
+   [Orchestration](../core-modules/orchestration.md#cancelling-a-live-run).
+2. **`GET /runs/{run_id}/events` answers `404` for a run that does not
+   exist.** It used to hold the connection open and wait. A finished or paused
+   run now returns one synthetic frame with its state and closes; a live run is
+   tailed as before. A client that attached to a run id before starting it must
+   start it first. The Python and TypeScript SDK docstrings say so.
+3. **A tool body that raises run control now stops the run.** An
+   `ApprovalPendingError`, `BudgetExceededError` or `CheckpointConflictError`
+   raised inside a tool, in the typed `Agent` and in `ReActAgent`, used to be
+   turned into an error observation that the model could retry around. It now
+   pauses or ends the run exactly as it does when the gate raises it: the
+   checkpoint keeps `awaiting_approval`, the call is not recorded as a step and
+   the idempotency claim is released. A tool that wants the old behaviour
+   catches the exception and returns a failed `SkillResult`.
+4. **Deferred-tool reveals survive a durable resume.** `reveal_tools` results
+   are saved with the call's checkpoint step, so a resumed run offers the same
+   tools it had. A run resumed from a checkpoint written before this release
+   takes the old path once. The new opt-in `agent_tool()` exposes an agent as a
+   tool of another; depth is capped by `ORCHESTRATOR_AGENT_TOOL_MAX_DEPTH`
+   (default 3) and a cycle fails fast. See [Agent](../core-modules/agent.md).
+5. **The A2A wire follows spec 0.3.0.** Error codes moved: `TaskNotFound` is
+   `-32001` (was `-32003`), `TaskNotCancelable` `-32002` (was `-32004`),
+   `PushNotificationNotSupportedError` `-32003` (was `-32007`), and the HTTP `401`
+   body carries `-32010` (was `-32001`). `TaskStatus.timestamp` is an ISO 8601
+   string instead of a number, and `Message` carries `kind`, `taskId` and
+   `contextId`. The built-in client reads both the old and the new codes. A
+   peer that parses the old codes or the numeric timestamp must be updated, and
+   nodes that share a Postgres A2A task store must be upgraded together. The
+   1.0 binding is not implemented yet. See [A2A](../core-modules/a2a.md).
+6. **Webhooks can send the Standard Webhooks headers.** With
+   `WEBHOOK_STANDARD_HEADERS=true` every delivery also carries `webhook-id`,
+   `webhook-timestamp` and `webhook-signature`, which any Standard Webhooks
+   library verifies. The default is `false`: the wire does not change. New
+   endpoints get a `whsec_` secret that both headers accept; existing secrets
+   keep working, and `standard_webhooks_secret()` converts one for an official
+   library. The three `webhook-*` header names are reserved for the dispatcher
+   whether or not the setting is on, so an endpoint whose static headers use
+   one is refused at registration. A replayed delivery now keeps its original
+   `created_at`. See
+   [Webhooks](../core-modules/webhooks.md#standard-webhooks-headers).
+7. **Retrieval has two opt-in controls and a CI gate.**
+   `CHAT_MIN_RELEVANCE_SCORE` (default `0.0`, off) drops retrieved chunks
+   scoring under the floor; when none reaches it the default RAG handler gives
+   its fixed "no relevant documents" reply without calling the model.
+   `CHAT_QUERY_CONDENSATION` (`off`, `concat` or `llm`, default `off`) searches
+   a short follow-up together with the previous user question (`concat`) or with
+   a query a model wrote ([below](#follow-up-questions-can-be-rewritten-by-a-model));
+   `CHAT_QUERY_CONDENSATION_MAX_WORDS` (default 12) bounds what counts as
+   short. Nothing changes until one is set, and a
+   floor without condensation hurts follow-ups, so enable them together. The
+   `evals` job also runs a retrieval corpus now, so a change that drops recall
+   or precision below `evals/retrieval/floors.yaml` fails the build. See
+   [Chat](../core-modules/chat.md#retrieval-policy-default-rag-handler).
+8. **Erasure and export reach `agent_memory`.** With `PRIVACY_ENABLED` and
+   `MEMORY_PERSISTENCE_ENABLED` both on, a data-subject request now covers the
+   agent-memory vector collection, which it skipped. `VectorMemoryProvider.clear()`
+   also empties the search cache, so a cleared memory no longer answers from it,
+   and memory compaction refuses a batch that mixes owners (a summary inherits
+   its batch's owner). See [Privacy](../core-modules/privacy.md).
+9. **`/v1` operation ids and response titles changed.** The `/v1` routes are
+   named `{tag}_{handler}`, 84 ids and 33 response titles in all, so a generated
+   client gets stable method names. The deprecated unversioned routes keep their
+   ids. A client generated from `openapi.json` renames those methods on its next
+   generation. `RateLimit-*` headers are exposed to browsers through CORS, and
+   the SDK `ChatResponse` gains `run_id`, `awaiting_approval` and
+   `pending_approval`. See [REST API](../api/rest.md).
+10. **Gemini usage is accounted.** Every Gemini call now publishes its usage to
+    the caller's `usage_sink`; thinking tokens count as output and cached
+    tokens are billed as cache reads. Before, thinking tokens were never counted
+    and a cache read was billed at the full input rate, so a deployment on a
+    thinking model sees its Gemini spend go up and well-cached prompts go down.
+    Pricing rows for the current Gemini models were added. A forced
+    `ToolChoice` sends mode `ANY` with the allowed function name, and an
+    abnormal finish reason is logged as `llm_gemini_abnormal_finish`. See
+    [Services](../core-modules/services.md).
+11. **`LLM_OPENAI_API=responses` selects the OpenAI Responses API.** The default
+    `chat` is unchanged. `responses` sends stateless calls (`store=false`),
+    replays the returned reasoning items on the next turn and maps the per-call
+    `effort` to `reasoning.effort`. A custom `LLM_API_BASE` must serve
+    `/v1/responses`, and agent turns are not streamed in this mode. Make one live
+    call before enabling it in production. See
+    [Services](../core-modules/services.md).
+
+---
+
+## Declared MCP servers are mounted at startup; a stream can carry its sources; effort reaches every LLM path
+
+1. **`MCP_SERVERS` now does something.** The variable was bound and documented,
+   but nothing mounted it. When it is non-empty the lifespan now connects every
+   declared server (stdio commands still pass the `MCP_ALLOWED_COMMANDS`
+   allowlist) and keeps the pool on the app. A deployment that already had it
+   set will start spawning those processes and connections at boot. The mount
+   waits up to ten seconds so quick servers are ready for the first request; a
+   slower one finishes in the background, and a server that is refused or fails
+   to connect is logged and skipped. Empty (the default) changes nothing. A
+   `strategy="react"` request that supplies no `react_tools` now falls back to
+   the mounted servers' tools, named `<server>__<tool>` on the wire, under the
+   autonomy category each server declares (an undeclared server's tools are
+   `destructive`, so they wait for human approval). Remote servers that need an
+   OAuth token cannot be mounted this way. See
+   [MCP Integration](../core-modules/mcp.md).
+2. **`/chat/stream` can send its sources.** A client that sends
+   `X-Baselith-Stream-Events: sources` receives one `event: sources` frame
+   (`{"sources": [...]}`) after the last chunk and before `event: done`, when
+   documents were cited. Without the header the stream is byte-for-byte what it
+   was, because the shipped clients read any frame they do not know as answer
+   text. Browsers need the header in `Access-Control-Allow-Headers`, which the
+   default CORS configuration now lists. See [Chat](../core-modules/chat.md).
+3. **`effort` reaches the structured, message, stream and typed paths.** Only
+   `generate_response` took it. Every `LLMService` text method now accepts
+   `effort=` and passes it to a provider that supports it; the others ignore it
+   as before. With `LLM_THINKING_ENABLED=true`, calls that carry a
+   `task_category` now derive their effort on those paths too, not only on
+   `generate_response`. A forced `tool_choice` (`any`/`tool`) drops `thinking`
+   from the request, because the newest model families reject the combination.
+4. **Anthropic beta flags and extra headers are settings.**
+   `LLM_ANTHROPIC_BETAS` (comma-separated or a JSON array) and
+   `LLM_ANTHROPIC_EXTRA_HEADERS` (a JSON object, held as a secret) default to
+   empty, which keeps the stable endpoint and sends neither. Setting betas
+   routes requests through the SDK's beta endpoint. See
+   [Services](../core-modules/services.md).
+5. **Evolution lessons follow the user.** A lesson recorded while a user or
+   conversation is bound is now stored under that owner, so one user's lessons
+   (including the first 200 characters of a graded answer) no longer reach the
+   next user of the same tenant. With no owner bound the behaviour is as before.
+   The online-evaluation worker binds only the tenant, so lessons from that
+   path are still shared across the tenant.
+6. **Pool, breaker and bridge gauges.** A scrape now reports
+   `baselith_db_pool_{size,in_use,waiting,max_size}`,
+   `baselith_circuit_breaker_state` (0 closed, 1 half-open, 2 open) and
+   `baselith_event_bridge_{queued,oldest_queued_age_seconds,healthy}`, computed
+   at scrape time from what the process already holds. They are not served when
+   `PROMETHEUS_MULTIPROC_DIR` is set. See
+   [Observability › Prometheus Metrics](../core-modules/observability-module.md#prometheus-metrics).
+7. **Smaller changes.** `Bulkhead(max_concurrent=0)` (or less) raises
+   `ValueError`; it used to build a semaphore nothing could acquire and hang
+   every call. `VisionService` holds its API keys as `SecretStr` and accepts a
+   plain string or a `SecretStr`. `MCPConnectionPool.close_all` keeps closing
+   the remaining servers when one disconnect fails.
+
+---
+
+## The LLM alerts can fire; fourteen never-emitted metrics are deprecated; boolean flags read one way
+
+1. **`BaselithcoreLlmErrorRatio` and `BaselithcoreLlmServedByFallback` now
+   evaluate.** Both divided by `mas_llm_requests_total`, which nothing ever
+   incremented, so neither could fire. They now read
+   `gen_ai_client_operation_duration_seconds_count` (successful LLM calls,
+   embeddings excluded) and `mas_llm_errors_total`, which the tracer now
+   increments when an exception leaves an LLM call's `chat` span. Expect these
+   alerts to start firing on deployments where the condition already held.
+   Budget and quota refusals are left out of the error ratio. See
+   [Observability › Prometheus Metrics](../core-modules/observability-module.md#prometheus-metrics).
+2. **Fourteen `mas_*` metrics are deprecated (removal in 2.0) and no longer
+   appear on a scrape**: the rerank, retrieval-latency, `mas_llm_requests`/
+   `tokens`/`latency`, plugin load/call, agent step/tool-call and auth metrics.
+   None was ever emitted; the label-less ones exported a constant `0`. Reading
+   the Python constant still works, with a `DeprecationWarning`. A dashboard
+   panel on one of them was already empty; point LLM panels at the
+   `gen_ai_client_*` metrics.
+3. **Boolean environment flags accept the same spellings everywhere.** `1`/
+   `true`/`yes`/`on` and `0`/`false`/`no`/`off`, case-insensitive and trimmed;
+   empty means the default; an unrecognised value means the default and logs a
+   warning. What changes for an existing setting:
+    - `API_V1_ENABLED=on` (and any unrecognised value, or an empty one) used to
+      unmount `/v1`; it now keeps it mounted. Only `0`/`false`/`no`/`off`
+      unmount it.
+    - `BASELITH_IDEMPOTENCY_ENABLED` set to an empty or unrecognised value used
+      to disable the idempotency middleware; it now keeps the default (on).
+    - `on` now enables `BASELITH_OTEL_ASGI_SUB_SPANS` and
+      `BASELITH_COMPLIANCE_PROFILE_STRICT`, which accepted only `1`/`true`/`yes`.
+    - Surrounding whitespace is now ignored by `BASELITH_IDEMPOTENCY_ENABLED`,
+      `BASELITH_IDEMPOTENCY_ALLOW_ANONYMOUS`, `BASELITH_LOCKOUT_FAIL_OPEN`,
+      `BASELITH_ALLOW_RLS_BYPASS`, `BASELITH_ALLOW_UNVALIDATED_HOST`,
+      `BASELITH_ALLOW_UNBOUND_JWT` and `BASELITH_COMPLIANCE_PROFILE_STRICT`.
+    - `BASELITH_MEMORY_TTL_ENFORCE` set to an empty value used to switch TTL
+      enforcement off; it now keeps the default (on). `BASELITH_MEMORY_RERANK`,
+      `BASELITH_MEMORY_DECAY_PRUNE`, `BASELITH_MEMORY_HYBRID_RECALL` and
+      `BASELITH_LLM_PROMPT_CACHE` now ignore surrounding whitespace, and an
+      unrecognised value keeps their default instead of turning them off.
+
+    See [Configuration › Boolean environment flags](../core-modules/config.md#boolean-environment-flags).
+
+---
+
+## A paused run is reported as paused; recovery ends what it cannot resume; workflow runs have a budget
+
+1. **`ChatResponse` gains three fields.** `awaiting_approval` (default `false`),
+   `run_id` and `pending_approval` (`tool_name`, `category`). A run that paused
+   for human approval still answers `POST /chat` with `200`, but a client can now
+   tell it from an answer instead of parsing the notice. The pause notice is no
+   longer recorded as an assistant turn in the conversation history.
+2. **A queued run that pauses is not `completed`.** `POST /agent/async` jobs whose
+   run stops at an approval gate record the task status `awaiting_approval`
+   (result carries `run_id` and `pending_approval`) and emit the new webhook
+   event `agent.awaiting_approval`. They used to record `completed` with the
+   notice as the answer and emit `agent.completed`. A poller that waits only for
+   `completed` / `failed` / `cancelled` must also stop on `awaiting_approval`;
+   an endpoint subscribed to `*` receives the new event.
+3. **The recovery sweep no longer re-enters a workflow run as a chat query.** A
+   checkpoint with intent `workflow:<id>` is resumed through the workflow
+   runtime, or failed with a reason when it cannot be (workflow removed from the
+   catalog, `WORKFLOWS_ENABLED` off). A resumed run that comes back as an error
+   with its checkpoint still `running` (no handler for its intent, input guard
+   refusal) is failed with `resume_unfinished: …` instead of being retried by
+   every sweep.
+4. **A streamed run that pauses is not marked failed.** `POST /chat/stream`
+   used to treat the approval pause as an error: the checkpoint went to `failed`,
+   so the run never appeared in `GET /approvals` for a reviewer to decide. The
+   stream now ends on the pause notice,
+   the checkpoint stays `awaiting_approval` with its budget counters saved, and
+   `POST /approvals/{run_id}/resume` continues it.
+5. **Resuming an approved run reports its outcome to the originator.** When a
+   queued run that paused is resumed through `POST /approvals/{run_id}/resume`,
+   the originator's completion notifier now runs, as it does after the
+   crash-recovery sweep. The task leaves `awaiting_approval` and the matching
+   `agent.completed` / `agent.failed` webhook is sent (or
+   `agent.awaiting_approval` again if the run paused once more).
+6. **Catalog workflow runs are charged against a loop budget.** Runs started
+   through the workflows API, a trigger, the scheduler or an MCP tool now enforce
+   the orchestrator's default dollar, token and wall-clock caps on their LLM
+   calls; a run over a cap fails with `Loop budget exceeded`. A run inside a chat
+   request keeps charging that request.
+
+---
+
 ## `orjson` is gone: JSON runs on the standard library, four memory-safety advisories closed
 
 **What changes.** `baselith-core` no longer depends on `orjson`. Every JSON encode and decode
@@ -116,7 +966,7 @@ them to a trace. See
    (`ix_agent_checkpoints_live`, `ix_a2a_tasks_live`) over the runs and tasks that are
    still live, and `019_checkpoint_data_lz4` sets `lz4` compression on the checkpoint
    `data` columns where PostgreSQL 14+ built with lz4 allows it (a no-op elsewhere; new
-   values only, nothing rewritten). The head is now `019_checkpoint_data_lz4`. To make
+   values only, nothing rewritten). The head was then `019_checkpoint_data_lz4`. To make
    this possible `migrations/env.py` ends the transaction its timeout `SET`s start, so
    Alembic owns the transaction; the migrations run in one transaction otherwise. If a
    `CREATE INDEX CONCURRENTLY` fails (for instance on `BASELITH_MIGRATION_LOCK_TIMEOUT`
@@ -179,9 +1029,9 @@ them to a trace. See
    `CHAT_INITIAL_SEARCH_K` chunks (20 by default), about four times the context of the
    reranked path. The handler now asks the store for `CHAT_FINAL_TOP_K` (5) and cuts to
    that count, so an unreranked deployment sends a quarter of the retrieved text and
-   its answers may cite fewer sources. `CHAT_INITIAL_SEARCH_K` still sizes the
-   candidate pool when reranking is on. To keep the old context, raise
-   `CHAT_FINAL_TOP_K`.
+   its answers may cite fewer sources. With reranking on, the vector store widens its
+   own candidate pool (`max(k * 3, 20)`); `CHAT_INITIAL_SEARCH_K` sizes nothing and is
+   deprecated (no effect). To keep the old context, raise `CHAT_FINAL_TOP_K`.
 2. **`http_requests_in_progress` loses its `pid` label under several workers.**
    In multiprocess mode the gauge is now a live sum (`livesum`), so a scrape reports
    one series per `method` for the whole pod and the files of workers that exited are

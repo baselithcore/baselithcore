@@ -17,6 +17,7 @@ __all__ = [
     "run",
     "shell",
     "test",
+    "vectorstore",
     "verify",
     "workflow",
 ]

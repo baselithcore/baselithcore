@@ -477,22 +477,23 @@ class MyHandler:
 After the handler returns, the interaction is persisted **off the request
 path**: `_schedule_memory_write` (`baselith/core/orchestration/mixins/_memory_write.py`)
 spawns a background task, bounded by a semaphore of 32 concurrent writes, that
-stores the query and the response as two independent `remember()` calls:
+stores the exchange as one `EPISODIC` item owned by the caller:
 
 ```python
 memory_manager.remember(
-    f"User Query: {query}",
-    metadata={"type": "query", "intent": intent},
-)
-memory_manager.remember(
-    f"Agent Response: {response_text}",
-    metadata={"type": "response", "intent": intent},
+    f"User Query: {query}\nAgent Response: {response_text}",
+    memory_type=MemoryType.EPISODIC,
+    metadata={"kind": "exchange", "intent": intent,
+              "memory_scope": scope.key},  # + conversation_id when known
 )
 ```
 
-Each write is an embedding plus a vector upsert, so awaiting them inline would
-add two round trips after the answer is already computed. Failures are logged
-as warnings. The step is skipped when the orchestrator has no
+With a persistent provider the write is an embedding plus a vector upsert;
+without one it is an append to the in-process working buffer. The scope is
+`user:<id>` for an authenticated caller and `conversation:<id>` otherwise; a
+request with neither is not written. Recall at the start of the next request
+is filtered by the same scope. Failures are logged as warnings. The step is
+skipped when the orchestrator has no
 `memory_manager`. Promotion between tiers (STM → MTM → LTM) is handled by the
 memory hierarchy itself — see
 [Hierarchical Memory](../core-modules/hierarchical-memory.md).
@@ -584,6 +585,7 @@ replays it or resumes the run. See
 | --- | --- | --- |
 | `data: <line>` | once per model chunk | A chunk containing newlines becomes one `data:` line per line — exactly how a compliant client reassembles it. |
 | `event: error` | the source raised mid-stream | `data: {"code":"stream_failed","detail":"stream failed","request_id":"…"}` — deliberately fixed apart from the request id; the exception can carry provider detail, prompt fragments or credentials, and it is already in the log under that id. |
+| `event: sources` | opt-in (`X-Baselith-Stream-Events: sources`), the run cited documents and the stream ended on its own; after the last chunk, before `done` | `data: {"sources":[…]}` — the citations `POST /chat` returns. Withheld from clients that did not ask, because a client released before the decoders learned to skip unknown named events reads every frame other than `done`/`error` as answer text. |
 | `event: done` | **always**, last | `data: [DONE]`, matching the convention every OpenAI-compatible SSE client already implements. |
 | `: keepalive` | every `SSE_HEARTBEAT_SECONDS` (default 15) of silence | An SSE comment: no event, ignored by every client, but traffic that keeps proxy idle timeouts from dropping a stream waiting on a slow model. |
 

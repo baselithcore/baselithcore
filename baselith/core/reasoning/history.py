@@ -12,6 +12,13 @@ narrative continuity.
 
 Budget: ``BASELITH_REACT_HISTORY_MAX_TOKENS`` (default 8000; ``0`` disables
 compaction entirely).
+
+Low-water mark: ``BASELITH_REACT_HISTORY_LOW_WATER`` (default ``1.0``). A pass
+that only trims back to the budget trims a little more on every following
+turn, so the point where the history was rewritten moves each time, and with
+it everything a provider's prompt cache held beyond that point. Below ``1.0``
+a pass trims to that fraction of the budget instead, and the turns that follow
+append to an unchanged prefix until the budget is reached again.
 """
 
 from __future__ import annotations
@@ -21,6 +28,7 @@ import os
 from typing import TYPE_CHECKING, Any
 
 from baselith.core.observability.logging import get_logger
+from baselith.core.orchestration.run_inbox import is_framed
 from baselith.core.utils.tokens import estimate_tokens
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -40,6 +48,21 @@ def history_token_budget() -> int:
         return max(int(raw), 0)
     except ValueError:
         return _DEFAULT_MAX_TOKENS
+
+
+def history_low_water() -> float:
+    """Fraction of the budget a compaction pass trims down to (``1.0``: the budget)."""
+    try:
+        value = float(os.getenv("BASELITH_REACT_HISTORY_LOW_WATER", "1.0"))
+    except ValueError:
+        return 1.0
+    # NaN fails both comparisons; a mark above the budget would never trim.
+    return value if 0.0 < value <= 1.0 else 1.0
+
+
+def _trim_target(budget: int) -> int:
+    """Where a pass that found the history over ``budget`` stops trimming."""
+    return int(budget * history_low_water())
 
 
 def _compact_entry(text: str) -> str:
@@ -77,11 +100,12 @@ def compact_history(
     total = sum(estimate_tokens(entry) for entry in result)
     if total <= budget:
         return result
+    target = _trim_target(budget)
 
     compacted = 0
     cutoff = max(len(result) - keep_recent, 0)
     for index in range(cutoff):
-        if total <= budget:
+        if total <= target:
             break
         entry = result[index]
         if entry.startswith(_COMPACT_MARKER):
@@ -112,7 +136,8 @@ def compact_messages(
     """Message-list variant of :func:`compact_history`.
 
     The ``system`` message and the first user turn (the task itself) are
-    never compacted; the newest ``keep_recent`` messages stay intact. Returns
+    never compacted, nor is a message the user sent while the run was working;
+    the newest ``keep_recent`` messages stay intact. Returns
     a new list with copied (never shared-mutated) message dicts.
     """
     budget = history_token_budget() if max_tokens is None else max_tokens
@@ -123,11 +148,12 @@ def compact_messages(
     total = sum(estimate_tokens(m.get("content", "")) for m in result)
     if total <= budget:
         return result
+    target = _trim_target(budget)
 
     first_user_seen = False
     cutoff = max(len(result) - keep_recent, 0)
     for index in range(cutoff):
-        if total <= budget:
+        if total <= target:
             break
         message = result[index]
         role = message.get("role", "user")
@@ -137,7 +163,7 @@ def compact_messages(
             first_user_seen = True  # the original task — always intact
             continue
         content = message.get("content", "")
-        if content.startswith(_COMPACT_MARKER):
+        if content.startswith(_COMPACT_MARKER) or is_framed(content):
             continue
         replacement = _compact_entry(content)
         if replacement == content:
@@ -177,14 +203,61 @@ def _shorten(block: Any, field: str, text: str) -> tuple[Any, int]:
     return replace(block, **{field: shorter}), saved
 
 
+#: Stands in for a turn whose only content was thinking, so stripping it never
+#: leaves an empty message (which every provider rejects).
+_THINKING_OMITTED = "[thinking omitted]"
+
+
+def strip_thinking(history: list[Message], start: int = 0) -> list[Message]:
+    """Drop every thinking block from ``history[start:]``.
+
+    A thinking block's signature binds every message before it. Once an
+    earlier turn is rewritten, each later thinking block is invalid, and
+    current model families reject the request. Removing a *trailing* run of
+    thinking blocks — all of them from one point onward — is one of the edits
+    that stays valid, and is the documented recovery. ``ThinkingBlock`` carries
+    both ``thinking`` and ``redacted_thinking`` payloads, so both go.
+
+    Text, tool-use and tool-result blocks are kept in order, so every pairing
+    survives. A turn that held only thinking keeps a short placeholder text
+    block instead of becoming empty.
+
+    Args:
+        history: Messages, oldest first.
+        start: Index of the first message to strip; earlier ones are shared
+            as they are.
+
+    Returns:
+        A new list. Messages that held no thinking block are the same objects;
+        the input and its messages are not mutated.
+    """
+    from dataclasses import replace
+
+    from baselith.core.services.llm.messages import TextBlock, ThinkingBlock
+
+    result = list(history)
+    for index in range(max(start, 0), len(result)):
+        message = result[index]
+        if not any(isinstance(b, ThinkingBlock) for b in message.content):
+            continue
+        kept: list[Any] = [
+            b for b in message.content if not isinstance(b, ThinkingBlock)
+        ]
+        if not kept:
+            kept = [TextBlock(text=_THINKING_OMITTED)]
+        result[index] = replace(message, content=kept)
+    return result
+
+
 def _compact_blocks(message: Message) -> tuple[Message, int]:
     """Return a copy of *message* with its long text collapsed, and the saving.
 
     Only two block kinds are touched. A ``ToolUseBlock`` carries the call the
     model made and the id its result is correlated by, so shortening it breaks
-    the pairing the provider validates. A ``ThinkingBlock`` must be replayed
-    byte-for-byte; a turn containing one is skipped whole, because editing its
-    neighbouring text can invalidate the signature that travels with it.
+    the pairing the provider validates. A turn containing a ``ThinkingBlock``
+    is skipped whole: leaving it alone lets compaction start after it, so the
+    oldest thinking blocks (a leading run, which stays valid) are kept instead
+    of being stripped by :func:`compact_message_history`.
 
     Args:
         message: The message to compact.
@@ -206,12 +279,13 @@ def _compact_blocks(message: Message) -> tuple[Message, int]:
     saved = 0
     blocks = []
     for block in message.content:
-        if isinstance(block, TextBlock):
+        gained = 0
+        if isinstance(block, TextBlock) and is_framed(block.text):
+            pass  # the user's own words, sent mid-run: part of the task
+        elif isinstance(block, TextBlock):
             block, gained = _shorten(block, "text", block.text)
         elif isinstance(block, ToolResultBlock):
             block, gained = _shorten(block, "content", block.content)
-        else:
-            gained = 0
         saved += gained
         blocks.append(block)
 
@@ -263,16 +337,24 @@ def compact_message_history(
     *,
     keep_recent: int = 4,
     protect_head: int = 1,
+    protect: frozenset[int] = frozenset(),
 ) -> list[Message]:
     """Bound a :class:`~baselith.core.services.llm.messages.Message` history.
 
     The structural counterpart to :func:`compact_history`. A message loop
     cannot be bounded by dropping turns: a provider rejects a conversation
     whose ``tool_use`` has no answering ``tool_result``, and the first user
-    turn is the task itself. So nothing is ever removed — the *contents* of
+    turn is the task itself. So no turn is ever removed — the *contents* of
     older text and tool-result blocks are collapsed to head excerpts, which
-    shrinks the prompt while leaving every id, every pairing and every
-    thinking block exactly where the API expects them.
+    shrinks the prompt while leaving every id and every pairing exactly where
+    the API expects them.
+
+    Thinking blocks are the exception. Each one's signature binds every
+    message before it, so rewriting an earlier turn invalidates every later
+    thinking block. When a pass changes anything, every thinking block from
+    the first changed message onward is dropped (see :func:`strip_thinking`);
+    thinking blocks before it stay. A pass that changes nothing returns the
+    history with every block intact.
 
     Args:
         history: Messages, oldest first.
@@ -282,6 +364,8 @@ def compact_message_history(
         protect_head: Number of oldest messages never compacted — ``1``
             keeps the task; the summarised path passes ``2`` so the summary
             turn after it is not cut down to an excerpt.
+        protect: Further positions never compacted: the task, when earlier
+            turns of the conversation come before it.
 
     Returns:
         A new list; the input and its messages are not mutated.
@@ -294,27 +378,37 @@ def compact_message_history(
     total = sum(message_token_size(message) for message in result)
     if total <= budget:
         return result
+    target = _trim_target(budget)
 
     compacted = 0
-    # Index 0 is the task the loop was given; compacting it would leave the
-    # model guessing at its own objective.
+    first_changed: int | None = None
+    # Index 0 is usually the task the loop was given; compacting it would leave
+    # the model guessing at its own objective, so ``protect_head`` starts at 1.
     cutoff = max(len(result) - keep_recent, 0)
-    for index in range(max(protect_head, 1), cutoff):
-        if total <= budget:
+    for index in range(max(protect_head, 0), cutoff):
+        if total <= target:
             break
+        if index in protect:
+            continue
         replacement, saved = _compact_blocks(result[index])
         if not saved:
             continue
         result[index] = replacement
         total -= saved
         compacted += 1
+        if first_changed is None:
+            first_changed = index
 
-    if compacted:
+    if first_changed is not None:
+        # Every later thinking block was signed over the text just rewritten.
+        result = strip_thinking(result, start=first_changed)
         logger.debug(
-            "react_message_history_compacted messages=%d budget=%d est_tokens=%d",
+            "react_message_history_compacted messages=%d budget=%d est_tokens=%d "
+            "thinking_stripped_from=%d",
             compacted,
             budget,
             total,
+            first_changed,
         )
     return result
 
@@ -325,4 +419,5 @@ __all__ = [
     "compact_messages",
     "history_token_budget",
     "message_token_size",
+    "strip_thinking",
 ]

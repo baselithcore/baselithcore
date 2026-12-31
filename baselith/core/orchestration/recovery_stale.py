@@ -22,6 +22,7 @@ from baselith.core.orchestration.checkpoint_projection import (
     RunState,
     project_run_states,
 )
+from baselith.core.orchestration.run_completion import notify_given_up
 
 logger = get_logger(__name__)
 
@@ -81,6 +82,10 @@ async def sweep_stale_runs(
     that looks stale is loaded whole and judged again on the fresh row before it
     is failed, so a run that moved in between is never failed.
 
+    Whoever is waiting for the run (the client polling a queued job) is told once
+    the run is failed, see
+    :mod:`~baselith.core.orchestration.run_completion`.
+
     Args:
         store: The shared checkpoint store.
         max_age_seconds: Progress-silence threshold.
@@ -100,6 +105,7 @@ async def sweep_stale_runs(
     report = StaleSweepReport()
     current = now if now is not None else time.time()
     skip = set(exclude)
+    given_up: list[Any] = []
     # Every store call here is maintenance across all tenants: find interrupted
     # runs, read them, mark the wedged ones failed. There is no run to inherit a
     # tenant from, and the write keeps the row's own ``tenant_id`` (the store
@@ -140,5 +146,9 @@ async def sweep_stale_runs(
                 logger.debug("stale_sweep_skip_moved run=%s", run_id)
                 continue
             report.stale.append(run_id)
+            given_up.append(checkpoint)
             logger.warning("stale_run_failed run=%s silence=%.0fs", run_id, silence)
+    # Outside the system scope: each notifier runs as the tenant of its run.
+    for checkpoint in given_up:
+        await notify_given_up(checkpoint)
     return report

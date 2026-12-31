@@ -58,6 +58,27 @@ def _completion(content="ok", finish_reason="stop", usage=None, refusal=None):
     )
 
 
+def _text_stream(client, chunks=(), error=None):
+    """Fake the SDK seam the text stream reads; returns the ``create`` mock.
+
+    ``chat.completions.with_streaming_response.create(...)`` is a context
+    manager: the request goes out on entry (where a refused one raises), and
+    ``parse`` hands back the stream of chunks, each a decoded JSON object.
+    """
+
+    async def _stream():
+        for chunk in chunks:
+            yield chunk
+
+    response = MagicMock()
+    response.parse = AsyncMock(return_value=_stream())
+    create = MagicMock()
+    create.return_value.__aenter__.return_value = response
+    create.return_value.__aenter__.side_effect = error
+    client.chat.completions.with_streaming_response.create = create
+    return create
+
+
 def _openai(create=None):
     client = MagicMock()
     client.chat.completions.create = create or AsyncMock(return_value=_completion())
@@ -89,12 +110,8 @@ class TestOpenAITokenCap:
         assert "max_tokens" not in kwargs
 
     async def test_stream_sends_max_completion_tokens(self):
-        async def _empty(**kwargs):
-            if False:  # pragma: no cover - never yields
-                yield None
-
         client = MagicMock()
-        client.chat.completions.create = AsyncMock(return_value=_empty())
+        create = _text_stream(client)
         with patch(
             "baselith.core.services.llm.providers.openai_provider.openai"
         ) as mock_openai:
@@ -106,7 +123,7 @@ class TestOpenAITokenCap:
             provider = OpenAIProvider(api_key="sk-test")
             async for _ in provider.generate_stream("hi", "gpt-5", max_tokens=64):
                 pass
-        kwargs = client.chat.completions.create.call_args.kwargs
+        kwargs = create.call_args.kwargs
         assert kwargs["max_completion_tokens"] == 64
         assert "max_tokens" not in kwargs
 
@@ -175,9 +192,7 @@ class TestOpenAIErrorMapping:
 class TestOpenAIStreamErrorMapping:
     async def test_a_throttled_stream_maps_to_the_neutral_class(self):
         client = MagicMock()
-        client.chat.completions.create = AsyncMock(
-            side_effect=APIStatusError("slow down", 429)
-        )
+        _text_stream(client, error=APIStatusError("slow down", 429))
         with patch(
             "baselith.core.services.llm.providers.openai_provider.openai"
         ) as mock_openai:

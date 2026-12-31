@@ -99,7 +99,7 @@ class TestVectorStoreService:
 
         service = VectorStoreService(config=mock_config, provider=mock_provider)
         # RedisCache is already mocked by fixture
-        service.search_cache.get.return_value = None
+        service.search_cache.get_many = AsyncMock(return_value=[None, None])
 
         results = await service.search([0.1, 0.2, 0.3])
 
@@ -321,7 +321,7 @@ class TestVectorStoreService:
         service = VectorStoreService(config=mock_config, provider=mock_provider)
 
         cached_data = [{"document": {"id": "c1", "content": "cached"}, "score": 1.0}]
-        service.search_cache.get.return_value = cached_data
+        service.search_cache.get_many = AsyncMock(return_value=[None, cached_data])
 
         results = await service.search([0.1] * 384)
         assert len(results) == 1

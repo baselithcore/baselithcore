@@ -13,6 +13,7 @@ was never built fails at pull time, in the cluster, long after the release.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -268,8 +269,22 @@ class TestPrometheusRule:
             for rule in self._rules()
             if rule["alert"] == "BaselithcoreHttpLatencyHigh"
         )
-        for route in ("/chat/stream", "/v1/chat/stream", "/runs/.*/events", "/mcp"):
-            assert route in rule["expr"], route
+        matchers = re.findall(r'route!~"([^"]+)"', rule["expr"])
+        assert len(matchers) == 2 and matchers[0] == matchers[1]
+        # Prometheus anchors a matcher at both ends, hence `fullmatch`: a route
+        # served under a prefix the pattern does not spell out is not excluded.
+        for route in (
+            "/chat/stream",
+            "/v1/chat/stream",
+            "/runs/{run_id}/events",
+            "/v1/runs/{run_id}/events",
+            "/agent/runs/{run_id}/events",
+            "/v1/agent/runs/{run_id}/events",
+            "/mcp",
+        ):
+            assert re.fullmatch(matchers[0], route), route
+        for route in ("/chat", "/v1/chat", "/agent/runs/{run_id}/cancel", "/health"):
+            assert not re.fullmatch(matchers[0], route), route
         # `\{` is not a legal escape in a PromQL string literal, so the events
         # route cannot be matched by its `/runs/{run_id}/events` template.
         assert "run_id" not in rule["expr"]

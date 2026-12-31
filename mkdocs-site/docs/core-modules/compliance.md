@@ -213,6 +213,10 @@ export BASELITH_COMPLIANCE_PROFILE=ai-act-high-risk
 export BASELITH_COMPLIANCE_PROFILE_STRICT=true   # fail startup on any gap
 ```
 
+`BASELITH_COMPLIANCE_PROFILE_STRICT` accepts `1`/`true`/`yes`/`on` (since
+1.10 `on` counts as well); an unrecognised value leaves strict mode off and
+logs a warning ([Configuration › Boolean environment flags](config.md#boolean-environment-flags)).
+
 | Profile | Requires |
 | ------- | -------- |
 | `off` (default) | nothing |

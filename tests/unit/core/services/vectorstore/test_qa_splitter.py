@@ -1,5 +1,7 @@
 """Question/answer chunking."""
 
+import time
+
 import pytest
 
 from baselith.core.services.vectorstore import qa_splitter
@@ -129,3 +131,112 @@ def test_ingestion_chunks_embed_the_question_and_store_the_pair():
     assert chunk["embedding_text"] == "Why?"
     assert chunk["text"] == chunk["chunk_body"] == "Q: Why?\nA: Because."
     assert chunk["question"] == "Why?"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "question" + " " * 32_000 + "!",
+        "Q: a\nanswer" + " " * 32_000 + "!",
+        "# a" + " " * 32_000 + "x",
+        "# a" + "#" * 32_000 + "x",
+        "question,answer" + ',"' * 16_000,
+        "question,answer" + ",'a " * 8_000,
+        'question,answer,"a",' + '"' * 32_000 + "x",
+        "question,answer,'a'," + "'" * 32_000 + "x",
+    ],
+    ids=[
+        "question",
+        "answer",
+        "heading",
+        "closing",
+        "quotes",
+        "single-quotes",
+        "quote-run",
+        "single-quote-run",
+    ],
+)
+def test_a_hostile_line_is_parsed_in_linear_time(line: str) -> None:
+    started = time.perf_counter()
+    parse_qa_pairs(line)
+    assert time.perf_counter() - started < 0.25
+
+
+@pytest.mark.parametrize(
+    "heading",
+    ["# Why?", "## Why? ##", "# Why?###", "#   Why?   #  ", "###### Why?"],
+)
+def test_a_heading_is_read_with_or_without_closing_marks(heading: str) -> None:
+    (pair,) = parse_qa_pairs(f"{heading}\nBecause.")
+    assert (pair.question, pair.answer) == ("Why?", "Because.")
+
+
+@pytest.mark.parametrize("label", ["Q1:", "Q 1 :", "question 12)", "Question  :"])
+def test_a_label_may_carry_a_number(label: str) -> None:
+    (pair,) = parse_qa_pairs(f"{label} Why?\nA: Because.")
+    assert pair.question == "Why?"
+
+
+@pytest.mark.parametrize(
+    ("header", "row"),
+    [
+        ('"Question, in full";Answer', "Why?;Because."),
+        ("question, answer", '"Why?", "Because."'),
+        ("'question','answer'", "'Why?','Because.'"),
+        ("question\tanswer", "Why?\tBecause."),
+        ('"question","answer"', '"Why?","Because."'),
+    ],
+)
+def test_the_way_a_table_is_written_is_read_from_its_header(
+    header: str, row: str
+) -> None:
+    (pair,) = parse_qa_pairs(f"{header}\n{row}")
+    assert (pair.question, pair.answer) == ("Why?", "Because.")
+
+
+def test_a_doubled_quote_in_a_table_is_one_quote() -> None:
+    (pair,) = parse_qa_pairs('question,answer\n"What is ""x""?",A letter.')
+    assert pair.question == 'What is "x"?'
+
+
+@pytest.mark.parametrize(
+    "rows",
+    ["Why?," + "x" * 200_000, 'Why?,"' + "a line\n" * 30_000],
+    ids=["long-cell", "unclosed-quote"],
+)
+def test_a_table_with_an_unreadable_row_says_which_one(rows: str) -> None:
+    with pytest.raises(qa_splitter.UnreadableTableError, match="starts at line 5"):
+        parse_qa_pairs(f"\n\nquestion,answer\nHow?,So.\n{rows}")
+
+
+def test_labelled_lines_are_read_when_the_first_line_only_looks_like_a_table() -> None:
+    text = 'Question, answer\nQ: Why?\nA: Because.\n"' + "a line\n" * 30_000
+    (pair,) = parse_qa_pairs(text)
+    assert pair.question == "Why?"
+
+
+def test_a_table_with_old_mac_line_ends_is_read() -> None:
+    pairs = parse_qa_pairs("question,answer\rWhy?,Because.\rHow?,So.")
+    assert [(p.question, p.answer) for p in pairs] == [
+        ("Why?", "Because."),
+        ("How?", "So."),
+    ]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "# Questions and answers\n\n## Why?\nBecause.",
+        "Questions and answers\n\nQ: Why?\nA: Because.",
+        "Question & answer, 2026\nQ: Why?\nA: Because.",
+    ],
+    ids=["markdown", "labelled", "with-a-comma"],
+)
+def test_a_title_naming_both_is_not_a_table(text: str) -> None:
+    (pair,) = parse_qa_pairs(text)
+    assert (pair.question, pair.answer) == ("Why?", "Because.")
+
+
+def test_an_answer_column_may_mention_the_question() -> None:
+    (pair,) = parse_qa_pairs("Question,Answer to the question\nWhy?,Because.")
+    assert (pair.question, pair.answer) == ("Why?", "Because.")

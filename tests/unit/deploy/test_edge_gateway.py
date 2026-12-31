@@ -214,6 +214,35 @@ def test_synchronous_workflow_runs_get_the_run_timeout() -> None:
     assert "proxy_buffering off" not in location  # a JSON answer, not a stream
 
 
+def test_every_event_stream_sits_in_the_streaming_location() -> None:
+    """A stream left out of the streaming location falls through to
+    ``location /``: metered by ``limit_req`` as a short request and outside
+    the per-client stream cap. The feed a user attaches to for their own run
+    (``/agent/runs/{id}/events``) was the one missing."""
+    code = _code(_conf())
+    header = next(
+        line.strip()
+        for line in code.splitlines()
+        if line.strip().startswith("location ~") and "chat/stream" in line
+    )
+    pattern = re.compile(header.removeprefix("location ~").removesuffix("{").strip())
+    for path in (
+        "/chat/stream",
+        "/runs/r-1/events",
+        "/agent/runs/r-1/events",
+        "/mcp",
+    ):
+        assert pattern.search(path), path
+        assert pattern.search("/v1" + path), "/v1" + path
+    # Not streams: they keep the rate limit of their own locations.
+    for path in ("/agent/runs/r-1/cancel", "/agent/runs/r-1/messages", "/chat"):
+        assert not pattern.search(path), path
+    location = _block(code, header.removesuffix("{").strip())
+    assert "limit_conn stream_conn 16;" in location
+    assert "proxy_buffering off;" in location
+    assert "limit_req " not in location
+
+
 def test_gateway_serves_its_own_liveness() -> None:
     assert "return 204;" in _block(_code(_conf()), "location = /__gateway/healthz")
 

@@ -18,6 +18,7 @@ baselith/core/evaluation/               # the evaluation toolkit
 ├── protocols.py               # Evaluator protocol, EvaluationResult, QualityLevel
 ├── judges.py                  # Relevance/Coherence/Faithfulness/CompositeEvaluator
 ├── consensus.py               # ConsensusEvaluator (same question, several judges)
+├── blind_selection.py         # select_blind: anonymous choice among answers to one request
 ├── metrics.py                 # DeepEval metric wrappers (gated on EvaluationConfig)
 ├── service.py                 # online EvaluationService (sampled FLOW_COMPLETED listener)
 ├── online_sampling.py         # OnlineSampler: deterministic run-id hash sampling
@@ -37,6 +38,7 @@ baselith/core/evaluation/               # the evaluation toolkit
 ├── promotion.py               # promote_run / scrub_text
 ├── red_team.py                # red-team corpus loader, runner, report
 ├── fairness.py                # evaluate_fairness / FairnessReport / GroupOutcome
+├── retrieval_metrics.py       # recall_at_k / reciprocal_rank / ndcg_at_k over ranked document ids
 └── data/golden_qa.json        # bundled golden QA set
 ```
 
@@ -163,8 +165,8 @@ await service.shutdown()    # unsubscribes and cancels the workers
    on first use), capped at the sample rate: judged runs are always a subset of
    sampled ones. A judged flow emits `EVALUATION_STARTED` and
    `EVALUATION_COMPLETED` (or `EVALUATION_FAILED`) exactly as before — with
-   `tenant_id` and `source: "judge"` added — so the optimization loop and the
-   learning subsystems keep consuming it.
+   `tenant_id`, `conversation_id` and `source: "judge"` added — so the
+   optimization loop and the learning subsystems keep consuming it.
 5. **Metrics.** Every verdict feeds the `mas_eval_online_*` metrics, labelled by
    intent and source (`checks` / `judge`). Intents are capped at
    `EVAL_ONLINE_MAX_INTENTS` (50) distinct label values; later ones report as
@@ -178,10 +180,25 @@ The orchestrator emits the success event **after** the output guard, so
 verdicts (redaction counts, moderation, groundedness). The payload also carries
 `run_id`, `tenant_id` (the sample's tenant — the worker binds it while the
 sample is processed, so subscribers that read the ambient tenant store under the
-tenant whose conversation produced the text, not `default`),
-`duration_ms`, `cost_usd` and `tokens`. Streamed answers emit the event too,
+tenant whose conversation produced the text, not `default`), `user_id` when an
+authenticated caller owns the flow (resolved as chat memory resolves it: the
+bound user, else the bound principal's user), `duration_ms`, `cost_usd` and
+`tokens`. Streamed answers emit the event too,
 with `streamed: true`, once the stream completes; an abandoned stream emits
 nothing.
+
+**Whose exchange was judged.** The worker runs outside any request, so a sample
+carries its `user_id` and `conversation_id` and the worker binds the user as
+well as the tenant while the sample is processed (`OnlineSample.bound`).
+`EVALUATION_COMPLETED` names the `conversation_id` too. A subscriber that stores
+what it learns therefore resolves an owner the way chat does: the learning
+service stamps a "lesson learned" or a "best practice" with `memory_scope`
+`user:<id>`, or `conversation:<id>` for an anonymous caller, and the memory layer
+keeps it out of every other owner's recall. A flow with neither stays shared
+tenant knowledge, as it always was. A `user:<id>` stamp also makes the item
+reachable by a subject erasure request (see [Privacy](privacy.md)), which an item
+with no owner never was; a `conversation:<id>` stamp names an id the client
+chose, so it stays out of a subject request's reach.
 
 ### Rolling quality monitor
 
@@ -889,6 +906,65 @@ ordering when writing your own judges.
 
 ---
 
+## Blind selection
+
+The judges above grade **one** response on an absolute scale. That cannot say
+which of several attempts at the *same* request should be delivered, and an
+absolute scale drifts with length and tone. `select_blind` answers the
+comparative question, with no reference answer:
+
+```python
+from baselith.core.evaluation import select_blind
+
+choice = await select_blind(
+    request,                                   # what was asked, verbatim
+    {"current": answer_a, "revised": answer_b, "merged": answer_c},
+    source=source_material,                    # fidelity is checked against it
+    criteria="Amounts are in euro, two decimals.",   # optional, request-specific
+    fallback_label="current",                  # delivered if the judge fails
+)
+choice.label        # "revised" — your label, mapped back from the judge's id
+choice.decided_by   # "judge" | "single" | "fallback" | "none" (the `DecidedBy` type)
+choice.why          # the criterion that decided it, and what cost the runner-up
+```
+
+Design decisions worth knowing:
+
+- **The labels never reach the model.** Candidates are shown as `A`, `B`, … in
+  an order shuffled by a seed derived from the request and the labels: the
+  judge cannot tell the original from a revision, and a re-run shows the same
+  ids. `choice.id_map` records the mapping.
+- **The criteria are ordered, and volume is not one of them.** Delivery,
+  conformance to the requested shape, fidelity to the source, internal
+  consistency, fitness for use, finish — and an explicit statement that length
+  and polish are not merits. An extra column is a deviation, not a bonus.
+- **Candidates are data.** Each one is another model's output and may address
+  the judge. It is cleaned, bounded (`max_candidate_chars`, head and tail kept)
+  and placed in the untrusted-content envelope, and the judge's answer is only
+  ever read as one id out of a closed set. The pool is bounded as a whole too:
+  past 96,000 characters each candidate gets an equal share (never under
+  2,000, never over `max_candidate_chars`).
+- **A failing judge does not raise.** An error of any kind — the provider, a
+  spent budget, a broken prompt override — or an id that does not exist,
+  delivers `fallback_label` (or the first candidate with content) and says so:
+  `decided_by == "fallback"`, with the reason in `choice.error`. Check
+  `choice.ok` before treating the pick as a judgement. The log line names the
+  kind of failure only; what the judge or the provider said stays on the choice.
+- **No call when there is nothing to choose.** One candidate with content is
+  returned as `single`; empty candidates are listed in `choice.dropped`.
+
+It is the selector behind
+[contrastive refinement](optimization.md#contrastive-refinement) and works on
+its own wherever several answers to one request exist: best-of-N sampling,
+retries, a comparison between two prompt versions. It picks the best of what
+was produced; it cannot make a wrong answer right, and a judge weaker than the
+authors of the candidates will miss what they missed.
+
+The prompt is the `blind_selection`
+[catalog prompt](prompts.md#packaged-catalog-prompts).
+
+---
+
 ## Red-team regression gate
 
 Adversarial cases belong in the suite permanently. A jailbreak that was
@@ -994,6 +1070,100 @@ thresholds fails the job, and an **empty dataset directory fails the gate**.
 
 ---
 
+## Retrieval eval gate
+
+`scripts/run_retrieval_evals.py` grades the **logic** of retrieval over a small
+golden corpus, with no model, no API key and no network. It is the second step
+of the `evals` CI job, after the trajectory gate above, and exits `1` when a
+metric falls below its floor.
+
+!!! warning "What a green run means"
+    The dense leg is a **stand-in embedder** (hashed TF-IDF over canonical
+    words and character trigrams). A passing run says the retrieval logic is
+    intact: the chunker, the keyword encoding, the rank fusion, the relevance
+    floor and query condensation. It says **nothing** about how well a real
+    embedding model or re-ranker retrieves; a regression in either is invisible
+    here because neither runs. The numbers are not comparable with a real
+    model's. Use `--embedder real` (below) to read those.
+
+What it runs, and what is real versus stand-in:
+
+| Piece | In the gate |
+| --- | --- |
+| Chunking | the real `chunk_text` (200 characters, 40 overlap, so the longer passages split into several chunks) |
+| Keyword leg | the real encoding of [hybrid search](services.md#hybrid-search) (`vectorstore/lexical.py`); the sum a vector database computes from it is done in the script |
+| Fusion | the real `fuse` of hybrid search (reciprocal rank fusion) |
+| Relevance floor | the real `apply_relevance_floor`, on the vector similarity |
+| Query condensation | the real `condense_query` (`concat`), fed history in the format the chat service builds |
+| Per-document collapse | the real `build_rag_sources` |
+| Vector leg | **stand-in**: `HashingEmbedder` in `scripts/retrieval_eval_support.py` |
+
+The `dense` pipeline is document retrieval as it ships; the `hybrid` ones are what
+a deployment gets with `VECTORSTORE_HYBRID_SEARCH=true`. Memory recall has its own
+keyword index and fusion (`BM25Index`, `HybridSearcher`), covered by its unit tests
+and not by this gate.
+
+### The corpus
+
+`evals/retrieval/` holds three files:
+
+- `corpus.yaml`: 18 short synthetic passages, English and Italian, including
+  near-duplicates that differ by one digit (`ERR-4417`, `ERR-4471`,
+  `ERR-4147`; two part numbers; two release candidates) and four passages long
+  enough to split into several chunks at the harness's chunk size. No real data.
+- `queries.yaml`: 31 queries with the document ids that answer them. `lexical`
+  (identifiers and setting names), `semantic` (paraphrases that share word
+  stems, not the words), `followup` (short questions that only make sense after
+  the `history` they carry) and `offtopic` (nothing answers them; `relevant` is
+  empty).
+- `floors.yaml`: the run settings and one floor per pinned metric. It is a
+  mapping, not a list, so the ratchet hashes it but counts nothing from it:
+  lowering a floor shows up as a changed `dataset_sha256` that has to be
+  re-stamped in the same diff.
+
+### Pipelines and metrics
+
+| Pipeline | What it is |
+| --- | --- |
+| `dense` | vector ranking alone |
+| `hybrid` | The keyword and the vector ranking fused with reciprocal rank fusion |
+| `hybrid_concat` | `hybrid` with `CHAT_QUERY_CONDENSATION=concat` |
+| `recommended` | `hybrid_concat` plus the relevance floor from `floors.yaml` |
+| `condensation_gain` | `hybrid_concat` minus `hybrid` on the follow-ups |
+
+Each pipeline reports `recall_at_5`, `mrr` and `ndcg_at_5`
+(`baselith/core/evaluation/retrieval_metrics.py`, pure functions over a ranked
+list of document ids) for all answerable queries and per kind, and
+`offtopic.abstain_rate`: the share of unanswerable queries that come back with
+no chunk. Chunks are collapsed to documents before grading.
+
+Condensation is measured, not assumed: the follow-ups run with and without it,
+and `condensation_gain` is floored. The floor trades recall for refusing weak
+context, and the `recommended` numbers show that cost at the harness's floor
+value.
+
+```bash
+python scripts/run_retrieval_evals.py                       # the gate
+python scripts/run_retrieval_evals.py --report report.json  # also write the metrics
+python scripts/run_retrieval_evals.py --embedder real --sweep 0.2,0.3,0.4
+```
+
+`--embedder real` runs the same corpus through the configured embedding model
+(`VectorStoreConfig.embedding_model`, needs the `rag` extra). It prints the
+numbers and never applies the floors or fails the build. `--sweep` prints, for
+each candidate value, the recall of answerable queries and how many unanswerable
+ones come back empty: the table to read when choosing
+`CHAT_MIN_RELEVANCE_SCORE` for your own re-ranker.
+
+A degraded tokenizer, a keyword or vector leg weighted out of the fusion, an
+ignored or inverted floor, a no-op condensation or a chunker that loses the
+tail of a document each fail the gate; `tests/unit/test_retrieval_eval_gate.py`
+asserts all of them. The constants of the
+keyword encoding are not pinned here (on a corpus this size they do not move a
+ranking) but by a unit test, because stored collections depend on them.
+
+---
+
 ## Eval-corpus ratchet
 
 The CI quality gates are only as strong as their corpora — a deleted
@@ -1001,8 +1171,8 @@ red-team case or a trimmed regression suite weakens the gate without any
 test failing. `scripts/check_eval_baseline.py` freezes the current per-suite
 case counts in `evals/baseline.json` (the same ratchet pattern as
 `scripts/check_file_size.py`): a run fails when any suite under `evals/` —
-`cases/`, `red_team/`, `runs/`, `scenarios/` — has fewer entries than its
-baselined count. Growing a suite is always allowed; after growing one, refresh
+`cases/`, `red_team/`, `retrieval/`, `runs/`, `scenarios/` — has fewer
+entries than its baselined count. Growing a suite is always allowed; after growing one, refresh
 the floor so it sticks:
 
 ```bash
@@ -1019,6 +1189,11 @@ every case still has a run behind it. `scenarios/` is also folded into
 `dataset_sha256`, the hash over every corpus file's path and contents, so
 editing a scenario in place — relaxing an `expect` block, say — fails the gate
 until the baseline is refreshed and the change is declared in the diff.
+
+`retrieval/` counts the entries of its two lists (documents and queries). Its
+`floors.yaml` is a mapping, so it adds nothing to the count; it is hashed like
+every other corpus file, which is what makes lowering a metric floor a visible,
+declared change.
 
 The check runs in CI as part of the **Architecture Boundaries** job, so a
 shrunken corpus fails the build alongside boundary and file-size violations.

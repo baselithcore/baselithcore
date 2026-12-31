@@ -21,6 +21,7 @@ from baselith.core.api._factory_meta import _build_agent_card, _declare_security
 from baselith.core.api.lifespan import lifespan
 from baselith.core.api.versioning import (
     api_v1_enabled,
+    generate_operation_id,
     legacy_include_kwargs,
     versioned_routers,
 )
@@ -135,6 +136,9 @@ def create_app() -> FastAPI:
         docs_url=None if _docs_off else "/docs",
         redoc_url=None if _docs_off else "/redoc",
         openapi_url=None if _docs_off else "/openapi.json",
+        # Version-free, readable operationIds for the /v1 operations (the
+        # deprecated unprefixed copies keep FastAPI's default id).
+        generate_unique_id_function=generate_operation_id,
     )
 
     # NOTE on ordering: Starlette executes middleware in REVERSE registration
@@ -240,7 +244,8 @@ def create_app() -> FastAPI:
         # Every request header a first-party browser client sends: X-API-Key
         # (the TypeScript SDK's API-key auth), the MCP Streamable HTTP session,
         # protocol-version and routing headers, and Last-Event-ID (SSE
-        # resumption).
+        # resumption), and X-Baselith-Stream-Events (the opt-in to the
+        # ``sources`` frame of ``/chat/stream``).
         # A header missing here fails the preflight before auth ever runs.
         "allow_headers": [
             "Content-Type",
@@ -256,6 +261,7 @@ def create_app() -> FastAPI:
             "Mcp-Method",
             "Mcp-Name",
             "Last-Event-ID",
+            "X-Baselith-Stream-Events",
         ],
         # X-Request-ID is the correlation id an operator asks a reporter for;
         # a browser client cannot read it off the response unless it is exposed.
@@ -273,6 +279,14 @@ def create_app() -> FastAPI:
             # unprefixed path it calls is deprecated, and where to move.
             "Deprecation",
             "Link",
+            # The rate limiter's 429 field set (the pre-draft-07 names; sent on
+            # 429 only). ``Retry-After`` above is the authoritative signal.
+            "RateLimit-Limit",
+            "RateLimit-Remaining",
+            "RateLimit-Reset",
+            # The run behind a chat answer: a browser client needs it to stop
+            # the run or to attach to it.
+            "X-Baselith-Run-Id",
         ],
         # How long a browser may cache a preflight answer. Starlette's default
         # is 600s, so a dashboard doing credentialed JSON calls re-asks OPTIONS

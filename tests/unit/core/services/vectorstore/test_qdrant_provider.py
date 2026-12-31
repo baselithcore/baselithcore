@@ -326,3 +326,47 @@ class TestQdrantProviderRetrieve:
         assert has_id.has_id is not ids  # the caller's list is never handed over
         assert tenant.key == "tenant_id"
         assert tenant.match.value == "acme"
+
+
+@pytest.mark.asyncio
+class TestQdrantProviderUpsertSlices:
+    """One request per slice: a whole indexing batch is too big for one body."""
+
+    @patch(
+        "baselith.core.services.vectorstore.providers.qdrant_provider.AsyncQdrantClient"
+    )
+    async def test_a_large_batch_goes_out_in_slices_in_order(self, mock_qdrant_client):
+        mock_client = AsyncMock()
+        mock_qdrant_client.return_value = mock_client
+
+        from baselith.core.services.vectorstore.providers.qdrant_provider import (
+            QdrantProvider,
+        )
+
+        points = [{"id": i, "vector": [0.1, 0.2], "payload": {}} for i in range(600)]
+        await QdrantProvider().upsert("docs", points)
+
+        sent = [call.kwargs["points"] for call in mock_client.upsert.call_args_list]
+        assert [len(batch) for batch in sent] == [256, 256, 88]
+        assert [p.id for batch in sent for p in batch] == list(range(600))
+        assert all(
+            call.kwargs["wait"] is True for call in mock_client.upsert.call_args_list
+        )
+
+    @patch(
+        "baselith.core.services.vectorstore.providers.qdrant_provider.AsyncQdrantClient"
+    )
+    async def test_batch_size_is_the_callers_to_set(self, mock_qdrant_client):
+        mock_client = AsyncMock()
+        mock_qdrant_client.return_value = mock_client
+
+        from baselith.core.services.vectorstore.providers.qdrant_provider import (
+            QdrantProvider,
+        )
+
+        points = [{"id": i, "vector": [0.1, 0.2], "payload": {}} for i in range(5)]
+        await QdrantProvider().upsert("docs", points, batch_size=2, wait=False)
+
+        sent = mock_client.upsert.call_args_list
+        assert [len(call.kwargs["points"]) for call in sent] == [2, 2, 1]
+        assert all(call.kwargs["wait"] is False for call in sent)

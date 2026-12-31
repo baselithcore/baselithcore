@@ -12,20 +12,72 @@ not exist on disk and gets a hard 404.
 *non-asset* path is served ``index.html`` so the client router can take over.
 Real missing assets (paths whose final segment has a file extension, e.g.
 ``/assets/app.js``) still 404 honestly instead of silently returning HTML.
+
+Both mounts of a plugin's frontend also tell the browser when a file can never
+change (:class:`HashedAssetStaticFiles`): a bundler puts a digest of the content
+in the file name, so the next build has another name and the old one is safe to
+keep. Without that a page load asks again for every bundle, only to be told 304.
 """
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import Response
 from starlette.staticfiles import StaticFiles
 
-__all__ = ["SPAStaticFiles"]
+__all__ = ["HashedAssetStaticFiles", "SPAStaticFiles", "is_content_hashed"]
+
+_IMMUTABLE = "public, max-age=31536000, immutable"
+
+# ``name-<digest>.js`` / ``name.<digest>.css``: Vite and Rollup write 8 base64url
+# characters, webpack and esbuild a longer hexadecimal string.
+_HASHED_NAME = re.compile(
+    r"[.-](?P<digest>[A-Za-z0-9_-]{8}|[0-9a-f]{8,64})\.(?:m?js|css|woff2?)$"
+)
 
 
-class SPAStaticFiles(StaticFiles):
+def is_content_hashed(path: str) -> bool:
+    """Whether a static file's name is derived from its content.
+
+    Deliberately strict: a wrong yes pins a stale file in browsers for a year,
+    a wrong no costs one revalidation. So only scripts, styles and fonts in a
+    bundler's own output directory count, and the digest must *look* random
+    (``app-settings.css`` and ``app-20261223.js`` do not). Everything under
+    ``_next/static/`` is versioned by Next.js itself.
+
+    Args:
+        path: Path relative to the mounted directory.
+    """
+    parts = path.replace("\\", "/").split("/")
+    if parts[:2] == ["_next", "static"]:
+        return len(parts) > 2
+    if parts[0] != "assets":
+        return False
+    match = _HASHED_NAME.search(parts[-1])
+    if match is None:
+        return False
+    digest = match["digest"]
+    if not any(c.isdigit() for c in digest):
+        return False
+    if re.fullmatch(r"[0-9a-f]+", digest):
+        return any(c.isalpha() for c in digest)
+    return any(c.isupper() for c in digest) and any(c.islower() for c in digest)
+
+
+class HashedAssetStaticFiles(StaticFiles):
+    """:class:`StaticFiles` that lets browsers keep content-hashed bundles."""
+
+    async def get_response(self, path: str, scope: Any) -> Response:
+        response = await super().get_response(path, scope)
+        if response.status_code in (200, 206, 304) and is_content_hashed(path):
+            response.headers["Cache-Control"] = _IMMUTABLE
+        return response
+
+
+class SPAStaticFiles(HashedAssetStaticFiles):
     """:class:`StaticFiles` that falls back to ``index.html`` on deep links."""
 
     async def get_response(self, path: str, scope: Any) -> Response:

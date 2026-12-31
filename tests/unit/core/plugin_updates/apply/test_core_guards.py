@@ -257,6 +257,8 @@ def test_core_only_blockers_are_the_core_ones() -> None:
         "major_jump",
         "core_disabled",
         "core_install_unsupported",
+        "compose_unconfigured",
+        "digest_unavailable",
     }
 
 

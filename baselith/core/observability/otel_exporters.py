@@ -29,6 +29,7 @@ must fail only if it actually asks for the missing protocol.
 
 from __future__ import annotations
 
+from importlib import import_module
 from typing import Any, Final
 
 from baselith.core.observability.logging import get_logger
@@ -135,28 +136,37 @@ def build_metric_exporter(endpoint: str, protocol: str) -> Any:
     return GRPCMetricExporter(endpoint=endpoint)
 
 
+def import_promoted(package: str, name: str) -> Any:
+    """Import ``package.name``, or ``package._name`` on a release that predates it.
+
+    OpenTelemetry 1.46 made the logs API public: every ``_logs`` and
+    ``_log_exporter`` module got a name without the underscore, and the old one
+    became a deprecated alias that a later release removes. The dependency
+    range admits releases on both sides of that change.
+    """
+    try:
+        return import_module(f"{package}.{name}")
+    except ModuleNotFoundError as exc:
+        if exc.name != f"{package}.{name}":
+            raise
+        return import_module(f"{package}._{name}")
+
+
 def build_log_exporter(endpoint: str, protocol: str) -> Any:
     """Construct an OTLP log-record exporter for ``protocol``.
 
-    The log exporters live under a private ``_log_exporter`` module in both
-    protocol packages. That underscore is the SDK's, not a signal that the
-    class is unstable: ``BatchLogRecordProcessor`` and ``LoggerProvider`` are
-    exported the same way, and the OTLP logs *protocol* has been stable since
-    v1.0. It is imported here in one place so the day it is promoted there is
-    one line to change.
+    The log exporters lived under a private ``_log_exporter`` module in both
+    protocol packages until 1.46 promoted it; :func:`import_promoted` takes
+    whichever name the installed release has.
     """
     if protocol == PROTOCOL_HTTP:
-        from opentelemetry.exporter.otlp.proto.http._log_exporter import (
-            OTLPLogExporter as HTTPLogExporter,
+        http = import_promoted("opentelemetry.exporter.otlp.proto.http", "log_exporter")
+        return http.OTLPLogExporter(
+            endpoint=signal_endpoint(endpoint, protocol, "logs")
         )
 
-        return HTTPLogExporter(endpoint=signal_endpoint(endpoint, protocol, "logs"))
-
-    from opentelemetry.exporter.otlp.proto.grpc._log_exporter import (
-        OTLPLogExporter as GRPCLogExporter,
-    )
-
-    return GRPCLogExporter(endpoint=endpoint)
+    grpc = import_promoted("opentelemetry.exporter.otlp.proto.grpc", "log_exporter")
+    return grpc.OTLPLogExporter(endpoint=endpoint)
 
 
 __all__ = [
@@ -165,6 +175,7 @@ __all__ = [
     "build_log_exporter",
     "build_metric_exporter",
     "build_span_exporter",
+    "import_promoted",
     "normalize_protocol",
     "signal_endpoint",
 ]

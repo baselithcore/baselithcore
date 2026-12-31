@@ -203,3 +203,36 @@ def test_prompt_render_emits_provenance_span():
         variables={"tool_descriptions": "x", "max_iterations": 1},
     )
     assert registry.list_versions("react_system"), "catalog prompt not registered"
+
+
+class TestRefinementCatalog:
+    """The selection and refinement prompts render with exactly their variables."""
+
+    def test_every_packaged_prompt_declares_the_variables_its_body_uses(self):
+        from baselith.core.prompts.catalog import CATALOG_DIR
+        from baselith.core.prompts.loader import parse_prompt_file
+        from baselith.core.prompts.rendering import render_template
+
+        names = [
+            "blind_selection",
+            "refinement_propose",
+            "refinement_lens_procedure",
+            "refinement_lens_domain",
+            "refinement_compose",
+            "refinement_reflect",
+        ]
+        for name in names:
+            version = parse_prompt_file(CATALOG_DIR / f"{name}.md")
+            assert version.name == name
+            assert "production" in version.labels
+            filled = {variable: f"<{variable}>" for variable in version.variables}
+            # Strict rendering fails on a placeholder the front matter omits.
+            text = render_template(version.template, filled, strict=True)
+            assert "{{" not in text
+            for variable in version.variables:
+                assert f"<{variable}>" in text, (name, variable)
+
+    def test_a_lens_prompt_needs_no_variables(self):
+        text = resolve_catalog_prompt("refinement_lens_domain")
+
+        assert "what a practitioner of this field knows" in text

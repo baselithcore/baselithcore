@@ -15,7 +15,7 @@ from typing import Any, Literal
 from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import SettingsConfigDict
 
-from baselith.core.config._llm_vllm import VLLMThinkingSettings
+from baselith.core.config._llm_ext import LLMExtensionSettings
 
 # Re-exported for backwards compatibility: the multimodal schemas used to live
 # here, and `baselith.core.config` still resolves them through this module.
@@ -35,7 +35,7 @@ from baselith.core.config.overrides import overridable
 logger = logging.getLogger(__name__)
 
 
-class LLMConfig(VLLMThinkingSettings):
+class LLMConfig(LLMExtensionSettings):
     """
     Configuration for Large Language Model providers.
 
@@ -168,11 +168,10 @@ class LLMConfig(VLLMThinkingSettings):
         ),
     )
 
-    # == Anthropic serving backend ==
-    # 'api' (default) talks to api.anthropic.com with the key above.
-    # 'bedrock'/'vertex' use the Anthropic SDK's native cloud clients, which
-    # authenticate through the cloud's own credential chain (AWS SigV4 /
-    # Google ADC) — no Anthropic API key required.
+    # == Anthropic serving backend ('api' | 'bedrock' | 'vertex') ==
+    # 'api' (default): api.anthropic.com with the key above. bedrock/vertex use
+    # the SDK's cloud clients and the cloud's own credential chain (AWS SigV4 /
+    # Google ADC), no Anthropic key. Beta flags / extra headers: _llm_ext.
     anthropic_backend: Literal["api", "bedrock", "vertex"] = Field(
         default="api",
         validation_alias=AliasChoices("LLM_ANTHROPIC_BACKEND"),
@@ -225,12 +224,14 @@ class LLMConfig(VLLMThinkingSettings):
     )
 
     # == Client timeouts ==
-    # Hard per-request deadline at the SDK/HTTP layer. SDK defaults (600s for
+    # Longest silence accepted at the SDK/HTTP layer. SDK defaults (600s for
     # Anthropic/OpenAI) let a hung upstream block a caller for ~10 minutes.
     request_timeout: float = Field(
         default=120.0,
         gt=0,
-        description="Total per-request timeout (seconds) for provider SDK calls",
+        description="Seconds a provider call may stay silent before it is given "
+        "up. It bounds the whole wait for a reply that is not streamed; Anthropic "
+        "replies are always read as a stream, so a long answer is not cut off.",
     )
 
     connect_timeout: float = Field(
@@ -266,16 +267,15 @@ class LLMConfig(VLLMThinkingSettings):
         "never leaks. Env: LLM_VLLM_LIVE_STREAM_MODELS via the LLM_ prefix.",
     )
 
-    # Per-process cap on simultaneously in-flight provider calls. Token
-    # budgets and rate limits bound spend per request/minute, but nothing
-    # bounded concurrency: a burst of requests opened that many provider
-    # streams at once. 0 (default) keeps the historical unlimited behavior.
+    # Per-process cap on simultaneously in-flight provider calls: token
+    # budgets and rate limits bound spend per request/minute, not how many
+    # provider calls a burst of requests opens at once.
     max_concurrent_requests: int = Field(
         default=0,
         ge=0,
-        description="Max concurrent LLM provider calls per process "
-        "(0 = unlimited). Env: LLM_MAX_CONCURRENT_REQUESTS via the LLM_ "
-        "prefix.",
+        description="Max concurrent LLM provider calls per process, agent turns "
+        "and open streams included (0 = unlimited). Env: "
+        "LLM_MAX_CONCURRENT_REQUESTS via the LLM_ prefix.",
     )
 
     # == Cross-provider fallback chain ==

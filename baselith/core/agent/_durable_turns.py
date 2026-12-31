@@ -93,6 +93,10 @@ def _encode_block(block: ContentBlock) -> dict[str, Any]:
             "tool_use_id": block.tool_use_id,
             "content": block.content,
             "is_error": block.is_error,
+            # Only when set: the digest of every other turn stays what it was.
+            **(
+                {"loaded_tools": list(block.loaded_tools)} if block.loaded_tools else {}
+            ),
         }
     if isinstance(block, ThinkingBlock):
         return {"type": "thinking", "payload": dict(block.payload)}
@@ -119,6 +123,7 @@ def _decode_block(data: dict[str, Any]) -> ContentBlock:
             tool_use_id=str(data.get("tool_use_id", "")),
             content=str(data.get("content", "")),
             is_error=bool(data.get("is_error", False)),
+            loaded_tools=tuple(data.get("loaded_tools") or ()),
         )
     if kind == "thinking":
         return ThinkingBlock(payload=dict(data.get("payload") or {}))
@@ -252,25 +257,37 @@ def turn_identity(
 async def durable_turn(
     checkpoint: Any,
     identity: dict[str, Any],
-    generate: Callable[[], Awaitable[LLMResult]],
+    generate: Callable[[], Awaitable[tuple[LLMResult, int]]],
     message_for: Callable[[LLMResult], Message],
+    on_replay: Callable[[int], None],
 ) -> LLMResult:
     """Run one model turn as a checkpoint step, or replay its record.
 
     Args:
         checkpoint: The run's manager or scope.
         identity: From :func:`turn_identity`.
-        generate: Zero-arg coroutine factory calling the model.
+        generate: Zero-arg coroutine factory calling the model; its result, and
+            how many times the conversation was shortened to fit.
         message_for: Builds the assistant turn for a live result
             (``message_from_result``).
+        on_replay: Called with that count when a turn that needed shortening
+            comes from its record.
 
     Returns:
         The turn's result: live, or rebuilt from the record.
     """
+    live = False
 
     async def _call() -> dict[str, Any]:
-        result = await generate()
-        return encode_result(result, message_for(result))
+        nonlocal live
+        live = True
+        result, shortened = await generate()
+        record = encode_result(result, message_for(result))
+        if shortened:
+            record["shortened"] = shortened
+        return record
 
     recorded = await checkpoint.run_step(LLM_TURN_STEP, identity, _call, category="llm")
+    if not live and recorded.get("shortened"):
+        on_replay(int(recorded["shortened"]))
     return decode_result(recorded)

@@ -34,6 +34,7 @@ from baselith.core.cli.handlers import (
     cmd_test,
     cmd_up,
     cmd_update,
+    cmd_vectorstore,
     cmd_verify,
     cmd_workflow,
     run_command,
@@ -71,7 +72,14 @@ COMMANDS_MAP = {
     "SCAFFOLDING": ["init", "setup", "plugin"],
     "DEVELOPMENT": ["run", "up", "shell", "docs", "workflow"],
     "SYSTEM & HEALTH": ["doctor", "verify", "info", "config"],
-    "INFRASTRUCTURE": ["db", "cache", "queue", "plugin-updater", "update"],
+    "INFRASTRUCTURE": [
+        "db",
+        "cache",
+        "queue",
+        "vectorstore",
+        "plugin-updater",
+        "update",
+    ],
     "QUALITY & TESTS": ["test", "lint"],
 }
 
@@ -91,6 +99,7 @@ COMMAND_HANDLERS_MAP: dict[str, Any] = {
     "db": lambda *args, **kwargs: cmd_db(*args, **kwargs),
     "cache": lambda *args, **kwargs: cmd_cache(*args, **kwargs),
     "queue": lambda *args, **kwargs: cmd_queue(*args, **kwargs),
+    "vectorstore": lambda *args, **kwargs: cmd_vectorstore(*args, **kwargs),
     "plugin-updater": lambda *args, **kwargs: cmd_plugin_updater(*args, **kwargs),
     "update": lambda *args, **kwargs: cmd_update(*args, **kwargs),
     "workflow": lambda *args, **kwargs: cmd_workflow(*args, **kwargs),

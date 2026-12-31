@@ -22,6 +22,7 @@ from baselith.core.services.llm import (
     ToolChoice,
     tool_spec_from_mcp,
 )
+from tests.unit.core.services.llm.anthropic_fakes import stream_of
 
 pytestmark = [pytest.mark.contract]
 
@@ -117,6 +118,7 @@ class TestAnthropicNative:
         provider = AnthropicProvider(api_key="sk-ant-test")
         mock_client = MagicMock()
         mock_client.messages.create = AsyncMock(return_value=response)
+        mock_client.messages.stream = stream_of(mock_client.messages.create)
         provider.client = mock_client  # bypass lazy _ensure_client
         return provider, mock_client
 

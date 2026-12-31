@@ -6,7 +6,10 @@ plainly:
 * **Redirect URIs match exactly.** Prefix or wildcard matching is how open
   redirectors become token exfiltration. The single exemption is loopback
   redirection for native clients (RFC 8252 §7.3), where the port is chosen at
-  runtime and therefore cannot be registered.
+  runtime and therefore cannot be registered. That exemption compares parsed
+  hosts, so a URI is matched only when it has a single reading: a browser does
+  not parse a URL the way :mod:`urllib` does, and the code travels to the
+  address the browser makes of it.
 * **Scope is an intersection, never a union.** A client can only narrow what
   the subject already holds. This is the property that makes delegating a token
   to an agent safe. The subject's side of that intersection is evaluated with
@@ -21,7 +24,7 @@ plainly:
 
 from __future__ import annotations
 
-from urllib.parse import urlparse
+from urllib.parse import ParseResult, urlparse, urlunparse
 
 from baselith.core.auth.oauth._errors import (
     InvalidRequestError,
@@ -50,8 +53,62 @@ def _is_loopback(parsed: object) -> bool:
     return host in {"127.0.0.1", "::1"}
 
 
+def _read_one_way(redirect_uri: str) -> ParseResult:
+    """Parse a redirect URI, refusing one a browser could read differently.
+
+    ``http://evil.example\\@127.0.0.1/cb`` is the plainest case: :mod:`urllib`
+    reads ``evil.example\\`` as user information and ``127.0.0.1`` as the host,
+    while a browser treats the backslash as a slash and goes to
+    ``evil.example``. Guessing which parser is right is not a defence, so a URI
+    is accepted only when there is nothing in it for two parsers to disagree
+    about.
+
+    Args:
+        redirect_uri: The URI from the authorization request.
+
+    Returns:
+        The parsed URI.
+
+    Raises:
+        InvalidRequestError: If the URI is empty or relative, carries a
+            backslash, whitespace, a control character, user information or a
+            fragment, has a port that is not a number, or does not reassemble
+            to the exact string received.
+    """
+    if not redirect_uri or any(
+        ch == "\\" or ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F
+        for ch in redirect_uri
+    ):
+        raise InvalidRequestError(
+            "redirect_uri must not contain a backslash, whitespace or control "
+            "characters"
+        )
+    if "#" in redirect_uri:
+        raise InvalidRequestError("redirect_uri must not contain a fragment")
+    try:
+        parsed = urlparse(redirect_uri)
+        # Reading the port is what validates it: a non-numeric one raises here.
+        _ = parsed.port
+    except ValueError as exc:
+        raise InvalidRequestError("redirect_uri is not a valid URI") from exc
+    if not parsed.scheme:
+        raise InvalidRequestError("redirect_uri must be an absolute URI")
+    if "@" in parsed.netloc:
+        raise InvalidRequestError("redirect_uri must not contain user information")
+    if urlunparse(parsed) != redirect_uri:
+        # Whatever the parser dropped or rewrote is a part the browser may
+        # still act on.
+        raise InvalidRequestError("redirect_uri is not in a canonical form")
+    return parsed
+
+
 def validate_redirect_uri(client: OAuthClient, redirect_uri: str) -> str:
     """Match a requested redirect URI against the client's registrations.
+
+    The URI is first required to have a single reading (see
+    :func:`_read_one_way`), also when it equals a registered value: a
+    registration can predate that rule, and the code is sent wherever the
+    browser takes the string.
 
     Args:
         client: The registered client.
@@ -61,12 +118,13 @@ def validate_redirect_uri(client: OAuthClient, redirect_uri: str) -> str:
         The redirect URI to use, unchanged.
 
     Raises:
-        InvalidRequestError: If no registration matches.
+        InvalidRequestError: If the URI can be read two ways or no registration
+            matches.
     """
+    candidate = _read_one_way(redirect_uri)
     if redirect_uri in client.redirect_uris:
         return redirect_uri
 
-    candidate = urlparse(redirect_uri)
     if _is_loopback(candidate):
         for registered in client.redirect_uris:
             known = urlparse(registered)
@@ -75,6 +133,9 @@ def validate_redirect_uri(client: OAuthClient, redirect_uri: str) -> str:
                 and known.scheme == candidate.scheme
                 and known.hostname == candidate.hostname
                 and known.path == candidate.path
+                # ``urlparse`` splits ``/cb;x=1`` into a path and parameters;
+                # both are the path the browser requests.
+                and known.params == candidate.params
                 and known.query == candidate.query
             ):
                 return redirect_uri

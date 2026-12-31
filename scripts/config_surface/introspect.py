@@ -70,8 +70,20 @@ class Setting:
         return (self.env, *self.alternatives)
 
 
-def _settings_class_names(repo_root: Path) -> frozenset[str]:
-    """Every class in the repo that reaches ``BaseSettings`` through its bases.
+#: The classes one module defines, each with the names of its bases.
+_ModuleClasses = dict[str, list[str]]
+
+
+def _classes_in(tree: ast.Module) -> _ModuleClasses:
+    return {
+        node.name: [base.id for base in node.bases if isinstance(base, ast.Name)]
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ClassDef)
+    }
+
+
+def _class_index(repo_root: Path) -> dict[str, list[_ModuleClasses]]:
+    """Every class name in the repo, with the modules that define it.
 
     Matching a literal ``BaseSettings`` base misses a subclass of a subclass,
     and that is not a corner case: a settings module split into mixins to stay
@@ -79,33 +91,39 @@ def _settings_class_names(repo_root: Path) -> frozenset[str]:
     down the chain. Those bind the environment exactly like a direct subclass,
     so the graph is resolved across files before any file is scanned.
     """
-    bases: dict[str, list[str]] = {}
+    index: dict[str, list[_ModuleClasses]] = {}
     for file in _iter_python_files(repo_root, SETTINGS_ROOTS):
         try:
             tree = ast.parse(file.read_text(encoding="utf-8", errors="ignore"))
         except (OSError, SyntaxError):
             continue
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ClassDef):
-                bases[node.name] = [
-                    base.id for base in node.bases if isinstance(base, ast.Name)
-                ]
+        classes = _classes_in(tree)
+        for name in classes:
+            index.setdefault(name, []).append(classes)
+    return index
 
-    def reaches(name: str, seen: frozenset[str]) -> bool:
-        if name == "BaseSettings":
+
+def _reaches_settings(
+    name: str,
+    module: _ModuleClasses,
+    index: dict[str, list[_ModuleClasses]],
+    seen: frozenset[tuple[int, str]] = frozenset(),
+) -> bool:
+    """Whether ``name``, as written in ``module``, descends from ``BaseSettings``.
+
+    A name the module defines means that definition; only an imported one is
+    looked up across the repo. Class names repeat, and a response model that
+    shares its name with a settings class elsewhere binds no environment.
+    """
+    if name == "BaseSettings":
+        return True
+    for home in [module] if name in module else index.get(name, []):
+        key = (id(home), name)
+        if key not in seen and any(
+            _reaches_settings(base, home, index, seen | {key}) for base in home[name]
+        ):
             return True
-        if name in seen or name not in bases:
-            return False  # cycle, or a base defined outside the scanned roots
-        return any(reaches(base, seen | {name}) for base in bases[name])
-
-    return frozenset(name for name in bases if reaches(name, frozenset()))
-
-
-def _is_settings_class(node: ast.ClassDef, known: frozenset[str]) -> bool:
-    return any(
-        isinstance(base, ast.Name) and (base.id == "BaseSettings" or base.id in known)
-        for base in node.bases
-    )
+    return False  # a cycle, or a base defined outside the scanned roots
 
 
 def _env_prefix(node: ast.ClassDef) -> str:
@@ -217,16 +235,21 @@ def _section_title(tree: ast.Module, module: str) -> str:
     return (title[:1].upper() + title[1:]) if title else module
 
 
-def _settings_in(path: Path, module: str, known: frozenset[str]) -> list[Setting]:
+def _settings_in(
+    path: Path, module: str, index: dict[str, list[_ModuleClasses]]
+) -> list[Setting]:
     try:
         tree = ast.parse(path.read_text(encoding="utf-8", errors="ignore"))
     except (OSError, SyntaxError):
         return []
     section = _section_title(tree, module)
+    classes = _classes_in(tree)
     source_lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
     found: list[Setting] = []
     for node in ast.walk(tree):
-        if not isinstance(node, ast.ClassDef) or not _is_settings_class(node, known):
+        if not isinstance(node, ast.ClassDef) or not _reaches_settings(
+            node.name, classes, index
+        ):
             continue
         prefix = _env_prefix(node)
         for stmt in node.body:
@@ -278,12 +301,12 @@ def iter_settings(repo_root: Path) -> list[Setting]:
     """Every settings field declared in the repository, deduplicated by name."""
     settings: list[Setting] = []
     seen: set[tuple[str, str]] = set()
-    known = _settings_class_names(repo_root)
+    index = _class_index(repo_root)
     for file in _iter_python_files(repo_root, SETTINGS_ROOTS):
         module = (
             file.relative_to(repo_root).with_suffix("").as_posix().replace("/", ".")
         )
-        for setting in _settings_in(file, module, known):
+        for setting in _settings_in(file, module, index):
             key = (setting.class_name, setting.env)
             if key in seen:
                 continue

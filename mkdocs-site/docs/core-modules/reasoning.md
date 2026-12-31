@@ -111,7 +111,11 @@ The `ReActAgent` implements the **Thought/Action/Observation** loop. It allows t
 !!! info "Live via the reasoning handler"
     `ReasoningHandler` (intent `complex_reasoning`) dispatches on
     `context["strategy"]`: `"react"` runs `ReActAgent` over
-    `context["react_tools"]`, `"parallel_tools"` runs
+    `context["react_tools"]` (when the caller names none and `MCP_SERVERS`
+    mounted external servers at startup, over those servers' tools instead,
+    each under its server's autonomy category and through the same gates; see
+    [the ReAct fallback](mcp.md#declarative-external-server-registry-mcp_servers)),
+    `"parallel_tools"` runs
     [`ParallelToolExecutor`](orchestration.md) over `context["tool_calls"]` +
     `context["tool_registry"]` (wired with the request's autonomy policy and
     `LoopBudget`; per-tool autonomy categories come from
@@ -149,6 +153,11 @@ The prompt is the packaged catalog entry `tot_answer`
 override it. The call is bounded (60 s, 1,500 output tokens), the question and
 each thought are cut to a fixed length, and the run's own budget is never
 swallowed: a `BudgetExceededError` propagates to the orchestrator.
+
+Version 2 of the prompt asks for the calculation *before* the result when the
+answer has to be calculated. A model that states the verdict first commits to it
+before doing the sums, and small models then contradicted themselves a few lines
+later. Keep that order in an override.
 
 !!! warning "LLM failures are errors, not answers"
     When no LLM service can be resolved (the failure is logged) or an LLM call
@@ -278,10 +287,15 @@ apart, or one whose `tool_use` has no answering `tool_result` at all.
 
 #### Concurrent multi-tool turns
 
-When the model emits several tool calls in one turn, it produced all of them
-**before seeing any of their results** — they are independent by construction.
-`agent._execute_tool_calls()` (`baselith/core/reasoning/react_tools.py`) therefore runs
-them concurrently, so the turn costs the slowest call instead of the sum:
+When the model emits several tool calls in one turn,
+`agent._execute_tool_calls()` (`baselith/core/reasoning/react_tools.py`) overlaps the
+read-only ones, so a turn of lookups costs the slowest call instead of the sum. A call
+that can change something waits for the calls before it and holds back the ones after it:
+a write followed by a read in the same turn returns what was written. A tool that
+declares no category counts as one that can change something. `ToolDefinition(concurrent=...)`
+overrides this for one tool and `ORCHESTRATOR_ORDERED_TOOL_CALLS=false` for the
+deployment. The rule is the one of the typed agent:
+[Agent › Which calls overlap](agent.md#which-calls-overlap).
 
 ```python
 # baselith/core/reasoning/react_native.py — one turn, N calls
@@ -386,6 +400,29 @@ runtime gates as the parallel executor before it runs:
   propagates and aborts the run — fail-closed, a runaway loop cannot keep
   dispatching tools.
 
+**Run control raised inside a tool body.** The three gates above raise
+`ApprovalPendingError` and `BudgetExceededError` out of the loop; a tool body
+that raises one of them (or `CheckpointConflictError`) is treated the same way.
+A nested agent that reached an approval gate, say, pauses the run instead of being
+reported to the model as `Error executing '<tool>'` and retried. The exception
+is not retried as a transient failure either (`ApprovalPendingError` is an
+`OSError`, which `tool_retries` would otherwise cover), the call is not recorded
+as a finished checkpoint step, and the idempotency-ledger claim of an effectful
+call is released so the resume can run it. Every other exception a tool raises
+is still an error observation. This is a behaviour change for a tool that used
+to swallow one of these three into an observation; such a tool can catch it
+itself and return its own failure message.
+
+**Many tools.** The native loop leaves tools marked `searchable` out of the prompt and
+gives the model `search_tools` to find them, as the typed agent does
+([Tools found by searching](agent.md#tools-found-by-searching)). On the orchestrated
+path one setting does it: with `ORCHESTRATOR_TOOL_SEARCH_ABOVE=15`, a `"react"` run with
+more than 15 tools, the mounted MCP ones included, puts them all behind the search. Set
+`ORCHESTRATOR_TOOL_SEARCH_SEMANTIC=true` to rank them by meaning. The tools stay visible,
+with a `react_tool_search_off` warning, when the run's contract does not allow
+`search_tools` or a tool already has that name. The text-parsing loop always lists every
+tool.
+
 The orchestrated path (`ReasoningHandler`, strategy `"react"`) wires all of
 these automatically from the request context (`autonomy_policy`,
 `human_intervention`, `contract_validator`, `loop_budget`, `checkpoint`), so
@@ -434,6 +471,10 @@ The text of a *failure* gets the same three steps, cut shorter (300 characters,
 head and tail kept, the cut announced), with the `Error executing '<tool>':`
 prefix and the tool name left outside: an exception that carries an HTTP body
 reaches the model as data, not as runtime narration.
+
+**Reading what was cut** — with `tool_output_reader()` among its tools, the agent can read
+the middle of an output that was too long to show, by reference, for the length of the
+run. The whole output is scanned at its first read, and each part again with its envelope: [Agent › Reading the part of an output that was cut](agent.md#reading-the-part-of-an-output-that-was-cut).
 
 **Early escalation on consecutive failures** — after
 `max_consecutive_tool_failures` failed tool observations in a row (default
@@ -522,15 +563,35 @@ Both loop variants bound their resource use on long runs:
   transcript lines to head excerpts; the native loop calls
   `compact_message_history()`, its structural counterpart. Both keep the newest
   `keep_recent=4` entries intact, and the system prompt sits outside the
-  history either way.
+  history either way. A pass that only trims back to the budget trims a little
+  more on every following turn, which rewrites the conversation from that point
+  on each time and leaves a provider's prompt cache nothing to read back.
+  `BASELITH_REACT_HISTORY_LOW_WATER` (default `1.0`, today's behaviour) makes a
+  pass trim to that fraction of the budget instead, so the turns that follow
+  append to an unchanged prefix until the budget is reached again. At `0.6` the
+  model is shown between 60% and 100% of the budget rather than always close to
+  100%: older tool results are shortened sooner, which is why it is not the
+  default.
 - **Compacting a message history never drops a turn** — a provider rejects a
   conversation whose `tool_use` has no answering `tool_result`, so
   `compact_message_history()` shortens the *contents* of older blocks
   (`TextBlock.text`, `ToolResultBlock.content`) rather than removing anything.
-  Three things are left alone: a `ToolUseBlock` (it carries the correlation id
-  its result is paired by), any message holding a `ThinkingBlock` (editing the
-  text beside it can invalidate the signature that travels with it), and index
+  Four things are left alone: a message the user sent
+  [while the run was working](orchestration.md#a-message-from-the-user) (the text
+  loop's pass spares it as well), a `ToolUseBlock` (it carries the correlation id
+  its result is paired by), any message holding a `ThinkingBlock` (so
+  compaction starts after it and the oldest thinking blocks survive), and index
   `0` — the task itself, which the model would otherwise be left guessing at.
+- **Compaction strips later thinking blocks** — a thinking block's signature
+  covers every message before it, so rewriting an older turn invalidates every
+  thinking block after it, and current models reject such a request. When a
+  pass changes any message, `compact_message_history()` drops every
+  `ThinkingBlock` (signed and redacted alike) from the first changed message
+  to the end of the history, through `strip_thinking(history, start)`. Text,
+  tool-use and tool-result blocks stay where they are, and a turn that held
+  only thinking keeps a `[thinking omitted]` text block so no message is ever
+  empty. Thinking blocks before the first change stay, as does every block
+  when a pass changes nothing.
 - **Optional LLM-summarised compaction** — with
   `ORCHESTRATOR_COMPACTION_SUMMARIZE=true` (default `false`) the native loop
   calls `compact_history_for_loop()` (`baselith/core/reasoning/history_summary.py`),
@@ -541,6 +602,8 @@ Both loop variants bound their resource use on long runs:
       opens on an assistant turn, so no `tool_result` loses its `tool_use`.
       The newest `keep_recent` messages stay verbatim; index `0` (the task) is
       never summarised and the system prompt is not in the history at all.
+      A message the user sent mid-run moves to the task, word for word, when its
+      turn is dropped: the summary is untrusted data, and the user's words are not.
     - **The summary is untrusted data.** The dropped span contains tool
       output, so the summary goes back as a *user* turn labelled
       `[conversation summary]` and wrapped in the `<untrusted_tool_output>`
@@ -549,6 +612,10 @@ Both loop variants bound their resource use on long runs:
     - **One summary, never a stack.** A summary already at the head is folded
       into the next summary call; the deterministic pass never cuts the
       summary turn down to an excerpt.
+    - **The kept tail loses its thinking blocks.** They were signed over the
+      turns now folded into the summary, so the retained messages after the
+      summary go through `strip_thinking` like a deterministic pass that
+      changed something.
     - **Never fails the run.** A timeout
       (`ORCHESTRATOR_COMPACTION_SUMMARY_TIMEOUT_SECONDS`, default `30`), a
       provider error or an empty answer logs `history_summary_failed` /
@@ -561,6 +628,13 @@ Both loop variants bound their resource use on long runs:
       pointed at a specific model with `ORCHESTRATOR_COMPACTION_SUMMARY_MODEL`.
   Disabled, the loop's behaviour is byte-identical to the deterministic path.
   The text-parsed loop does not summarise.
+- **Recovery when the provider says it is too long** — the budget above is an estimate,
+  and `BASELITH_REACT_HISTORY_MAX_TOKENS` may be larger than the model's window. When the
+  provider refuses the request with `LLMContextOverflowError`, the native loop shortens
+  the conversation and sends it again, at most three times
+  (`baselith/core/reasoning/overflow_recovery.py`). It never sends the same conversation
+  twice: when nothing more can be saved the error is raised. Details:
+  [Agent › A conversation too long for the model](agent.md#a-conversation-too-long-for-the-model).
 - **Budget-aware tool timeout** — inside an orchestrated request the
   effective per-tool timeout is `min(tool_timeout, LoopBudget remaining
   seconds)`, so a single tool call can never outlive the request's

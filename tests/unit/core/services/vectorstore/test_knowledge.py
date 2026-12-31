@@ -90,6 +90,18 @@ class TestIngest:
         assert [c["embedding_text"] for c in chunks] == ["Why?", "Who?"]
         assert result.chunks == 2
 
+    async def test_qa_mode_refuses_a_table_it_cannot_read(self):
+        store = FakeStore()
+        with pytest.raises(IngestError, match="starts at line 2"):
+            await ingest_document(
+                'question,answer\nWhy?,"' + "a line\n" * 30_000,
+                document_id="doc",
+                chunking="qa",
+                service=store,
+                embedder=EMBEDDER,
+            )
+        assert store.indexed == []
+
     async def test_qa_mode_refuses_prose_instead_of_chunking_it(self):
         store = FakeStore()
         with pytest.raises(IngestError, match="no question/answer pairs"):

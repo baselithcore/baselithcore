@@ -8,10 +8,12 @@ environment variables with the SUPERMEMORY_ prefix.
 
 import logging
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from baselith.core.config._aliased import AliasedSettings
 from baselith.core.config.overrides import overridable
 
 logger = logging.getLogger(__name__)
@@ -143,3 +145,75 @@ def get_supermemory_config() -> SupermemoryConfig:
             "The Supermemory provider will fail at runtime."
         )
     return config
+
+
+class UserMemoryConfig(AliasedSettings):
+    """Settings for the facts the assistant remembers about each user.
+
+    Two switches must both be on before anything is learned: this one, for the
+    deployment, and the tenant's own (off until an administrator turns it on, see
+    :mod:`baselith.core.services.user_memory`).
+    """
+
+    model_config = SettingsConfigDict(case_sensitive=False, extra="ignore")
+
+    enabled: bool = Field(
+        default=False,
+        alias="USER_MEMORY_ENABLED",
+        description="Make the feature available: mounts its routes and lets a "
+        "tenant switch it on. Nothing is learned for a tenant that has not. To "
+        "retire the feature, switch the tenants off and leave this on until the "
+        "stored memories have expired: the sweep that deletes them runs with it.",
+    )
+    retention_days: int = Field(
+        default=180,
+        alias="USER_MEMORY_RETENTION_DAYS",
+        ge=1,
+        le=3650,
+        description="Delete a memory this many days after the user last stated "
+        "it. A shorter value applies to the memories already stored. There is no "
+        "value that keeps them forever.",
+    )
+    max_per_user: int = Field(
+        default=100,
+        alias="USER_MEMORY_MAX_PER_USER",
+        ge=1,
+        le=1000,
+        description="Memories kept per user. A new one past the limit replaces "
+        "the one stated longest ago.",
+    )
+    recall_limit: int = Field(
+        default=30,
+        alias="USER_MEMORY_RECALL_LIMIT",
+        ge=1,
+        le=200,
+        description="Memories given to the model with each request, the most "
+        "recently stated first.",
+    )
+    model: str = Field(
+        default="",
+        alias="USER_MEMORY_MODEL",
+        description="Model that reads the messages. Empty uses the deployment's "
+        "default. One call per message, so a small model saves most.",
+    )
+    timeout_seconds: float = Field(
+        default=60.0,
+        alias="USER_MEMORY_TIMEOUT_SECONDS",
+        gt=0,
+        le=600,
+        description="How long reading one message may take. It runs after the "
+        "answer, so it delays nobody; past it the message is not learned from.",
+    )
+    backend: Literal["auto", "postgres", "memory"] = Field(
+        default="auto",
+        alias="USER_MEMORY_BACKEND",
+        description="Where memories are kept: auto uses Postgres when it is "
+        "enabled, else the process (lost on restart, for development).",
+    )
+
+
+@overridable(UserMemoryConfig)
+@lru_cache(maxsize=1)
+def get_user_memory_config() -> UserMemoryConfig:
+    """Return the singleton UserMemoryConfig instance."""
+    return UserMemoryConfig()

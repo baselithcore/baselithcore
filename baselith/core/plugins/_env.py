@@ -52,8 +52,6 @@ LEGACY_DENYLIST_ONLY_FLAG = "BASELITH_PLUGIN_ENV_LEGACY_DENYLIST"
 #: The release that removes :data:`LEGACY_DENYLIST_ONLY_FLAG`.
 LEGACY_DENYLIST_REMOVED_IN = "2.0"
 _legacy_flag_warned = False
-_TRUTHY = frozenset({"1", "true", "yes", "on"})
-
 # Framework-global controls a plugin's own ``.env`` must never set. A tampered
 # or even a legitimately-signed plugin ``.env`` could otherwise flip process-wide
 # security — e.g. ``BASELITH_SANITIZE_EXTERNAL_CONTENT=false`` (disables
@@ -246,7 +244,9 @@ def _legacy_denylist_only() -> bool:
     performs it, not from a plugin that stopped working.
     """
     global _legacy_flag_warned
-    enabled = os.getenv(LEGACY_DENYLIST_ONLY_FLAG, "").strip().lower() in _TRUTHY
+    from baselith.core.utils.env_flags import env_bool
+
+    enabled = env_bool(LEGACY_DENYLIST_ONLY_FLAG, False)
     if enabled and not _legacy_flag_warned:
         _legacy_flag_warned = True
         logger.warning(

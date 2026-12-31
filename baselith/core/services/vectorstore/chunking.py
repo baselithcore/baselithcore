@@ -3,7 +3,7 @@ Text chunking utilities for vector store.
 """
 
 from functools import lru_cache
-from typing import Any
+from typing import Any, Final
 
 from baselith.core.observability.logging import get_logger
 from baselith.core.services.vectorstore.recursive_splitter import (
@@ -15,6 +15,17 @@ logger = get_logger(__name__)
 DEFAULT_CHUNK_SIZE = 800
 DEFAULT_CHUNK_OVERLAP = 200
 _SEPARATORS = ["\n\n", "\n", ". ", " ", ""]
+
+# Payload keys of hierarchical chunks (``parent_chunks``), kept here so that a search
+# can recognise one without loading the splitters.
+#: Names one version of one passage: two chunks belong together only if equal.
+PARENT_ID: Final = "parent_chunk_id"
+#: ``chunk_index`` of the passage's first chunk, the one holding the text.
+PARENT_FIRST: Final = "parent_chunk_first"
+#: The passage itself, on its first chunk only.
+PARENT_TEXT: Final = "parent_chunk_text"
+
+PARENT_PAYLOAD_KEYS: Final = frozenset({PARENT_ID, PARENT_FIRST, PARENT_TEXT})
 
 # Default text splitter (reused for the common case to avoid rebuilding it
 # on every call).

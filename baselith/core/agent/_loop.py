@@ -12,16 +12,19 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import aclosing
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
 from baselith.core.agent._durable_turns import durable_turn, turn_identity
+from baselith.core.agent._nested import published_gate
 from baselith.core.agent._repeat_guard import (
     AgentIterationLimitError,
     RepeatedToolCallError,
     RepeatGuard,
 )
+from baselith.core.agent._run_messages import TurnMessages
 from baselith.core.agent._tool_dispatch import gate_context, system_prompt_for
 from baselith.core.agent._tool_runtime import execute_tool_calls
 from baselith.core.agent.events import (
@@ -32,6 +35,10 @@ from baselith.core.agent.events import (
     ToolCallStarted,
 )
 from baselith.core.orchestration.call_keys import CallOccurrences
+from baselith.core.reasoning.output_recall import output_store_for, recall_scope
+from baselith.core.reasoning.overflow_recovery import SentHistory
+from baselith.core.reasoning.react_types import loaded_tools, suggested_tools
+from baselith.core.services.llm.deferred_tools import mark_suggested
 from baselith.core.services.llm.messages import (
     Message,
     ToolResultBlock,
@@ -117,30 +124,46 @@ def _turn_call(
     service: Any,
     messages: list[Message],
     *,
+    sent: SentHistory,
     checkpoint: Any | None,
     turn: int,
     specs: list[LLMToolSpec] | None,
     response_format: ResponseFormat | None,
     system: str | None,
+    on_live: Callable[[], None] | None = None,
 ) -> Callable[[Callable[[str], None] | None], Awaitable[LLMResult]]:
     """The model call for one turn: direct, or a recorded checkpoint step.
 
     ``messages`` is a snapshot of the conversation sent for this turn; under
-    a checkpoint it is also what the step key digests.
+    a checkpoint it is also what the step key digests. ``sent`` shortens what
+    actually goes out once the provider said it was too long. ``on_live`` is
+    called when the turn goes to the model, and not when it is replayed.
     """
 
-    def _generate(on_text: Callable[[str], None] | None) -> Awaitable[LLMResult]:
-        return agent._generate(
-            service,
+    async def _generate(
+        on_text: Callable[[str], None] | None,
+    ) -> tuple[LLMResult, int]:
+        if on_live is not None:
+            on_live()
+        extra = {"on_text": on_text} if on_text is not None else {}
+        return await sent.send(
+            lambda fitting: agent._generate(
+                service,
+                fitting,
+                specs=specs,
+                response_format=response_format,
+                system=system,
+                **extra,
+            ),
             messages,
-            specs=specs,
-            response_format=response_format,
-            system=system,
-            **({"on_text": on_text} if on_text is not None else {}),
         )
 
     if checkpoint is None:
-        return _generate
+
+        async def _direct(on_text: Callable[[str], None] | None) -> LLMResult:
+            return (await _generate(on_text))[0]
+
+        return _direct
     identity = turn_identity(
         turn,
         messages,
@@ -156,6 +179,7 @@ def _turn_call(
             identity,
             lambda: _generate(on_text),
             message_from_result,
+            lambda shortened: sent.replay(messages, shortened),
         )
 
     return _durable
@@ -239,10 +263,20 @@ async def drive(
         else None
     )
     messages: list[Message] = [*turns, Message.user(prompt)]
+    sent = SentHistory(protect=frozenset({len(turns)}))
+    outputs = output_store_for(agent._tools)
     tool_calls_made: list[str] = []
     retries_left = agent.max_retries
     last_error: Exception | None = None
     plain_text = agent.output_type is None
+    suggested = await suggested_tools(agent._tools, prompt)
+    # What the run's user adds while it works, read between turns.
+    inbox = TurnMessages(checkpoint)
+    # The tool definitions, rebuilt only when the set the model is shown
+    # changes: inferring every tool's schema again on each round trip was the
+    # largest share of the loop's own CPU on a large tool set.
+    shown: tuple[frozenset[str], tuple[int, ...]] | None = None
+    base_specs: list[LLMToolSpec] | None = None
 
     for iteration in range(1, agent.max_iterations + 1):
         # Charges the ambient request budget for this round trip (a no-op
@@ -250,18 +284,31 @@ async def drive(
         # A replayed turn ticks it too: the resumed pass walks the same loop.
         enforce_iteration(context)
         # Per round trip: a tool may reveal deferred tools for the next call.
-        specs = agent._tool_specs()
+        showing = (frozenset(agent._deferred), tuple(map(id, agent._tools.values())))
+        if showing != shown:
+            shown, base_specs = showing, agent._tool_specs()
+        specs = mark_suggested(base_specs, suggested)
+        identity = partial(
+            turn_identity,
+            model=agent.model,
+            system=system,
+            specs=specs,
+            response_format=response_format,
+        )
+        messages = inbox.read(iteration - 1, messages, identity)
         streamed = False
         result: LLMResult | None = None
         model_call = _turn_call(
             agent,
             service,
             list(messages),
+            sent=sent,
             checkpoint=checkpoint,
             turn=iteration - 1,
             specs=specs,
             response_format=response_format,
             system=system,
+            on_live=inbox.went_live,
         )
         if stream_text and plain_text:
             async with aclosing(_turn_events(model_call)) as turn:
@@ -291,10 +338,8 @@ async def drive(
                     name=call.name,
                     arguments=dict(call.arguments or {}),
                 )
-            # Gated in order, then overlapped: the provider emitted every
-            # call of this turn before seeing any result, so they are
-            # independent and running them serially paid the sum of their
-            # latencies. Each call's occurrence in the run keeps a loop
+            # Gated in order, then run: calls that cannot disturb each other
+            # overlap. Each call's occurrence in the run keeps a loop
             # that legitimately calls one tool twice with identical
             # arguments from collapsing into one ledger entry.
             refused: dict[int, tuple[str, bool]] = {}
@@ -307,8 +352,10 @@ async def drive(
                     stop.tool_calls_made = list(tool_calls_made)
                     raise
             runnable = [c for i, c in enumerate(calls) if i not in refused]
-            ran = iter(
-                await execute_tool_calls(
+            # No yield inside: a ``ContextVar`` set here cannot leak into the
+            # consumer between events.
+            with published_gate(agent, context), recall_scope(outputs):
+                executed = await execute_tool_calls(
                     agent,
                     runnable,
                     context=context,
@@ -317,7 +364,7 @@ async def drive(
                     occurrences=occurrences,
                     checkpoint=checkpoint,
                 )
-            )
+            ran = iter(executed)
             outcomes = [
                 refused[i] if i in refused else next(ran) for i in range(len(calls))
             ]
@@ -329,6 +376,7 @@ async def drive(
                         tool_use_id=call.id,
                         content=observation,
                         is_error=is_error,
+                        loaded_tools=loaded_tools(agent._tools, call, observation),
                     )
                 )
                 yield ToolCallFinished(
@@ -343,7 +391,18 @@ async def drive(
             continue
 
         text = result.text or ""
+        # An answer is not final while the user has said something it does not
+        # know about: the next turn reads it, if there is a turn left.
+        reopened = inbox.outstanding(
+            iteration,
+            messages,
+            identity,
+            turns_left=agent.max_iterations - iteration,
+            budget=context.get("loop_budget"),
+        )
         if plain_text:
+            if reopened:
+                continue
             yield Completed(
                 result=AgentResult(
                     output=text,
@@ -375,6 +434,8 @@ async def drive(
                     f"the schema."
                 )
             )
+            continue
+        if reopened:
             continue
         yield Completed(
             result=AgentResult(

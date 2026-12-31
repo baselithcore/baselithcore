@@ -64,6 +64,7 @@ def build_tool_specs(
                 description=tool.description,
                 parameters=strict_parameters or parameters,
                 strict=strict_parameters is not None,
+                deferred=tool.searchable,
                 annotations={
                     "readOnlyHint": category == "read_only",
                     "destructiveHint": category == "destructive",

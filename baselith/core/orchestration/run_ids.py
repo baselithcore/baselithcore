@@ -33,11 +33,12 @@ from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.checkpoint import (
     STATUS_AWAITING_APPROVAL,
     STATUS_COMPLETED,
+    Checkpoint,
 )
 
 logger = get_logger(__name__)
 
-__all__ = ["derive_run_id", "process_with_stable_run_id"]
+__all__ = ["derive_run_id", "process_with_stable_run_id", "recorded_outcome"]
 
 
 def derive_run_id(
@@ -90,6 +91,19 @@ async def process_with_stable_run_id(
         )
         fresh: dict[str, Any] = await orchestrator.process(query, context)
         return fresh
+    recorded = await recorded_outcome(existing)
+    if recorded is not None:
+        return recorded
+    logger.info("stable_run_resumed run=%s status=%s", run_id, existing.status)
+    resumed: dict[str, Any] = await orchestrator.process(
+        query, context, run_id=run_id, resume=True
+    )
+    return resumed
+
+
+async def recorded_outcome(existing: Checkpoint) -> dict[str, Any] | None:
+    """What a finished or paused run already recorded; ``None`` for any other."""
+    run_id = existing.run_id
     if existing.status == STATUS_COMPLETED:
         from baselith.core.orchestration.guard_pipeline import guard_output_async
 
@@ -119,8 +133,4 @@ async def process_with_stable_run_id(
                 "category": pending.get("category"),
             },
         }
-    logger.info("stable_run_resumed run=%s status=%s", run_id, existing.status)
-    resumed: dict[str, Any] = await orchestrator.process(
-        query, context, run_id=run_id, resume=True
-    )
-    return resumed
+    return None

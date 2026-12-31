@@ -39,9 +39,13 @@ BASELINE_FILE = EVALS_DIR / "baseline.json"
 
 #: Suites under evals/ counted by the ratchet: directory -> glob of corpus
 #: files. YAML files must hold a top-level list of cases; JSON a list of runs.
+#: ``retrieval`` holds two lists (documents, queries) and a mapping of metric
+#: floors: the mapping adds nothing to the count but is hashed, so lowering a
+#: floor shows up as drift that needs a re-stamp.
 _SUITES: dict[str, str] = {
     "cases": "*.yaml",
     "red_team": "*.yaml",
+    "retrieval": "*.yaml",
     "runs": "*.json",
     "scenarios": "*.yaml",
 }

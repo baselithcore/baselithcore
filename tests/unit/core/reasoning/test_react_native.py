@@ -378,30 +378,35 @@ class TestParallelToolCalls:
 
     async def test_calls_in_one_turn_overlap(self):
         import asyncio
-        import time
 
-        async def slow(**kwargs):
-            await asyncio.sleep(0.1)
+        # Each call waits for the other two: run one after the other, the first
+        # would never see them arrive. No wall-clock bound, which a busy runner
+        # can miss without any call having waited its turn.
+        together = asyncio.Barrier(3)
+
+        async def meets_the_others(**kwargs):
+            async with asyncio.timeout(10):
+                await together.wait()
             return "done"
 
         agent = self._agent(
             [
                 ToolDefinition(
-                    name=f"t{i}", description="d", fn=slow, category="read_only"
+                    name=f"t{i}",
+                    description="d",
+                    fn=meets_the_others,
+                    category="read_only",
                 )
                 for i in range(3)
             ]
         )
 
-        started = time.monotonic()
         observations = await agent._execute_tool_calls(
             [("t0", {}), ("t1", {}), ("t2", {})]
         )
-        elapsed = time.monotonic() - started
 
+        assert len(observations) == 3
         assert all("done" in o for o in observations)
-        # Sequential would be >= 0.3s; concurrent is one sleep plus overhead.
-        assert elapsed < 0.25
 
     async def test_observations_keep_emission_order(self):
         import asyncio

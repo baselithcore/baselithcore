@@ -10,6 +10,7 @@ from fastapi import FastAPI  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 from baselith.core.a2a.agent_card import AgentCard  # noqa: E402
+from baselith.core.a2a.guards import A2A_ERROR_UNAUTHORIZED  # noqa: E402
 from baselith.core.a2a.router import create_a2a_router  # noqa: E402
 from baselith.core.a2a.security import (  # noqa: E402
     NONCE_HEADER,
@@ -203,7 +204,7 @@ class TestRouterEnforcement:
             headers={"Content-Type": "application/json"},
         )
         assert resp.status_code == 401
-        assert resp.json()["error"]["code"] == -32001
+        assert resp.json()["error"]["code"] == A2A_ERROR_UNAUTHORIZED
 
     def test_signed_accepted_with_secret(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("BASELITH_A2A_SHARED_SECRET", "mesh-secret")

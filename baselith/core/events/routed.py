@@ -41,6 +41,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Coroutine, Iterable
 from dataclasses import replace
@@ -58,6 +59,7 @@ __all__ = [
     "RoutedEventBridge",
     "get_routed_bridge",
     "register_routed_bridge",
+    "registered_routed_bridges",
     "unregister_routed_bridge",
 ]
 
@@ -387,6 +389,26 @@ class RoutedEventBridge:
         consume_failing = consumer is not None and consumer.consume_failing
         return self._running and not self._append_failing and not consume_failing
 
+    def oldest_queued_age(self, now: float | None = None) -> float:
+        """Seconds the head of the outbound queue has waited; ``0.0`` when empty.
+
+        Measured from the event's own timestamp, set when the bus handler
+        enqueued it. A queue that drains reports a small number; one whose
+        append keeps failing reports a growing one, which the queue length
+        alone does not (a bounded queue sits at its cap while it drops).
+
+        Args:
+            now: Clock reading in epoch seconds (the wall clock by default).
+
+        Returns:
+            The head entry's age, never negative.
+        """
+        try:
+            head = self._queue[0]
+        except IndexError:  # drained between the check and the read
+            return 0.0
+        return max(0.0, (time.time() if now is None else now) - head[0].timestamp)
+
     def status(self) -> dict[str, Any]:
         """Counters and last results, without I/O.
 
@@ -454,6 +476,11 @@ def register_routed_bridge(bridge: RoutedEventBridge) -> None:
 def get_routed_bridge(name: str) -> RoutedEventBridge | None:
     """Return the bridge registered as ``name``, if any."""
     return _BRIDGES.get(name)
+
+
+def registered_routed_bridges() -> list[RoutedEventBridge]:
+    """Every registered bridge, as a snapshot (read-only observability seam)."""
+    return list(_BRIDGES.values())
 
 
 def unregister_routed_bridge(name: str) -> None:

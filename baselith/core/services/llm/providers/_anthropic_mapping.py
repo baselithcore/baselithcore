@@ -8,11 +8,11 @@ side-effect-free functions with no client dependency, so they test standalone.
 
 from __future__ import annotations
 
-import os
 from itertools import pairwise
 from typing import Any
 
 from baselith.core.services.llm.tool_calling import LLMToolSpec, ToolChoice
+from baselith.core.utils.env_flags import env_bool
 
 try:
     import anthropic
@@ -23,29 +23,43 @@ except ImportError:  # pragma: no cover - optional dependency
 # tool/RAG/memory context), re-sent on every call. Marking it with an ephemeral
 # cache breakpoint lets Anthropic reuse it (~5 min TTL) instead of re-billing it
 # in full — typically a large input-cost and latency win on long prefixes.
-_PROMPT_CACHE_ENABLED = os.getenv("BASELITH_LLM_PROMPT_CACHE", "true").lower() in (
-    "1",
-    "true",
-    "yes",
-    "on",
-)
+_PROMPT_CACHE_ENABLED = env_bool("BASELITH_LLM_PROMPT_CACHE", True)
 # Anthropic silently ignores cache_control on a prefix shorter than the model
-# minimum (~1024 tokens Sonnet / 2048 Haiku). Skip obviously-tiny prompts so we
-# don't spend a cache breakpoint on something that can never be cached
-# (~4 chars/token heuristic → ~1024 tokens).
+# minimum. Skip obviously-tiny prompts so we don't spend a cache breakpoint on
+# something that can never be cached. This is the general floor (~1024 tokens at
+# ~4 chars/token); callers pass the family's own through ``min_chars``, which
+# is lower on the families that cache shorter prefixes (see
+# ``model_capabilities.prompt_cache_min_chars``).
 _PROMPT_CACHE_MIN_CHARS = 4096
 
 
-def _build_system_param(system_prompt: str) -> Any:
+def _build_system_param(
+    system_prompt: str,
+    *,
+    prefix_chars: int = 0,
+    min_chars: int = _PROMPT_CACHE_MIN_CHARS,
+) -> Any:
     """Return the Anthropic ``system`` argument, cacheable when worthwhile.
 
     Emits a single ``text`` block carrying an ephemeral ``cache_control``
-    breakpoint when caching is enabled and the prompt is long enough to be
-    cacheable; otherwise the plain string (or ``NOT_GIVEN`` when empty).
+    breakpoint when caching is enabled and the prefix it closes is long enough
+    to be cacheable; otherwise the plain string (or ``NOT_GIVEN`` when empty).
+
+    The minimum applies to the **cumulative** prefix. Tools render ahead of
+    ``system``, so a small tool block plus a small system prompt, each under
+    the floor and together over it, is one cacheable prefix: measuring the
+    system prompt alone left it unmarked, and every new run (whose first
+    message differs) then paid for both in full.
+
+    Args:
+        system_prompt: The system prompt text.
+        prefix_chars: Serialized size of what renders ahead of it (the tools
+            the model is shown).
+        min_chars: The cacheable minimum for the target model.
     """
     if not system_prompt:
         return anthropic.NOT_GIVEN
-    if _PROMPT_CACHE_ENABLED and len(system_prompt) >= _PROMPT_CACHE_MIN_CHARS:
+    if _PROMPT_CACHE_ENABLED and prefix_chars + len(system_prompt) >= min_chars:
         return [
             {
                 "type": "text",
@@ -61,7 +75,12 @@ def _build_system_param(system_prompt: str) -> Any:
 _MAX_CONTENT_BREAKPOINTS = 3
 
 
-def _build_user_content(prompt: str, *, prefix_chars: int = 0) -> Any:
+def _build_user_content(
+    prompt: str,
+    *,
+    prefix_chars: int = 0,
+    min_chars: int = _PROMPT_CACHE_MIN_CHARS,
+) -> Any:
     """Return the user turn's ``content``, split at the prompt's cache boundaries.
 
     A plain ``str`` prompt, and a :class:`~baselith.core.services.llm.prompt_parts.SegmentedPrompt`
@@ -80,6 +99,7 @@ def _build_user_content(prompt: str, *, prefix_chars: int = 0) -> Any:
         prompt: The user turn.
         prefix_chars: Size of everything rendered ahead of it (the system
             prompt).
+        min_chars: The cacheable minimum for the target model.
 
     Returns:
         ``str`` or a list of Anthropic text blocks.
@@ -87,7 +107,7 @@ def _build_user_content(prompt: str, *, prefix_chars: int = 0) -> Any:
     marks = getattr(prompt, "breakpoints", ())
     if not marks or not _PROMPT_CACHE_ENABLED:
         return str(prompt)
-    eligible = [m for m in marks if prefix_chars + m >= _PROMPT_CACHE_MIN_CHARS]
+    eligible = [m for m in marks if prefix_chars + m >= min_chars]
     if not eligible:
         return str(prompt)
     marked = set(eligible[-_MAX_CONTENT_BREAKPOINTS:])
@@ -102,12 +122,16 @@ def _build_user_content(prompt: str, *, prefix_chars: int = 0) -> Any:
     return blocks
 
 
-def _to_anthropic_tools(tools: list[LLMToolSpec]) -> list[dict[str, Any]]:
+def _to_anthropic_tools(
+    tools: list[LLMToolSpec], *, defer: bool = False
+) -> list[dict[str, Any]]:
     """Map neutral tool specs to Anthropic ``tools`` entries.
 
     Anthropic's ``input_schema`` is a JSON-Schema object, matching
     :attr:`LLMToolSpec.parameters` directly. ``strict`` is a top-level field on
-    the tool definition (not on ``tool_choice``).
+    the tool definition (not on ``tool_choice``). With ``defer`` a deferred tool
+    is sent with ``defer_loading``: the model sees it once a ``tool_reference`` in
+    the conversation names it.
     """
     result: list[dict[str, Any]] = []
     for spec in tools:
@@ -118,12 +142,16 @@ def _to_anthropic_tools(tools: list[LLMToolSpec]) -> list[dict[str, Any]]:
         }
         if spec.strict:
             entry["strict"] = True
+        if defer and spec.deferred:
+            entry["defer_loading"] = True
         result.append(entry)
     return result
 
 
-def _apply_tool_cache_control(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Mark the last tool definition with an ephemeral cache breakpoint.
+def _apply_tool_cache_control(
+    entries: list[dict[str, Any]], *, min_chars: int = _PROMPT_CACHE_MIN_CHARS
+) -> list[dict[str, Any]]:
+    """Mark the last tool the model is shown with an ephemeral cache breakpoint.
 
     Tools render *ahead of* ``system`` in Anthropic's prompt, so a breakpoint on
     the final tool caches the whole tool block independently of how long the
@@ -135,15 +163,52 @@ def _apply_tool_cache_control(entries: list[dict[str, Any]]) -> list[dict[str, A
     enough to cache; Anthropic silently ignores a breakpoint on a shorter prefix
     (no error, no charge), but skipping it keeps one of the four available
     breakpoints free for a caller that can use it.
+
+    A deferred tool is not part of the prefix, and the API refuses a breakpoint
+    on one, so neither the size nor the mark counts them.
     """
-    if not entries or not _PROMPT_CACHE_ENABLED:
+    shown = [i for i, entry in enumerate(entries) if not entry.get("defer_loading")]
+    if not shown or not _PROMPT_CACHE_ENABLED:
         return entries
-    serialized = sum(len(str(entry)) for entry in entries)
-    if serialized < _PROMPT_CACHE_MIN_CHARS:
+    if shown_tool_chars(entries) < min_chars:
         return entries
     marked = list(entries)
-    marked[-1] = {**marked[-1], "cache_control": {"type": "ephemeral"}}
+    marked[shown[-1]] = {**marked[shown[-1]], "cache_control": {"type": "ephemeral"}}
     return marked
+
+
+def _build_prefix(
+    entries: list[dict[str, Any]] | None,
+    system_prompt: str,
+    *,
+    min_chars: int = _PROMPT_CACHE_MIN_CHARS,
+) -> tuple[list[dict[str, Any]] | None, Any, int]:
+    """Place the breakpoints of the part of a request that precedes the messages.
+
+    Args:
+        entries: The mapped ``tools`` entries, or ``None`` when there are none.
+        system_prompt: The system prompt text.
+        min_chars: The cacheable minimum for the target model.
+
+    Returns:
+        ``(tools, system, prefix_chars)``: the tool entries with their
+        breakpoint, the ``system`` argument with its own (measured over tools
+        plus system), and the serialized size of both, which is what a
+        breakpoint further down the request has ahead of it.
+    """
+    tool_chars = shown_tool_chars(entries) if entries else 0
+    marked = (
+        _apply_tool_cache_control(entries, min_chars=min_chars) if entries else None
+    )
+    system_param = _build_system_param(
+        system_prompt, prefix_chars=tool_chars, min_chars=min_chars
+    )
+    return marked, system_param, tool_chars + len(system_prompt or "")
+
+
+def shown_tool_chars(entries: list[dict[str, Any]]) -> int:
+    """Serialized size of the tools that open the prompt (deferred ones do not)."""
+    return sum(len(str(e)) for e in entries if not e.get("defer_loading"))
 
 
 def _to_anthropic_tool_choice(choice: ToolChoice) -> dict[str, Any]:
@@ -158,8 +223,10 @@ __all__ = [
     "_PROMPT_CACHE_ENABLED",
     "_PROMPT_CACHE_MIN_CHARS",
     "_apply_tool_cache_control",
+    "_build_prefix",
     "_build_system_param",
     "_build_user_content",
     "_to_anthropic_tool_choice",
     "_to_anthropic_tools",
+    "shown_tool_chars",
 ]

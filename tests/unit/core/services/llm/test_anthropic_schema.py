@@ -15,6 +15,7 @@ from baselith.core.services.llm.providers._anthropic_schema import (
     json_schema_format,
     to_anthropic_schema,
 )
+from tests.unit.core.services.llm.anthropic_fakes import stream_of
 
 
 class Draft(BaseModel):
@@ -176,7 +177,9 @@ def _client():
     response.usage.cache_read_input_tokens = 0
     client = MagicMock()
     client.messages.create = AsyncMock(return_value=response)
+    client.messages.stream = stream_of(client.messages.create)
     client.beta.messages.create = AsyncMock(return_value=response)
+    client.beta.messages.stream = stream_of(client.beta.messages.create)
     return client
 
 

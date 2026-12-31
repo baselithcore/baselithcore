@@ -44,6 +44,7 @@ from typing import Any
 from baselith.core.orchestration.call_keys import (
     KEY_SCHEME_VERSION,
     CallOccurrences,
+    call_step_key,
     canonical_arguments,
 )
 
@@ -54,6 +55,7 @@ __all__ = [
     "current_checkpoint",
     "durable_step",
     "resolve_checkpoint",
+    "save_checkpoint",
 ]
 
 _active: ContextVar[Any | None] = ContextVar("baselith_active_checkpoint", default=None)
@@ -126,6 +128,8 @@ class ScopeHost(_ScopeFactory):
     store: Any
     checkpoint: Any
     _write_lock: asyncio.Lock | None = None
+    #: The user's message being saved: in memory already, not yet promised.
+    _saving_message: str | None = None
 
     def _scope_path(self) -> str:
         return ""
@@ -144,22 +148,55 @@ class ScopeHost(_ScopeFactory):
         made an n-step run O(n²) bytes over the wire). Optional by design: a
         store implementing just the ``CheckpointStore`` protocol still works.
         """
+        async with self._writes():
+            await self._write(step)
+
+    def _writes(self) -> asyncio.Lock:
+        """The lock every write of this run's checkpoint is made under."""
         if self._write_lock is None:
             self._write_lock = asyncio.Lock()
-        async with self._write_lock:
-            # The store fences writes on the owner the *document* names, so the
-            # writer's own identity goes on the copy first: a manager that lost
-            # its lease and reloaded the run would otherwise carry the new
-            # owner's name and pass the fence.
-            owner = getattr(self, "owner", None)
-            if owner is not None:
-                self.checkpoint.owner = owner
-            save_step = getattr(self.store, "save_step", None)
-            if step is not None and save_step is not None:
-                key, entry, trajectory_entry = step
-                await save_step(self.checkpoint, key, entry, trajectory_entry)
-            else:
-                await self.store.save(self.checkpoint)
+        return self._write_lock
+
+    async def _write(
+        self,
+        step: tuple[str, dict[str, Any], dict[str, Any]] | None = None,
+    ) -> None:
+        """One store write; the caller holds :meth:`_writes`."""
+        # The store fences writes on the owner the *document* names, so the
+        # writer's own identity goes on the copy first: a manager that lost
+        # its lease and reloaded the run would otherwise carry the new
+        # owner's name and pass the fence.
+        owner = getattr(self, "owner", None)
+        if owner is not None:
+            self.checkpoint.owner = owner
+        save_step = getattr(self.store, "save_step", None)
+        if step is not None and save_step is not None:
+            key, entry, trajectory_entry = step
+            await save_step(self.checkpoint, key, entry, trajectory_entry)
+        else:
+            await self.store.save(self.checkpoint)
+
+    async def add_user_message(self, entry: dict[str, Any]) -> None:
+        """Store a user's message on the executing run; loops see it once saved.
+
+        Raises:
+            RunFinishedError: The run is completed or failed.
+            RunInboxFullError: The run holds as many messages as it takes.
+            CheckpointConflictError: The run is executed elsewhere now.
+        """
+        from baselith.core.orchestration.run_inbox import append_entry, drop_entry
+
+        async with self._writes():
+            if not append_entry(self.checkpoint, entry):
+                return
+            self._saving_message = entry["id"]
+            try:
+                await self._write()
+            except BaseException:
+                drop_entry(self.checkpoint, entry)
+                raise
+            finally:
+                self._saving_message = None
 
     async def restore_pause(self) -> None:
         """Persist ``awaiting_approval`` again if later steps marked the run running.
@@ -250,6 +287,12 @@ class CheckpointScope(_ScopeFactory):
             prefix += f"{tool_name}:"
         return any(key.startswith(prefix) for key in self.root.checkpoint.steps)
 
+    def is_recorded(self, tool_name: str, args: Any) -> bool:
+        """See :meth:`CheckpointManager.is_recorded`, inside this scope."""
+        occurrence = self._occurrences.peek(tool_name, args)
+        key = call_step_key(f"{self.path}/{tool_name}", args, occurrence)
+        return key in self.root.checkpoint.steps
+
     def next_occurrence(self, tool_name: str, args: Any) -> int:
         """Occurrence of the next ``(tool_name, args)`` step in this scope."""
         return self._occurrences.next(tool_name, args)
@@ -306,6 +349,21 @@ class CheckpointScope(_ScopeFactory):
 
     async def restore_pause(self) -> None:
         await self.root.restore_pause()
+
+
+async def save_checkpoint(manager: Any) -> None:
+    """Write a manager's whole state, queued behind its other writes.
+
+    For code outside the manager. Calling ``manager.store.save`` directly races
+    whatever else the run is writing (a parallel unit's step, a message its user
+    just sent) for the same version, and the loser fails as a conflict.
+    """
+    manager = getattr(manager, "root", None) or manager
+    persist = getattr(manager, "_persist", None)
+    if persist is not None:
+        await persist()
+    else:
+        await manager.store.save(manager.checkpoint)
 
 
 async def durable_step(

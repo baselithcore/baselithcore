@@ -28,10 +28,14 @@ Honors the same kill switch as the rest of the pipeline
 
 from __future__ import annotations
 
+import copy
 import re
+import weakref
 from collections.abc import AsyncIterator
+from typing import Any
 
 from baselith.core.observability.logging import get_logger
+from baselith.core.utils.env_flags import env_bool
 
 logger = get_logger(__name__)
 
@@ -72,6 +76,29 @@ _KEY_END_LOOKBACK = 64
 #: non-streaming path produces.
 _KEY_STUB = "-----BEGIN PRIVATE KEY-----\n-----END PRIVATE KEY-----"
 
+#: Whether a guard redacts key blocks, per guard and per configuration.
+_KEY_PROBES: weakref.WeakKeyDictionary[Any, tuple[Any, bool]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _guards_keys(output_guard: Any) -> bool:
+    """Whether ``output_guard`` redacts private-key blocks.
+
+    Found by filtering a sample block, which also makes the guard log that it
+    redacted something. Asked once per guard and configuration rather than
+    once per stream, where it wrote that line for answers holding no key at all.
+    """
+    config = output_guard.config
+    known = _KEY_PROBES.get(output_guard)
+    if known is not None and known[0] == config:
+        return known[1]
+    redacts = bool(output_guard.filter(_KEY_STUB).filtered_output != _KEY_STUB)
+    # A copy: a configuration edited in place must not compare equal to itself.
+    _KEY_PROBES[output_guard] = (copy.copy(config), redacts)
+    return redacts
+
+
 #: Chars of newly accumulated text between two output-moderation calls on a
 #: stream. Bounds moderation-API spend on long answers; a short answer that
 #: never crosses the interval spends zero calls mid-stream.
@@ -95,18 +122,11 @@ def _output_moderation_active() -> bool:
     (``BASELITH_ORCHESTRATOR_GUARDRAILS``): disabling the pipeline bypasses
     streaming moderation exactly like the non-streaming output guard.
     """
-    import os
-
     from baselith.core.orchestration.guard_pipeline import _enabled
 
     if not _enabled():
         return False
-    if os.environ.get("BASELITH_MODERATION_OUTPUT", "").strip().lower() not in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    ):
+    if not env_bool("BASELITH_MODERATION_OUTPUT", False):
         return False
     from baselith.core.guardrails import moderation
 
@@ -245,7 +265,7 @@ async def guard_stream(
     # kept to recognise the END line. Skipped entirely when the operator has
     # turned that redaction off: the guard must not alter what it is not asked
     # to redact.
-    guards_keys = output_guard.filter(_KEY_STUB).filtered_output != _KEY_STUB
+    guards_keys = _guards_keys(output_guard)
     key_tail: str | None = None
     # Length of ``pending`` after the last filter pass. The next pass waits for
     # ``stride`` characters beyond it — not beyond the window — so a buffer the

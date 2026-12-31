@@ -33,16 +33,22 @@ where that run is:
 * **still running elsewhere** — **409**, before any byte is streamed.
 
 Without a key, or from an anonymous caller, every request is a fresh run and
-a ``Last-Event-ID`` only earns the ``reset`` frame.
+a ``Last-Event-ID`` only earns the ``reset`` frame. ``X-Baselith-Run-Id`` names
+the run (on the 409 too): see :mod:`.runs` to stop it or attach to it.
+
+**Citations.** ``X-Baselith-Stream-Events: sources`` adds an ``event: sources``
+frame before ``event: done`` when documents were cited. Opt-in: a client from before
+the SDKs skipped unknown events would read it as answer text (:mod:`baselith.core.chat.stream_sources`).
 """
 
 from __future__ import annotations
 
 import time
 import uuid
+from collections.abc import Callable
 from typing import Any, AsyncIterator
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import StreamingResponse
 
 from baselith.core.auth.scopes import SCOPE_CHAT_WRITE
@@ -61,6 +67,8 @@ from baselith.plugins.api_routers.routes._sse import (
     KEEPALIVE_FRAME,
     HeartbeatSource,
     heartbeat_seconds,
+    run_id_header,
+    still_running,
 )
 from baselith.plugins.api_routers.schemas import problem_responses
 
@@ -239,10 +247,7 @@ async def chat(req: ChatRequest, request: Request, response: Response) -> ChatRe
     try:
         result = await chat_service.handle_chat_async(req, run_id=chat_run_id(request))
     except CheckpointLeaseHeldError as exc:
-        raise HTTPException(
-            status_code=409,
-            detail="This request is still being processed; retry later.",
-        ) from exc
+        raise still_running(exc.run_id) from exc
     for key, value in _apply_transparency(result, get_transparency_service()).items():
         response.headers[key] = value
     return result
@@ -334,6 +339,7 @@ async def sse_stream(
     *,
     skip_events: int = 0,
     reset: bool = False,
+    sources: Callable[[int], str | None] | None = None,
 ) -> AsyncIterator[str]:
     """Frame a chat stream as SSE, bounded by the client and by the clock.
 
@@ -356,17 +362,20 @@ async def sse_stream(
             resumed with ``Last-Event-ID``): consumed and numbered, not sent.
         reset: Open with the ``event: reset`` frame (the client's partial
             text from an earlier attempt is superseded).
+        sources: Renders the ``event: sources`` frame for an ``id:`` (``None``:
+            nothing cited); called once, only when the source ended on its own.
 
     Yields:
         SSE-framed events numbered with ``id:`` from 1, always ending with the
         ``event: done`` frame — preceded by ``event: error`` when the source
-        failed — plus ``: keepalive`` comments during quiet periods.
+        failed, or ``event: sources`` when asked for — plus ``: keepalive`` comments.
     """
     deadline = time.monotonic() + timeout_seconds
     reader = HeartbeatSource(source, heartbeat_interval)
     event_id = 0
     # 0.0 = "check now": the first pass always asks.
     next_disconnect_check = 0.0
+    finished = False
     if reset:
         yield SSE_RESET_EVENT
     try:
@@ -387,6 +396,7 @@ async def sse_stream(
             try:
                 chunk = await reader.next(remaining)
             except StopAsyncIteration:
+                finished = True
                 break
             if chunk is HEARTBEAT:
                 # A quiet interval: re-check the client before the next wait.
@@ -412,6 +422,9 @@ async def sse_stream(
         # closed; neither may replace the response we are writing.
         await reader.aclose()
 
+    if finished and sources is not None and (cited := sources(event_id + 1)):
+        event_id += 1
+        yield cited
     yield sse_done_event(event_id + 1)
 
 
@@ -427,6 +440,9 @@ async def chat_stream(req: ChatRequest, request: Request) -> SSEResponse:
     The response is cut short — cleanly — when the client disconnects or when
     ``CHAT_STREAM_TIMEOUT_SECONDS`` elapses.
 
+    ``X-Baselith-Stream-Events: sources`` adds an ``event: sources`` frame
+    (``{"sources": [...]}``) before ``event: done`` when documents were cited.
+
     An authenticated caller's ``Idempotency-Key`` names the run: a retry
     replays a completed answer (honouring ``Last-Event-ID``) or resumes an
     interrupted run, and answers **409** while the first attempt still
@@ -441,15 +457,13 @@ async def chat_stream(req: ChatRequest, request: Request) -> SSEResponse:
             req, run_id=stable_chat_run_id(request)
         )
     except CheckpointLeaseHeldError as exc:
-        raise HTTPException(
-            status_code=409,
-            detail="This request is still being processed; retry later.",
-        ) from exc
+        raise still_running(exc.run_id) from exc
     resumed_from = last_event_id(request)
     replayed = getattr(stream, "mode", None) == "replayed"
     headers = {
         "Cache-Control": "no-cache",
         "X-Accel-Buffering": "no",  # Disable nginx buffering
+        **run_id_header(getattr(stream, "run_id", None)),
     }
     # Art 50(1): signal AI disclosure on the streaming surface. Provenance
     # (Art 50(2)) needs the full output hash and is omitted here to avoid
@@ -464,6 +478,11 @@ async def chat_stream(req: ChatRequest, request: Request) -> SSEResponse:
             DEFAULT_STREAM_TIMEOUT_SECONDS,
         )
     )
+    sources = None
+    if request.headers.get("x-baselith-stream-events"):  # lazy: opt-in only
+        from baselith.core.chat.stream_sources import sources_reader
+
+        sources = sources_reader(request.headers, stream)
     return SSEResponse(
         sse_stream(
             request,
@@ -472,6 +491,7 @@ async def chat_stream(req: ChatRequest, request: Request) -> SSEResponse:
             heartbeat_seconds(),
             skip_events=resumed_from if replayed else 0,
             reset=resumed_from > 0 and not replayed,
+            sources=sources,
         ),
         headers=headers,
     )

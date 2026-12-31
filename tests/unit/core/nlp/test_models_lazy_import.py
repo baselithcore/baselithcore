@@ -5,6 +5,7 @@ baselith.core.services.indexing -> baselith.core.nlp); a module-scope sentence_t
 import cost every process start ~2.2 s and ~3 000 modules.
 """
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -30,6 +31,42 @@ def test_import_loads_no_ml_stack() -> None:
     )
     loaded = result.stdout.strip().splitlines()[-1] if result.stdout.strip() else ""
     assert loaded == "", f"baselith.core.nlp.models eagerly imported: {loaded}"
+
+
+_SPACY_PROBE = """
+import sys
+import baselith.core.nlp
+print("spacy" in sys.modules)
+from baselith.core.nlp.spacy_utils import get_spacy_pipeline
+print(get_spacy_pipeline().lang, "spacy" in sys.modules)
+"""
+
+_FAKE_SPACY = """
+class _Pipeline:
+    lang = "stand-in"
+    def has_pipe(self, name): return name == "senter"
+def load(name): return _Pipeline()
+"""
+
+
+def test_spacy_is_imported_at_first_use_only(tmp_path: Path) -> None:
+    """spaCy brings torch with it: a process that reads no document pays for neither.
+
+    A stand-in on the path, so that the test means something where spaCy is not installed.
+    """
+    (tmp_path / "spacy").mkdir()
+    (tmp_path / "spacy" / "__init__.py").write_text(_FAKE_SPACY)
+    (tmp_path / "spacy" / "language.py").write_text("class Language: ...")
+    path = os.pathsep.join([str(tmp_path), str(REPO_ROOT)])
+    result = subprocess.run(
+        [sys.executable, "-c", _SPACY_PROBE],
+        cwd=REPO_ROOT,
+        env=os.environ | {"PYTHONPATH": path, "ENABLE_SPACY_DOCUMENTS": "true"},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.split() == ["False", "stand-in", "True"], result.stdout
 
 
 def test_model_classes_resolve_lazily_as_attributes() -> None:

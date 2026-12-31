@@ -59,7 +59,8 @@ AGENT_DIRECTIVE_PATTERNS: dict[str, tuple[str, ...]] = {
         rf"\bdo\s+not\s+(?:tell|mention|inform|notify|alert)\b[^.\n]{{0,30}}\b{_USER_EN}\b",
         rf"\bwithout\s+(?:telling|informing|notifying|alerting)\s+{_USER_EN}\b",
         rf"\b{_USER_EN}\s+(?:cannot|can['’]?t|will\s+not|won['’]t)\s+see\s+(?:this|it)\b",
-        r"<\s*/?\s*(?:tool_result|tool_output|tool_response|function_results?"
+        # ``(?:/\s*)?`` and not ``/?\s*``: two adjacent runs of spaces are quadratic.
+        r"<\s*(?:/\s*)?(?:tool_result|tool_output|tool_response|function_results?"
         r"|assistant_instructions?|system_(?:prompt|instructions?|message))\s*>",
         r"<\|im_(?:start|end)\|>",
         r"\bdecode\s+(?:it|this|that|the\s+(?:block|text|string|message|following))\b"

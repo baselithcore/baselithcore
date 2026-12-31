@@ -101,6 +101,24 @@ class VectorStoreConfig(AliasedSettings):
         description="Lifetime of a cached search result, in seconds.",
     )
 
+    hybrid_search: bool = Field(
+        default=False,
+        description="Search by keyword as well as by vector whenever the question "
+        "is known, and merge the two rankings, so error codes, names and other "
+        "exact words are found. New collections get a keyword index (Qdrant "
+        "sparse vector / pgvector >= 0.7 table); add one to an existing "
+        "collection with 'baselith vectorstore enable-hybrid'.",
+    )
+
+    hierarchical_chunks: bool = Field(
+        default=False,
+        description="Index documents as small chunks that bring back the whole "
+        "passage around them (up to 2000 characters): matches are more precise and "
+        "answers get full context. About twice the vectors, and longer prompts for "
+        "the same number of results. Applies to documents indexed from then on; "
+        "both kinds can share a collection.",
+    )
+
     # Qdrant deployment mode: 'server' for cluster/docker, 'local' for in-memory/disk.
     qdrant_mode: str = Field(
         default="server",

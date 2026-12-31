@@ -12,7 +12,10 @@ from baselith.core.orchestration.autonomy import ApprovalPendingError
 from baselith.core.orchestration.checkpoint_errors import CheckpointConflictError
 from baselith.core.orchestration.checkpoint_lease import end_checkpoint_attempt
 from baselith.core.orchestration.checkpoint_principal import RunPrincipalScope
-from baselith.core.orchestration.checkpoint_scope import bind_checkpoint
+from baselith.core.orchestration.checkpoint_scope import (
+    bind_checkpoint,
+    save_checkpoint,
+)
 from baselith.core.orchestration.limits import (
     BudgetExceededError,
     LoopBudget,
@@ -26,10 +29,10 @@ from baselith.core.orchestration.mixins._context_assembly import (
     annotate_modality,
     enforce_tenant_isolation,
     inject_capabilities,
-    inject_memory_context,
-    rag_only_intent,
+    resolve_intent_with_recall,
 )
 from baselith.core.orchestration.mixins._failure_paths import (
+    cancelled_result,
     handle_budget_exceeded,
     handle_cancellation,
     handle_checkpoint_conflict,
@@ -105,7 +108,11 @@ class ExecutionMixin:
         return set_plugin_context(owner) if owner else None
 
     def _schedule_memory_write(
-        self, query: str, response_text: str, intent: str | None
+        self,
+        query: str,
+        response_text: str,
+        intent: str | None,
+        context: dict[str, Any] | None = None,
     ) -> None:
         """Persist the interaction to memory off the request path.
 
@@ -116,7 +123,7 @@ class ExecutionMixin:
             schedule_memory_write,
         )
 
-        schedule_memory_write(self, query, response_text, intent)
+        schedule_memory_write(self, query, response_text, intent, context)
 
     # This is provided by IntentMixin
     async def classify_intent_async(self, query: str) -> str:
@@ -234,11 +241,15 @@ class ExecutionMixin:
         Body in :func:`~baselith.core.orchestration.checkpoint_init.init_checkpoint`.
         """
         from baselith.core.orchestration.checkpoint_init import init_checkpoint
+        from baselith.core.orchestration.run_control import get_run_control
 
         manager = await init_checkpoint(
             store, query, context, intent, budget, run_id, resume
         )
         manager.start_heartbeat()
+        # This task executes the run from here on: an operator's cancel lands
+        # on it (released by ``end_attempt``).
+        get_run_control().attach(manager)
         return manager
 
     async def _process_with_budget(
@@ -286,26 +297,18 @@ class ExecutionMixin:
             if checkpoint_mgr.checkpoint.intent:
                 intent = checkpoint_mgr.checkpoint.intent
 
-        # 0c. rag_only pins the default (retrieval) intent and skips the
-        #     classifier; an explicitly passed intent still wins.
-        intent = intent or rag_only_intent(self, context)
-
-        # 1. Retrieve Context from Memory + classify intent.
-        #    Memory recall (embedding + vector search) and intent classification
-        #    (which consumes only `query`) are independent, so overlap them
-        #    instead of paying both latencies in series. When intent is already
-        #    known (provided or restored from a checkpoint), recall runs alone.
-        if not intent:
-            _, intent = await asyncio.gather(
-                inject_memory_context(self, query, context, budget),
-                self.classify_intent_async(query),
+        # 0c/1. Resolve the intent (rag_only pin, checkpoint restore, classifier)
+        #       while recalling memory. The one place a cancel can land before
+        #       the handler's own try block, so it is recorded here too.
+        events_run_id = checkpoint_mgr.run_id if checkpoint_mgr is not None else run_id
+        try:
+            intent = await resolve_intent_with_recall(
+                self, query, context, intent, budget
             )
-        else:
-            await inject_memory_context(self, query, context, budget)
-
-        # Intent is always resolved by here (provided, restored, or classified);
-        # the assert restores the concrete type after gather's Any unpacking.
-        assert intent is not None
+        except asyncio.CancelledError:
+            if await handle_cancellation(intent, checkpoint_mgr, events_run_id):
+                return cancelled_result(intent, events_run_id)
+            raise
 
         # 2. Inject Capabilities (human intervention, feedback, skills catalog).
         #    The query rides along so the skill catalog is ranked for *this*
@@ -324,7 +327,6 @@ class ExecutionMixin:
         # Structured run-event stream (astream_events equivalent): lifecycle
         # events flow whenever the run is addressable by id — with or without
         # a checkpoint store. No subscribers ⇒ publish is a no-op.
-        events_run_id = checkpoint_mgr.run_id if checkpoint_mgr is not None else run_id
         publish_run_event(events_run_id, EventType.RUN_STARTED, {"intent": intent})
 
         # Emit flow started event
@@ -367,11 +369,14 @@ class ExecutionMixin:
             result = await guard_output_async(result)
             result[_OUTPUT_GUARDED_KEY] = True
 
-            # 3. Save Interaction to Memory — in the background. Each write
-            #    is an embedding + vector upsert; awaiting them here adds two
-            #    round trips of latency AFTER the answer is already computed.
+            # 3. Save Interaction to Memory — in the background. The exchange
+            #    is one EPISODIC item owned by the caller; with a persistent
+            #    provider that is an embedding + vector upsert, which awaiting
+            #    here would add AFTER the answer is already computed.
             if self.memory_manager:
-                self._schedule_memory_write(query, result.get("response", ""), intent)
+                self._schedule_memory_write(
+                    query, result.get("response", ""), intent, context
+                )
 
             # Stage the completion event: process() emits it after the output
             # guard, so it carries the text the user received (_flow_events).
@@ -409,7 +414,7 @@ class ExecutionMixin:
             )
             if checkpoint_mgr is not None:
                 checkpoint_mgr.update_budget(budget.snapshot())
-                await checkpoint_mgr.store.save(checkpoint_mgr.checkpoint)
+                await save_checkpoint(checkpoint_mgr)
             publish_run_event(
                 events_run_id,
                 EventType.HUMAN_REQUEST,
@@ -431,7 +436,8 @@ class ExecutionMixin:
             # client disconnect or a shutdown left the checkpoint pinned at
             # ``running``. Record the cancellation, then re-raise — swallowing
             # it would break structured concurrency for the awaiting task.
-            await handle_cancellation(intent, checkpoint_mgr, events_run_id)
+            if await handle_cancellation(intent, checkpoint_mgr, events_run_id):
+                return cancelled_result(intent, events_run_id)
             raise
         except BudgetExceededError as e:
             return await handle_budget_exceeded(

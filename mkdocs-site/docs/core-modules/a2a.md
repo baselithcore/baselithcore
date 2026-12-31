@@ -22,7 +22,7 @@ baselith/core/a2a/
 ├── server.py        # A2AServer, EchoA2AServer, TaskStore, InMemoryTaskStore
 ├── task_orphans.py  # Orphaned-task detection: lazy check on poll + sweep_orphaned_tasks
 ├── task_store_postgres.py  # PostgresTaskStore (durable, tenant-scoped JSONB rows)
-├── task_streams.py  # tasks/resubscribe + push-notification answers
+├── task_streams.py  # message/stream + tasks/resubscribe stream handlers, push-notification answers
 ├── router.py        # create_wellknown_router, create_a2a_router, create_standalone_app
 ├── security.py      # HMAC request signing (BASELITH_A2A_SHARED_SECRET)
 ├── guards.py        # Per-IP rate limit + request-body cap on the JSON-RPC endpoint
@@ -232,12 +232,12 @@ final task in one response. The card also carries a `protocolVersion` field
 endpoint it replays the task snapshot followed by the terminal
 `status-update` (`final: true`) — the tail a reconnecting client needs; over
 sync `dispatch()` it returns the current snapshot. Unknown ids get the spec's
-`TaskNotFoundError` (-32003). An orphaned task is failed before it is replayed
+`TaskNotFoundError` (-32001). An orphaned task is failed before it is replayed
 (see [Orphaned tasks](#orphaned-tasks)), so the `final: true` event always
 carries a terminal state.
 
 Push-notification configuration is answered with the spec's
-`PushNotificationNotSupportedError` (-32007) — the conformant reply for an agent
+`PushNotificationNotSupportedError` (-32003) — the conformant reply for an agent
 whose card advertises `pushNotifications: false` — rather than a generic
 `method_not_found`. Six spellings land there:
 
@@ -265,6 +265,63 @@ can agree with the server instead of maintaining its own list.
 |---|---|
 | `auth-required` | The client must authenticate (or step up) before the agent can continue — distinct from `input-required`, which asks for task *content*. A peer that cannot tell them apart re-prompts a human for data when it should be refreshing a token. |
 | `unknown` | The agent cannot determine the state. Deserializing a peer's task in this state used to raise `ValueError`, so one unrecognisable task poisoned the whole exchange. |
+
+### Messages, timestamps and error codes on the wire
+
+What a conformant 0.3.0 peer reads off every response, and what the server
+reads off every request:
+
+* **`Message`** carries `kind: "message"` and the optional `taskId`,
+  `contextId`, `referenceTaskIds` and `extensions` members. A follow-up (for
+  instance the reply to an `input-required` task) names the task and context it
+  belongs to *on the message*, which is where the specification puts them —
+  `message/send` params have no `contextId`. The server resolves the context
+  with `A2AServer.resolve_context(message, params)`: the message's `contextId`,
+  else the context of the task its `taskId` names, else the pre-0.3.0
+  `params.contextId` (still honoured, so older callers keep working), else a
+  new context. A `taskId` the store does not hold is answered with
+  `TaskNotFoundError`. `handle_message` receives the whole `Message`, so a
+  subclass reads `message.taskId` to resume its own work; the base class does
+  not resume a task for you. A message arriving without `kind` or ids (an older
+  peer) still loads. `JSONRPCRequest.message_send(..., context_id=...)` puts the
+  context on the message and leaves the caller's dict untouched.
+* **`status.timestamp`** is serialised as ISO 8601 UTC with milliseconds
+  (`2026-01-01T00:00:00.000Z`). `TaskStatus.timestamp` stays epoch seconds in
+  Python (orphan detection does arithmetic on it). Reading accepts the ISO form,
+  a timestamp with an offset (a missing offset means UTC), and epoch seconds as
+  a number or numeric string — the form older peers sent and rows already in a
+  Postgres task store hold. Anything else raises `ValueError`.
+* **Error codes** follow the specification's table; the code and message are in
+  `ErrorCode`.
+
+| Code | `ErrorCode` member | Raised when |
+|---|---|---|
+| `-32001` | `TASK_NOT_FOUND` | `tasks/get`, `tasks/cancel`, `tasks/resubscribe` or a `message.taskId` names an unknown task |
+| `-32002` | `TASK_NOT_CANCELABLE` | `tasks/cancel` of a task already in a terminal state |
+| `-32003` | `PUSH_NOTIFICATION_NOT_SUPPORTED` | any push-notification method |
+| `-32004` | `UNSUPPORTED_OPERATION` | reserved by the specification, not produced by the base server |
+| `-32005` | `CONTENT_TYPE_NOT_SUPPORTED` | reserved, not produced by the base server |
+| `-32006` | `INVALID_AGENT_RESPONSE` | reserved, not produced by the base server |
+| `-32007` | `AUTHENTICATED_EXTENDED_CARD_NOT_CONFIGURED` | reserved, not produced by the base server |
+| `-32008` / `-32009` | guards | rate limited / body too large (see [Endpoint guards](#endpoint-guards-rate-limit-and-body-cap)) |
+| `-32010` | guards | `401`, request signing required or invalid |
+
+`ErrorCode.TIMEOUT` and `ErrorCode.CAPABILITY_NOT_FOUND` are BaselithCore's own
+(`-32050`, `-32051`, used by the in-process legacy wrapper) and sit outside the
+specification's range. They used to be `-32001` / `-32002`.
+
+!!! warning "Older BaselithCore servers numbered the errors differently"
+    Before this table matched the specification, a BaselithCore server sent
+    task-not-found as `-32003`, task-not-cancelable as `-32004` and
+    push-notification-unsupported as `-32007`, and its `401` body used `-32001`.
+    `A2AClient` reads both generations: `A2AResponse.error_code` is always the
+    specification's code, and `A2AResponse.raw_error_code` is the number the peer
+    sent. The numbers overlap, so a legacy code is reinterpreted only when the
+    message is the one the older server sent with it
+    (`baselith.core.a2a.protocol.canonical_error_code`); a conformant peer's
+    `-32003` stays "push notifications unsupported". For a peer that parses our
+    responses itself: the codes above changed, the timestamps are now strings, and
+    messages carry `kind`.
 
 ---
 
@@ -340,7 +397,10 @@ await client.close()
     `A2AServer` use the A2A methods (`message/send`, `tasks/get`,
     `tasks/cancel`) with the params that method expects, as in the example
     below. A JSON-RPC `error` object comes back as a failed `A2AResponse`
-    carrying the peer's own `error_code` and `error_message`; a deliberate
+    carrying the peer's `error_message`, the specification's code as
+    `error_code` (a code an older BaselithCore peer sent is translated, see
+    [Messages, timestamps and error codes](#messages-timestamps-and-error-codes-on-the-wire))
+    and the number it actually sent as `raw_error_code`; a deliberate
     application error is not retried. Transport errors, timeouts and `5xx` are.
 
 ```python
@@ -358,16 +418,20 @@ When `BASELITH_A2A_SHARED_SECRET` is set, every outgoing request is signed
 with HMAC-SHA256 over the exact wire bytes (`X-A2A-Timestamp` /
 `X-A2A-Nonce` / `X-A2A-Signature` headers), and the A2A router rejects
 requests with a missing, stale (±300 s skew window), or invalid signature
-with **401** before any processing. The comparison is constant-time over
+with **401** (JSON-RPC `error.code = -32010`) before any processing. The comparison is constant-time over
 UTF-8 bytes, so a peer-supplied `X-A2A-Signature` with non-ASCII characters is
-a clean rejection rather than a `TypeError` (and a `500`). Set the same secret
-on all peers of the mesh.
+a clean rejection rather than a `TypeError` (and a `500`). The same holds for
+every value the peer supplies: a non-ASCII `X-A2A-Timestamp`, `X-A2A-Nonce` or
+`X-A2A-Peer`, a timestamp that is not a number or is too long to set against
+the clock, and a peer id followed by a newline all get the ordinary `401`. Set
+the same secret on all peers of the mesh.
 
 The nonce is bound into the MAC and is **single-use** within the skew window,
 so a captured request cannot be replayed. A nonce-less request — even with a
 valid legacy MAC — is refused unless the operator opts into the deprecated
 compatibility window with `BASELITH_A2A_ALLOW_LEGACY_NONCELESS=true` while
-older peers are upgraded. The single-use ledger is **Redis-backed** (one
+older peers are upgraded. (This flag and `BASELITH_A2A_ALLOW_UNAUTHENTICATED`
+are read by the shared boolean parser, see [Configuration › Boolean environment flags](config.md#boolean-environment-flags).) The single-use ledger is **Redis-backed** (one
 atomic `SET NX EX` per nonce, key prefix `baselith:a2a:nonce:`) when the
 deployment's cache backend is genuinely Redis (`CACHE_BACKEND=redis` with a
 `CACHE_REDIS_URL` set), which makes single-use hold **across replicas**.
@@ -694,6 +758,20 @@ The schema enforces two structural caps to prevent denial-of-service via
 runaway nesting: `MAX_TREE_DEPTH` (default 16) and `MAX_TREE_NODES`
 (default 256).
 
+Those caps count components. The fields of one component are bounded too:
+
+| Field | Bound | Why |
+| ----- | ----- | --- |
+| `action` (`Button`, `Form`) | An event name: 1 to 128 characters of `A-Z a-z 0-9 _ . : - /`, with no URL scheme and no leading `//` | The host application dispatches the event; the same blueprint is rendered on surfaces that have no URL to post to. A client that put a URL into `<form action>` or a click handler would run `javascript:` or send what the user typed to another origin |
+| `id` (every component) | At most 128 characters (`MAX_ID_LENGTH`) | |
+| `metadata` (every component), `payload` (`Button`) | JSON values only, at most 16 KiB as compact UTF-8 JSON (`MAX_FREEFORM_BYTES`) and 8 levels deep, the mapping itself being level 1 (`MAX_FREEFORM_DEPTH`) | Without it one node could carry megabytes to every client that renders it |
+
+`submit_feedback`, `orders.refund`, `orders/refund` and `orders/v2:refund` are
+valid actions; `https://example.com/submit`, `javascript:alert(1)`, `mailto:a`
+and `//example.com/x` are refused. So is `orders:refund`: a word followed by `:`
+is what a browser reads as a scheme, so namespace an event with `.` or `/`. A
+client maps the event name to what it does; it never follows it.
+
 ### Validation entry point
 
 ```python
@@ -723,5 +801,6 @@ blueprint: A2UIBlueprint = validate_blueprint(payload)
 
 `validate_blueprint` raises `A2UIValidationError` on bounds violation,
 and Pydantic raises a `ValidationError` on unknown component types,
-forbidden extra fields, or wrong schema version. Reject the agent's
+forbidden extra fields, a wrong schema version, or a field outside the
+bounds above. Reject the agent's
 output at the controller layer; never relay an unvalidated payload.

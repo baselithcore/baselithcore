@@ -72,8 +72,9 @@ async def test_models_resolved_from_config():
 @pytest.mark.asyncio
 async def test_init(vision_service):
     assert vision_service.default_provider == VisionProvider.OPENAI
-    assert vision_service._openai_key == "fake-key"
-    assert vision_service._anthropic_key == "fake-key"
+    # Held wrapped: see test_vision_secret_keys.py.
+    assert vision_service._openai_key.get_secret_value() == "fake-key"
+    assert vision_service._anthropic_key.get_secret_value() == "fake-key"
 
 
 @pytest.mark.asyncio
@@ -137,7 +138,7 @@ async def test_analyze_anthropic(vision_service):
 
         mock_response = MagicMock()
         mock_response.json.return_value = {
-            "content": [{"text": "A dog"}],
+            "content": [{"type": "text", "text": "A dog"}],
             "usage": {"input_tokens": 10, "output_tokens": 5},
         }
         mock_response.raise_for_status = MagicMock()
@@ -319,7 +320,7 @@ async def test_http_client_reused_across_calls(vision_service):
 
         mock_response = MagicMock()
         mock_response.json.return_value = {
-            "content": [{"text": "ok"}],
+            "content": [{"type": "text", "text": "ok"}],
             "usage": {"input_tokens": 1, "output_tokens": 1},
         }
         mock_response.raise_for_status = MagicMock()

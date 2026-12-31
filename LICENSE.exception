@@ -3,7 +3,7 @@ Version 1.0, 2026
 
 SPDX-License-Identifier: LicenseRef-BaselithCore-Plugin-Exception
 
-Copyright (c) 2026 The BaselithCore Authors (see NOTICE). All rights reserved.
+Copyright (c) 2026 The BaselithCore Authors (see NOTICE).
 
 ===============================================================================
 PURPOSE
@@ -29,7 +29,7 @@ the copyright holder, to its customers, or to plugins published by it.
 ===============================================================================
 
 "Framework" means the work licensed under AGPL-3.0-only in this distribution —
-principally the `core/` directory and any other file the project's SPDX
+principally the `baselith/core/` directory and any other file the project's SPDX
 metadata designates as AGPL-3.0-only — together with any modified version of
 it.
 
@@ -38,8 +38,8 @@ it.
   (a) is loaded by the Framework's plugin loader from a plugin directory, or
       is designed to be so loaded; and
   (b) interacts with the Framework by using it as a library — for example by
-      importing `core.*` modules and by implementing the interfaces the
-      Framework publishes for that purpose; and
+      importing `baselith` or `baselith.core.*` modules and by implementing the
+      interfaces the Framework publishes for that purpose; and
   (c) does not modify the Framework's own source files.
 
 "Combined Work" means the Framework together with one or more Plugins, whether

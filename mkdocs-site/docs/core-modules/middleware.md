@@ -63,7 +63,7 @@ baselith/core/middleware/
 ├── cost_control.py        # CostControlMiddleware, CostController, cost_controller
 ├── optimization.py        # StaticCacheMiddleware, SmartGzipMiddleware
 ├── idempotency.py         # IdempotencyMiddleware (pure ASGI, Idempotency-Key replay)
-├── _idempotency_store.py  # Redis replay-or-lock Lua step, lock keep-alive, unverified `exp` reader (shared by the above)
+├── _idempotency_store.py  # Redis replay-or-lock Lua step, lock keep-alive, pause while Redis is down, unverified `exp` reader (shared by the above)
 ├── _idempotency_replay.py # credential gate, request-body fingerprint, entry encode/decode, gzip-aware replay
 ├── csrf.py                # CSRFOriginMiddleware (pure ASGI, HTTP CSRF + WebSocket CSWSH)
 ├── plugin_activation.py   # PluginActivationMiddleware (pure ASGI)
@@ -468,6 +468,13 @@ validation error, streaming — carries the headers; a request that never
 reached one (a `404`, an outer guard's refusal, any `/v1/...` path) does not.
 With `API_V1_ENABLED=false` nothing is versioned and nothing is marked.
 
+The OpenAPI `operationId` follows the same split. `generate_operation_id` (same
+module, passed to `FastAPI(generate_unique_id_function=...)` in `create_app`)
+names a `/v1` operation `{tag}_{handler}` — `webhooks_create_webhook` — and
+leaves every other operation, the deprecated unprefixed copy included, with the
+id FastAPI derives from the path, so the two copies never share an id. See
+[REST › API Versioning](../api/rest.md#api-versioning).
+
 ---
 
 ## StaticCacheMiddleware & SmartGzipMiddleware
@@ -575,6 +582,14 @@ Inside one script there is no gap, so the `409` needs no re-check either. A
 client without `register_script` (a minimal stand-in) keeps the sequential
 path, re-check included.
 
+**A dead Redis does not slow every keyed request.** The layer is fail-open, but
+finding out that Redis is gone takes the connect timeout (two seconds), and every
+keyed request used to pay it. After **three failures in a row** Redis is not asked
+for three seconds: requests in that window run at once, unprotected as they would
+have been anyway. Then one is tried again, and a success closes the matter. A single
+dropped connection changes nothing, because skipping this layer can let a
+duplicate through. The outage is logged at most once a minute.
+
 **Who a stored response belongs to.** Replay happens *before* route
 authentication, so the storage key is `{tenant}:{identity}:{method}:
 {sha256(path)}:{sha256(key)}` where `identity` is a hash of the raw
@@ -637,6 +652,12 @@ fail closed, but as a stamped response instead of an exception escaping the
 stack. A complete no-op unless `QUOTAS_ENABLED`; unauthenticated requests are
 not quota-scoped and pass through. See [Usage Quotas](quotas.md) for the budget
 model and configuration.
+
+**A user's cancel is never metered.** `POST /agent/runs/{run_id}/cancel` passes
+through without a check or a unit: it ends spending, and refusing it to whoever has
+no units left would leave the run that used them up going. The rate limiter still
+applies. A message to a run (`POST /agent/runs/{run_id}/messages`) is metered: it asks
+for more work. Its `404` and `409` refusals are refunded like any other.
 
 **Refund when no work was done.** The unit is taken *before* the route runs
 (the check must precede the work), then given back via
@@ -996,6 +1017,13 @@ round trips per bad login and, if the process died between the two, left a
 counter with **no TTL** — a permanent lockout for that IP. The script also
 re-arms the window on any key it finds without a TTL, healing such
 leftovers.
+
+With `CACHE_BACKEND=redis` declared and Redis unreachable in production the
+lockout fails closed (privileged auth answers 503); `BASELITH_LOCKOUT_FAIL_OPEN`
+opts into availability instead ([Security › Hardening Environment Flags](../advanced/security.md#hardening-environment-flags)).
+It is read by the shared boolean parser, so surrounding whitespace is ignored
+and an unrecognised value keeps it off with a warning
+([Configuration › Boolean environment flags](config.md#boolean-environment-flags)).
 
 The **global ceiling** (`_admin_throttle.py`) bounds what the per-source lock
 cannot: a guesser with many addresses. Failures from every source feed one

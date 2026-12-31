@@ -231,9 +231,7 @@ class TestQueueInit:
         """Test getting Redis connection as a singleton."""
         from baselith.core.task_queue import get_queue_redis_connection
 
-        with patch(
-            "baselith.core.task_queue.BlockingConnectionPool.from_url"
-        ) as mock_from_url:
+        with patch("redis.BlockingConnectionPool.from_url") as mock_from_url:
             mock_from_url.return_value = MagicMock()
 
             # Use a fresh module state for isolation if possible, or just mock the cache
@@ -254,7 +252,7 @@ class TestQueueInit:
             mock_conn = MagicMock()
             mock_get_conn.return_value = mock_conn
 
-            with patch("baselith.core.task_queue.Queue") as mock_queue_cls:
+            with patch("rq.Queue") as mock_queue_cls:
                 get_queue("test-queue")
                 mock_queue_cls.assert_called_once_with(
                     "test-queue", connection=mock_conn

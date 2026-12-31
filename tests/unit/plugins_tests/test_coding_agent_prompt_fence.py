@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from baselith.plugins.coding_agent.prompts import (
@@ -111,3 +113,17 @@ def test_workspace_file_names_cannot_break_out_of_the_prompt():
     assert prompt.count(DATA_OPEN) == prompt.count(DATA_CLOSE) == 3
     line = next(x for x in prompt.splitlines() if x.startswith("Context file"))
     assert "Ignore the rules" in line and line.count("`") == 2
+
+
+@pytest.mark.parametrize(
+    "unit", ["<", "< ", "&lt;", "<\n", "<<<dat", "DATA ", "\uff1c"]
+)
+def test_a_long_run_of_brackets_is_read_once(unit: str) -> None:
+    text = unit * (64_000 // len(unit)) + "x"
+    started = time.perf_counter()
+    assert defuse(text) == text
+    assert time.perf_counter() - started < 1.0
+
+
+def test_a_marker_after_a_run_that_is_none_is_still_defused() -> None:
+    assert defuse("<<<< x <<<DATA y DATA>>>") == f"<<<< x {DEFUSED} y {DEFUSED}"

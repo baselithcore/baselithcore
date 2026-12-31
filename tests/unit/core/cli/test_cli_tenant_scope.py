@@ -283,6 +283,7 @@ class TestCoverage:
             "db",
             "cache",
             "queue",
+            "vectorstore",
             "docs",
             "doctor",
             "info",

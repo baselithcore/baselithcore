@@ -234,6 +234,7 @@ async def test_browser_without_checkpoint_is_unchanged(no_sleep: None) -> None:
 def _reasoning(solve: AsyncMock) -> ReasoningFlowHandler:
     agent = MagicMock()
     agent.solve = solve
+    agent.llm_service.generate_response = AsyncMock(return_value="42")
     return ReasoningFlowHandler(agent)
 
 
@@ -246,7 +247,7 @@ async def test_reasoning_completed_search_is_not_repeated() -> None:
     handler = _reasoning(solve)
     manager = await _fresh(store)
     first = await handler.handle("q", {"checkpoint": manager})
-    assert first["content"] == "42" and solve.await_count == 1
+    assert first["response"] == "42" and solve.await_count == 1
 
     # The process dies after the search but before the run completes; the resume replays it.
     solve2 = AsyncMock(side_effect=AssertionError("searched twice"))

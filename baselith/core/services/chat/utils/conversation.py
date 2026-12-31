@@ -21,7 +21,8 @@ keeps its data), so keying on the user context alone filed every queued run unde
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+import time
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 from baselith.core.auth.principal import current_principal
@@ -102,8 +103,11 @@ async def recording_stream(
     key: str | None,
     turns: HistoryTurns,
     query: str,
+    on_complete: Callable[[], None] | None = None,
 ) -> AsyncIterator[str]:
     """Pass a response stream through, recording the turn once it completes.
+
+    ``on_complete`` is called after that, and only then.
 
     A stream the client abandons (or that raises) is not recorded: a partial
     answer stored as the assistant's turn would be replayed to the model as
@@ -121,25 +125,66 @@ async def recording_stream(
         # Closing this wrapper closes the source as well (see on_stream_end).
         await aclose_quietly(source)
     await record_turn(manager, key, turns, query, "".join(chunks))
+    if on_complete is not None:
+        on_complete()
+
+
+def learner(query: str, conversation_id: str | None) -> Callable[[], None]:
+    """What to call once ``query`` is answered, to remember what it says of its author.
+
+    Built when the request arrives, so the message carries the time it was sent:
+    a "delete all" that lands while the answer is being written wins over it.
+    Calling it starts a background task, or nothing while the feature is off
+    (see :mod:`baselith.core.services.user_memory.background`).
+    """
+    said_at = time.time()
+
+    def _learn() -> None:
+        from baselith.core.config.memory import get_user_memory_config
+
+        if not get_user_memory_config().enabled:
+            return
+        from baselith.core.services.user_memory.background import schedule_learning
+
+        schedule_learning(query, conversation_id, said_at=said_at)
+
+    return _learn
 
 
 def build_chat_memory() -> Any | None:
     """Build the orchestrator's long-term memory, as the lazy registry does.
 
     Gated by ``CHAT_LONG_TERM_MEMORY_ENABLED`` (default off): the loop recalls
-    past interactions before answering and writes the exchange back after, at
-    an embedding and store round-trip per request. It gets the persistent
-    provider and the summarizer ``baselith.core.bootstrap.lazy_init.initialize_memory``
-    uses, so memories outlive the process and compaction can run. A
-    construction failure degrades to no memory rather than failing chat.
+    the caller's past exchanges before answering and writes the new one back
+    after (see :mod:`baselith.core.orchestration.mixins._memory_write`). It
+    gets the persistent provider and the summarizer
+    ``baselith.core.bootstrap.lazy_init.initialize_memory`` uses, so memories
+    outlive the process and compaction can run, plus the default embedder the
+    RAG stack uses, wrapped in a :class:`~baselith.core.nlp.lazy.LazyEmbedder`
+    so nothing loads until the first recall. The provider gets the same
+    instance when it has none, so a recall encodes its query once for both
+    tiers; without a provider the embedder ranks the in-process buffer by
+    similarity instead of whole-query substring match. A construction failure
+    degrades to no memory rather than failing chat.
     """
     try:
         from baselith.core.memory.manager import AgentMemory
         from baselith.core.memory.providers import build_memory_provider
+        from baselith.core.nlp.lazy import LazyEmbedder
+        from baselith.core.nlp.models import get_embedder
         from baselith.core.services.llm.service import get_llm_service
 
+        # Typed Any: its async ``encode`` is what the memory layer awaits, but
+        # ``EmbedderProtocol`` still describes the sync signature.
+        embedder: Any = LazyEmbedder(get_embedder, None)
+        provider = build_memory_provider("agent_memory")
+        if provider is not None and getattr(provider, "embedder", "") is None:
+            # One instance for both tiers: recall shares its query vector with
+            # the provider only when the two embedders are the same object.
+            provider.embedder = embedder  # type: ignore[attr-defined]
         return AgentMemory(
-            provider=build_memory_provider("agent_memory"),
+            provider=provider,
+            embedder=embedder,
             llm_service=get_llm_service(),
         )
     except Exception as exc:
@@ -148,8 +193,16 @@ def build_chat_memory() -> Any | None:
 
 
 def is_recordable(result: dict[str, Any]) -> bool:
-    """Whether an orchestrator result is a real answer worth remembering."""
-    return not result.get("error") and bool(result.get("response"))
+    """Whether an orchestrator result is a real answer worth remembering.
+
+    An error is not, and neither is a run paused for approval: its
+    ``response`` is the pause notice, not the assistant's turn.
+    """
+    return (
+        not result.get("error")
+        and not result.get("awaiting_approval")
+        and bool(result.get("response"))
+    )
 
 
 __all__ = [
@@ -157,6 +210,7 @@ __all__ = [
     "build_chat_memory",
     "conversation_key",
     "is_recordable",
+    "learner",
     "load_history",
     "record_turn",
     "recording_stream",

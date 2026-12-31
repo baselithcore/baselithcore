@@ -789,7 +789,7 @@ baselith/core/mcp/
 ├── client_errors.py            # MCPToolError
 ├── cache.py                    # client-side ttlMs / cacheScope cache
 ├── pool.py                     # MCPConnectionPool (many servers at once)
-├── declarative.py              # MCP_SERVERS registry: mount_configured_servers, make_mcp_tool_fns
+├── declarative.py              # MCP_SERVERS registry: mount_configured_servers, make_mcp_tool_fns, mounted_tool_fns, set_mounted_pool
 ├── stdio_client_transport.py   # stdio framing, id demux, plan_launch gate, spawn
 ├── stdio_binaries.py           # trusted-dir resolution, shell/wrapper deny-list
 ├── stdio_args.py               # per-family argument policy, script-location checks
@@ -1067,9 +1067,18 @@ MCP_SERVERS='{"weather": {"command": "python", "args": ["/srv/mcp/weather_server
 `MCPServerSpec` fields: `command` + `args` + `env` for a stdio server, **or**
 `url` for a Streamable HTTP endpoint — exactly one of `command`/`url` must be
 set (validated at construction) — plus `autonomy_category` (default
-`"read_only"`; one of `read_only` | `mutating` | `destructive` |
+`"destructive"`; one of `read_only` | `mutating` | `destructive` |
 `external_side_effect` | `self_modify`). Do not put credentials in `env`
 entries (plain strings) — prefer the server reading its own secret store.
+
+!!! warning "A server that only reads has to say so"
+    An entry that leaves `autonomy_category` out gets `destructive`, the most
+    restrictive category: under a supervised or semi-autonomous policy every one
+    of its tools needs approval. Nothing in a tool listing proves that a server only reads, so the
+    operator states it: set `"autonomy_category": "read_only"` on each server
+    whose tools have no side effects. A value outside the five above fails
+    validation when the configuration is loaded, instead of loading and then
+    failing every call of every tool of that server.
 
 `mount_configured_servers(pool)` (`baselith/core/mcp/declarative.py`, exported from
 `baselith.core.mcp`) connects every configured server into an `MCPConnectionPool` (via
@@ -1086,6 +1095,81 @@ async with MCPConnectionPool() as pool:
         # register tool_defs in your tool registry
 ```
 
+The servers are mounted **concurrently**: each one's handshake and tool listing
+run side by side, so a slow or unreachable server costs its own wait and does not
+delay the servers listed after it. The returned mapping keeps the configured
+order, whatever order the handshakes finish in.
+
+`pool.add_client` connects **outside the pool's lock**, which it holds only to
+reserve the name and to register the connected client, so a slow connect does not
+block the other pool operations. While one `add_client` is connecting, a second
+one for the same name is refused with the same `ValueError` as a name already in
+the pool; when a connect fails, the name is free again and nothing is registered.
+
+**The application does this for you at startup.** When `MCP_SERVERS` is
+non-empty, the lifespan builds one `MCPConnectionPool`, keeps it on
+`app.state.mcp_pool`, and mounts the configured servers into it
+(`baselith/core/api/_mcp_startup.py`); shutdown cancels a mount still running
+and closes every connection. With the default empty mapping nothing is imported,
+started or connected. Startup waits up to ten seconds for the mount, so quick
+servers are ready before the first request, and lets a slower one finish in the
+background instead of holding the boot (readiness never waits on a third party);
+`app.state.mcp_mounted` holds `{server_name: [tool names]}` once the mount ends,
+and a server that was refused or failed is logged and absent from it. A `url`
+entry connects **without credentials** (the registry builds
+`MCPClient(url=...)` with no `auth=`), so a remote server that demands a token
+is not mounted this way: build its client in code with
+[`auth=` / `on_unauthorized=`](#authentication) and
+`pool.add_client`.
+
+**ReAct fallback.** A request that asks for `strategy="react"` and supplies no
+`react_tools` (the key absent or `None`) is served over the mounted servers' tools
+instead of falling back to Tree of Thoughts: `mounted_tool_fns()` lists every
+mounted server anew on that request (so a tool a server changed or withdrew since
+it was approved is judged again by the tool pins and reviewers) and builds one
+`ToolDefinition` per tool. Each carries its server's declared
+`autonomy_category`, so the loop's approval gate, budget, contract and tool-hook
+checks treat it like any hand-built tool, and a stdio command the allowlist
+refused was never mounted at all. The names are the
+[wire form](#wire-names) `<server>__<tool>`, not the dotted `<server>.<tool>`.
+Tools the caller supplied always win, an explicit empty `react_tools=[]` is not a
+request for the mounted tools, and a resumed run whose own persisted tools could
+not be rebuilt is not handed different ones (it still answers
+`resume_tools_unresolved`). The fallback tools are not written into the run's
+checkpoint (they are not the caller's input); a resume looks them up again from
+the pool. Use the native tool-calling loop for tools that take parameters (the
+default whenever the provider supports it): the text-parsing loop passes
+positional arguments, which an MCP tool, called by keyword, cannot take.
+
+With many mounted tools, `ORCHESTRATOR_TOOL_SEARCH_ABOVE` keeps their definitions out of
+the prompt and lets the model search for them
+([Reasoning](reasoning.md#react-reasoning-acting)).
+
+#### Wire names
+
+`make_mcp_tool_fns` names a definition `<server>.<tool>`, which is what a person
+reads, but the ReAct loop cannot carry a dot: its text-mode action grammar reads
+a name as `\w+`, and the native tool APIs of the main providers accept only
+`A-Z a-z 0-9 _ -` up to 64 characters. `make_mcp_tool_fns(..., wire_names=True)`
+(what `mounted_tool_fns` uses) names each definition `wire_tool_name(server, tool)`
+instead: `<server>__<tool>` with every other character replaced by `_`, and a name
+over 64 characters cut and ended by a digest of the server/tool pair, so it stays
+unique and identical across restarts. A name that collides with an earlier one
+after the mapping is skipped. The call itself still goes to the server under the
+tool's own name.
+
+`<server>__<tool>` names one tool only while the first `__` is the separator, so
+the server's part of the name has to be unambiguous:
+
+| Server name | What happens | Why |
+| ----------- | ------------ | --- |
+| Maps to a prefix that contains `__` (`a__b`, `a-_b`) or ends in `_` (`db_`, `db-`) | `make_mcp_tool_fns(..., wire_names=True)` raises `ValueError`; `mounted_tool_fns` logs `mcp_mounted_server_skipped` and offers none of its tools | `a__b__c` would be both this server's tool `c` and server `a`'s tool `b__c` |
+| Maps to the same prefix as a server configured before it (`my-db` after `my_db`), whichever connects first | `mounted_tool_fns` logs `mcp_mounted_server_skipped` and offers none of the later server's tools | Every tool of the second would be named as the first one's, and answered under the first one's `autonomy_category` |
+
+Name the servers in `MCP_SERVERS` with single separators and no trailing one, and
+do not rely on `-` versus `_` to tell two of them apart. The dotted
+`<server>.<tool>` form is not affected.
+
 Safety posture, in order:
 
 - **Allowlist fail-closed** — stdio commands are still gated by the
@@ -1101,7 +1185,8 @@ Safety posture, in order:
   treats external tools with the caution the operator declared. A server that
   is **not** in `MCP_SERVERS` and gets no explicit `autonomy_category=`
   defaults to the most restrictive category, `destructive` (it used to be
-  `read_only`), with a deprecation warning in the log.
+  `read_only`), with a deprecation warning in the log. A declared server that
+  states no category gets the same `destructive`.
 - **Server text is untrusted** — the server name must match `[A-Za-z0-9_-]{1,64}`
   (`ValueError` otherwise); a tool whose name is not `[A-Za-z0-9_.-]{1,64}`, or
   repeats an earlier one, is skipped; descriptions lose control and bidi
@@ -1260,15 +1345,23 @@ as `null`. `title` and `annotations` are not hashed.
 **withholds that tool**: it is not returned from `list_tools()`, `call_tool()`
 refuses it, and its schema is not mirrored into headers, until an operator
 approves the change with `client.approve_tool(name)` (or
-`pool.approve_tool(server, name)`). A server that never changes a tool is served
+`pool.approve_tool(server, name)`), or a [tool-list reviewer](#tool-list-review)
+reports that a person approved it (`ToolListReview.approved`). A server that never changes a tool is served
 exactly as before, a tool the server adds later is pinned on first sight, a server
-that reverts a change is trusted again without approval, and a name listed twice is
-not pinned (a pinned name serves only the copy that matches its pin). The change is
+that reverts a change is trusted again without approval. The change is
 logged once at WARNING as `mcp_tool_spec_changed` with the server identity and the
 tool name, never the description or the schema. `MCPConnectionPool` keeps a server's
 pins when it is removed and mounted again under the same name, and adopts them only
 when it is the same server (same identity), so a re-mount in a running process is
 compared with what was approved; a name pointed at another server pins afresh.
+
+**A name listed more than once is withheld, every copy of it.** MCP tool names are
+unique per server, so nothing says which copy is the tool. The name is not returned
+from `list_tools()`, is never pinned and is not offered for approval (there is no
+single contract to approve), whether or not it was pinned before; `call_tool()`
+refuses it. It is logged once at WARNING as `mcp_tool_name_ambiguous` with the server
+identity and the tool name. The name is served again from the first listing that
+names it once, where the usual pin rules apply.
 
 The pins are held in memory (`client.tool_pins`: `pending()` lists what is
 awaiting approval, `snapshot()` and `restore()` save and load `{name: spec_hash}`),
@@ -1416,6 +1509,14 @@ revocation (RFC 7009: `revoke_token` returns `False` when the server offers no
 revocation endpoint or refuses, and never follows a redirect). Tokens, client
 credentials and the verifier are `SecretStr`.
 
+`OAuthClient` is a library: nothing in the application calls it, and no
+`MCPClient` obtains a token on its own. The authorization-code flow needs a
+browser redirect and storage for the refresh token, which only the caller has,
+so the caller runs the flow and hands the token to `MCPClient(auth=...)`. The
+[`MCP_SERVERS` registry](#declarative-external-server-registry-mcp_servers)
+builds its clients without `auth=`; `MCP_OAUTH_TIMEOUT_SECONDS` and
+`MCP_OAUTH_MAX_RESPONSE_BYTES` bound `OAuthClient`'s own calls.
+
 #### Server-initiated requests: default deny
 
 `sampling/createMessage`, `elicitation/create` and `roots/list` hand the server
@@ -1507,6 +1608,7 @@ async def pin_contracts(
     return ToolListReview(
         allowed=allowed,
         reasons={t.name: "not approved" for t in tools if t.name not in allowed},
+        approved=allowed,   # a person accepted exactly these contracts
     )
 
 
@@ -1527,7 +1629,7 @@ unregister()
 | ---- | ---------- |
 | `register_tool_list_reviewer(reviewer, *, owner, fail_closed=True)` | Adds a reviewer for every listing in the process. `owner` (a plugin or component name, `ValueError` when blank) is logged with every failure and every withheld tool. Returns a callable that removes exactly this registration; calling it again does nothing. |
 | `ToolListReviewer` | The reviewer type: `async (server: MCPServerRef, tools: Sequence[MCPToolInfo]) -> ToolListReview \| None`. It receives a read-only sequence and must not mutate the descriptors. |
-| `ToolListReview(allowed=None, reasons={})` | The verdict. `allowed` is a `frozenset` of the tool names that may go on, and `None` allows every tool. `reasons` is a short reason per excluded tool, for the reviewer's own records: the core never reads it, and logs names only. |
+| `ToolListReview(allowed=None, reasons={}, approved=frozenset())` | The verdict. `allowed` is a `frozenset` of the tool names that may go on, and `None` allows every tool. `reasons` is a short reason per excluded tool, for the reviewer's own records: the core never reads it, and logs names only. `approved` names the tools whose contract, exactly as listed, a person approved: it lifts the pin of a changed tool (see below). |
 | `MCPServerRef(identity, transport, name=None)` | Which server the listing came from (see [Server identity](#server-identity)). |
 | `review_tool_list(server, tools)` | The function `list_tools()` calls. Returns the tools every registered reviewer allowed. |
 
@@ -1549,6 +1651,14 @@ in `baselith.core.mcp.tool_review` removes every reviewer, for tests.
   the schemas the HTTP transport keeps, like any withheld tool. With no
   reviewer registered nothing is checked and the listing is returned as the
   server sent it.
+- **A changed tool is shown, and stays withheld.** The reviewers see a tool
+  whose contract no longer matches its pin, so the one
+  that keeps the approvals can show the change to a person. Allowing it, or
+  having no opinion, does not serve it. Once a person has approved that contract
+  the reviewer names the tool in `approved`; if every reviewer allows the tool,
+  the pin moves to the contract that was reviewed and the tool is served again.
+  Name only what a person decided: a reviewer that fills `approved` by itself
+  switches the pins off.
 - **Order.** Reviewers run in registration order, and each sees the list the
   previous ones left.
 - **Intersection.** A reviewer that returns `None`, or a `ToolListReview` with
@@ -1680,9 +1790,9 @@ under [Observability › URL masking](observability-module.md#url-masking).
 - **Tools only.** Resources, resource templates and prompts are not reviewed,
   and neither is the server side: `MCPServer` answering `tools/list` to its own
   clients is unchanged.
-- **A listing, not a call.** `call_tool()` does not consult the reviewers: a
-  caller that names a withheld tool still sends the request. The call-time
-  controls (the autonomy category, tool hooks, the approval gate) stay what they
+- **A listing, not a call.** `call_tool()` does not run the reviewers again: it
+  refuses the names the last listing withheld, and a verdict that changed since
+  then is seen at the next listing. The call-time controls (the autonomy category, tool hooks, the approval gate) stay what they
   were. A tool definition you build from a list of names you assembled yourself
   was not reviewed either.
 - **A tool already registered is not recalled.** A definition registered with a
@@ -1825,8 +1935,8 @@ The implementations behind the bundled RAG and reasoning tools live in
 
 | Tool | What it now does | When the service is unavailable |
 | --- | --- | --- |
-| `search_knowledge_base` | Embeds the query off the event loop and searches through `VectorStoreService`, returning each hit's id, content, score and metadata | One-entry list carrying `error`; an empty corpus returns `[]`, which is a different answer |
-| `index_document` | Indexes the document through `VectorStoreService` and reports `chunks_written` | `{"status": "error", "error": ...}` — `status` is only `indexed` when the store confirmed a write |
+| `search_knowledge_base` | Embeds the query off the event loop and searches through `VectorStoreService`, returning each hit's id, content, score and metadata | One-entry list carrying `error`; an empty corpus returns `[]`, which is a different answer. A collection that is not exposed gets the same one-entry `error`, and nothing is searched |
+| `index_document` | Indexes the document through `VectorStoreService` and reports `chunks_written` | `{"status": "error", "error": ...}` — `status` is only `indexed` when the store confirmed a write. A collection that is not exposed, or metadata with a reserved key, gets the same answer and nothing is written |
 | `plan_task` | Runs the [Tree-of-Thoughts](reasoning.md) search and returns its steps and winning solution | `{"status": "error", "error": ...}` — never a canned plan |
 
 !!! danger "They used to return invented data"
@@ -1843,8 +1953,20 @@ The implementations behind the bundled RAG and reasoning tools live in
 !!! note "The `default` collection is a sentinel, not a collection name"
     The tool schemas advertise `default` as the collection; it means *the
     configured collection*. Passing it through would search a collection
-    literally named `default`. Any other value is used as-is. `top_k` falls
-    back to `MCP_RAG_DEFAULT_TOP_K` (default `5`).
+    literally named `default`. `top_k` falls back to `MCP_RAG_DEFAULT_TOP_K`
+    (default `5`).
+
+What a client may name is bounded the way the
+[knowledge API](knowledge-api.md) bounds it:
+
+| Argument | Bound | Otherwise |
+| -------- | ----- | --------- |
+| `collection` | `default`, or a name listed in `KNOWLEDGE_COLLECTIONS` | The tool returns its error answer and reads or writes nothing. A tenant's store holds more than the knowledge base (the runtime keeps collections of its own beside it), so a client may only name what the operator exposed |
+| `top_k` (`search_knowledge_base`) | At most `50` (`MAX_TOP_K`), whatever the client asks for | A value that is not a positive integer falls back to `MCP_RAG_DEFAULT_TOP_K`. Each hit is a whole chunk in the answer |
+| `metadata` (`index_document`) | No key the store owns: `text`, `chunk_body`, `source`, `document_id`, `tenant_id`, `chunk_index`, `chunk_count`, `ingestion_chunks` and the passage keys (`RESERVED_PAYLOAD_KEYS` in `baselith/core/services/vectorstore/_indexing.py`) | The document is refused with the list of offending keys. `tenant_id` is what isolation reads and `ingestion_chunks` is how the pipeline is handed ready-made chunks: neither is a client's to set |
+
+To let MCP clients search or fill a collection other than the configured one,
+list it in `KNOWLEDGE_COLLECTIONS`.
 
 !!! note "`plan_task` searches on a short leash"
     The caller is an MCP client the server does not control and every
