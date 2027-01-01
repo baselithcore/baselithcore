@@ -235,6 +235,11 @@ carrying another tenant's `app.tenant_id`, and the policies then isolate
 nothing. A transaction is the unit such a pooler pins to one backend, so a
 transaction-local GUC cannot leak.
 
+In the `session` scope a binding that is interrupted half-way (a cancelled task,
+a timeout) may have reached the server without the caller seeing it return. The
+memo is dropped before the statement and written only after it, so such a
+connection is bound again at its next checkout, whichever tenant takes it.
+
 The transaction scope has two costs to know before turning it on:
 
 - **One checkout is one transaction.** The work commits when the `with` block

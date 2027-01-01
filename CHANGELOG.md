@@ -712,6 +712,13 @@ pull-request-only, so the release job cannot commit here. Follows
 ## [Unreleased]
 
 ### Fixed
+- **An interrupted tenant binding no longer leaves a pooled connection on the
+  wrong tenant.** In the `session` scope of `DB_RLS_TENANT_SCOPE` the last-applied
+  tenant is remembered on the connection. A checkout cancelled while
+  `set_config` ran could move the server to the new tenant and leave the old one
+  remembered, so the next checkout for the old tenant skipped its own binding
+  and, with row-level security in force, worked on the other tenant's rows. The
+  memory is now dropped before the statement and written only after it.
 - **A structured OpenAI call no longer fails on a reasoning model for the
   temperature it asked for.** `generate_structured` (the path of any call with a
   `response_format`) sent `temperature` as given, so a deterministic request
