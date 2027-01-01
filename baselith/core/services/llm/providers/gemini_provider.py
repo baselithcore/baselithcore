@@ -38,6 +38,7 @@ from pydantic import SecretStr
 
 from baselith.core.observability.logging import get_logger
 from baselith.core.resilience.circuit_breaker import get_circuit_breaker
+from baselith.core.resilience.dependency_timeout import restart_dependency_timeout
 from baselith.core.services.llm.errors import (
     LLMClientError,
     LLMConnectionError,
@@ -241,6 +242,12 @@ def _function_calling_config(
     return None
 
 
+def _call_options(kwargs: dict[str, Any]) -> dict[str, Any]:
+    """The caller's system prompt and sampling parameters, as given."""
+    names = ("system", "temperature", "max_tokens", "top_p", "seed")
+    return {name: kwargs.get(name) for name in names}
+
+
 class GeminiProvider:
     """LLM provider backed by the Google Gemini API (google-genai SDK)."""
 
@@ -304,6 +311,8 @@ class GeminiProvider:
         system: str | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        top_p: float | None = None,
+        seed: int | None = None,
         tools: list[LLMToolSpec] | None = None,
         response_format: ResponseFormat | None = None,
         tool_choice: ToolChoice | None = None,
@@ -312,10 +321,13 @@ class GeminiProvider:
         config: dict[str, Any] = {}
         if system:
             config["system_instruction"] = system
-        if temperature is not None:
-            config["temperature"] = temperature
-        if max_tokens is not None:
-            config["max_output_tokens"] = max_tokens
+        sampling = {
+            "temperature": temperature,
+            "max_output_tokens": max_tokens,
+            "top_p": top_p,
+            "seed": seed,
+        }
+        config.update({k: v for k, v in sampling.items() if v is not None})
         if tools:
             config["tools"] = [
                 {"function_declarations": _to_function_declarations(tools)}
@@ -346,9 +358,7 @@ class GeminiProvider:
                 contents=prompt,
                 config=self._config(
                     json_mode,
-                    system=kwargs.get("system"),
-                    temperature=kwargs.get("temperature"),
-                    max_tokens=kwargs.get("max_tokens"),
+                    **_call_options(kwargs),
                 ),
             )
             # Booked before the refusal check: a declined answer was billed.
@@ -389,9 +399,7 @@ class GeminiProvider:
                 model=model,
                 contents=prompt,
                 config=self._config(
-                    system=kwargs.get("system"),
-                    temperature=kwargs.get("temperature"),
-                    max_tokens=kwargs.get("max_tokens"),
+                    **_call_options(kwargs),
                     tools=tools,
                     tool_choice=tool_choice,
                     response_format=response_format,
@@ -438,22 +446,22 @@ class GeminiProvider:
     async def generate_stream(
         self, prompt: str, model: str, **kwargs: Any
     ) -> AsyncIterator[tuple[str, int]]:
-        """Yield ``(chunk_text, tokens_so_far)`` tuples for a streamed reply."""
+        """Yield ``(chunk_text, tokens_so_far)`` tuples for a streamed reply.
+
+        A last one without text follows when the count grew after the last text.
+        """
         client = self._ensure_client()
         try:
             stream = await client.aio.models.generate_content_stream(
                 model=model,
                 contents=prompt,
-                config=self._config(
-                    system=kwargs.get("system"),
-                    temperature=kwargs.get("temperature"),
-                    max_tokens=kwargs.get("max_tokens"),
-                ),
+                config=self._config(**_call_options(kwargs)),
             )
-            total = 0
+            total = told = 0
             metered = Usage()
             try:
                 async for chunk in stream:
+                    restart_dependency_timeout()
                     text = getattr(chunk, "text", None) or ""
                     # Every chunk carries the cumulative metadata so far; the
                     # last one is the billed figure.
@@ -462,7 +470,7 @@ class GeminiProvider:
                         metered = chunk_usage
                         total = chunk_usage.total
                     if text:
-                        yield text, total
+                        yield text, (told := total)
                     stop_reason, stop_details = _response_stop(chunk)
                     if stop_reason == STOP_REFUSAL and not kwargs.get("allow_refusal"):
                         raise_for_refusal(stop_reason, stop_details, model=model)
@@ -472,6 +480,8 @@ class GeminiProvider:
                             extra={"model": model, "stop_reason": stop_reason},
                         )
                     warn_abnormal_finish(stop_reason, model=model)
+                if total != told:
+                    yield "", total
             finally:
                 # Once per call, also when the stream ends in a refusal or an
                 # error: what was metered up to there was billed.

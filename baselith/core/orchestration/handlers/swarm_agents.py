@@ -218,8 +218,13 @@ __all__ = [
 ]
 
 
-async def gather_memory_context(colony: Any, description: str) -> str:
+async def gather_memory_context(
+    colony: Any, description: str, context: dict[str, Any] | None = None
+) -> str:
     """Recall memories (and graph relations) relevant to one sub-task.
+
+    Only what the request's caller may read: their own memories and the shared
+    ones. ``context`` names the conversation of a caller with no known identity.
 
     Returns a Markdown fragment to splice into the virtual agent's prompt, or
     an empty string when the colony has no memory manager or recall fails —
@@ -233,14 +238,19 @@ async def gather_memory_context(colony: Any, description: str) -> str:
 
     memory_context = ""
     try:
-        memories = await colony.memory_manager.recall(query=description, limit=5)
+        from baselith.core.orchestration.mixins._context_assembly import (
+            recall_for_caller,
+            render_memory_context,
+            resolve_memory_scope,
+        )
+
+        memories = await recall_for_caller(
+            colony.memory_manager, description, 5, resolve_memory_scope(context)
+        )
         if memories:
             # Recalled text is whatever an earlier run stored (a simulation
             # query, a document): scanned and sealed as data, never spliced in
             # under the system prompt as if the operator had written it.
-            from baselith.core.orchestration.mixins._context_assembly import (
-                render_memory_context,
-            )
             from baselith.core.orchestration.tool_output import (
                 UNTRUSTED_OUTPUT_SYSTEM_RULE,
             )
@@ -412,11 +422,9 @@ async def decompose_task(
                 dynamic_agent_ids.append(register_dynamic_agent(colony, spec))
         return sane
     except Exception as e:
-        from baselith.core.orchestration.checkpoint_errors import (
-            CheckpointConflictError,
-        )
+        from baselith.core.orchestration.run_failure import steers_run
 
-        if isinstance(e, CheckpointConflictError):
+        if steers_run(e):
             raise
         logger.warning(f"Dynamic decomposition failed: {e}")
 

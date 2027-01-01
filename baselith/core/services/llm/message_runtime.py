@@ -25,15 +25,19 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from typing import TYPE_CHECKING, Any, cast
 
 from baselith.core.lifecycle.deterministic import get_llm_override_kwargs
+from baselith.core.middleware.cost_control import (
+    BudgetExceededError as MiddlewareBudgetExceededError,
+)
 from baselith.core.models.pricing import qualified_model_id
 from baselith.core.observability import get_tracer
 from baselith.core.observability.genai_semconv import provider_attributes
 from baselith.core.observability.logging import get_logger
 from baselith.core.resilience import retry
-from baselith.core.services.llm._accounting import account_turn, record_usage_cost
+from baselith.core.services.llm._accounting import book_turn
 from baselith.core.services.llm._deadline import await_within_deadline
 from baselith.core.services.llm._message_stream import can_stream_turn, stream_attempt
 from baselith.core.services.llm._provider_call import in_provider_slot
@@ -410,7 +414,7 @@ async def generate_messages(
             # A refusal is generated, billed output: book the turn before the
             # error propagates, or the spend leaves no trace in any ledger.
             billing_model = qualified_model_id(serving_provider, serving_model)
-            billed = account_turn(
+            await book_turn(
                 service,
                 span,
                 model=billing_model,
@@ -419,7 +423,6 @@ async def generate_messages(
                 started=started,
                 provider=serving_provider,
             )
-            await record_usage_cost(billing_model, billed)
             raise
         except (StreamInterruptedError, asyncio.CancelledError) as interrupted:
             # Generated, billed output the caller already saw: book an
@@ -434,21 +437,22 @@ async def generate_messages(
             )
             partial = "".join(streamed)
             billing_model = qualified_model_id(serving_provider, serving_model)
-            billed = account_turn(
-                service,
-                span,
-                model=billing_model,
-                result=LLMResult(
-                    text=partial or None,
-                    stop_reason="error",
-                    tokens_used=input_tokens
-                    + await estimate_tokens_async(partial, serving_model),
-                ),
-                input_tokens=input_tokens,
-                started=started,
-                provider=serving_provider,
-            )
-            await record_usage_cost(billing_model, billed)
+            output = await estimate_tokens_async(partial, serving_model)
+            # A budget this runs over is not what the caller has to hear about.
+            with suppress(LoopBudgetExceededError, MiddlewareBudgetExceededError):
+                await book_turn(
+                    service,
+                    span,
+                    model=billing_model,
+                    result=LLMResult(
+                        text=partial or None,
+                        stop_reason="error",
+                        tokens_used=input_tokens + output,
+                    ),
+                    input_tokens=input_tokens,
+                    started=started,
+                    provider=serving_provider,
+                )
             raise
         except (LoopBudgetExceededError, RateLimitError):
             span.set_attribute("gen_ai.baselith.error", "budget_or_rate_limit")
@@ -465,7 +469,10 @@ async def generate_messages(
 
         # The model that answered, provider-namespaced when local.
         billing_model = qualified_model_id(serving_provider, serving_model)
-        billed = account_turn(
+        # Every ledger, the tenant's cumulative one included. Only the native
+        # branch books here: the degraded branch returns through
+        # ``generate_structured``, which books it already.
+        await book_turn(
             service,
             span,
             model=billing_model,
@@ -474,19 +481,6 @@ async def generate_messages(
             started=started,
             provider=serving_provider,
         )
-        # Book the cost on the tenant's cumulative ledger, exactly as the text,
-        # streaming and structured paths do. ``account_turn`` deliberately
-        # stops at the per-request ledgers (middleware, metrics, LoopBudget)
-        # and hands back the billed split for this. Missing it here would make
-        # the flagship agent loop invisible to the tenant's cumulative spend:
-        # unmetered cost, and a cost cap that silently never fires. Priced
-        # independently of the LoopBudget charge, which returns 0 outside an
-        # orchestrated request — background jobs meter too. Never raises.
-        #
-        # Only the native branch books here: the degraded branch returns
-        # through ``generate_structured``, which books it already, so booking
-        # again would double-charge the tenant.
-        await record_usage_cost(billing_model, billed)
         # Stop-reason policy last: the call is accounted for either way.
         return apply_stop_reason(
             result, model=resolved_model, allow_refusal=allow_refusal

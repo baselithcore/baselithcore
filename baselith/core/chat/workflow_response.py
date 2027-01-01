@@ -149,11 +149,13 @@ class ResponseGenerator:
         import inspect
 
         if inspect.isasyncgenfunction(self.generate_response_stream_fn):
-            async for chunk in self.generate_response_stream_fn(
-                prompt, model=_answer_model()
-            ):
-                full_answer.append(chunk)
-                yield chunk
+            from baselith.core.services.llm._closing import closing_stream
+
+            answer = self.generate_response_stream_fn(prompt, model=_answer_model())
+            async with closing_stream(answer):
+                async for chunk in answer:
+                    full_answer.append(chunk)
+                    yield chunk
         else:
             # Sync iterator — bridge it through a worker thread and a queue so
             # chunks flush as they are produced. Materializing the generator

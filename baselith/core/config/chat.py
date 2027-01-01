@@ -83,6 +83,16 @@ class ChatConfig(AliasedSettings):
         ),
     )
 
+    history_max_message_chars: int = Field(
+        default=12_000,
+        ge=0,
+        description=(
+            "Longest question or answer replayed from the conversation history, "
+            "in characters; the middle of a longer one is left out of the "
+            "prompt (the stored turn stays whole). 0 replays them whole."
+        ),
+    )
+
     # If enabled, uses a secondary model to re-score documents for better precision.
     enable_reranking: bool = Field(
         default=True, description="Enable document reranking"

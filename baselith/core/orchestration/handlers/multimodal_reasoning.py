@@ -16,6 +16,12 @@ from typing import Any
 
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.handlers import BaseFlowHandler
+from baselith.core.orchestration.run_failure import (
+    ERROR_CODE_KEY,
+    INVALID_REQUEST,
+    failure_code,
+    steers_run,
+)
 from baselith.core.reasoning.tot.engine import TreeOfThoughtsAsync
 from baselith.core.services.llm import get_llm_service
 from baselith.core.services.vision import (
@@ -102,13 +108,20 @@ class MultiModalReasoningHandler(BaseFlowHandler):
             if not images:
                 return self._error_response(
                     "No image provided. For multi-modal analysis, "
-                    "please provide at least one image."
+                    "please provide at least one image.",
+                    INVALID_REQUEST,
                 )
 
             # Step 2: Analyze images with Vision
-            vision_result = await self._analyze_images(images, query)
-            if not vision_result:
-                return self._error_response("Unable to analyze the provided images.")
+            try:
+                vision_result = await self._analyze_images(images, query)
+            except Exception as e:
+                if steers_run(e):
+                    raise
+                logger.error(f"Vision analysis failed: {e}")
+                return self._error_response(
+                    "Unable to analyze the provided images.", failure_code(e)
+                )
 
             # Step 3: Create enriched problem for reasoning
             enriched_problem = self._create_enriched_problem(query, vision_result)
@@ -137,8 +150,10 @@ class MultiModalReasoningHandler(BaseFlowHandler):
             }
 
         except Exception as e:
+            if steers_run(e):
+                raise
             logger.error(f"Error in MultiModalReasoningHandler: {e}", exc_info=True)
-            return self._error_response(str(e))
+            return self._error_response(str(e), failure_code(e))
 
     async def _extract_images(self, context: dict[str, Any]) -> list[ImageContent]:
         """
@@ -190,7 +205,7 @@ class MultiModalReasoningHandler(BaseFlowHandler):
         self,
         images: list[ImageContent],
         query: str,
-    ) -> dict[str, Any] | None:
+    ) -> dict[str, Any]:
         """
         Analyze images with VisionService to provide context for reasoning.
 
@@ -199,38 +214,33 @@ class MultiModalReasoningHandler(BaseFlowHandler):
             query: The original prompt to guide the vision system.
 
         Returns:
-            Optional[Dict[str, Any]]: Vision analysis results and metadata.
+            Dict[str, Any]: Vision analysis results and metadata.
         """
-        try:
-            # Create comprehensive vision prompt
-            vision_prompt = (
-                f"Carefully analyze this image/these images. "
-                f"The user asks: {query}\n\n"
-                f"Provide a detailed description of:\n"
-                f"1. What the image shows\n"
-                f"2. Key elements relevant to the question\n"
-                f"3. Visible relationships and connections\n"
-                f"4. Technical details if present (text, numbers, symbols)"
-            )
+        # Create comprehensive vision prompt
+        vision_prompt = (
+            f"Carefully analyze this image/these images. "
+            f"The user asks: {query}\n\n"
+            f"Provide a detailed description of:\n"
+            f"1. What the image shows\n"
+            f"2. Key elements relevant to the question\n"
+            f"3. Visible relationships and connections\n"
+            f"4. Technical details if present (text, numbers, symbols)"
+        )
 
-            request = VisionRequest(
-                prompt=vision_prompt,
-                images=images,
-                capability=VisionCapability.IMAGE_ANALYSIS,
-            )
+        request = VisionRequest(
+            prompt=vision_prompt,
+            images=images,
+            capability=VisionCapability.IMAGE_ANALYSIS,
+        )
 
-            result = await self.vision_service.analyze(request)
+        result = await self.vision_service.analyze(request)
 
-            return {
-                "content": result.content,
-                "provider": result.provider,
-                "model": result.model,
-                "tokens": result.tokens_used,
-            }
-
-        except Exception as e:
-            logger.error(f"Vision analysis failed: {e}")
-            return None
+        return {
+            "content": result.content,
+            "provider": result.provider,
+            "model": result.model,
+            "tokens": result.tokens_used,
+        }
 
     def _create_enriched_problem(
         self,
@@ -275,12 +285,13 @@ class MultiModalReasoningHandler(BaseFlowHandler):
             "strategy": context.get("strategy", "bfs"),
         }
 
-    def _error_response(self, error_message: str) -> dict[str, Any]:
+    def _error_response(self, error_message: str, code: str) -> dict[str, Any]:
         """
         Create standardized error response for multimodal reasoning.
 
         Args:
             error_message: Detailed failure info.
+            code: Why the run failed (``error_code``).
 
         Returns:
             Dict[str, Any]: Error-formatted handler result.
@@ -288,6 +299,7 @@ class MultiModalReasoningHandler(BaseFlowHandler):
         return {
             "response": f"Error in multi-modal analysis: {error_message}",
             "error": True,
+            ERROR_CODE_KEY: code,
             "vision_analysis": None,
             "reasoning_steps": [],
             "metadata": {"error": error_message},

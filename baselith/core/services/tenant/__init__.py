@@ -4,6 +4,7 @@ Tenant management and isolation.
 
 from .purge import (
     TenantPurgeBlockedError,
+    TenantPurgeHeldError,
     assert_purge_visible,
     purge_tenant_data,
     tenant_scoped_tables,
@@ -24,6 +25,7 @@ __all__ = [
     "ReservedTenantIdError",
     "Tenant",
     "TenantPurgeBlockedError",
+    "TenantPurgeHeldError",
     "TenantService",
     "TenantStoresPurge",
     "assert_purge_visible",

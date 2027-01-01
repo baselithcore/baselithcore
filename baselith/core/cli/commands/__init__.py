@@ -10,6 +10,7 @@ __all__ = [
     "doctor",
     "info",
     "init",
+    "ledger",
     "lint",
     "plugin",
     "plugin_updater",

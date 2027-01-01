@@ -112,6 +112,8 @@ class TestSchedulerAndConcurrency:
         _args, kwargs = mock_worker_cls.call_args
         assert kwargs["exception_handlers"] == [dead_letter_handler]
         assert kwargs["work_horse_killed_handler"] is job_killed_handler
+        # A description can quote the arguments: it stays out of the log.
+        assert kwargs["log_job_description"] is False
 
     @patch("baselith.core.task_queue.worker.Process")
     @patch("baselith.core.task_queue.worker.WorkerSupervisor")

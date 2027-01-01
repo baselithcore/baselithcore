@@ -7,13 +7,16 @@ Provides task status monitoring and persistence for RQ jobs.
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from redis import Redis
 from rq import get_current_job
 from rq.job import Job
 
 from baselith.core.observability.logging import get_logger
+
+if TYPE_CHECKING:
+    from baselith.core.auth.principal import AgentPrincipal
 
 logger = get_logger(__name__)
 
@@ -114,6 +117,7 @@ class TaskTracker:
         result: Any | None = None,
         error: str | None = None,
         tenant_id: str | None = None,
+        principal: dict[str, Any] | None = None,
     ) -> None:
         """Update task status.
 
@@ -127,6 +131,9 @@ class TaskTracker:
             tenant_id: Owning tenant. Written once at enqueue time; later
                 updates omit it and the hash keeps the original value, so
                 :meth:`get_status_for_tenant` can refuse other tenants.
+            principal: Who enqueued the job, as the job's metadata carries it.
+                Written once, like ``tenant_id``, and never returned by a read:
+                :meth:`get_status_for_caller` compares it with who is asking.
         """
         import json
 
@@ -142,6 +149,8 @@ class TaskTracker:
             data["error"] = error
         if tenant_id is not None:
             data["tenant_id"] = tenant_id
+        if principal is not None:
+            data["principal"] = json.dumps(principal, default=str)
 
         # One round-trip instead of two: this fires on every enqueue and on
         # every progress tick, and Redis has no atomic hset-with-TTL, so
@@ -170,6 +179,13 @@ class TaskTracker:
 
     def get_status(self, task_id: str) -> dict[str, Any] | None:
         """Get task status."""
+        status = self._read(task_id)
+        if status is not None:
+            status.pop("principal", None)
+        return status
+
+    def _read(self, task_id: str) -> dict[str, Any] | None:
+        """The stored record, who enqueued the job included."""
         import json
 
         # Mypy thinks hgetall might return Awaitable, but we are using sync Redis here
@@ -181,7 +197,7 @@ class TaskTracker:
         for k, v in data.items():
             key = k.decode() if isinstance(k, bytes) else k
             val = v.decode() if isinstance(v, bytes) else v
-            if key == "result":
+            if key in ("result", "principal"):
                 try:
                     result[key] = json.loads(val)
                 except (ValueError, TypeError):  # not JSON: keep the raw value
@@ -214,6 +230,39 @@ class TaskTracker:
         if status is None or status.get("tenant_id") != tenant_id:
             return None
         return status
+
+    def get_status_for_caller(
+        self, task_id: str, tenant_id: str, caller: "AgentPrincipal | None"
+    ) -> dict[str, Any] | None:
+        """Get task status only if ``caller`` is who enqueued the job.
+
+        The record holds the job's answer, so the tenant alone is not enough: a
+        colleague is a stranger to it. The rule is the one of a durable run
+        (:func:`~baselith.core.orchestration.checkpoint_principal.started_by`),
+        which also refuses a job whose record names nobody.
+
+        Args:
+            task_id: Job id to look up.
+            tenant_id: Tenant of the caller asking.
+            caller: The authenticated caller. ``None`` only where the deployment
+                authenticates nobody: such a caller reads the jobs that named
+                nobody, and no other.
+
+        Returns:
+            The status record, or ``None`` when it is unknown or not the caller's.
+        """
+        status = self._read(task_id)
+        if status is None or status.get("tenant_id") != tenant_id:
+            return None
+        principal = status.pop("principal", None)
+        if caller is None or caller.user_id is None:
+            named = principal is not None and (
+                not isinstance(principal, dict) or principal.get("user_id") is not None
+            )
+            return None if named else status
+        from baselith.core.orchestration.checkpoint_principal import started_by
+
+        return status if started_by(principal, tenant_id, caller) else None
 
     def is_over(self, task_id: str) -> bool:
         """Whether the task already has a final status."""

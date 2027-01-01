@@ -224,6 +224,10 @@ in [Packaging › Vendor extensions](packaging.md#vendor-extensions).
     manifest name before any state lookup, so enabling `weather_agent` and
     disabling it again address the one plugin registered as `weather-agent`.
 
+    A reload does not replace your plugin's HTTP routes: they run the old code
+    until the process restarts, and the answer says `restart_required: true`. See
+    [What a reload does not replace](../core-modules/plugins.md#what-a-reload-does-not-replace).
+
     What the directory uses *is* the rule: dir `weather_agent` → `name: weather_agent`;
     dir `example-plugin` → `name: example-plugin`. Keep them byte-identical and
     lowercase — static/SPA assets are only mounted for names matching
@@ -254,6 +258,13 @@ in [Packaging › Vendor extensions](packaging.md#vendor-extensions).
     the gate to warn-only with `BASELITH_ENFORCE_PLUGIN_COMPAT=false` while a
     manifest is corrected. See
     [Packaging › Dependencies](packaging.md#dependencies).
+
+!!! warning "Keep your version bounds and your config schema true"
+    A plugin whose `min_core_version` / `max_core_version` exclude the running
+    core, or whose configuration breaks the schema from `get_config_schema()`, is
+    loaded with a warning today and **refused in a later release**. Run your plugin
+    with `BASELITH_PLUGIN_LOAD_GATES=enforce` to see now what will be refused. See
+    [Load-time Admission Gates](../core-modules/plugins.md#load-time-admission-gates).
 
 !!! tip "Shipping a skill"
     A plugin can ship declarative skills under `skills/<name>/SKILL.md`. Write the
@@ -704,6 +715,25 @@ The teardown wait is bounded by `BASELITH_PLUGIN_TASK_CANCEL_TIMEOUT` (default
 outlive the generation being torn down — catch it in a `shutdown()` that still
 wants to schedule something, or simply do the work inline there. See
 [Plugin System › Background tasks](../core-modules/plugins.md#background-tasks).
+
+**Start it in the API only.** `initialize()` also runs in the queue worker, once for every
+agent job and in several processes at a time. A poller, a scheduler or a connection to an
+outside service there must be only one of belongs to the API:
+
+```python
+from baselith.core.lifecycle import ProcessRole, process_role
+
+if process_role() is not ProcessRole.WORKER:
+    registry.spawn_task(self.metadata.name, self._poll_forever())
+```
+
+Handlers, tools, policies and hooks need no such guard: an agent run in the worker should
+find them. An operator can keep a whole plugin out of the workers with `worker: false` in its
+block of `configs/plugins.yaml`. See [Task queue › What a worker sets up](../core-modules/task-queue.md#what-a-worker-sets-up).
+
+A background task is also where slow start-up work belongs: `initialize()` itself
+has 60 seconds (`BASELITH_PLUGIN_INIT_TIMEOUT`), after which the plugin is marked
+`failed` and the boot goes on without it.
 
 ---
 

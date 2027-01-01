@@ -15,6 +15,7 @@ relay.
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from typing import Any
 
 from psycopg.rows import dict_row
@@ -76,6 +77,7 @@ DELETE FROM webhook_outbox WHERE id IN (
     SELECT id FROM webhook_outbox
     WHERE status = 'dead'
       AND created_at < EXTRACT(EPOCH FROM now())::float8 - %s
+      AND NOT (tenant_id || chr(31) = ANY(%s))
     LIMIT %s
 )
 """
@@ -156,16 +158,24 @@ class PostgresOutbox:
             row = await cur.fetchone()
         return int(row[0]) if row else 0
 
-    async def purge_dead(self, older_than_seconds: float) -> int:
+    async def purge_dead(
+        self, older_than_seconds: float, *, held: Sequence[str] = ()
+    ) -> int:
         """Delete dead-lettered entries created more than ``older_than_seconds`` ago.
 
         Bounded batches (``RETENTION_DELETE_BATCH_ROWS``), one commit each, as
         the ``system`` maintenance identity: retention spans tenants.
+
+        The rows of a tenant named in ``held`` (the keys under a destruction hold,
+        :func:`~baselith.core.privacy.holds.held_keys`) are kept: none says whom
+        it is about.
 
         Returns:
             The number of entries deleted.
         """
         with system_tenant_scope():
             return await delete_in_batches(
-                _PURGE_DEAD, (older_than_seconds,), cursor_factory=get_async_cursor
+                _PURGE_DEAD,
+                (older_than_seconds, list(held)),
+                cursor_factory=get_async_cursor,
             )

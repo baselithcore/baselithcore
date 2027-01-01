@@ -145,7 +145,7 @@ def test_checkpoint_purge_takes_only_old_terminal_runs_and_their_history(
             (run_id, run_id),
         )
 
-    removed = _delete_in_batches(db, _PURGE_TERMINAL, (30 * 86400.0,), size=1)
+    removed = _delete_in_batches(db, _PURGE_TERMINAL, (30 * 86400.0, [], []), size=1)
 
     assert removed == 2  # old-completed, old-failed
     survivors = {
@@ -192,7 +192,7 @@ def test_a2a_purge_takes_only_old_terminal_tasks(db: Any) -> None:
             (task_id, status, now - age * 86400),
         )
 
-    removed = _delete_in_batches(db, _PURGE_TERMINAL, (now - 30 * 86400,), size=2)
+    removed = _delete_in_batches(db, _PURGE_TERMINAL, (now - 30 * 86400, []), size=2)
 
     assert removed == 4
     left = {r[0] for r in db.execute("SELECT task_id FROM a2a_tasks").fetchall()}
@@ -215,7 +215,7 @@ def test_outbox_purge_takes_only_old_dead_entries(db: Any) -> None:
             (entry_id, status, now - age * 86400),
         )
 
-    removed = _delete_in_batches(db, _PURGE_DEAD, (30 * 86400.0,), size=10)
+    removed = _delete_in_batches(db, _PURGE_DEAD, (30 * 86400.0, []), size=10)
 
     assert removed == 1
     left = {r[0] for r in db.execute("SELECT id FROM webhook_outbox").fetchall()}
@@ -245,13 +245,14 @@ def test_webhook_delivery_purge_can_keep_unfinished_deliveries(db: Any) -> None:
 
     seed()
     assert (
-        _delete_in_batches(db, _PURGE_FINISHED_DELIVERIES, (now - 30 * 86400,), 1) == 2
+        _delete_in_batches(db, _PURGE_FINISHED_DELIVERIES, (now - 30 * 86400, []), 1)
+        == 2
     )
     assert {
         r[0] for r in db.execute("SELECT id FROM webhook_deliveries").fetchall()
     } == {"wait"}
     seed()
-    assert _delete_in_batches(db, _PURGE_DELIVERIES, (now - 30 * 86400,), 10) == 3
+    assert _delete_in_batches(db, _PURGE_DELIVERIES, (now - 30 * 86400, []), 10) == 3
 
 
 def test_ledger_purge_takes_only_old_completed_rows(db: Any) -> None:
@@ -289,7 +290,7 @@ def test_online_eval_purge_runs(db: Any) -> None:
             (result_id, time.time() - age),
         )
 
-    assert _delete_in_batches(db, _PURGE, (time.time() - 30 * 86400,), 10) == 1
+    assert _delete_in_batches(db, _PURGE, (time.time() - 30 * 86400, []), 10) == 1
 
 
 def test_privacy_retention_deletes_children_first_and_in_batches(db: Any) -> None:
@@ -320,7 +321,7 @@ def test_privacy_retention_deletes_children_first_and_in_batches(db: Any) -> Non
         "INSERT INTO chat_feedback (query, answer, feedback, timestamp) VALUES "
         "('q', 'a', 'positive', now() - interval '90 days')"
     )
-    horizon = (30 * 86400,)
+    horizon = (30 * 86400, [])
 
     assert _delete_in_batches(db, _PURGE_FEEDBACK, horizon, 2) == 5
     assert _delete_in_batches(db, _PURGE_INTERACTIONS, horizon, 2) == 5

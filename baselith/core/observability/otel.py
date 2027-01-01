@@ -103,7 +103,9 @@ def _normalize_endpoint(value: str | None) -> str | None:
     return endpoint or None
 
 
-def _build_resource(service_name: str, config: Any) -> Any:
+def _build_resource(
+    service_name: str, config: Any, instance_id: str | None = None
+) -> Any:
     """Construct an OTel ``Resource`` with rich service identity attributes."""
     from opentelemetry.sdk.resources import Resource
 
@@ -111,7 +113,8 @@ def _build_resource(service_name: str, config: Any) -> Any:
         _ATTR_SERVICE_NAME: service_name,
         _ATTR_SERVICE_VERSION: getattr(config, "service_version", "0.0.0"),
         _ATTR_SERVICE_NAMESPACE: "baselith",
-        _ATTR_SERVICE_INSTANCE_ID: f"{socket.gethostname()}:{os.getpid()}",
+        _ATTR_SERVICE_INSTANCE_ID: instance_id
+        or f"{socket.gethostname()}:{os.getpid()}",
         _ATTR_DEPLOYMENT_ENVIRONMENT: getattr(
             config, "deployment_environment", "development"
         ),
@@ -344,6 +347,7 @@ def setup_telemetry(
     enable_redis: bool = True,
     enable_httpx: bool = True,
     app: Any = None,
+    instance_id: str | None = None,
 ) -> bool:
     """
     Configure OpenTelemetry tracing and metrics for the application.
@@ -365,6 +369,9 @@ def setup_telemetry(
             Pass it: the class-level instrumentation only reaches apps built
             after this call, and telemetry is set up from the lifespan, i.e.
             after the app exists. Without it no HTTP server span is produced.
+        instance_id: The ``service.instance.id`` of the ``Resource``; this host
+            and process id by default. A process that lives for one job passes
+            its worker's, or every job would be a new instance.
 
     Returns:
         ``True`` if telemetry is active after the call, ``False`` otherwise
@@ -387,7 +394,7 @@ def setup_telemetry(
         protocol = normalize_protocol(getattr(config, "telemetry_otel_protocol", None))
 
         try:
-            resource = _build_resource(service_name, config)
+            resource = _build_resource(service_name, config, instance_id)
             sampler = _build_sampler(sample_rate)
             _tracer_provider = _setup_tracing(
                 resource, endpoint, protocol, sampler, console_export

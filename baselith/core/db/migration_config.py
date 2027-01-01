@@ -12,6 +12,7 @@ The repository-root ``alembic.ini`` remains for developers running the
 
 from __future__ import annotations
 
+import re
 from importlib.resources import files
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -21,6 +22,9 @@ if TYPE_CHECKING:
 
 MIGRATIONS_DIRNAME = "migrations"
 """Directory, relative to the ``baselith.core.db`` package, holding ``env.py``."""
+
+#: Packaged revision ids are numbered in order: ``022_…``, ``002b_…``.
+_REVISION_ORDER_RE = re.compile(r"(\d{3,})([a-z]?)_")
 
 
 class MigrationsNotFoundError(RuntimeError):
@@ -91,10 +95,33 @@ def migration_heads() -> tuple[str, ...]:
     return tuple(ScriptDirectory.from_config(build_alembic_config()).get_heads())
 
 
+def is_newer_revision(revision: str, head: str) -> bool:
+    """Whether an unknown database revision was written by a later release.
+
+    An older package cannot look up a revision it does not ship, so the number
+    in front of the id is all there is to go by. A higher one means a newer
+    release migrated this database, and the older code may run on it. Anything
+    else — no number, or one this package should know — is a damaged or foreign
+    ``alembic_version`` and must not be taken for a rollback.
+
+    Args:
+        revision: A revision id the packaged scripts do not contain.
+        head: The packaged head revision.
+
+    Returns:
+        ``True`` only when both ids are numbered and ``revision`` comes later.
+    """
+    found, packaged = (_REVISION_ORDER_RE.match(r) for r in (revision, head))
+    if found is None or packaged is None:
+        return False
+    return (int(found[1]), found[2]) > (int(packaged[1]), packaged[2])
+
+
 __all__ = [
     "MIGRATIONS_DIRNAME",
     "MigrationsNotFoundError",
     "build_alembic_config",
+    "is_newer_revision",
     "migration_heads",
     "migrations_dir",
 ]

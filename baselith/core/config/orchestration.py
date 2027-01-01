@@ -131,6 +131,17 @@ class OrchestrationConfig(BaseSettings):
         "store without lease support, or before the upgrade). A leased run is "
         "re-entered only once its lease has expired, whatever its silence.",
     )
+    recovery_max_resume_attempts: int = Field(
+        default=3,
+        ge=0,
+        description="Times the recovery sweep re-enters a run that completes no "
+        "step in between before it marks the run failed with "
+        "'resume_attempts_exhausted', so a run that takes its process down "
+        "stops coming back. A completed step starts the count again, and a "
+        "resume somebody asked for is not counted. With 1, a run that only "
+        "shared a process with a crashing one is failed as well. 0 turns the "
+        "limit off.",
+    )
     checkpoint_lease_seconds: float = Field(
         default=60.0,
         gt=0,

@@ -9,8 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections import deque
-from datetime import UTC, datetime
-from typing import AsyncIterator, Sequence
+from typing import Any, AsyncIterator, Sequence
 from urllib.parse import urlparse
 
 import httpx
@@ -25,12 +24,12 @@ from baselith.core.security.bounded_body import (
 from baselith.core.security.http import create_hardened_async_client
 from baselith.core.security.ssrf import SsrfError, assert_url_safe_async
 
-from ..models import DocumentItem, DocumentSourceError
+from ..models import DocumentItem, DocumentSourceError, SourceListing
 from ..utils import compute_remote_fingerprint, warn_missing_dependency
 from .registry import register_source
 from .web_constants import BINARY_EXTENSIONS, MIN_DOCUMENT_CHARS, PRIVATE_IP_PREFIXES
 from .web_guard import ssrf_route_guard
-from .web_parser import parse_page
+from .web_parser import page_metadata, parse_page
 
 logger = get_logger(__name__)
 
@@ -125,6 +124,9 @@ class WebDocumentSource:
         self._wait_selector = wait_selector
         self._user_agent = user_agent
         self._playwright_timeout = None
+        self.listing = SourceListing()
+        # Urls the site answered 404/410 for: gone, as opposed to unreadable.
+        self._gone: set[str] = set()
 
         timeout_config = httpx.Timeout(self._render_timeout, connect=10.0)
         # Keep-alive stays off: the hardened transport pins each request to a
@@ -150,7 +152,15 @@ class WebDocumentSource:
         )
 
     async def iter_items(self) -> AsyncIterator[DocumentItem]:
-        """Iterate over crawled documents asynchronously."""
+        """Iterate over crawled documents asynchronously.
+
+        A page that could not be fetched leaves ``self.listing`` incomplete,
+        because the pages it links to were not discovered either. A linked page
+        the site says is gone does not; a seed that is gone does, since a site
+        rarely removes its own front page on purpose.
+        """
+        self.listing = SourceListing()
+        self._gone.clear()
         async with self._playwright_page() as page:
             for seed in self._seeds:
                 async for item in self._crawl_seed(seed, page):
@@ -175,10 +185,14 @@ class WebDocumentSource:
 
             html_tuple = await self._fetch_page(current_url, page)
             if not html_tuple:
+                if depth == 0 or current_url not in self._gone:
+                    self.listing.mark_incomplete(f"could not read {current_url}")
                 continue
             html, final_url = html_tuple
 
             if self._normalize_domain(urlparse(final_url).netloc) != domain:
+                # Often a login or maintenance page standing in for a while.
+                self._mark_unread(current_url, depth)
                 continue
 
             doc_id = self._document_id(final_url)
@@ -196,14 +210,13 @@ class WebDocumentSource:
                 self._should_skip_url,
                 self._normalize_parsed,
             )
-            if not parsed:
+            if not parsed or len(parsed[0]) < MIN_DOCUMENT_CHARS:
+                self._mark_unread(final_url, depth)
                 continue
             text, title, lang, links = parsed
-            if len(text) < MIN_DOCUMENT_CHARS:
-                continue
 
             visited.add(doc_id)
-            metadata = self._build_metadata(seed_url, final_url, title, lang, depth)
+            metadata = page_metadata(seed_url, final_url, title, lang, depth)
             fingerprint = compute_remote_fingerprint(final_url, text)
             yield DocumentItem(
                 uid=f"web://{doc_id}",
@@ -225,6 +238,17 @@ class WebDocumentSource:
             # Yield control to avoid starvation on long crawls
             await asyncio.sleep(0)
 
+    def _mark_unread(self, url: str, depth: int) -> None:
+        """Note a page that answered without giving a document."""
+        self.listing.unread.add(f"web://{self._document_id(url)}")
+        if depth == 0:
+            self.listing.mark_incomplete(f"no text in {url}")
+
+    def current_uid(self, document_id: str, metadata: dict[str, Any]) -> str | None:
+        """``document_id`` when this source stored it, else ``None``."""
+        ours = metadata.get("origin") == "web" and document_id.startswith("web://")
+        return document_id if ours else None
+
     async def _fetch_page(
         self,
         url: str,
@@ -235,7 +259,11 @@ class WebDocumentSource:
             rendered = await self._render_with_playwright(page, url)
             if rendered:
                 return rendered
-        return await self._fetch_with_httpx(url)
+        fetched = await self._fetch_with_httpx(url)
+        if page and url not in self._gone:
+            # Without its scripts the page may be missing text and links.
+            self.listing.mark_incomplete(f"could not render {url}")
+        return fetched
 
     async def _url_allowed(self, url: str) -> bool:
         """SSRF screen for one outbound URL (crawled link or redirect hop)."""
@@ -262,11 +290,17 @@ class WebDocumentSource:
         if not await self._url_allowed(url):
             return None
         try:
-            await page.goto(
+            response = await page.goto(
                 url,
                 wait_until="networkidle",
                 timeout=int(self._render_timeout * 1000),
             )
+            status = getattr(response, "status", None)
+            if isinstance(status, int) and status >= 400:
+                # A browser renders an error page like any other; indexing it
+                # would replace the document with the error.
+                logger.warning(f"[web-source] HTTP {status} on {url}")
+                return None
             if self._wait_selector:
                 await page.wait_for_selector(
                     self._wait_selector,
@@ -320,6 +354,9 @@ class WebDocumentSource:
                     return body.decode(encoding, errors="replace"), current
             logger.warning(f"[web-source] Too many redirects on {url}")
         except (httpx.HTTPError, SsrfError, LookupError) as exc:
+            if isinstance(exc, httpx.HTTPStatusError):
+                if exc.response.status_code in (404, 410):
+                    self._gone.add(url)
             logger.warning(f"[web-source] HTTP failed on {url}: {exc}")
         return None
 
@@ -359,6 +396,7 @@ class WebDocumentSource:
                 yield page
             except Exception as exc:  # pragma: no cover
                 logger.warning(f"[web-source] Playwright not available: {exc}")
+                self.listing.mark_incomplete("the browser did not start")
                 yield None
             finally:
                 if context:
@@ -427,34 +465,6 @@ class WebDocumentSource:
     def _normalize_domain(self, domain: str) -> str:
         """Normalize a domain name."""
         return domain.lower().removeprefix("www.")
-
-    def _build_metadata(
-        self,
-        seed_url: str,
-        final_url: str,
-        title: str,
-        lang: str | None,
-        depth: int,
-    ) -> dict[str, str]:
-        """Build document metadata."""
-        parsed = urlparse(final_url)
-        timestamp = (
-            datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
-        )
-        metadata: dict[str, str] = {
-            "origin": "web",
-            "source": final_url,
-            "seed": seed_url,
-            "site": parsed.netloc,
-            "doc_type": "web",
-            "depth": str(depth),
-            "fetched_at": timestamp,
-        }
-        if title:
-            metadata["title"] = title
-        if lang:
-            metadata["language"] = lang
-        return metadata
 
 
 def _create_web_source():

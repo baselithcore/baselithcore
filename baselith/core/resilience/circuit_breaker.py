@@ -7,6 +7,7 @@ isolating faulty dependencies and allowing them to recover through
 monitored state transitions (Closed -> Open -> Half-Open).
 """
 
+import asyncio
 import contextlib
 import inspect
 import threading
@@ -91,6 +92,10 @@ class CircuitBreaker:
         self._state = CircuitState.CLOSED
         self._stats = CircuitStats()
         self._half_open_attempts = 0
+        # Which round of probes the slots belong to, and when the last one was
+        # taken: see ``_maybe_half_open`` and ``_release_probe``.
+        self._half_open_round = 0
+        self._last_probe_time = 0.0
         # Single lock guards every state mutation. All critical sections are
         # synchronous (no awaits held), so the same threading.Lock is safe for
         # both sync and async call paths and gives them genuine mutual
@@ -104,14 +109,25 @@ class CircuitBreaker:
         caller past the timeout flips state and resets the probe counter, so
         ``half_open_max`` is honoured under concurrency instead of every
         waiting caller resetting it and stampeding the recovering service.
+
+        A half-open circuit whose probes are all still unanswered after
+        another ``reset_timeout`` (a stream whose consumer stopped reading)
+        starts a new round, so no held probe can keep the circuit shut.
         """
-        if self._state != CircuitState.OPEN:
-            return
-        elapsed = time.time() - self._stats.last_failure_time
-        if elapsed >= self.reset_timeout:
+        now = time.time()
+        if self._state == CircuitState.OPEN:
+            if now - self._stats.last_failure_time < self.reset_timeout:
+                return
             logger.info(f"Circuit {self.name}: OPEN -> HALF_OPEN")
             self._state = CircuitState.HALF_OPEN
-            self._half_open_attempts = 0
+        elif (
+            self._state != CircuitState.HALF_OPEN
+            or self._half_open_attempts < self.half_open_max
+            or now - self._last_probe_time < self.reset_timeout
+        ):
+            return
+        self._half_open_attempts = 0
+        self._half_open_round += 1
 
     @property
     def state(self) -> CircuitState:
@@ -137,7 +153,32 @@ class CircuitBreaker:
                 logger.info(f"Circuit {self.name}: HALF_OPEN -> CLOSED")
                 self._state = CircuitState.CLOSED
 
-    def _record_failure(self, exc: BaseException) -> None:
+    def _record_exception(self, exc: BaseException, probe: int | None) -> None:
+        """Settle a guarded call that raised *exc*.
+
+        A failure of the dependency is any ``Exception``, or a cancellation
+        that comes from the dependency's own time limit
+        (:func:`~baselith.core.resilience.dependency_timeout.dependency_timeout`).
+        Anything else (the caller cancelled, closed the stream or interrupted
+        the process) ended the call without an answer and is not counted.
+
+        Args:
+            exc: What the call raised.
+            probe: The half-open round whose slot the call holds, if any.
+        """
+        failed = isinstance(exc, Exception)
+        if isinstance(exc, asyncio.CancelledError):
+            from baselith.core.resilience.dependency_timeout import (
+                dependency_timed_out,
+            )
+
+            failed = dependency_timed_out()
+        if failed:
+            self._record_failure(exc, probe)
+        else:
+            self._release_probe(probe)
+
+    def _record_failure(self, exc: BaseException, probe: int | None = None) -> None:
         """Record failed call.
 
         An exception that marks itself ``breaker_neutral`` is not a failure of
@@ -146,10 +187,10 @@ class CircuitBreaker:
         let one caller's bad request open the breaker for every caller — five
         rejected schemas from one page took a healthy LLM provider out for the
         whole deployment. It is not a sign of health either, so it is
-        invisible to the breaker (see :meth:`_record_neutral`).
+        invisible to the breaker (see :meth:`_release_probe`).
         """
         if getattr(exc, "breaker_neutral", False):
-            self._record_neutral()
+            self._release_probe(probe)
             return
         with self._sync_lock:
             self._stats.failures += 1
@@ -164,23 +205,30 @@ class CircuitBreaker:
                 logger.warning(f"Circuit {self.name}: HALF_OPEN -> OPEN")
                 self._state = CircuitState.OPEN
 
-    def _record_neutral(self) -> None:
-        """A call the dependency answered with "no": neither failure nor health.
+    def _release_probe(self, probe: int | None) -> None:
+        """A call that settled nothing: neither failure nor health.
 
-        An answer to one request proves nothing about the others — a
-        validation layer in front of a degraded backend rejects a malformed
-        payload as fast as ever — and the caller chose that input. So it must
-        not clear the failure streak (one caller sending bad requests would
-        keep a degraded provider's breaker shut for everybody), nor close a
-        half-open circuit on a probe that never reached the model.
+        Either the dependency answered "no" to this one request, or the caller
+        left before it answered. An answer to one request proves nothing about
+        the others — a validation layer in front of a degraded backend rejects
+        a malformed payload as fast as ever — and the caller chose that input.
+        So it must not clear the failure streak (one caller sending bad
+        requests would keep a degraded provider's breaker shut for everybody),
+        nor close a half-open circuit on a probe that never reached the model.
 
         In HALF_OPEN the probe slot taken at admission is handed back, so a
-        real call decides whether the dependency recovered. Keeping it would
-        strand the circuit: slots are only replenished on leaving OPEN, so a
-        half-open circuit with none left rejects every call indefinitely.
+        real call decides whether the dependency recovered. Only the call that
+        took a slot in the current round returns one: a call admitted while
+        the circuit was closed holds none.
         """
+        if probe is None:
+            return
         with self._sync_lock:
-            if self._state == CircuitState.HALF_OPEN and self._half_open_attempts > 0:
+            if (
+                self._state == CircuitState.HALF_OPEN
+                and probe == self._half_open_round
+                and self._half_open_attempts > 0
+            ):
                 self._half_open_attempts -= 1
 
     def __call__(self, func: Callable[..., T]) -> Callable[..., Any]:
@@ -195,23 +243,22 @@ class CircuitBreaker:
             async def async_gen_wrapper(*args: Any, **kwargs: Any) -> Any:
                 """Async-generator execution wrapper."""
                 with self._sync_lock:
-                    self._check_state()
-                # ``aclosing``: a caller that stops early closes this wrapper,
-                # and the stream it wraps must be closed with it. Left to the
-                # garbage collector, the provider's HTTP response stayed open
-                # (and its connection out of the pool) until some later turn
-                # of the loop.
-                async with contextlib.aclosing(func(*args, **kwargs)) as stream:
-                    try:
+                    probe = self._check_state()
+                try:
+                    # ``aclosing``: a caller that stops early closes this
+                    # wrapper, and the stream it wraps must be closed with it.
+                    # Left to the garbage collector, the provider's HTTP
+                    # response stayed open (and its connection out of the
+                    # pool) until some later turn of the loop.
+                    async with contextlib.aclosing(func(*args, **kwargs)) as stream:
                         async for item in stream:
                             yield item
-                    except Exception as e:
-                        self._record_failure(e)
-                        raise
-                    else:
-                        # Only a fully consumed stream counts as a success; an
-                        # abandoned stream (GeneratorExit) records nothing.
-                        self._record_success()
+                except BaseException as e:
+                    self._record_exception(e, probe)
+                    raise
+                # Only a fully consumed stream counts as a success; one closed
+                # early (GeneratorExit) only gives its probe slot back.
+                self._record_success()
 
             return async_gen_wrapper
 
@@ -231,8 +278,13 @@ class CircuitBreaker:
 
         return wrapper
 
-    def _check_state(self) -> None:
-        """Check circuit state and raise if not callable. Must be called under ``_sync_lock``."""
+    def _check_state(self) -> int | None:
+        """Admit a call or raise. Must be called under ``_sync_lock``.
+
+        Returns:
+            The half-open round whose probe slot the call now holds, or
+            ``None`` when the circuit is closed and no slot is involved.
+        """
         self._maybe_half_open()
         if self._state == CircuitState.OPEN:
             raise CircuitBreakerError(f"Circuit {self.name} is OPEN")
@@ -240,17 +292,20 @@ class CircuitBreaker:
             if self._half_open_attempts >= self.half_open_max:
                 raise CircuitBreakerError(f"Circuit {self.name} half-open limit")
             self._half_open_attempts += 1
+            self._last_probe_time = time.time()
+            return self._half_open_round
+        return None
 
     def call(self, func: Callable[..., T], *args: Any, **kwargs: Any) -> T:
         """Execute function with circuit breaker protection."""
         with self._sync_lock:
-            self._check_state()
+            probe = self._check_state()
         try:
             result = func(*args, **kwargs)
             self._record_success()
             return result
-        except Exception as e:
-            self._record_failure(e)
+        except BaseException as e:
+            self._record_exception(e, probe)
             raise
 
     async def async_call(
@@ -262,13 +317,13 @@ class CircuitBreaker:
         """Execute async function with circuit breaker protection."""
         # Brief synchronous critical section — never held across the await below.
         with self._sync_lock:
-            self._check_state()
+            probe = self._check_state()
         try:
             result = await func(*args, **kwargs)
             self._record_success()
             return result
-        except Exception as e:
-            self._record_failure(e)
+        except BaseException as e:
+            self._record_exception(e, probe)
             raise
 
     def __enter__(self) -> "CircuitBreaker":
@@ -285,8 +340,9 @@ class CircuitBreaker:
     ) -> Literal[False]:
         """Context manager exit."""
         if exc_type is not None:
-            self._record_failure(
-                exc_val if exc_val is not None else Exception("Unknown circuit error")
+            self._record_exception(
+                exc_val if exc_val is not None else Exception("Unknown circuit error"),
+                None,  # the context-manager form takes no probe slot
             )
         else:
             self._record_success()
@@ -306,8 +362,9 @@ class CircuitBreaker:
     ) -> Literal[False]:
         """Async context manager exit."""
         if exc_type is not None:
-            self._record_failure(
-                exc_val if exc_val is not None else Exception("Unknown circuit error")
+            self._record_exception(
+                exc_val if exc_val is not None else Exception("Unknown circuit error"),
+                None,  # the context-manager form takes no probe slot
             )
         else:
             self._record_success()

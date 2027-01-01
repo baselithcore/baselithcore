@@ -170,11 +170,6 @@ ocr = [
   "Pillow==13.0.0",
   "pytesseract>=0.3.13",
 ]
-mineru = [
-  # Primary OCR backend (heavy: pulls torch/transformers/onnxruntime).
-  # Pinned <4: we depend on the mineru.cli.common.do_parse API surface.
-  "mineru[pipeline]>=3.4.4,<4",
-]
 web = [
   "beautifulsoup4>=4.14.2",
   # >=2.8.4: CVE-2026-49477 (ReDoS) + CVE-2026-49476 (memory exhaustion) in
@@ -364,16 +359,6 @@ constraint-dependencies = [
   # CVE-2026-102991: TemplateLookup path traversal via a drive-letter URI
   # (Windows). Transitive via alembic, which renders migration templates.
   "mako>=1.4.2",
-]
-# `mineru[pipeline]` caps transformers at <5.0.0, while `huggingface` requires
-# >=5.3.0 (CVE-2026-4372 RCE). The two extras are genuinely incompatible — they
-# are separate opt-in capability groups, never installed together — so declare
-# the conflict instead of relaxing the security pin.
-conflicts = [
-  [
-    { extra = "huggingface" },
-    { extra = "mineru" },
-  ],
 ]
 
 # The `baselith init` starters live in `templates/`, outside every package, so

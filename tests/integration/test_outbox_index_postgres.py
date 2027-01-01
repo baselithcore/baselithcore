@@ -47,7 +47,7 @@ def test_the_outbox_statements_are_served_by_the_partial_indexes(
             rows = conn.execute(f"EXPLAIN {statement}", params)
             return "\n".join(row[0] for row in rows)
 
-        assert "ix_webhook_outbox_dead" in plan(_PURGE_DEAD, (30 * 86400, 100))
+        assert "ix_webhook_outbox_dead" in plan(_PURGE_DEAD, (30 * 86400, [], 100))
         # The gauge repeats for ever, so it runs prepared: planned without values.
         conn.execute("SET plan_cache_mode = force_generic_plan")
         assert "ix_webhook_outbox_due" in plan(_COUNT[OutboxState.PENDING])

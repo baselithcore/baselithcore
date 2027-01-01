@@ -12,6 +12,11 @@ from pathlib import Path
 from typing import Any
 
 from baselith.core.config import get_app_config
+from baselith.core.context import (
+    reset_tenant_context,
+    set_tenant_context,
+    tenant_is_bound,
+)
 from baselith.core.observability.logging import get_logger
 from baselith.core.services.indexing import get_indexing_service
 
@@ -171,12 +176,23 @@ class IndexBootstrapper:
         """
         Internal execution logic for the bootstrap task.
 
+        A run nobody asked for (start-up) has no tenant bound, and strict
+        isolation rightly refuses to write a document for nobody: it runs for
+        the platform tenant, the one whose credentials reach the indexing
+        routes, so start-up and ``POST /reindex`` maintain the same index.
+
         Args:
             mode: The type of operation to perform ('full' or 'incremental').
         """
         incremental = mode != "full"
         logger.info("[index] bootstrap task started (%s)", mode)
+        token = None
         try:
+            if not tenant_is_bound():
+                from baselith.core.config.platform_tenant import get_platform_config
+
+                token = set_tenant_context(get_platform_config().platform_tenant_id)
+
             # Assicura che i constraint del grafo siano attivi
             from baselith.core.graph import graph_db
 
@@ -186,7 +202,10 @@ class IndexBootstrapper:
             stats = await get_indexing_service().index_documents(
                 incremental=incremental
             )
-            self._last_new_documents = getattr(stats, "new_documents", None)
+            self._last_new_documents = stats.new_documents
+            # Reported like an error, but the run did finish: the next one is
+            # incremental and picks up what is missing.
+            self._last_error = stats.problem()
             if mode == "full":
                 self._mark_bootstrapped()
             self._last_completed_mode = mode
@@ -195,6 +214,8 @@ class IndexBootstrapper:
             self._last_error = str(exc)
             logger.exception("[index] bootstrap task failed (%s): %s", mode, exc)
         finally:
+            if token is not None:
+                reset_tenant_context(token)
             self._current_mode = None
             async with self._lock:
                 self._task = None

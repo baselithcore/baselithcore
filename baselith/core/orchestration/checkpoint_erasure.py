@@ -33,6 +33,7 @@ from baselith.core.observability.logging import get_logger
 logger = get_logger(__name__)
 
 __all__ = [
+    "RUN_IS_NOT_HELD",
     "SUBJECT_PATHS",
     "document_subjects",
     "erase_ledger_rows",
@@ -55,6 +56,21 @@ _FIND = (
     "SELECT run_id FROM agent_checkpoints WHERE tenant_id = %s AND ("
     "data #>> '{inputs,_principal,user_id}' = %s OR data #>> '{inputs,user_id}' = %s)"
 )
+#: Whether the run ``c`` may be deleted under the holds of ``held_keys()``
+#: (:mod:`baselith.core.privacy.holds`), bound twice. A run that names nobody has
+#: the key of its tenant alone. The first test spares reading the document of a run
+#: whose tenant has no hold.
+RUN_IS_NOT_HELD = """(
+    NOT (c.tenant_id || chr(31) = ANY(%s))
+    OR NOT (ARRAY[
+        c.tenant_id || chr(31) || COALESCE(
+            NULLIF(c.data #>> '{inputs,_principal,user_id}', ''),
+            c.data #>> '{inputs,user_id}', ''),
+        c.tenant_id || chr(31) || COALESCE(
+            NULLIF(c.data #>> '{inputs,user_id}', ''),
+            c.data #>> '{inputs,_principal,user_id}', '')
+    ] && %s::text[])
+)"""
 # Keyed by run id alone: it is the primary key of the live row, so a history row
 # of the same id is the same run whichever tenant column an older replica gave it.
 _DELETE_HISTORY = "DELETE FROM agent_checkpoint_history WHERE run_id = ANY(%s)"

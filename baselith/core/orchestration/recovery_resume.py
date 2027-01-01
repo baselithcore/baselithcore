@@ -2,7 +2,7 @@
 
 Split out of :mod:`baselith.core.orchestration.recovery` for the module size cap.
 
-Two rules keep a resumed run from coming back forever:
+Three rules keep a resumed run from coming back forever:
 
 * **A catalog workflow run is not a chat query.** Its checkpoint (intent
   ``workflow:<id>``, the JSON input as ``query``) is handed to the workflow
@@ -17,6 +17,10 @@ Two rules keep a resumed run from coming back forever:
   re-entered by every later sweep. A workflow run whose resume left its
   checkpoint ``running`` (the workflow no longer checkpoints) is failed the
   same way.
+* **A run that never advances is given up.** A run that takes its process down
+  returns nothing to judge, so each re-entry is counted beforehand, and past the
+  limit the run is failed
+  (:mod:`~baselith.core.orchestration.recovery_attempts`).
 """
 
 from __future__ import annotations
@@ -37,6 +41,11 @@ from baselith.core.orchestration.checkpoint_errors import (
 )
 from baselith.core.orchestration.checkpoint_lease import lease_is_live, was_yielded
 from baselith.core.orchestration.checkpoint_projection import RunState
+from baselith.core.orchestration.recovery_attempts import (
+    ResumeClaim,
+    claim_for_resume,
+    close_exhausted,
+)
 from baselith.core.orchestration.run_completion import notify_resumed_completion
 
 logger = get_logger(__name__)
@@ -122,32 +131,47 @@ def _workflow_intent_prefix() -> str:
     return INTENT_PREFIX
 
 
+def _workflow_service() -> Any | None:
+    from baselith.core.workflows.service import get_workflow_service
+
+    return get_workflow_service()
+
+
+async def _without_workflow_service(
+    store: CheckpointStore, run_id: str
+) -> tuple[str, str | None]:
+    """The outcome of a workflow run in a process that runs no workflows."""
+    from baselith.core.config.workflows import get_workflows_config
+
+    if get_workflows_config().enabled:
+        # Enabled but not started yet (boot order): the next sweep has it.
+        return "skipped", None
+    error = await _fail_if_unfinished(
+        store,
+        run_id,
+        "a workflow run cannot resume: WORKFLOWS_ENABLED is off in this process",
+    )
+    return ("failed", error) if error else ("skipped", None)
+
+
 async def _resume_workflow_run(
-    store: CheckpointStore, checkpoint: Any, run_id: str
+    service: Any, store: CheckpointStore, claim: ResumeClaim, run_id: str
 ) -> tuple[str, str | None]:
     """Hand a catalog workflow run to the workflow runtime's resume path."""
-    from baselith.core.config.workflows import get_workflows_config
     from baselith.core.workflows.runtime import (
         RuntimeBusyError,
         UnknownRunError,
         UnknownWorkflowError,
     )
-    from baselith.core.workflows.service import get_workflow_service
 
-    service = get_workflow_service()
-    if service is None:
-        if get_workflows_config().enabled:
-            # Enabled but not started yet (boot order): the next sweep has it.
-            return "skipped", None
-        error = await _fail_if_unfinished(
-            store,
-            run_id,
-            "a workflow run cannot resume: WORKFLOWS_ENABLED is off in this process",
-        )
-        return ("failed", error) if error else ("skipped", None)
     try:
-        with _as_tenant(checkpoint):
-            record = await service.runtime.resume(run_id)
+        async with claim.attempt():
+            try:
+                with _as_tenant(claim.checkpoint):
+                    record = await service.runtime.resume(run_id)
+            except (RuntimeBusyError, UnknownRunError):
+                await claim.cancel()  # refused at the door: nothing was re-entered
+                raise
     except (CheckpointLeaseHeldError, RuntimeBusyError, UnknownRunError):
         # Claimed elsewhere, no free run slot, or gone: the next sweep decides.
         return "skipped", None
@@ -203,8 +227,14 @@ async def resume_one(
     store: CheckpointStore,
     run_id: str,
     state: RunState | None = None,
+    *,
+    max_attempts: int = 0,
 ) -> tuple[str, str | None]:
-    """Re-enter one run; ``(outcome, error)`` with outcome resumed/skipped/failed."""
+    """Re-enter one run; ``(outcome, error)`` with outcome resumed/skipped/failed.
+
+    With ``max_attempts``, a run already re-entered that often since its last
+    completed step is failed instead (``0``: no limit, nothing is counted).
+    """
     from baselith.core.db.connection import system_tenant_scope
 
     # The full document is read only for a run that is really going to resume
@@ -222,9 +252,19 @@ async def resume_one(
         or lease_is_live(checkpoint)
     ):
         return "skipped", None
-    if (checkpoint.intent or "").startswith(_workflow_intent_prefix()):
-        return await _resume_workflow_run(store, checkpoint, run_id)
+    is_workflow = (checkpoint.intent or "").startswith(_workflow_intent_prefix())
+    service = _workflow_service() if is_workflow else None
+    if is_workflow and service is None:
+        return await _without_workflow_service(store, run_id)
     try:
+        claim = await claim_for_resume(store, checkpoint, max_attempts)
+        if claim is None:
+            return "skipped", None
+        if claim.owner is not None and claim.checkpoint.resume_attempts > max_attempts:
+            error = await close_exhausted(claim, max_attempts)
+            return ("failed", error) if error else ("skipped", None)
+        if is_workflow:
+            return await _resume_workflow_run(service, store, claim, run_id)
         # Re-enter under the run's *own* tenant. Without this the
         # resumed run inherited whatever ambient tenant the boot sweep
         # carried, so the orchestrator's tenant-isolation guard either
@@ -232,14 +272,16 @@ async def resume_one(
         # run outright. Both the ambient contextvar (read by storage /
         # memory / plugin seams) and the explicit context entry are
         # set, because the guard compares the two.
-        result = await _process_as_tenant(orchestrator, checkpoint, run_id)
-        # No handler for the intent, or the input guard refused the query: the
-        # run came back as an error without ending, so end it here rather than
-        # let every later sweep re-enter it.
-        reason = _error_reason(result)
-        error = await _fail_if_unfinished(store, run_id, reason) if reason else None
+        async with claim.attempt():
+            result = await _process_as_tenant(orchestrator, checkpoint, run_id)
+        # An error result normally ended the run already. The input guard
+        # refuses a query before the run is opened: end it here rather than let
+        # every later sweep re-enter it.
+        error = _error_reason(result)
         if error is None:
             logger.info("recovery_resumed run=%s", run_id)
+        else:
+            await _fail_if_unfinished(store, run_id, error)
         # A queued job's poller and webhook subscribers learn the
         # outcome as if the job itself had finished the run.
         await notify_resumed_completion(checkpoint, result)

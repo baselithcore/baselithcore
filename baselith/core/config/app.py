@@ -166,6 +166,11 @@ class AppConfig(AliasedSettings):
     sentry_profiles_sample_rate: float = Field(
         default=0.0, alias="SENTRY_PROFILES_SAMPLE_RATE", ge=0.0, le=1.0
     )
+    # Send the text around a failure to Sentry: exception messages, log lines, local
+    # variables, URLs. It holds prompts, tool arguments and tool results, and only
+    # credentials and e-mail addresses are masked in it. Off: Sentry gets where and
+    # what failed (exception class, file, line, route), and the log holds the rest.
+    sentry_send_content: bool = Field(default=False, alias="SENTRY_SEND_CONTENT")
 
     # === Readiness probe (/health/ready) ===
     health_ready_probe_timeout: float = Field(
@@ -255,14 +260,16 @@ class AppConfig(AliasedSettings):
         default=True,
         validation_alias=AliasChoices("COST_CONTROL_ENABLED", "LLM_BUDGET_ENABLED"),
     )
-    # Global cap on tokens per agent run to prevent infinite loops/runaway costs.
-    agent_max_tokens: int = Field(
-        default=10000,
+    # A second token cap next to the loop's own. Unset (the default) leaves one
+    # authority, ORCHESTRATOR_LOOP_MAX_TOKENS.
+    agent_max_tokens: int | None = Field(
+        default=None,
         validation_alias=AliasChoices("AGENT_MAX_TOKENS", "LLM_BUDGET_MAX_TOKENS"),
         ge=100,
         description=(
-            "Per-agent-run runaway cap, not a monthly budget: one chat run that "
-            "burns more than this is aborted by CostControlMiddleware."
+            "Deprecated, removed in 2.0: use ORCHESTRATOR_LOOP_MAX_TOKENS, the "
+            "one token cap of a request. While set it is enforced next to it, so "
+            "the lower of the two stops the run. Unset: no second cap."
         ),
     )
 
@@ -358,6 +365,13 @@ class AppConfig(AliasedSettings):
     # its terminal ``event: done`` frame rather than dropped mid-token.
     chat_stream_timeout_seconds: float = Field(
         default=300.0, alias="CHAT_STREAM_TIMEOUT_SECONDS", gt=0
+    )
+    # A failed run answers ``POST /chat`` with an error status (429 budget, 503
+    # provider, 500 anything else) and ends ``/chat/stream`` with an ``event:
+    # error`` frame. Off: 200 with the failure notice as the answer, told apart
+    # by the body's ``error`` and ``error_code``. On by default from 2.0.
+    chat_error_status_codes: bool = Field(
+        default=False, alias="CHAT_ERROR_STATUS_CODES"
     )
     # Silence budget of an HTTP SSE stream (``/chat/stream``,
     # ``/runs/{id}/events``): after this long without an event a

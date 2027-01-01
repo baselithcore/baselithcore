@@ -127,6 +127,15 @@ class TestRetrieveDocuments:
         assert kwargs["query_filter"] is None and kwargs["limit"] == 1
         assert state.hits[-1] is extra
 
+    @pytest.mark.parametrize("found", [True, False])
+    async def test_fallback_when_another_process_indexed(self, stores, found):
+        """No registry here, yet a hit proves the tenant has documents."""
+        stores.indexing.indexed_documents = {}
+        hits = [_hit("d1")] if found else []
+        pipeline = RetrievalPipeline(_service(), search_fn=AsyncMock(return_value=hits))
+        await pipeline.retrieve_documents(_state())
+        assert stores.vector_store.query_points_groups.await_count == int(found)
+
 
 def test_limit_chunks_per_doc_keeps_unkeyed_hits():
     hits = [_hit("a"), _hit("a"), _hit("a"), _hit(None), _hit(None), _hit("b")]
@@ -270,6 +279,14 @@ class TestScoreDocuments:
             scoring_stores.query_points_groups.call_args.kwargs["query_filter"] is None
         )
         assert state.ranked_hits[-1] == (extra, 0.0)
+
+    async def test_fallback_when_another_process_indexed(self, scoring_stores):
+        scoring.get_indexing_service().indexed_documents = {}
+        a = _hit("a")
+        state = _state()
+        state.hits = [a]
+        await _scoring_pipeline([(a, 0.4)]).score_documents(state)
+        scoring_stores.query_points_groups.assert_awaited_once()
 
     async def test_fallback_failure_is_absorbed(self, scoring_stores):
         scoring_stores.query_points_groups.side_effect = RuntimeError("down")

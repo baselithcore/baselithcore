@@ -43,6 +43,7 @@ baselith --format json <command>  # Global output formatting
 │   INFRASTRUCTURE            db              Manage database systems                          │
 │                             cache           Manage Redis cache                               │
 │                             queue           Manage task queues                               │
+│                             ledger          List and settle tool calls with unknown outcome   │
 │                             vectorstore     Manage vector store collections                  │
 │                             plugin-updater  Run and operate the one-click plugin updater     │
 │   QUALITY & TESTS           test            Run test suite                                   │
@@ -1258,6 +1259,11 @@ upgrade, so it cannot race an app worker onto the same DDL. It is the explicit c
 `DB_MIGRATIONS_ON_STARTUP`: set that to `false` and run this at deploy time for
 a startup that cannot race two processes onto the same schema.
 
+On a database that a later release has already migrated (the code was rolled
+back) the command applies nothing, logs `database_schema_newer_than_package` and
+exits 0. A revision that is neither packaged nor a later one exits 1. See the
+[rollback runbook](../advanced/runbooks.md#rolling-back-a-release).
+
 ---
 
 ## Config
@@ -1518,6 +1524,11 @@ baselith queue worker --concurrency 4
   unexpectedly, with exponential backoff (1 s doubling to 60 s; a child that
   ran for a minute restarts at once).
 
+A worker logs like the API (the configured level and format, secrets masked), and it
+refuses to start where the API would: without the audit key its configuration requires, or
+with a gap under a strict compliance profile. It also loads the enabled plugins. See
+[Task queue › What a worker sets up](../core-modules/task-queue.md#what-a-worker-sets-up).
+
 Workers started this way are tenant-aware (they restore `tenant_id`/`user_id`
 context before running a job), record terminal failures to the dead-letter
 queue, and **run RQ's scheduler**.
@@ -1542,6 +1553,43 @@ queue, and **run RQ's scheduler**.
     <job function>`. The CLI detects the mismatch at start-up and re-execs
     itself with the checkout first on `PYTHONPATH`, printing one line to
     stderr. Set `BASELITH_CLI_NO_REEXEC=1` to keep the installed copy.
+
+---
+
+## Tool ledger
+
+### `ledger` - Settle calls with no known outcome
+
+A tool call with effects whose answer was lost (a time limit, a broken connection, a
+process that stopped) is recorded as `unknown` and never repeated. These two commands are
+how a person settles it. They need the durable ledger: Postgres on, and
+`ORCHESTRATOR_TOOL_LEDGER` at `auto` or `postgres`.
+
+```bash
+baselith ledger list
+baselith ledger list --older-than 600 --status in_flight
+baselith --format json ledger list
+```
+
+| Option of `list` | Meaning |
+|---|---|
+| `--run ID` | Only the calls of this run |
+| `--status unknown` or `in_flight` | Only this state. An `in_flight` call may still be running, or its process may have died |
+| `--older-than SECONDS` | Leave out calls touched more recently |
+| `--limit N` | Most calls to show (default 50) |
+
+Check in the other system what happened, then record it:
+
+```bash
+baselith ledger resolve 3fa9c1d2 --happened --result '{"charge": "ch_123"}' --note "seen in the bank"
+baselith ledger resolve 3fa9c1d2 --did-not-happen
+```
+
+The key can be shortened to its first 8 characters or more. After `--happened`, a later
+attempt of the run gets `--result` (JSON or plain text) instead of repeating the call; after
+`--did-not-happen` it may make the call. The name of the system user and the note are kept
+with the call and written to the log. The exit code is `1` when the key does not name
+exactly one open call.
 
 ---
 

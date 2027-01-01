@@ -290,11 +290,16 @@ def _class_names(exc: BaseException) -> frozenset[str]:
 
 
 def _status_code(exc: BaseException) -> int | None:
-    """The upstream HTTP status carried by *exc*, when it is a real int."""
-    status: Any = getattr(exc, "status_code", None)
-    if isinstance(status, bool) or not isinstance(status, int):
-        return None
-    return status
+    """The upstream HTTP status carried by *exc*, when it is a real int.
+
+    On the exception itself (the vendor SDKs), else on its ``response`` (httpx
+    and the clients built on its errors).
+    """
+    for carrier in (exc, getattr(exc, "response", None)):
+        status: Any = getattr(carrier, "status_code", None)
+        if isinstance(status, int) and not isinstance(status, bool):
+            return status
+    return None
 
 
 #: The status each Anthropic error type stands for. An error that ends a stream
@@ -343,7 +348,12 @@ def safe_error_text(exc: BaseException) -> str:
 
 
 def map_provider_exception(
-    exc: BaseException, *, provider: str, action: str = "", redact: bool = False
+    exc: BaseException,
+    *,
+    provider: str,
+    action: str = "",
+    redact: bool = False,
+    endpoint: str = "",
 ) -> LLMProviderError:
     """Translate an SDK exception into this package's neutral taxonomy.
 
@@ -354,6 +364,8 @@ def map_provider_exception(
         action: Optional qualifier for the message (``"streaming"``).
         redact: Describe the failure by type and status only
             (:func:`safe_error_text`), never by the SDK's message.
+        endpoint: The server that was called, for the message. Worth naming
+            where a wrong address is a common cause (a self-hosted server).
 
     Returns:
         LLMProviderError: The most specific neutral class the exception maps
@@ -366,7 +378,8 @@ def map_provider_exception(
 
     label = f"{provider} {action}".strip()
     detail = safe_error_text(exc) if redact else describe_exception(exc)
-    message = f"{label} error: {detail}"
+    where = f" against {endpoint}" if endpoint else ""
+    message = f"{label} error{where}: {detail}"
     names = _class_names(exc)
 
     # Timeout before connection: both SDKs nest APITimeoutError under
@@ -375,7 +388,9 @@ def map_provider_exception(
     # classes come through (``TimeoutException`` under ``TransportError``).
     if names & {"APITimeoutError", "TimeoutException"} or isinstance(exc, TimeoutError):
         return LLMTimeoutError(message)
-    if names & {"APIConnectionError", "TransportError"}:
+    if names & {"APIConnectionError", "TransportError"} or isinstance(
+        exc, ConnectionError
+    ):
         return LLMConnectionError(message)
 
     status = _status_code(exc)

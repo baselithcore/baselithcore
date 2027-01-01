@@ -32,6 +32,12 @@ policies this repository never wrote; and even on core's own tables a policy
 reading ``… AND kind <> 'system'`` or a split ``FOR SELECT`` / ``FOR DELETE``
 pair satisfies a substring test while the ``DELETE`` still removes nothing.
 Counting observes the outcome rather than guessing at it from the schema.
+
+**A destruction hold stops the whole purge.** Most tables have no column for the
+person a hold is about, and a tenant half erased around one person is not what was
+asked for. So while the tenant has any hold
+(:mod:`baselith.core.privacy.holds`), or when the holds cannot be read, nothing is
+deleted and :class:`TenantPurgeHeldError` says so.
 """
 
 from __future__ import annotations
@@ -48,6 +54,7 @@ logger = get_logger(__name__)
 
 __all__ = [
     "TenantPurgeBlockedError",
+    "TenantPurgeHeldError",
     "TenantPurgeResult",
     "assert_purge_visible",
     "purge_tenant_data",
@@ -91,6 +98,19 @@ class TenantPurgeBlockedError(RuntimeError):
         self.purged: dict[str, int] = dict(purged or {})
         self.pending: list[str] = list(pending or [])
         self.unreachable: dict[str, str] = dict(unreachable or {})
+
+
+class TenantPurgeHeldError(TenantPurgeBlockedError):
+    """A destruction hold covers the tenant, or the holds could not be read.
+
+    Nothing was deleted: ``purged`` is empty and ``pending`` names everything. Run
+    the purge again once the holds are released.
+
+    Attributes:
+        hold_ids: The holds found, empty when they could not be read.
+    """
+
+    hold_ids: tuple[str, ...] = ()
 
 
 class TenantPurgeResult(dict[str, int]):
@@ -232,6 +252,28 @@ def _unreachable_stores() -> dict[str, str]:
         }
 
 
+async def _refuse_while_held(tenant_id: str, *, include_stores: bool) -> None:
+    """Raise :class:`TenantPurgeHeldError` unless nothing of the tenant is held."""
+    from baselith.core.privacy.holds import active_holds
+
+    report = await active_holds(tenant_id=tenant_id)
+    if not report.holds and not report.unavailable:
+        return
+    if report.unavailable:
+        reason = "its destruction holds could not be read"
+    else:
+        reason = f"it has destruction holds ({', '.join(report.hold_ids)})"
+    logger.error("Tenant %s not purged, nothing deleted: %s", tenant_id, reason)
+    pending = await tenant_scoped_tables()
+    error = TenantPurgeHeldError(
+        f"Tenant '{tenant_id}' was not purged and nothing was deleted: {reason}.",
+        pending=[*pending, "vectorstore"] if include_stores else pending,
+        unreachable=_unreachable_stores(),
+    )
+    error.hold_ids = report.hold_ids
+    raise error
+
+
 async def purge_tenant_data(
     tenant_id: str, *, include_stores: bool = True
 ) -> TenantPurgeResult:
@@ -257,6 +299,8 @@ async def purge_tenant_data(
     identity a deployment grants the privileges this work needs.
 
     Raises:
+        TenantPurgeHeldError: The tenant has a destruction hold, or the holds
+            could not be read. Checked first: nothing was deleted.
         TenantPurgeBlockedError: A table held rows the tenant itself can see and
             the delete removed none of them, so the reported ``0`` would be an
             erasure that did not happen (see :func:`assert_purge_visible`). The
@@ -265,6 +309,7 @@ async def purge_tenant_data(
             caller can report what happened rather than a bare failure. Fix the
             policy and re-run: every delete here is idempotent.
     """
+    await _refuse_while_held(tenant_id, include_stores=include_stores)
     deleted: dict[str, int] = {}
     unreachable = _unreachable_stores()
     verify = _rls_enabled()

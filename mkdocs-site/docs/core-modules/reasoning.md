@@ -146,6 +146,10 @@ The `ReActAgent` implements the **Thought/Action/Observation** loop. It allows t
     `TOT_ANSWER_SYNTHESIS=false`). A resumed run replays the search from its
     checkpoint and writes the answer again: one call, no side effect.
 
+    When the first expansion fails (the model is unreachable, or proposes nothing)
+    `solve` raises `SearchFailedError` and the run ends as failed. Before, the search
+    returned its root, so the user read their own question back as the answer.
+
 ### Tree-of-Thoughts answer
 
 The prompt is the packaged catalog entry `tot_answer`
@@ -192,7 +196,10 @@ print(result.final_answer)
     the loop just stops waiting). `tool_retries` re-attempts **transient**
     failures (`ConnectionError`/`OSError`) with exponential backoff
     (`retry_backoff`, doubled per attempt); timeouts and other exceptions are
-    never retried. The orchestrated path (`ReasoningHandler`, strategy
+    never retried. Only a tool that may be repeated is retried: `read_only`, or
+    declared `ToolDefinition(..., idempotent=True)`. A tool with effects whose answer was
+    lost is recorded as `unknown` and not called again (see
+    [When the answer is lost](orchestration.md#when-the-answer-is-lost)). The orchestrated path (`ReasoningHandler`, strategy
     `"react"`) defaults to `tool_timeout=120.0`/`tool_retries=1`, overridable
     per request via `context["tool_timeout"]` / `context["tool_retries"]`.
 

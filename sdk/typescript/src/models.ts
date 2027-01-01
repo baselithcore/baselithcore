@@ -16,6 +16,10 @@ export interface ChatRequest {
  * `awaiting_approval` is true, `run_id` names the run to decide and resume
  * (`decideApproval`, `resumeRun`), `pending_approval` carries the gated
  * `tool_name` and `category`, and `answer` is only the pause notice.
+ *
+ * A failed run is not an answer either: `error` is true, `error_code` says why
+ * (`budget_exceeded`, `provider_unavailable`, `input_blocked`,
+ * `invalid_request` or `run_failed`) and `answer` is only the failure notice.
  */
 export interface ChatResponse {
   answer: string;
@@ -25,6 +29,8 @@ export interface ChatResponse {
   run_id?: string | null;
   awaiting_approval?: boolean;
   pending_approval?: Record<string, unknown> | null;
+  error?: boolean;
+  error_code?: string | null;
 }
 
 export interface FeedbackRequest {

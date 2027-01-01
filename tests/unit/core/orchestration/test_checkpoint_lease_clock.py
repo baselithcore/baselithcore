@@ -134,8 +134,10 @@ class TestWireFormat:
         store = PostgresCheckpointStore()
 
         await store.claim("r", "me", 30.0)
-        owner, owner2, length, run_id, owner3, shift = cur.execute.call_args.args[1]
+        params = cur.execute.call_args.args[1]
+        owner, owner2, length, counted, run_id, owner3, shift = params
         assert (owner, owner2, run_id, owner3) == ("me", "me", "r", "me")
+        assert counted == 0  # only a recovery claim adds to the resume count
         assert length == pytest.approx(30.0) and shift == pytest.approx(0.0)
 
         assert await store.renew_lease("r", "me", 30.0) is True
@@ -149,7 +151,7 @@ class TestWireFormat:
         await PostgresCheckpointStore().claim("r", "me", 30.0, now=time.time() - 60)
         params = cur.execute.call_args.args[1]
         assert params[2] == pytest.approx(-30.0, abs=1.0)
-        assert params[5] == pytest.approx(-60.0, abs=1.0)
+        assert params[-1] == pytest.approx(-60.0, abs=1.0)
 
     async def test_reads_convert_the_remaining_lease_to_the_local_clock(
         self, monkeypatch: pytest.MonkeyPatch, clock: _SkewedClock
@@ -203,11 +205,11 @@ class TestWireFormat:
 def real_store(
     monkeypatch: pytest.MonkeyPatch,
 ) -> Iterator[type[PostgresCheckpointStore]]:
-    from tests.unit.core.orchestration.test_checkpoint_store_contract import (
-        _postgres_backend,
+    from tests.unit.core.orchestration._checkpoint_postgres_backend import (
+        postgres_backend,
     )
 
-    with _postgres_backend(monkeypatch) as store_cls:
+    with postgres_backend(monkeypatch) as store_cls:
         yield store_cls
 
 

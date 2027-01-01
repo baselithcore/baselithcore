@@ -6,6 +6,7 @@ Integration with various OCR engines for processing non-searchable PDFs and imag
 
 from __future__ import annotations
 
+from importlib.util import find_spec
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -60,6 +61,8 @@ def _select_ocr_backends() -> list[str]:
         A prioritized list of backend names (e.g., ["mineru", "tesseract"]).
     """
     if PDF_OCR_BACKEND == "tesseract":
+        return ["tesseract"]
+    if PDF_OCR_BACKEND == "auto" and find_spec("mineru") is None:
         return ["tesseract"]
     return ["mineru", "tesseract"]
 

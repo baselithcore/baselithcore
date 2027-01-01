@@ -22,6 +22,9 @@ budget (or a job enqueued without retries) marks ``failed`` and emits
 ``agent.failed``. Otherwise a poller would see ``failed`` and stop while a
 later retry completes the run.
 
+The run finds the plugins the API has: they are started in the job's process
+before it and stopped after it (:mod:`baselith.core.bootstrap.worker`).
+
 Every attempt of a job is the same durable run: the run id is derived from the
 RQ job id (:func:`agent_job_run_id`), so a retry resumes the run's checkpoint
 — completed tool and LLM steps replay — instead of starting over, and the
@@ -34,6 +37,11 @@ before (or instead of) an RQ retry. The run carries a completion notifier
 :func:`notify_resumed_run`: the TaskTracker and the terminal webhook are
 updated exactly as a normal completion would. Delivery is at-least-once — a
 later RQ retry of the same job returns the recorded answer and notifies again.
+
+A run that *returned* a failure (the model was down, a cap was hit) fails the
+job like one that raised. A refused request and a spent budget, which the
+resumed run takes up where it left off, fail it for good at once: no retry can
+end differently.
 
 A failure is reported only when nothing will run the job again: neither RQ
 (:func:`_failure_is_final`) nor the recovery sweep. A job whose process was
@@ -53,14 +61,33 @@ from rq.job import Job, JobStatus
 from baselith.core.context import get_current_tenant_id
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.run_completion import COMPLETION_NOTIFY_KEY
+from baselith.core.orchestration.run_failure import (
+    BUDGET_EXCEEDED,
+    REQUEST_REFUSALS,
+)
 from baselith.core.task_queue.job_loop import job_loop
 
 logger = get_logger(__name__)
 
 AGENT_COMPLETED_EVENT = "agent.completed"
 AGENT_FAILED_EVENT = "agent.failed"
+#: Failures a retry repeats: the request is refused again, the restored budget
+#: is still spent.
+_FINAL_ERROR_CODES = REQUEST_REFUSALS | {BUDGET_EXCEEDED}
 #: The run paused for human approval: not a completion, not a failure.
 AGENT_AWAITING_APPROVAL_EVENT = "agent.awaiting_approval"
+
+
+class AgentRunFailedError(RuntimeError):
+    """The agent run ended in a failure it reported instead of raising.
+
+    Attributes:
+        code: The run's ``error_code``.
+    """
+
+    def __init__(self, message: str, code: str | None) -> None:
+        super().__init__(message or "agent run failed")
+        self.code = code
 
 
 def _get_tracker() -> Any:
@@ -78,8 +105,11 @@ def _get_webhooks() -> Any:
 async def _handle_chat(
     req: Any, run_id: str | None = None, extra_context: dict[str, Any] | None = None
 ) -> Any:
+    from baselith.core.bootstrap.worker import activate_plugins
     from baselith.core.chat import chat_service
 
+    # Every handler and tool the run can use comes from a plugin.
+    await activate_plugins()
     return await chat_service.handle_chat_async(
         req, run_id=run_id, extra_context=extra_context
     )
@@ -230,6 +260,7 @@ def run_agent_task(
         result in the TaskTracker.
 
     Raises:
+        AgentRunFailedError: The run ended in a failure it reported.
         Exception: Whatever the agent raised — RQ retries the job or, on the
             last attempt, records it failed (and the dead-letter machinery
             applies); the failure webhook is emitted first on that last
@@ -255,6 +286,10 @@ def run_agent_task(
                 }
             },
         )
+        if getattr(response, "error", False) is True:
+            raise AgentRunFailedError(
+                response.answer, getattr(response, "error_code", None)
+            )
         if getattr(response, "awaiting_approval", False) is True:
             return _pause_payload(
                 response.answer,
@@ -270,9 +305,14 @@ def run_agent_task(
     _notify = _emit
 
     async def _run_and_notify() -> dict[str, Any]:
+        nonlocal retries_left
         try:
             payload = await _run()
         except Exception as exc:
+            if getattr(exc, "code", None) in _FINAL_ERROR_CODES:
+                retries_left = 0
+                if job is not None:
+                    job.retries_left = 0  # RQ reads it from this same object
             if retries_left == 0:
                 await _notify(
                     AGENT_FAILED_EVENT, {"task_id": job_id, "error": str(exc)}
@@ -320,6 +360,7 @@ __all__ = [
     "AGENT_AWAITING_APPROVAL_EVENT",
     "AGENT_COMPLETED_EVENT",
     "AGENT_FAILED_EVENT",
+    "AgentRunFailedError",
     "agent_job_run_id",
     "notify_resumed_run",
     "report_failed_run",

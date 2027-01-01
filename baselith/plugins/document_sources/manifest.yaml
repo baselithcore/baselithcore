@@ -18,7 +18,6 @@ python_dependencies:
 - pdf2image==1.16.3
 - Pillow==12.1.1
 - pytesseract==0.3.10
-- mineru[pipeline]>=3.4.4,<4
 - docling>=2.130.0,<3
 optional_resources:
 - internet
@@ -37,5 +36,5 @@ permissions:
   - NOTION_API_TOKEN
   filesystem:
   - '*'
-integrity_sha256: abe3f2eac92d4ef2d819d58322b6cfd0b07a6fdf75d86471920b1d74c202c9cd
+integrity_sha256: cbaf77c2d2ebed3ab22ab099f2121d99dd9b0e39d85f2deda125563295ce87cb
 hash_surface_version: 5

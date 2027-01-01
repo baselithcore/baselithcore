@@ -70,16 +70,16 @@ async def test_agent_runs_the_tool_with_redacted_arguments() -> None:
 
 
 async def test_ledger_key_keeps_the_requested_arguments(monkeypatch) -> None:
-    import baselith.core.agent._tool_ledger as tool_ledger
+    import baselith.core.orchestration.tool_effects as tool_effects
 
     keyed: list[dict[str, Any]] = []
-    original = tool_ledger.derive_call_key
+    original = tool_effects.derive_call_key
 
     def spy(run_id, name, arguments, occurrence, **kwargs):
         keyed.append(arguments)
         return original(run_id, name, arguments, occurrence, **kwargs)
 
-    monkeypatch.setattr(tool_ledger, "derive_call_key", spy)
+    monkeypatch.setattr(tool_effects, "derive_call_key", spy)
     received: list[dict[str, Any]] = []
 
     async def send(**kwargs: Any) -> str:

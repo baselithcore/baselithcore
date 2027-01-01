@@ -9,6 +9,7 @@ find them).
 
 from __future__ import annotations
 
+from itertools import pairwise
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,7 @@ from baselith.core.db import migration_config
 from baselith.core.db.migration_config import (
     MigrationsNotFoundError,
     build_alembic_config,
+    is_newer_revision,
     migration_heads,
     migrations_dir,
 )
@@ -48,6 +50,47 @@ def test_migration_heads_resolve_to_a_single_head() -> None:
     heads = migration_heads()
 
     assert len(heads) == 1
+
+
+@pytest.mark.parametrize(
+    ("revision", "newer"),
+    [
+        ("024_next", True),
+        ("100_much_later", True),
+        ("023b_wedged_in", True),
+        ("023_same_number_other_change", False),
+        ("022_older_but_not_ours", False),
+        ("deadbeef1234", False),
+        ("99_short", False),
+        ("", False),
+    ],
+)
+def test_only_a_later_number_counts_as_a_newer_release(
+    revision: str, newer: bool
+) -> None:
+    assert is_newer_revision(revision, "023_packaged_head") is newer
+
+
+def test_a_package_without_a_numbered_head_trusts_nothing() -> None:
+    assert is_newer_revision("999_later", "") is False
+
+
+def test_every_packaged_revision_is_newer_than_the_one_before() -> None:
+    """Older releases recognise ours by its number: an id that breaks the
+    sequence would stop them from starting after a rollback."""
+    chain = [
+        revision.revision
+        for revision in ScriptDirectory.from_config(
+            build_alembic_config()
+        ).walk_revisions()
+    ]
+
+    out_of_order = [
+        (older, newer)
+        for newer, older in pairwise(chain)
+        if not is_newer_revision(newer, older)
+    ]
+    assert out_of_order == []
 
 
 def test_missing_migrations_raise_a_named_error(

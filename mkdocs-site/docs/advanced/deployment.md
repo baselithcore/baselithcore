@@ -678,8 +678,7 @@ Two further changes to the same effect:
 - **`torchvision` is no longer installed.** Nothing in `baselith/core/` or `plugins/`
   imports it (the tree's only `torch` import is the Hugging Face provider, and
   `sentence-transformers` needs torchvision only for image models, which no
-  plugin loads). The only thing in `uv.lock` that wanted it was mineru's
-  *optional* `pipeline` extra, which `requirements.txt` does not install.
+  plugin loads).
   *Superseded:* `docling`, now in the `documents` extra, depends on it, so the
   image installs `torchvision==0.28.0` from the same CPU index as torch. The
   PyPI wheel the lock would otherwise pull is built against the CUDA torch, and
@@ -920,9 +919,9 @@ compose file, does not carry the opt-in recycling and access-log switches.)
 
     Startup migrations are multi-worker safe: `ensure_schema` takes a Postgres
     session **advisory lock** before running `alembic upgrade head`, so with
-    `WEB_CONCURRENCY>1` exactly one worker migrates while the others block, then
-    run `upgrade head` as a no-op — they no longer race the same DDL (which could
-    crash-loop a losing worker on `lock_timeout`).
+    `WEB_CONCURRENCY>1` exactly one worker migrates while the others ask for the
+    lock every half second, then run `upgrade head` as a no-op. A process that
+    waits for 30 minutes gives up with an error instead of migrating unlocked.
 
 ### Load shedding and in-flight autoscaling
 
@@ -1694,11 +1693,10 @@ LLM_PROVIDER=openai
 LLM_MODEL=gpt-6-luna
 LLM_OPENAI_REASONING_EFFORT=none
 LLM_OPENAI_API_KEY=${OPENAI_API_KEY:-}
-# Per-run token cap that stops runaway agent loops. Aliases: COST_CONTROL_ENABLED /
-# LLM_BUDGET_ENABLED and AGENT_MAX_TOKENS / LLM_BUDGET_MAX_TOKENS. The default is
-# 10000 — raise it deliberately per workload; a huge value disables the guard.
+# The one token cap of a request, which stops a runaway agent loop. Every model
+# call of the run counts, history and tool output included. 0 disables it.
 COST_CONTROL_ENABLED=true
-AGENT_MAX_TOKENS=10000
+ORCHESTRATOR_LOOP_MAX_TOKENS=400000
 
 # Rate Limiting
 API_KEY_ENABLED=true
@@ -1867,40 +1865,55 @@ docker compose exec postgres psql -U baselithcore -d baselithcore -c \
 
 ### Database Backups
 
-**Automated daily backups:**
-
-```bash title="scripts/backup-db.sh"
-#!/bin/bash
-# pipefail, or `set -e` only sees gzip: a pg_dump that dies mid-pipe exits 0.
-set -euo pipefail
-DATE=$(date +%Y%m%d_%H%M%S)
-BACKUP_DIR="/backups/postgres"
-OUT="${BACKUP_DIR}/backup_${DATE}.sql.gz"
-TMP="${BACKUP_DIR}/.backup_${DATE}.sql.gz.partial"
-trap 'rm -f "${TMP}"' EXIT
-
-# Create backup under a temporary name, publish it only on success
-docker compose -f compose.prod.yaml exec -T postgres pg_dump -U baselithcore baselithcore \
-  | gzip > "${TMP}"
-mv "${TMP}" "${OUT}"
-
-# Retain last 30 days
-find "${BACKUP_DIR}" -name "backup_*.sql.gz" -mtime +30 -delete
-```
-
-!!! warning "A failed backup must look like a missing one"
-    Dumping straight to the final name creates the file before `pg_dump` can
-    fail, so a failed run leaves a 20-byte gzip of nothing — newer than every
-    real backup, kept for the whole retention window, and the first thing
-    picked by anyone restoring "the latest". Dump to a temporary name and
-    rename only after the dump exits 0. The chart's backup CronJob does the
-    same.
-
-**Cron configuration:**
+**Automated daily backups** of the `compose.prod.yaml` stack, in root's crontab:
 
 ```cron
 0 2 * * * /opt/baselith/scripts/backup-db.sh >> /var/log/backup.log 2>&1
 ```
+
+Replace `/opt/baselith` with the path of the checkout. The line needs nothing
+else: cron starts in another directory with almost no environment, so the script
+finds `compose.prod.yaml` from its own path, reads its variables from
+`configs/.env.production`, and takes the database name and user from the running
+postgres container.
+
+| Variable | Default | |
+| --- | --- | --- |
+| `ENV_FILE` | `configs/.env.production` in the checkout | the file passed to `docker compose --env-file` |
+| `BACKUP_DIR` | `/backups/postgres` | where the dumps go; the user running cron must be able to write there |
+
+!!! warning "cron does not see what you exported in a shell"
+    A line such as `DB_PASSWORD=${DB_PASSWORD}` in the env file is empty for cron.
+    Compose then refuses to run (`DB_PASSWORD must be set`) and no backup is
+    written. Put the values themselves in the file, readable only by its owner.
+
+The script exits non-zero on any failure. It dumps to a hidden `.partial` file and
+gives it the name `backup_<date>.sql.gz` only when `pg_dump` has succeeded and the
+dump ends with pg_dump's closing line, so a failed run leaves no file that looks
+like a backup. Dumps older than 30 days are deleted after a successful run. Watch
+the age of the newest file, not only the log: a cron job that does not start
+writes nothing.
+
+To check a dump and to restore it, see the
+[runbook](runbooks.md#disaster-recovery).
+
+### Graph Backups
+
+The graph is part of the Redis snapshot below. To export it alone, as JSON, run the
+script from a checkout with the package installed. The port is published on the
+host's loopback address:
+
+```bash
+export GRAPH_DB_URL="redis://:<REDIS_PASSWORD>@127.0.0.1:6379/0" GRAPH_DB_NAME=<graph>
+
+python scripts/backup_graph.py -o backups/graph.json
+python scripts/restore_graph_backup.py backups/graph.json
+```
+
+The restore refuses a graph that already holds nodes, unless you pass `--clear` to
+delete them. It stops with a non-zero exit at the first node or relationship it
+cannot write. Indexes are not in the export, and a vector comes back as a plain
+list of numbers.
 
 ### Redis Backups
 
@@ -1908,10 +1921,10 @@ The data directory of the FalkorDB image is `/var/lib/falkordb/data`, not `/data
 
 ```bash
 # Write a snapshot and wait for it (redis-cli authenticates through REDISCLI_AUTH)
-docker compose exec falkordb redis-cli SAVE
+docker compose --env-file configs/.env.production exec falkordb redis-cli SAVE
 
 # Copy it out
-docker compose cp falkordb:/var/lib/falkordb/data/dump.rdb ./backups/redis/
+docker compose --env-file configs/.env.production cp falkordb:/var/lib/falkordb/data/dump.rdb ./backups/redis/
 ```
 
 `SAVE` blocks Redis while it writes. On a large graph use `BGSAVE` and wait until

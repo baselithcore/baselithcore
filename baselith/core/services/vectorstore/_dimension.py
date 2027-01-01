@@ -36,8 +36,9 @@ def dimension_mismatch_error(
         f"vectors but VECTORSTORE_EMBEDDING_DIM is {configured}. The collection "
         "was left untouched. Either set VECTORSTORE_EMBEDDING_DIM="
         f"{existing} (and the embedding model that produced it), or point "
-        "VECTORSTORE_COLLECTION_NAME at a new collection and re-index; drop the "
-        "old one by hand once it is no longer needed."
+        "VECTORSTORE_COLLECTION_NAME at a new collection: the next indexing run "
+        "fills it from the document sources (send documents ingested through the "
+        "API again). Drop the old one by hand once it is no longer needed."
     )
 
 

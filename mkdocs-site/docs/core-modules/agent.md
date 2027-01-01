@@ -355,6 +355,14 @@ a tool raises is still an error observation the model can read.
     match and every effectful tool executes again. Without a `run_id` it is
     never consulted at all.
 
+!!! warning "A call whose answer was lost is not repeated"
+    When a tool with effects times out, or its connection breaks after the request went
+    out, nobody knows whether it did its work. The call is recorded as `unknown`, the
+    model is told so, and the same call is refused until a person resolves it with
+    `baselith ledger resolve`. Declare
+    `ToolDefinition(..., idempotent=True)` for a tool that may be called again. See
+    [Orchestration › When the answer is lost](orchestration.md#when-the-answer-is-lost).
+
 !!! info "A retry may take a different path — it still replays"
     Ledger keys are content-addressed: tool, canonical arguments, tenant, the
     `run_id`, and how many identical calls the run already requested
@@ -375,8 +383,9 @@ a tool raises is still an error observation the model can read.
     never recorded. A replayed turn charges no cost or tokens (it still counts
     as an iteration). `run_id` defaults to the checkpoint's. Turns run their
     calls sequentially in this mode. The tools a call revealed
-    ([deferred tools](#deferred-tools)) are replayed with it. Without a
-    checkpoint nothing changes.
+    ([deferred tools](#deferred-tools)) are replayed with it. An agent that runs
+    inside an orchestrated request uses that request's checkpoint when you pass
+    none. Without a checkpoint nothing changes.
 
 ## Safe defaults for a standalone run
 

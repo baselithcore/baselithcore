@@ -15,10 +15,11 @@ import json
 
 import pytest
 
-import baselith.core.orchestration.handlers.swarm_handler as sh
+import baselith.core.orchestration.handlers.swarm_execution as sh
 from baselith.core.config.swarm import SwarmConfig
 from baselith.core.context import reset_tenant_context, set_tenant_context
 from baselith.core.orchestration.handlers.swarm_colony import (
+    MAX_TENANT_COLONIES,
     current_colony,
     request_colony_scope,
 )
@@ -186,13 +187,13 @@ class TestTenantIsolation:
 
     def test_tenant_registry_is_bounded(self) -> None:
         handler = _handler()
-        for index in range(sh.MAX_TENANT_COLONIES + 5):
+        for index in range(MAX_TENANT_COLONIES + 5):
             token = set_tenant_context(f"tenant-{index}")
             try:
                 handler._colony
             finally:
                 reset_tenant_context(token)
-        assert len(handler._tenant_colonies) <= sh.MAX_TENANT_COLONIES
+        assert len(handler._tenant_colonies) <= MAX_TENANT_COLONIES
 
     def test_simulation_handler_inherits_tenant_isolation(self) -> None:
         from baselith.core.orchestration.handlers.simulation_handler import (

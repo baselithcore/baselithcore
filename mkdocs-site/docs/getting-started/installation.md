@@ -66,9 +66,6 @@ pip install "baselith-core[browser,web]"
 # Document ingestion, OCR, and spaCy enrichment
 pip install "baselith-core[documents,ocr,nlp]"
 
-# High-fidelity OCR via MinerU (heavy: torch stack; models download on first use)
-pip install "baselith-core[mineru]"
-
 # Hugging Face inference/local provider support
 pip install "baselith-core[huggingface]"
 
@@ -93,6 +90,14 @@ The remaining extras cover narrower capabilities:
 | `plugin-compat` | `defusedxml`, `email-validator`, `markdown-it-py`, `networkx`, `sse-starlette`. Core dependencies until 0.41, used by nothing in `baselith/core/` or the official plugins. A plugin that imports one should declare it itself; this extra restores the old surface in the meantime |
 
 Every one of these is imported behind a guard: without the extra the feature reports itself unavailable instead of failing at import time.
+
+!!! note "MinerU is not an extra"
+    Up to 1.10 the `mineru` extra installed MinerU 3.x for high-fidelity OCR. That
+    line needs `transformers` below 5, where known vulnerabilities
+    (CVE-2026-4372, CVE-2026-5241, CVE-2026-9856) have no fix, so the extra is gone.
+    OCR uses Tesseract (the `ocr` extra plus the `tesseract` and `poppler` system
+    packages). See [OCR backends](../advanced/migration-guide.md#mineru-is-no-longer-an-extra)
+    to keep MinerU on your own terms.
 
 #### Enabling bundled plugins
 
@@ -154,7 +159,6 @@ uv sync                          # or: pip install -e . --group dev  (pip >= 25.
 # With selected optional capabilities
 pip install -e ".[rag,browser,web]"
 pip install -e ".[documents,ocr,nlp]"
-pip install -e ".[mineru]"
 pip install -e ".[huggingface]"
 pip install -e ".[gemini,tokenizer,evaluation,sandbox]"
 ```

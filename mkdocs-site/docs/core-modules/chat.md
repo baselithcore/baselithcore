@@ -519,11 +519,21 @@ follows the other `CHAT_MEMORY_*` settings:
 | `CHAT_MEMORY_ENABLED` | `true` | Load and record conversation turns |
 | `CHAT_MEMORY_MAX_TURNS` | `6` | Recent turns replayed into the prompt |
 | `CHAT_HISTORY_TRIM_STEP` | `1` | Turns dropped at once when that window overflows (see [below](#conversation-history-and-the-prompt-cache)) |
+| `CHAT_HISTORY_MAX_MESSAGE_CHARS` | `12000` | Longest question or answer replayed, in characters. The middle of a longer one is left out of the prompt; the stored turn stays whole. `0` replays it whole |
 | `CHAT_MEMORY_TTL` | `3600.0` | Seconds a conversation stays in the history cache |
 | `CHAT_MEMORY_MAX_SESSIONS` | `1024` | Conversations held by the history cache |
 | `CHAT_MEMORY_SUMMARY_ENABLED` | `true` | Fold older turns into a rolling summary |
 | `CHAT_MEMORY_SUMMARY_MAX_TURNS` | `8` | Turns kept in the summary |
 | `CHAT_MEMORY_SUMMARY_MAX_CHARS` | `800` | Summary length cap |
+
+The replayed history is also held to half of the request's token cap
+(`ORCHESTRATOR_LOOP_MAX_TOKENS`, counted at three characters per token): the oldest turns
+beyond it are left out, and the newest always fits. Without this bound a conversation
+whose history alone filled the cap failed on every new turn.
+
+**What is not recorded.** Only an answer becomes a turn. The notice of a failed run, of a
+refused request or of a run paused for approval is shown to the user and left out of the
+history, for a stream too: replayed, it would read to the model like something it said.
 
 `ChatHistoryManager` (`baselith/core/services/chat/utils/history.py`) is the storage layer
 underneath: async, cache-backed, and keyed by the string it is given. It exposes `load` (returns the

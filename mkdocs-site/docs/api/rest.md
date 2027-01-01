@@ -261,13 +261,14 @@ Database outages are infrastructure conditions, not defects:
 Both carry `Retry-After: 5`; the driver's class and message (which can name
 the database host) are logged at WARNING and never returned to the caller.
 
-Refusals answered by a middleware layer before any route runs are problem
+Refusals answered before any route runs are problem
 documents too — same media type, `request_id` and `instance`:
 
 | Layer | Status | `code` |
 |---|---|---|
 | `CostControlMiddleware` (per-request budget; `Retry-After` when the breach carries a hint) | 429 | `budget_exceeded` |
 | `PluginActivationMiddleware` (plugin failed to activate / not ready; `Retry-After` during the backoff) | 503 | `plugin_unavailable` |
+| A route of a plugin that is disabled or not running (no `Retry-After`) | 503 | `plugin_unavailable` |
 | `CSRFOriginMiddleware` (cross-site state-changing request) | 403 | `csrf_origin_rejected` |
 | `IdempotencyMiddleware` — key too long | 400 | `idempotency_key_invalid` |
 | `IdempotencyMiddleware` — same key still in flight | 409 | `idempotency_key_in_flight` |
@@ -487,7 +488,7 @@ curl -X POST http://localhost:8000/chat \
   "conversation_id": "string",       // Conversation/session id (optional)
   "stream": false,                   // Compatibility flag; use /chat/stream
   "rag_only": false,                 // Restrict to retrieval-only answers
-  "kb_label": "string",              // Knowledge-base label filter (optional)
+  "kb_label": "string",              // Collection to search (optional; see below)
   "tenant_id": "string",             // Accepted, ignored: tenant comes from identity
   "max_response_tokens": 2000        // Upper bound 1–16000 (optional)
 }
@@ -503,9 +504,34 @@ curl -X POST http://localhost:8000/chat \
   "sources": [],
   "awaiting_approval": false,
   "run_id": null,
-  "pending_approval": null
+  "pending_approval": null,
+  "error": false,
+  "error_code": null
 }
 ```
+
+`kb_label` names the vector-store collection to search. Only the default collection and
+the ones listed in `KNOWLEDGE_COLLECTIONS` can be named; any other answers `403`
+(`insufficient_permissions`), on `/chat` and `/chat/stream` alike.
+
+**A failed run.** `error` is `true` when the run failed, `error_code` says why, and
+`answer` is then only the failure notice. It is not recorded in the conversation
+history.
+
+| `error_code` | Meaning | Status with `CHAT_ERROR_STATUS_CODES=true` |
+|---|---|---|
+| `budget_exceeded` | A token, cost, graph or SQL cap of the request, the deployment or the tenant stopped it | `429` |
+| `provider_unavailable` | The model, or a service the answer needs, was unreachable, overloaded or too slow | `503` |
+| `run_failed` | Anything else | `500` |
+| `input_blocked` | A guardrail refused the request | `200` |
+| `invalid_request` | No handler can serve what was asked (no image to analyze, an unknown strategy) | `200` |
+
+By default every row answers **`200`**, as it always did, so a client has to read
+`error`. With `CHAT_ERROR_STATUS_CODES=true` a failed run answers the status of the
+table with a [problem document](#error-envelope) whose `code` is the `error_code` and
+which carries the `run_id`. This becomes the default in 2.0. The last two rows are an
+answer about the request, not a failure of the service, so they stay `200`. Neither
+`429` nor `503` gives the caller's quota unit back: the run did work.
 
 A run that paused for human approval answers `200` with
 `"awaiting_approval": true`, the `run_id` to decide and resume
@@ -527,6 +553,7 @@ Streaming response useful for long answers displayed progressively.
 - **Client disconnect**: the generator stops as soon as the client is gone, releasing the upstream LLM call instead of leaving it running (and billing).
 - **Heartbeat**: while the model is quiet a `: keepalive` comment frame goes out every `SSE_HEARTBEAT_SECONDS` (default `15`), so a proxy or client idle timeout does not drop a stream that is merely waiting; the client is re-checked on every heartbeat. Comment frames are ignored by every SSE consumer, both SDKs included. One reader task per stream feeds a one-slot queue, so the producer can run one item ahead of the socket; whatever was read ahead is dropped when the stream closes.
 - **Identifiers**: `conversation_id`, `kb_label` and `tenant_id` are capped at 128 characters (`422` beyond).
+- **Failed run**: the stream ends with the failure notice as its last `data:` frame. With `CHAT_ERROR_STATUS_CODES=true` (the default from 2.0) an `event: error` frame follows it, whose JSON carries the `code` of the table of `POST /chat` above, `detail` and `request_id`. The HTTP status is already sent, so it stays `200`. A stream that breaks half-way ends with the same frame and the code `stream_failed`, whatever the setting.
 - **`max_response_tokens`** (optional request field, `1–16000`): client-side upper bound on the number of response tokens. Useful to enforce stricter budgets per request.
 
 **Request**:
@@ -676,8 +703,8 @@ what they do for a request:
   chat service failed before it produced a stream); a turn that ran keeps it,
   however it ends (deadline, disconnect, budget breach).
 - **Cost budget.** Every turn opens a fresh cost context, so the token,
-  graph-query and hop ceilings (`AGENT_MAX_TOKENS`, the graph limits) apply to a
-  socket as they do to a request. A turn that breaches one ends with
+  graph-query and hop ceilings (`ORCHESTRATOR_LOOP_MAX_TOKENS`, the graph limits)
+  apply to a socket as they do to a request. A turn that breaches one ends with
   `{"type": "error", "detail": "Request budget exceeded for this deployment."}`
   (the same fixed text as the REST `429`; the thresholds stay in the server log)
   and the connection stays open.
@@ -702,7 +729,7 @@ and receives typed JSON frames back:
 | ------------ | ------- |
 | `{"type": "chunk", "content": "..."}` | One streamed answer fragment |
 | `{"type": "final"}` | The turn is complete — send the next query |
-| `{"type": "error", "detail": "..."}` | The frame was rejected (not a JSON object, a binary frame, missing `query`, over-long query), or the turn was refused (rate-limited, quota exceeded or unavailable — then with `retry_after` — or over its cost budget), or it hit its deadline (`"stream timed out"`, followed by `final`); the connection stays open. Every `error` other than the deadline one ends the turn without a `final` |
+| `{"type": "error", "detail": "..."}` | The frame was rejected (not a JSON object, a binary frame, missing `query`, over-long query), or the turn was refused (rate-limited, quota exceeded or unavailable — then with `retry_after` — or over its cost budget), or it hit its deadline (`"stream timed out"`, followed by `final`), or, with `CHAT_ERROR_STATUS_CODES=true`, the run failed (`"run failed"`, with its `code`); the connection stays open. Every `error` other than the deadline one ends the turn without a `final` |
 
 An inbound frame is limited to **128 K characters** (`MAX_FRAME_CHARS`), checked
 before the JSON is parsed — a legitimate frame is a query of at most 8000
@@ -770,8 +797,10 @@ tenant already has that many queued or running, both with `Retry-After`
 
 ### `GET /agent/status/{task_id}` - Async Run Status
 
-Polls the TaskTracker record for a submitted run: `404` for an unknown task
-id, `503` when the tracker is unreachable. The job itself emits terminal
+Polls the TaskTracker record for a run you submitted, with the credentials you
+submitted it with: `404` for an unknown task id and for a run another user
+submitted (the two look the same, and an admin key gets `404` too), `503` when the
+tracker is unreachable. The job itself emits terminal
 `agent.completed` / `agent.failed` webhooks (queued through the transactional
 outbox when `WEBHOOK_OUTBOX_ENABLED`, so a crash does not lose them), so
 subscribers need not poll —
@@ -913,7 +942,9 @@ until it recovers. Redis and the vector store are reported but advisory
 neither gates readiness. `vectorstore` is `false` both when the store is
 unreachable and when it answers but the configured collection does not exist
 (the server log says which); a provider without a cheap probe (pgvector)
-reports `true`. The three probes run concurrently, so a cache miss costs the
+reports `true`. `index` is `false` when this process's last indexing run failed
+or was partial; it is advisory too, and the reason is in
+[`GET /index/status`](#get-indexstatus). The three probes run concurrently, so a cache miss costs the
 slowest probe's timeout rather than the sum of the three. Results are cached
 (~30s).
 
@@ -932,7 +963,7 @@ is fine. The plugin-less fallback route behaves the same way.
 **Response** (200 OK / 503 Service Unavailable):
 
 ```json
-{ "status": "ready", "services": { "database": true, "redis": true, "vectorstore": true }, "cached": false }
+{ "status": "ready", "services": { "database": true, "redis": true, "vectorstore": true, "index": true }, "cached": false }
 ```
 
 !!! warning "Some misconfigurations never reach this probe"
@@ -1111,7 +1142,8 @@ to platform-level credentials`).
 ### `GET /index/status`
 
 Current status of the background indexing engine — `running`, `mode`,
-`error`, `last_completed`, `last_new_documents` (files indexed by the last
+`error` (why the last run failed, or what it could not read or write),
+`last_completed`, `last_new_documents` (files indexed by the last
 finished run), `bootstrap_enabled` and a derived `state` (`running` /
 `idle`). This is the `status_url` both triggers below point at.
 
@@ -1197,7 +1229,7 @@ to platform-level credentials`) on every route below.
 | `GET /api/plugins/`                        | List all plugins with state and metadata     |
 | `GET /api/plugins/{name}`                  | Detailed info for a single plugin            |
 | `POST /api/plugins/{name}/enable`          | Enable a disabled plugin (optional config)   |
-| `POST /api/plugins/{name}/disable`         | Disable an active plugin                      |
+| `POST /api/plugins/{name}/disable`         | Disable an active plugin; its routes answer `503` |
 | `POST /api/plugins/{name}/reload`          | Hot-reload a plugin (optional new config)    |
 | `POST /api/plugins/reload-all`             | Reload all active plugins                     |
 | `GET /api/plugins/status/overview`         | Lifecycle summary + dependency graph          |
@@ -1208,6 +1240,34 @@ to platform-level credentials`) on every route below.
 | `GET /api/plugins/metrics/system/performance` | Load/reload/error-rate summary             |
 | `DELETE /api/plugins/metrics/{name}`       | Reset metrics for one plugin                  |
 | `DELETE /api/plugins/metrics/system/reset` | Reset all plugin metrics                      |
+
+The body of `enable` and `reload` is optional. Without a `config` in it, the plugin
+gets its block in `configs/plugins.yaml`, read again at that moment; `reload-all`
+does the same for every plugin. A `config` in the body replaces the block, `{}`
+included.
+
+`enable`, `disable` and `reload` answer `200` with `success`, `message`,
+`plugin_name`, `state` and `restart_required`:
+
+```json
+{
+  "success": true,
+  "message": "Plugin 'weather-agent' reloaded; its routes still run the code loaded before the reload until the process restarts",
+  "plugin_name": "weather-agent",
+  "state": "active",
+  "restart_required": true
+}
+```
+
+`restart_required` is `true` when part of the plugin follows only after a restart of
+the process: its routes after a reload, or app middleware that could not be added on
+enable or removed on disable. `reload-all` lists those plugins in a
+`restart_required` array beside `results` and `summary`, and the two `GET` routes
+report the flag per plugin.
+
+The lifecycle metadata of a plugin (`metadata` in the list, `lifecycle_metadata` in the
+detail) carries `error` when its state is `failed`, and `gate_violations` when it does
+not satisfy a [load-time gate](../core-modules/plugins.md#load-time-admission-gates).
 
 !!! note "Reload is REST-only"
     Hot-reload is exposed via this REST API only; there is **no**

@@ -6,17 +6,34 @@ Supports both HuggingFace Inference API (cloud) and local transformers.
 
 import asyncio
 import os
-from collections.abc import AsyncIterator, Iterator
+import threading
+from collections.abc import AsyncIterator, Generator, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from pydantic import SecretStr
 
 from baselith.core.observability.logging import get_logger
+from baselith.core.resilience.circuit_breaker import get_circuit_breaker
+from baselith.core.resilience.dependency_timeout import restart_dependency_timeout
 from baselith.core.services.llm.cost_control import estimate_tokens
+from baselith.core.services.llm.errors import map_provider_exception
 from baselith.core.services.llm.exceptions import LLMProviderError, describe_exception
+from baselith.core.services.llm.providers._huggingface_request import (
+    chat_messages,
+    chat_parameters,
+    local_parameters,
+    local_prompt,
+    prompt_estimate,
+    stream_local,
+    text_of,
+)
 from baselith.core.services.llm.tool_calling import LLMResult
+from baselith.core.services.llm.usage import Usage
 
 logger = get_logger(__name__)
+
+_BREAKER = "huggingface_provider"
 
 
 class HuggingFaceProvider:
@@ -30,14 +47,14 @@ class HuggingFaceProvider:
     Example:
         # Using Inference API
         provider = HuggingFaceProvider(api_key="hf_xxx")
-        response, tokens = provider.generate(
+        response, tokens = await provider.generate(
             "Hello, world!",
             model="mistralai/Mistral-7B-Instruct-v0.3"
         )
 
         # Using local transformers
         provider = HuggingFaceProvider(use_local=True, device="cuda")
-        response, tokens = provider.generate(
+        response, tokens = await provider.generate(
             "Hello, world!",
             model="microsoft/Phi-3-mini-4k-instruct"
         )
@@ -92,43 +109,48 @@ class HuggingFaceProvider:
                 "Set HF_TOKEN environment variable or pass api_key parameter."
             )
 
-        # Initialize clients
-        # Initialize clients
-        self._inference_client: Any | None = None
+        # Loaded on first use.
         self._local_pipeline: Any | None = None
         self._current_model: str | None = None
-
-        if not self.use_local:
-            # Note: We used to init here, but now it's lazy
-            pass
 
         logger.info(
             f"Initialized HuggingFace provider (mode={'local' if use_local else 'inference_api'})"
         )
 
-    def _init_inference_client(self) -> None:
+    def _new_client(self) -> Any:
         """
-        Initialize the HuggingFace Inference Client for cloud-based generation.
+        Build a HuggingFace Inference Client for cloud-based generation.
 
         Raises:
             LLMProviderError: If the 'huggingface_hub' library is missing.
         """
         try:
             from huggingface_hub import InferenceClient
-
-            from baselith.core.config.services import get_llm_config
-
-            token = self._api_key.get_secret_value() if self._api_key else None
-            # Explicit deadline: the hub client's default waits indefinitely
-            # on a hung endpoint, pinning the worker thread driving it.
-            self._inference_client = InferenceClient(
-                token=token, timeout=get_llm_config().request_timeout
-            )
-            logger.debug("Initialized HuggingFace InferenceClient")
         except ImportError as e:
             raise LLMProviderError(
                 "huggingface-hub is required. Install with: pip install huggingface-hub"
             ) from e
+
+        from baselith.core.config.services import get_llm_config
+
+        token = self._api_key.get_secret_value() if self._api_key else None
+        # Explicit deadline: the hub client's default waits indefinitely
+        # on a hung endpoint, pinning the worker thread driving it.
+        return InferenceClient(token=token, timeout=get_llm_config().request_timeout)
+
+    @contextmanager
+    def _client(self) -> Iterator[Any]:
+        """A client for one request.
+
+        The hub client releases the responses it opened only when it is closed,
+        so a shared one would keep every stream that was not read to the end.
+        Building one is cheap: the connections are pooled by the hub library.
+        """
+        client = self._new_client()
+        try:
+            yield client
+        finally:
+            client.close()
 
     async def close(self) -> None:
         """Close the provider connection."""
@@ -201,6 +223,18 @@ class HuggingFaceProvider:
                 f"Failed to load model {model}: {describe_exception(e)}"
             ) from e
 
+    @staticmethod
+    def _record_usage(kwargs: dict[str, Any], usage: Usage) -> None:
+        """Publish the reply's token counts to the caller's sink, if any.
+
+        Called on the event loop only: a worker thread outlives a caller who
+        left, and the sink may be serving another request by then.
+        """
+        sink = kwargs.get("usage_sink")
+        if isinstance(sink, list) and not usage.is_empty:
+            sink.append(usage)
+
+    @get_circuit_breaker(_BREAKER)
     async def generate(
         self, prompt: str, model: str, json_mode: bool = False, **kwargs: Any
     ) -> tuple[str, int]:
@@ -211,19 +245,18 @@ class HuggingFaceProvider:
             prompt: Input prompt
             model: Model name/ID (e.g., 'mistralai/Mistral-7B-Instruct-v0.3')
             json_mode: Whether to request JSON output (best-effort)
-            **kwargs: Additional parameters (max_tokens, temperature, etc.)
+            **kwargs: ``system``, ``temperature``, ``max_tokens``, ``top_p``,
+                ``seed`` and ``usage_sink``.
 
         Returns:
             Tuple of (response_text, tokens_used)
         """
-        if self.use_local:
-            return await asyncio.to_thread(
-                self._generate_local, prompt, model, json_mode, **kwargs
-            )
-        else:
-            return await asyncio.to_thread(
-                self._generate_inference_api, prompt, model, json_mode, **kwargs
-            )
+        run = self._generate_local if self.use_local else self._generate_inference_api
+        content, tokens, usage = await asyncio.to_thread(
+            run, prompt, model, json_mode, **kwargs
+        )
+        self._record_usage(kwargs, usage)
+        return content, tokens
 
     async def generate_structured(self, *args: Any, **kwargs: Any) -> LLMResult:
         """Not supported: HuggingFace has no native tool-calling API.
@@ -239,7 +272,7 @@ class HuggingFaceProvider:
 
     def _generate_inference_api(
         self, prompt: str, model: str, json_mode: bool = False, **kwargs: Any
-    ) -> tuple[str, int]:
+    ) -> tuple[str, int, Usage]:
         """
         Execute a request via the HuggingFace Inference API.
 
@@ -247,49 +280,32 @@ class HuggingFaceProvider:
             prompt: Input text.
             model: Model ID.
             json_mode: Whether to prefer JSON output.
-            **kwargs: Extra parameters.
+            **kwargs: As for :meth:`generate`.
 
         Returns:
-            tuple[str, int]: Response text and token estimate.
+            tuple[str, int, Usage]: Response text, token total (estimated when
+            the endpoint reports none) and the reported counts.
         """
         try:
-            if not self._inference_client:
-                self._init_inference_client()
-
-            if not self._inference_client:
-                raise LLMProviderError("Inference client not initialized")
-
-            # Build request parameters
-            generation_kwargs = {
-                "max_new_tokens": kwargs.get("max_tokens", 512),
-                "temperature": kwargs.get("temperature", 0.7),
-                "do_sample": kwargs.get("temperature", 0.7) > 0,
-            }
-
-            # Format prompt for chat models
-            if json_mode:
-                prompt = f"{prompt}\n\nRespond with valid JSON only."
-
-            response = self._inference_client.text_generation(
-                prompt,
-                model=model,
-                **generation_kwargs,
-            )
-
-            content = response.strip()
-
-            # Estimate tokens (Inference API doesn't always return token counts)
-            tokens_used = estimate_tokens(prompt) + estimate_tokens(content)
-
-            return content, tokens_used
+            messages = chat_messages(prompt, kwargs.get("system"), json_mode)
+            with self._client() as client:
+                response = client.chat_completion(
+                    messages=messages,
+                    model=model,
+                    **chat_parameters(kwargs),
+                )
+            content = (response.choices[0].message.content or "").strip()
+            usage = Usage.from_openai(getattr(response, "usage", None))
+            estimate = prompt_estimate(messages) + estimate_tokens(content)
+            return content, usage.total or estimate, usage
 
         except Exception as e:
             logger.error(f"HuggingFace Inference API error: {describe_exception(e)}")
-            raise LLMProviderError(f"HuggingFace error: {describe_exception(e)}") from e
+            raise map_provider_exception(e, provider="HuggingFace") from e
 
     def _generate_local(
         self, prompt: str, model: str, json_mode: bool = False, **kwargs: Any
-    ) -> tuple[str, int]:
+    ) -> tuple[str, int, Usage]:
         """
         Execute generation using a local transformers model.
 
@@ -297,39 +313,31 @@ class HuggingFaceProvider:
             prompt: Input text.
             model: Model ID.
             json_mode: Whether to prefer JSON output.
-            **kwargs: Extra parameters.
+            **kwargs: As for :meth:`generate`.
 
         Returns:
-            tuple[str, int]: Response text and token estimate.
+            tuple[str, int, Usage]: Response text, token estimate and an empty
+            record (the pipeline reports no counts).
         """
         try:
             pipe = self._get_local_pipeline(model)
-
-            # Build generation kwargs
-            gen_kwargs = {
-                "max_new_tokens": kwargs.get("max_tokens", 512),
-                "temperature": kwargs.get("temperature", 0.7),
-                "do_sample": kwargs.get("temperature", 0.7) > 0,
-                "return_full_text": False,
-            }
-
-            if json_mode:
-                prompt = f"{prompt}\n\nRespond with valid JSON only."
-
-            outputs = pipe(prompt, **gen_kwargs)
-            content = outputs[0]["generated_text"].strip()
-
-            # Estimate tokens
-            tokens_used = estimate_tokens(prompt) + estimate_tokens(content)
-
-            return content, tokens_used
+            messages = chat_messages(prompt, kwargs.get("system"), json_mode)
+            outputs = pipe(
+                local_prompt(pipe.tokenizer, messages),
+                return_full_text=False,
+                **local_parameters(kwargs),
+            )
+            content = text_of(outputs[0]["generated_text"]).strip()
+            tokens = prompt_estimate(messages) + estimate_tokens(content)
+            return content, tokens, Usage()
 
         except Exception as e:
             logger.error(f"HuggingFace local generation error: {describe_exception(e)}")
-            raise LLMProviderError(
-                f"HuggingFace local error: {describe_exception(e)}"
+            raise map_provider_exception(
+                e, provider="HuggingFace", action="local"
             ) from e
 
+    @get_circuit_breaker(_BREAKER)
     async def generate_stream(
         self, prompt: str, model: str, **kwargs: Any
     ) -> AsyncIterator[tuple[str, int]]:
@@ -345,10 +353,11 @@ class HuggingFaceProvider:
         Args:
             prompt: Input prompt
             model: Model name/ID
-            **kwargs: Additional parameters
+            **kwargs: As for :meth:`generate`.
 
         Yields:
-            Tuples of (chunk_text, accumulated_tokens)
+            Tuples of (chunk_text, accumulated_tokens); the last one, without
+            text, carries the endpoint's own count when it reports one.
         """
         if self.use_local:
             sync_gen = self._generate_stream_local
@@ -356,130 +365,101 @@ class HuggingFaceProvider:
             sync_gen = self._generate_stream_inference_api
 
         loop = asyncio.get_running_loop()
-        # Unbounded queue: worst case it holds what the previous
-        # list-materializing implementation always held. ``None`` marks
-        # normal completion; exceptions are forwarded and re-raised.
-        queue: asyncio.Queue[tuple[str, int] | BaseException | None] = asyncio.Queue()
+        # Unbounded queue: it holds at most the text of one reply. ``None``
+        # marks normal completion; exceptions are forwarded and re-raised.
+        queue: asyncio.Queue[tuple[str, int] | Usage | BaseException | None] = (
+            asyncio.Queue()
+        )
+        abandoned = threading.Event()
 
         def _produce() -> None:
+            last: BaseException | None = None
+            chunks = sync_gen(prompt, model, **kwargs)
             try:
-                for chunk in sync_gen(prompt, model, **kwargs):
+                for chunk in chunks:
+                    if abandoned.is_set():
+                        break
                     loop.call_soon_threadsafe(queue.put_nowait, chunk)
-            except BaseException as exc:
-                loop.call_soon_threadsafe(queue.put_nowait, exc)
-            else:
-                loop.call_soon_threadsafe(queue.put_nowait, None)
+            except BaseException as exc:  # silent-ok: raised by the consumer
+                last = exc
+            finally:
+                chunks.close()
+            if not abandoned.is_set():
+                loop.call_soon_threadsafe(queue.put_nowait, last)
 
-        # A consumer that stops early simply abandons the queue; the sync
-        # generator cannot be cancelled mid-flight, so the worker runs to
-        # completion in the background exactly as it did before.
         loop.run_in_executor(None, _produce)
-
-        while True:
-            item = await queue.get()
-            if item is None:
-                return
-            if isinstance(item, BaseException):
-                raise item
-            yield item
+        try:
+            while (item := await queue.get()) is not None:
+                if isinstance(item, BaseException):
+                    raise item
+                restart_dependency_timeout()
+                if isinstance(item, Usage):
+                    self._record_usage(kwargs, item)
+                    yield "", item.total
+                elif item[0]:
+                    yield item
+        finally:
+            # A blocking read cannot be interrupted: the worker lets go of the
+            # connection at the next piece of text it receives.
+            abandoned.set()
 
     def _generate_stream_inference_api(
         self, prompt: str, model: str, **kwargs: Any
-    ) -> Iterator[tuple[str, int]]:
+    ) -> Generator[tuple[str, int] | Usage]:
         """
         Execute a streaming request via the HuggingFace Inference API.
 
         Args:
             prompt: Input text.
             model: Model ID.
-            **kwargs: Extra parameters.
+            **kwargs: As for :meth:`generate`.
 
         Yields:
-            tuple[str, int]: Incremental text and tokens.
+            Incremental text with the running token count (empty text for a
+            chunk that only shows the model at work), then the reported usage.
         """
         try:
-            if not self._inference_client:
-                self._init_inference_client()
-
-            if not self._inference_client:
-                raise LLMProviderError("Inference client not initialized")
-
-            generation_kwargs = {
-                "max_new_tokens": kwargs.get("max_tokens", 512),
-                "temperature": kwargs.get("temperature", 0.7),
-                "do_sample": kwargs.get("temperature", 0.7) > 0,
-            }
-
             # Estimate prompt tokens once; accumulate per-delta instead of
             # re-tokenizing the full accumulated text on every chunk.
-            tokens = estimate_tokens(prompt)
-
-            for token in self._inference_client.text_generation(
-                prompt,
-                model=model,
-                stream=True,
-                **generation_kwargs,
-            ):
-                if token:
-                    tokens += estimate_tokens(token)
-                    yield token, tokens
+            messages = chat_messages(prompt, kwargs.get("system"))
+            tokens = prompt_estimate(messages)
+            with self._client() as client:
+                for chunk in client.chat_completion(
+                    messages=messages,
+                    model=model,
+                    stream=True,
+                    stream_options={"include_usage": True},
+                    **chat_parameters(kwargs),
+                ):
+                    text = chunk.choices[0].delta.content if chunk.choices else None
+                    tokens += estimate_tokens(text) if text else 0
+                    yield text or "", tokens
+                    usage = Usage.from_openai(getattr(chunk, "usage", None))
+                    if not usage.is_empty:
+                        yield usage
 
         except Exception as e:
             logger.error(f"HuggingFace streaming error: {describe_exception(e)}")
-            raise LLMProviderError(
-                f"HuggingFace streaming error: {describe_exception(e)}"
+            raise map_provider_exception(
+                e, provider="HuggingFace", action="streaming"
             ) from e
 
     def _generate_stream_local(
         self, prompt: str, model: str, **kwargs: Any
-    ) -> Iterator[tuple[str, int]]:
-        """Stream using local transformers with TextIteratorStreamer."""
+    ) -> Generator[tuple[str, int] | Usage]:
+        """Stream a local model's reply; takes and yields what the hosted one does."""
         try:
-            from threading import Thread
-
-            from transformers import TextIteratorStreamer
-
             # Reuse the cached pipeline instead of reloading the model and
-            # tokenizer on every request. _get_local_pipeline caches on self.
+            # tokenizer on every request.
             pipe = self._get_local_pipeline(model)
-            tokenizer = pipe.tokenizer
-            model_instance = pipe.model
+            messages = chat_messages(prompt, kwargs.get("system"))
+            tokens = prompt_estimate(messages)
+            for text in stream_local(pipe, messages, local_parameters(kwargs)):
+                tokens += estimate_tokens(text)
+                yield text, tokens
 
-            streamer = TextIteratorStreamer(
-                tokenizer, skip_prompt=True, skip_special_tokens=True
-            )
-
-            inputs = tokenizer(prompt, return_tensors="pt").to(model_instance.device)
-
-            gen_kwargs = {
-                "max_new_tokens": kwargs.get("max_tokens", 512),
-                "temperature": kwargs.get("temperature", 0.7),
-                "do_sample": kwargs.get("temperature", 0.7) > 0,
-                "streamer": streamer,
-                **inputs,
-            }
-
-            # Run generation in a separate thread
-            thread = Thread(target=model_instance.generate, kwargs=gen_kwargs)
-            thread.start()
-
-            # Estimate prompt tokens once; accumulate per-delta instead of
-            # re-tokenizing the full accumulated text on every chunk.
-            tokens = estimate_tokens(prompt)
-            for token in streamer:
-                if token:
-                    tokens += estimate_tokens(token)
-                    yield token, tokens
-
-            thread.join()
-
-        except ImportError as e:
-            raise LLMProviderError(
-                "transformers and torch are required for local streaming. "
-                "Install with: pip install transformers torch"
-            ) from e
         except Exception as e:
             logger.error(f"HuggingFace local streaming error: {describe_exception(e)}")
-            raise LLMProviderError(
-                f"HuggingFace local streaming error: {describe_exception(e)}"
+            raise map_provider_exception(
+                e, provider="HuggingFace", action="local streaming"
             ) from e

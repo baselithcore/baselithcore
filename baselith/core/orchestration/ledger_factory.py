@@ -87,9 +87,9 @@ class BoundedLedger:
     call from waiting out the connection pool's own 30-second timeout; the
     **circuit breaker** keeps a sustained outage from paying even that, on
     every effectful tool, for as long as the database is down. Both surface as
-    an exception, and every caller already treats a ledger error as "proceed
+    an exception, and every caller treats a ledger error as "proceed
     unrecorded" — the deliberate fail-open in
-    :func:`baselith.core.reasoning.react_tool_gate.claim_ledger_entry`.
+    :mod:`baselith.core.orchestration.tool_effects`, before the call and after it.
 
     Failing open is the accepted trade: a database outage costs the
     exactly-once guarantee rather than the ability to act at all. An operator
@@ -137,6 +137,10 @@ class BoundedLedger:
     async def fail(self, key: str, error: str) -> None:
         """Record that the call failed, so a retry is allowed."""
         await self._bounded("fail", key, error)
+
+    async def mark_unknown(self, key: str, reason: str) -> None:
+        """Record that the call's answer was lost, so nothing repeats it."""
+        await self._bounded("mark_unknown", key, reason)
 
     def __getattr__(self, name: str) -> Any:
         """Pass anything else (``purge_completed_before``) to the real ledger."""

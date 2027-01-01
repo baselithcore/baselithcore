@@ -11,9 +11,10 @@ a writer holding a stale copy changes nothing and the store raises
 matches only a row that is unowned or owned by the writer. A replica that
 lost its lease and reloads the row (so its version is current again) still
 cannot write over the new owner's run, or take it back; taking a run over
-goes through the claim, which checks the lease and bumps the version. ``version``, ``owner`` and ``lease_expires_at``
-columns are authoritative over the copies inside ``data``: the lease
-statements update only the columns.
+goes through the claim, which checks the lease and bumps the version. The
+``version``, ``owner``, ``lease_expires_at`` and ``resume_attempts`` columns are
+authoritative over the copies inside ``data``: the lease statements update only
+the columns.
 
 **Lease times are on the database clock.** ``lease_expires_at`` is written as
 ``now()`` on the server plus a *duration* and read back as the duration still
@@ -30,6 +31,7 @@ from __future__ import annotations
 from typing import Any
 
 from baselith.core.orchestration.checkpoint import STATUS_RUNNING
+from baselith.core.orchestration.checkpoint_erasure import RUN_IS_NOT_HELD
 
 # The database clock below is spelled out in every statement, as
 # ``EXTRACT(EPOCH FROM now())::float8`` (Unix seconds; ``EXTRACT`` returns
@@ -84,9 +86,10 @@ SELECT data FROM agent_checkpoint_history WHERE run_id = %s AND version = %s
 # The lease parameter is the seconds LEFT on it (NULL keeps it NULL).
 _UPSERT = """
 INSERT INTO agent_checkpoints
-    (run_id, tenant_id, status, data, version, owner, lease_expires_at, updated_at)
+    (run_id, tenant_id, status, data, version, owner, lease_expires_at,
+     resume_attempts, updated_at)
 VALUES (%s, %s, %s, %s, %s, %s,
-        EXTRACT(EPOCH FROM now())::float8 + %s::float8, NOW())
+        EXTRACT(EPOCH FROM now())::float8 + %s::float8, %s, NOW())
 ON CONFLICT (run_id) DO UPDATE SET
     tenant_id = EXCLUDED.tenant_id,
     status = EXCLUDED.status,
@@ -94,6 +97,7 @@ ON CONFLICT (run_id) DO UPDATE SET
     version = EXCLUDED.version,
     owner = EXCLUDED.owner,
     lease_expires_at = EXCLUDED.lease_expires_at,
+    resume_attempts = EXCLUDED.resume_attempts,
     updated_at = NOW()
 WHERE agent_checkpoints.version = %s
   AND (agent_checkpoints.owner IS NULL OR agent_checkpoints.owner = %s)
@@ -120,12 +124,13 @@ UPDATE agent_checkpoints SET
     version = %s,
     owner = %s,
     lease_expires_at = EXTRACT(EPOCH FROM now())::float8 + %s::float8,
+    resume_attempts = %s,
     updated_at = NOW()
 WHERE run_id = %s AND version = %s AND (owner IS NULL OR owner = %s)
 """
 
 _LOAD = """
-SELECT data, version, owner,
+SELECT data, version, owner, resume_attempts,
        lease_expires_at - EXTRACT(EPOCH FROM now())::float8 AS lease_remaining
 FROM agent_checkpoints WHERE run_id = %s
 """
@@ -134,17 +139,19 @@ FROM agent_checkpoints WHERE run_id = %s
 # over from another owner bumps the version (fencing); in a SET list the
 # right-hand ``owner`` is the row's old value. Both the new expiry and the
 # "has it expired" test read the database clock; the two float parameters are
-# the lease length and a clock shift that is 0 outside tests (``now=``).
+# the lease length and a clock shift that is 0 outside tests (``now=``). The
+# increment is 1 for a claim of the recovery sweep and 0 for any other.
 _CLAIM = """
 UPDATE agent_checkpoints SET
     version = CASE WHEN owner IS DISTINCT FROM %s THEN version + 1 ELSE version END,
     owner = %s,
-    lease_expires_at = EXTRACT(EPOCH FROM now())::float8 + %s::float8
+    lease_expires_at = EXTRACT(EPOCH FROM now())::float8 + %s::float8,
+    resume_attempts = resume_attempts + %s
 WHERE run_id = %s
   AND (owner IS NULL OR owner = %s
        OR lease_expires_at IS NULL
        OR lease_expires_at <= EXTRACT(EPOCH FROM now())::float8 + %s::float8)
-RETURNING data, version, owner,
+RETURNING data, version, owner, resume_attempts,
           lease_expires_at - EXTRACT(EPOCH FROM now())::float8 AS lease_remaining
 """
 
@@ -156,6 +163,13 @@ WHERE run_id = %s AND owner = %s
 
 _RELEASE = """
 UPDATE agent_checkpoints SET owner = NULL, lease_expires_at = NULL
+WHERE run_id = %s AND owner = %s
+"""
+
+# A recovery claim that re-entered nothing: the lease and the count go back.
+_CANCEL_RESUME = """
+UPDATE agent_checkpoints SET owner = NULL, lease_expires_at = NULL,
+    resume_attempts = GREATEST(resume_attempts - 1, 0)
 WHERE run_id = %s AND owner = %s
 """
 
@@ -239,7 +253,7 @@ def _resumable_query(tenant_id: str | None, limit: int) -> tuple[str, list[Any]]
 # Several runs in one statement (the approvals listing, a subject export), the
 # same columns ``_LOAD`` returns; the run id travels inside the document.
 _LOAD_MANY = """
-SELECT data, version, owner,
+SELECT data, version, owner, resume_attempts,
        lease_expires_at - EXTRACT(EPOCH FROM now())::float8 AS lease_remaining
 FROM agent_checkpoints WHERE run_id = ANY(%s)
 """
@@ -250,7 +264,7 @@ FROM agent_checkpoints WHERE run_id = ANY(%s)
 # again) and hands back only the two top-level keys the sweeps use; the lease is
 # measured on the database clock, as in ``_LOAD``.
 _RUN_STATES = """
-SELECT c.run_id, c.tenant_id, c.status, c.owner,
+SELECT c.run_id, c.tenant_id, c.status, c.owner, c.resume_attempts,
        c.lease_expires_at - EXTRACT(EPOCH FROM now())::float8 AS lease_remaining,
        d.updated_at AS doc_updated_at,
        d.plugin_data -> 'loop_last_progress_at' AS loop_progress,
@@ -268,14 +282,17 @@ WHERE c.run_id = ANY(%s)
 # delete so that a row which changed between the two reads is not removed, and a
 # run whose lease has not run out is left alone. ``FOR UPDATE SKIP LOCKED`` keeps
 # the batch away from a row a worker is writing right now. The snapshots go in
-# the same statement, so a crash cannot leave history without its run.
-_PURGE_TERMINAL = """
+# the same statement, so a crash cannot leave history without its run. Binds the
+# age, the keys under a destruction hold twice, and the batch size. What is
+# spliced in is a constant.
+_PURGE_TERMINAL = f"""
 WITH doomed AS (
-    SELECT run_id FROM agent_checkpoints
+    SELECT run_id FROM agent_checkpoints AS c
     WHERE status IN ('completed', 'failed')
       AND updated_at < now() - make_interval(secs => %s)
       AND (lease_expires_at IS NULL
            OR lease_expires_at < EXTRACT(EPOCH FROM now())::float8)
+      AND {RUN_IS_NOT_HELD}
     LIMIT %s
     FOR UPDATE SKIP LOCKED
 ), snapshots AS (
@@ -285,4 +302,4 @@ WITH doomed AS (
 DELETE FROM agent_checkpoints
 WHERE run_id IN (SELECT run_id FROM doomed)
   AND status IN ('completed', 'failed')
-"""
+"""  # noqa: S608  # nosec B608 - constants only

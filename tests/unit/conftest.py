@@ -2,6 +2,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from tests.plugin_host import plugin_host  # noqa: F401  (fixture)
+
 
 @pytest.fixture(autouse=True)
 def mock_llm_service():

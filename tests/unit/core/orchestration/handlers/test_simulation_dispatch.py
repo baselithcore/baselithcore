@@ -93,11 +93,25 @@ async def test_context_memory_manager_reaches_colony_and_gets_writes(monkeypatch
     memory.add_memory = AsyncMock()
 
     await SimulationHandler().handle(
-        "scenario", {"rounds": 2, "memory_manager": memory}
+        "scenario",
+        {"rounds": 2, "memory_manager": memory, "conversation_id": "c1"},
     )
 
     assert all(colony.memory_manager is memory for colony in seen)
     assert memory.add_memory.await_count == 2
+    for call in memory.add_memory.await_args_list:
+        assert call.kwargs["metadata"]["memory_scope"] == "conversation:c1"
+
+
+async def test_an_outcome_nobody_owns_is_not_stored(monkeypatch):
+    """Without an owner it would be shared with every user of the tenant."""
+    _stub_rounds(monkeypatch, [])
+    memory = MagicMock()
+    memory.add_memory = AsyncMock()
+
+    await SimulationHandler().handle("s", {"rounds": 1, "memory_manager": memory})
+
+    memory.add_memory.assert_not_awaited()
 
 
 async def test_handler_memory_manager_used_by_default_factory(monkeypatch):
@@ -106,7 +120,9 @@ async def test_handler_memory_manager_used_by_default_factory(monkeypatch):
     memory = MagicMock()
     memory.add_memory = AsyncMock()
 
-    await SimulationHandler(memory_manager=memory).handle("scenario", {"rounds": 1})
+    await SimulationHandler(memory_manager=memory).handle(
+        "scenario", {"rounds": 1, "conversation_id": "c1"}
+    )
 
     assert seen[0].memory_manager is memory
     memory.add_memory.assert_awaited_once()

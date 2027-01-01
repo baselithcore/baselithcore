@@ -200,7 +200,8 @@ async def readiness(response: Response) -> dict[str, object]:
     Returns HTTP 503 when the database is unreachable so Kubernetes removes the
     pod from Service endpoints (traffic draining) until it recovers. Redis and
     the vector store are reported but advisory: the framework degrades without
-    them, so they do not gate readiness.
+    them, so they do not gate readiness. Neither does ``index``, which is false
+    when this process's last indexing run failed or was partial.
 
     Each check is bounded by ``HEALTH_READY_PROBE_TIMEOUT``, so a hung
     dependency yields a prompt 503 rather than a probe the kubelet times out.
@@ -231,9 +232,14 @@ async def readiness(response: Response) -> dict[str, object]:
         health = await get_readiness_checker().get_status(_check)
     db_ok = health.services.get("database", False)
     response.status_code = 200 if db_ok else 503
+    from baselith.core.services.bootstrap import bootstrapper
+
+    # Advisory, and only yes or no: the reason names folders and urls, and this
+    # route has no auth. ``GET /index/status`` and the log carry it.
+    index_ok = bootstrapper.status()["error"] is None
     return {
         "status": "ready" if db_ok else "not_ready",
-        "services": health.services,
+        "services": {**health.services, "index": index_ok},
         "cached": health.cached,
     }
 

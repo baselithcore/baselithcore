@@ -91,13 +91,29 @@ When the file is non-empty, a plugin that is absent from it (or has
 
 ---
 
+## MinerU is no longer an extra
+
+`pip install "baselith-core[mineru]"` no longer installs anything, and the default of
+`PDF_OCR_BACKEND` is `auto`: MinerU when it is installed, Tesseract otherwise. MinerU 3.x
+requires `transformers` below 5, a line with known vulnerabilities that will not be fixed
+there; MinerU 4 has another API, which the reader does not support yet.
+
+- **You did not install the extra:** nothing changes. Scanned documents already went
+  through Tesseract; the warning about the missing MinerU is gone.
+- **You installed it:** an existing environment keeps working. To install it again, do it
+  yourself with `pip install "mineru[pipeline]>=3.4.4,<4"`, knowing that it replaces
+  `transformers` 5 and cannot share an environment with the `huggingface` extra. The
+  `MINERU_*` settings and their limits are unchanged.
+
+---
+
 ## OCR Backend Migration (Chandra → MinerU)
 
-The `chandra` OCR backend has been replaced by [MinerU](https://github.com/opendatalab/MinerU) as the primary OCR engine (Tesseract remains the lightweight fallback):
+The `chandra` OCR backend has been replaced by [MinerU](https://github.com/opendatalab/MinerU) as the high-fidelity OCR engine (Tesseract remains the lightweight one):
 
-- `PDF_OCR_BACKEND` now accepts `auto | mineru | tesseract` (default `mineru`). A legacy `chandra` value is automatically mapped to `mineru` with a logged warning — startup does not break.
+- `PDF_OCR_BACKEND` now accepts `auto | mineru | tesseract` (default `auto`). A legacy `chandra` value is automatically mapped to `auto` with a logged warning — startup does not break.
 - All `CHANDRA_*` environment variables are ignored; configure MinerU via `MINERU_BACKEND`, `MINERU_LANG`, `MINERU_FORMULA_ENABLE`, `MINERU_TABLE_ENABLE`, `MINERU_SERVER_URL`, `MINERU_MODEL_SOURCE`.
-- Install with `pip install "baselith-core[mineru]"` (heavy: torch stack). Models download on first use — pre-fetch with `mineru-models-download`; if MinerU is not installed, OCR gracefully falls back to Tesseract.
+- MinerU is [installed separately](#mineru-is-no-longer-an-extra) (heavy: torch stack). Models download on first use — pre-fetch with `mineru-models-download`; if MinerU is not installed, OCR gracefully falls back to Tesseract.
 - Output change: MinerU produces whole-document Markdown **without** per-page `[Pagina N]` markers (the Tesseract fallback still emits them). Re-indexed OCR documents will produce new fingerprints.
 
 ---

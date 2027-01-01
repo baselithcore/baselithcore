@@ -12,11 +12,12 @@ hopped off the event loop via ``run_in_executor``. The full checkpoint is
 persisted as one JSON document per run (the checkpoint is a JSON snapshot
 by contract); the filterable columns are duplicated for the listing paths.
 
-``version``, ``owner`` and ``lease_expires_at`` are real columns: writes are a
-compare-and-swap on ``version`` and the lease is claimed/renewed/released with
-conditional updates, exactly like the Postgres backend, so several processes
-sharing one file still exclude each other. Files created before those columns
-existed are upgraded in place on open.
+``version``, ``owner``, ``lease_expires_at`` and ``resume_attempts`` are real
+columns: writes are a compare-and-swap on ``version`` and the lease is
+claimed/renewed/released with conditional updates
+(:mod:`baselith.core.orchestration.checkpoint_sqlite_lease`), exactly like the
+Postgres backend, so several processes sharing one file still exclude each other.
+Files created before those columns existed are upgraded in place on open.
 """
 
 from __future__ import annotations
@@ -35,11 +36,13 @@ from baselith.core.orchestration.checkpoint import (
     RESUMABLE_STATUSES,
     Checkpoint,
 )
-from baselith.core.orchestration.checkpoint_errors import (
-    CheckpointConflictError,
-    CheckpointLeaseHeldError,
-)
+from baselith.core.orchestration.checkpoint_errors import CheckpointConflictError
 from baselith.core.orchestration.checkpoint_memory import summarize_run
+from baselith.core.orchestration.checkpoint_sqlite_lease import (
+    SELECT_ROW,
+    SQLiteLeaseOps,
+    row_to_checkpoint,
+)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS checkpoints (
@@ -50,7 +53,8 @@ CREATE TABLE IF NOT EXISTS checkpoints (
     data       TEXT NOT NULL,
     version    INTEGER NOT NULL DEFAULT 0,
     owner      TEXT,
-    lease_expires_at REAL
+    lease_expires_at REAL,
+    resume_attempts INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_checkpoints_status
     ON checkpoints (status, updated_at);
@@ -71,27 +75,11 @@ _LATE_COLUMNS = (
     ("version", "INTEGER NOT NULL DEFAULT 0"),
     ("owner", "TEXT"),
     ("lease_expires_at", "REAL"),
-)
-
-_SELECT_ROW = (
-    "SELECT data, version, owner, lease_expires_at FROM checkpoints WHERE run_id = ?"
+    ("resume_attempts", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 
-def _row_to_checkpoint(row: Row) -> Checkpoint:
-    """The JSON document with the authoritative columns laid over it.
-
-    Lease operations update only the columns, so the document's copies of
-    ``version`` / ``owner`` / ``lease_expires_at`` may lag behind.
-    """
-    data = json.loads(row["data"])
-    data["version"] = row["version"]
-    data["owner"] = row["owner"]
-    data["lease_expires_at"] = row["lease_expires_at"]
-    return Checkpoint.from_dict(data)
-
-
-class SQLiteCheckpointStore:
+class SQLiteCheckpointStore(SQLiteLeaseOps):
     """File-backed :class:`~baselith.core.orchestration.checkpoint.CheckpointStore`.
 
     Args:
@@ -201,11 +189,12 @@ class SQLiteCheckpointStore:
             data["version"],
             data.get("owner"),
             data.get("lease_expires_at"),
+            data.get("resume_attempts", 0),
         )
         with self._lock:
             updated = self._conn.execute(
                 "UPDATE checkpoints SET tenant_id=?, status=?, updated_at=?,"
-                " data=?, version=?, owner=?, lease_expires_at=?"
+                " data=?, version=?, owner=?, lease_expires_at=?, resume_attempts=?"
                 " WHERE run_id = ? AND version = ?"
                 # Fenced on the lease owner as well as the version.
                 " AND (owner IS NULL OR owner = ?)",
@@ -215,8 +204,8 @@ class SQLiteCheckpointStore:
                 try:
                     self._conn.execute(
                         "INSERT INTO checkpoints (tenant_id, status, updated_at,"
-                        " data, version, owner, lease_expires_at, run_id)"
-                        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        " data, version, owner, lease_expires_at, resume_attempts,"
+                        " run_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (*row, data["run_id"]),
                     )
                 except IntegrityError as exc:
@@ -262,88 +251,13 @@ class SQLiteCheckpointStore:
     async def load(self, run_id: str) -> Checkpoint | None:
         def _load() -> Checkpoint | None:
             with self._lock:
-                row = self._conn.execute(_SELECT_ROW, (run_id,)).fetchone()
-            return _row_to_checkpoint(row) if row is not None else None
+                row = self._conn.execute(SELECT_ROW, (run_id,)).fetchone()
+            return row_to_checkpoint(row) if row is not None else None
 
         result: Checkpoint | None = await self._run(_load)
         return result
 
-    # ------------------------------------------------------------------ lease
-
-    async def claim(
-        self,
-        run_id: str,
-        owner: str,
-        lease_seconds: float,
-        *,
-        now: float | None = None,
-    ) -> Checkpoint | None:
-        """Take the run's lease (see ``checkpoint_lease``); None when absent.
-
-        Raises:
-            CheckpointLeaseHeldError: Another owner's lease is still live.
-        """
-        current = time.time() if now is None else now
-
-        def _claim() -> Checkpoint | None:
-            with self._lock:
-                # Taking over from another owner bumps the version (fencing).
-                claimed = self._conn.execute(
-                    "UPDATE checkpoints SET"
-                    " version = version + (CASE WHEN owner IS ? THEN 0 ELSE 1 END),"
-                    " owner = ?, lease_expires_at = ?"
-                    " WHERE run_id = ? AND (owner IS NULL OR owner = ?"
-                    " OR lease_expires_at IS NULL OR lease_expires_at <= ?)",
-                    (owner, owner, current + lease_seconds, run_id, owner, current),
-                ).rowcount
-                row = self._conn.execute(_SELECT_ROW, (run_id,)).fetchone()
-            if row is None:
-                return None
-            if not claimed:
-                raise CheckpointLeaseHeldError(
-                    run_id, row["owner"], row["lease_expires_at"]
-                )
-            return _row_to_checkpoint(row)
-
-        result: Checkpoint | None = await self._run(_claim)
-        return result
-
-    async def renew_lease(
-        self,
-        run_id: str,
-        owner: str,
-        lease_seconds: float,
-        *,
-        now: float | None = None,
-    ) -> bool:
-        """Extend ``owner``'s lease; False when the run is no longer theirs."""
-        expires = (time.time() if now is None else now) + lease_seconds
-
-        def _renew() -> bool:
-            with self._lock:
-                return bool(
-                    self._conn.execute(
-                        "UPDATE checkpoints SET lease_expires_at = ?"
-                        " WHERE run_id = ? AND owner = ?",
-                        (expires, run_id, owner),
-                    ).rowcount
-                )
-
-        result: bool = await self._run(_renew)
-        return result
-
-    async def release_lease(self, run_id: str, owner: str) -> None:
-        """Clear the lease if ``owner`` still holds it."""
-
-        def _release() -> None:
-            with self._lock:
-                self._conn.execute(
-                    "UPDATE checkpoints SET owner = NULL, lease_expires_at = NULL"
-                    " WHERE run_id = ? AND owner = ?",
-                    (run_id, owner),
-                )
-
-        await self._run(_release)
+    # ---------------------------------------------------------------- listing
 
     async def list_resumable(
         self, tenant_id: str | None = None, *, limit: int | None = None

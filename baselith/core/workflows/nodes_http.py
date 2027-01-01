@@ -37,11 +37,18 @@ from urllib.parse import urlparse
 import httpx
 from pydantic import SecretStr
 
+from baselith.core.orchestration.tool_effects import EffectUnknownError
 from baselith.core.security.ssrf import SsrfPolicy, resolve_pinned_target
 
 from ._scope import build_scope, render_value
 from .builder import WorkflowNode
-from .node_gate import gate_http_call
+from .node_effects import run_effect
+from .node_gate import (
+    HTTP_TOOL_NAME,
+    IDEMPOTENT_HTTP_METHODS,
+    gate_http_call,
+    http_category,
+)
 
 if TYPE_CHECKING:
     from .executor import ExecutionContext, WorkflowExecutor
@@ -164,7 +171,8 @@ async def _read_capped(response: httpx.Response, limit: int) -> bytes:
     async for chunk in response.aiter_bytes():
         total += len(chunk)
         if total > limit:
-            raise RuntimeError(f"HTTP response larger than {limit} bytes")
+            # Answered, so a write took effect: this is not a request to repeat.
+            raise EffectUnknownError(f"HTTP response larger than {limit} bytes")
         chunks.append(chunk)
     return b"".join(chunks)
 
@@ -209,6 +217,8 @@ async def handle_http(
         ValueError: Invalid configuration.
         SsrfError: The target is not a permitted outbound destination.
         RuntimeError: Non-2xx status (unless allowed) or an oversized body.
+        ToolOutcomeUnknown: A ``POST`` or ``PATCH`` was sent and its answer never
+            came; nothing repeats it (:mod:`.node_effects`).
     """
     config = node.config
     scope = build_scope(context)
@@ -253,36 +263,50 @@ async def handle_http(
         # parsed it (so ``https://api.crm.example@evil.test/`` is evil.test).
         _check_destination(node, credential, url, host, policy.allow_internal)
         headers.update(credential.headers)
-    client = executor._services.get("http_client")
-    owns_client = client is None
-    if client is None:
-        client = httpx.AsyncClient(
-            timeout=timeout,
-            follow_redirects=False,
-            limits=httpx.Limits(max_keepalive_connections=0),
-            verify=_tls_context(),
-        )
-    try:
-        async with client.stream(
-            method,
-            pinned_url,
-            headers={**headers, "Host": host},
-            extensions={"sni_hostname": host},
-            **request,
-        ) as response:
-            raw = await _read_capped(response, limit)
-            status = response.status_code
-            content_type = response.headers.get("content-type", "")
-    finally:
-        if owns_client:
-            await client.aclose()
 
-    ok = 200 <= status < 300
-    if not ok and not config.get("allow_error_status"):
-        raise RuntimeError(f"HTTP node {node.id!r}: remote answered {status}")
-    return {
-        "status": status,
-        "ok": ok,
-        "content_type": content_type,
-        "body": _decode_body(content_type, raw),
-    }
+    async def _send() -> dict[str, Any]:
+        client = executor._services.get("http_client")
+        owns_client = client is None
+        if client is None:
+            client = httpx.AsyncClient(
+                timeout=timeout,
+                follow_redirects=False,
+                limits=httpx.Limits(max_keepalive_connections=0),
+                verify=_tls_context(),
+            )
+        try:
+            async with client.stream(
+                method,
+                pinned_url,
+                headers={**headers, "Host": host},
+                extensions={"sni_hostname": host},
+                **request,
+            ) as response:
+                raw = await _read_capped(response, limit)
+                status = response.status_code
+                content_type = response.headers.get("content-type", "")
+        finally:
+            if owns_client:
+                await client.aclose()
+
+        ok = 200 <= status < 300
+        if not ok and not config.get("allow_error_status"):
+            raise RuntimeError(f"HTTP node {node.id!r}: remote answered {status}")
+        return {
+            "status": status,
+            "ok": ok,
+            "content_type": content_type,
+            "body": _decode_body(content_type, raw),
+        }
+
+    # A write is made once per visit: replayed when the run is resumed, retried
+    # only after an answer that says it failed.
+    answer: dict[str, Any] = await run_effect(
+        node,
+        context,
+        _send,
+        tool=HTTP_TOOL_NAME,
+        category=http_category(method),
+        idempotent=method in IDEMPOTENT_HTTP_METHODS,
+    )
+    return answer

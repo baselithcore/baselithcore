@@ -31,6 +31,7 @@ from baselith.core.services.llm.providers._openai_request import (
     apply_reasoning_defaults,
     token_cap,
 )
+from baselith.core.services.llm.providers._unsupported import report_unsupported
 from baselith.core.services.llm.tool_calling import (
     LLMToolSpec,
     ResponseFormat,
@@ -183,6 +184,8 @@ def build_request(
     for name in _PASSTHROUGH:
         if kwargs.get(name) is not None:
             request[name] = kwargs[name]
+    if kwargs.get("seed") is not None:  # no such field in this API
+        report_unsupported("openai", model, ["seed"])
     cap = token_cap(kwargs)
     if cap:
         request["max_output_tokens"] = max(cap, MIN_OUTPUT_TOKENS)

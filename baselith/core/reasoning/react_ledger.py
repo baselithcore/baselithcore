@@ -19,7 +19,8 @@ from typing import Any
 
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.call_keys import CallOccurrences
-from baselith.core.reasoning.react_failure import control_flow_errors, release_claim
+from baselith.core.orchestration.tool_effects import EffectState, settle_effect
+from baselith.core.reasoning.react_failure import ToolObservation, control_flow_errors
 from baselith.core.reasoning.react_tool_gate import (
     claim_ledger_entry,
     new_ledger,
@@ -268,7 +269,9 @@ class ToolLedgerMixin:
         exec_args = args if run_args is None else run_args
         exec_kwargs = kwargs if run_kwargs is None else run_kwargs
         if tool.is_read_only:
-            return await self._invoke_tool_uncheckpointed(tool, exec_args, exec_kwargs)
+            return str(
+                await self._invoke_tool_uncheckpointed(tool, exec_args, exec_kwargs)
+            )
         ledger_args = dict(kwargs) if kwargs else {"__args__": list(args)}
         run_id, step = self._ledger_identity()
         if occurrence is None:
@@ -284,23 +287,38 @@ class ToolLedgerMixin:
         )
         if replayed is not None:
             return replayed
+        ledger = self._ledger()
         try:
             observation = await self._invoke_tool_uncheckpointed(
                 tool, exec_args, exec_kwargs
             )
         except control_flow_errors() as exc:
             # The run stops or pauses here: free the claim for the resume.
-            if key is not None:
-                await release_claim(self._ledger(), key, exc)
+            await settle_effect(ledger, key, "failed", _interrupted(exc))
             raise
-        if key is not None:
-            try:
-                if observation_is_error(observation):
-                    await self._ledger().fail(key, observation)
-                else:
-                    await self._ledger().complete(key, observation)
-            except Exception as exc:  # the ledger must not break the loop
-                logger.warning(
-                    "tool_ledger_record_failed tool=%s error=%s", tool.name, exc
-                )
+        except asyncio.CancelledError as exc:
+            await settle_effect(
+                ledger, key, "unknown", _interrupted(exc), idempotent=tool.idempotent
+            )
+            raise
+        state: EffectState = (
+            observation.effect
+            if isinstance(observation, ToolObservation)
+            else "failed"
+            if observation_is_error(observation)
+            else "landed"
+        )
+        observation = str(observation)
+        await settle_effect(
+            ledger,
+            key,
+            state,
+            observation,
+            tool=tool.name,
+            idempotent=tool.idempotent,
+        )
         return observation
+
+
+def _interrupted(cause: BaseException) -> str:
+    return f"interrupted: {type(cause).__name__}"

@@ -21,6 +21,10 @@ Modes:
   expire, takes the run over, and only then lets it continue.
 * ``resume`` — resume an existing run (retrying while another executor's lease
   is live) and finish it.
+* ``sweep`` — one recovery cycle over every interrupted run of the tenant,
+  through the real orchestrator. A run whose query is ``POISON`` kills the
+  process (SIGKILL to itself) each time it executes; any other one takes a
+  moment and finishes.
 
 The process reports through files in ``--workdir``: ``ready.json`` once it
 reached the point the test waits for, ``result.json`` when it finishes.
@@ -37,6 +41,7 @@ import asyncio
 import contextlib
 import json
 import os
+import signal
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
@@ -45,6 +50,10 @@ from typing import Any
 QUERY = "chaos: charge the card, then ship the order"
 CHARGE = "charge_card"
 SHIP = "ship_order"
+
+#: The query of the run no process survives (mode ``sweep``), and its intent.
+POISON = "chaos: take the process down"
+SWEEP_INTENT = "chaos"
 
 #: The side-effect ledger. One row per real execution of a step's tool call.
 SIDE_EFFECTS_DDL = """
@@ -274,7 +283,49 @@ async def _mode_resume(args: argparse.Namespace, store: Any, effects: Any) -> No
     )
 
 
-_MODES = {"start": _mode_start, "zombie": _mode_zombie, "resume": _mode_resume}
+class _SweepHandler:
+    """What the swept runs execute: death for ``POISON``, two steps otherwise."""
+
+    def __init__(self, cursor: CursorFactory) -> None:
+        self._cursor = cursor
+
+    async def handle(self, query: str, context: dict[str, Any]) -> dict[str, Any]:
+        if query == POISON:
+            os.kill(os.getpid(), signal.SIGKILL)
+        manager = context["checkpoint"]
+        # Long enough to be caught mid-run by a run that dies at once beside it.
+        await asyncio.sleep(0.5)
+        answer = await drive(manager, SideEffects(self._cursor, manager.run_id))
+        return {"response": json.dumps(answer)}
+
+
+async def _mode_sweep(args: argparse.Namespace, store: Any, effects: Any) -> None:
+    from baselith.core.orchestration.orchestrator import Orchestrator
+    from baselith.core.orchestration.recovery import run_recovery_cycle
+
+    orchestrator = Orchestrator(checkpoint_store=store, default_intent=SWEEP_INTENT)
+    orchestrator.register_handler(
+        SWEEP_INTENT, _SweepHandler(cursor_factory(args.schema))
+    )
+    report, _ = await run_recovery_cycle(
+        orchestrator,
+        store,
+        stale_after_seconds=3600.0,
+        resume_after_seconds=0.0,
+        tenant_id=args.tenant,
+    )
+    write_json(
+        args.workdir / "result.json",
+        {"pid": os.getpid(), "resumed": report.resumed, "failed": report.failed},
+    )
+
+
+_MODES = {
+    "start": _mode_start,
+    "zombie": _mode_zombie,
+    "resume": _mode_resume,
+    "sweep": _mode_sweep,
+}
 
 
 async def _main(args: argparse.Namespace) -> None:

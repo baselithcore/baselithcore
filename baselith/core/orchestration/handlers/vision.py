@@ -9,6 +9,12 @@ from typing import Any
 
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.handlers import BaseFlowHandler
+from baselith.core.orchestration.run_failure import (
+    ERROR_CODE_KEY,
+    INVALID_REQUEST,
+    failure_code,
+    steers_run,
+)
 from baselith.core.services.vision import (
     ImageContent,
     VisionCapability,
@@ -65,6 +71,7 @@ class VisionHandler(BaseFlowHandler):
                 return {
                     "response": "To analyze an image, you must provide one via path or data.",
                     "error": True,
+                    ERROR_CODE_KEY: INVALID_REQUEST,
                 }
 
             # from_file does sync open() + base64 of the whole image: offload
@@ -107,9 +114,12 @@ class VisionHandler(BaseFlowHandler):
             }
 
         except Exception as e:
+            if steers_run(e):
+                raise
             logger.error(f"Error in Vision Handler: {e}")
             return {
                 "response": "An error occurred during image analysis.",
                 "error": True,
+                ERROR_CODE_KEY: failure_code(e),
                 "metadata": {"error": str(e)},
             }

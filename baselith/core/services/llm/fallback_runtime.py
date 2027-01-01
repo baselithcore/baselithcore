@@ -7,6 +7,9 @@ provider call plus config-declared ``provider:model`` fallback stages
 dedicated credentials via :func:`baselith.core.services.llm.runtime.api_key_for`), so
 timeouts and retry discipline stay identical to the primary path.
 
+A stage that hangs is cut off while there is time left for the next one: see
+:mod:`baselith.core.models.stage_time`.
+
 Open circuit breakers are skipped without paying for a doomed call. Budget
 and deadline errors are fatal: the request is out of money or time, so
 falling through to a second provider would double-spend, not recover. So is a
@@ -32,19 +35,13 @@ from __future__ import annotations
 from functools import partial
 from typing import TYPE_CHECKING
 
-from baselith.core.models.fallback import (
-    AllProvidersFailedError,
-    FallbackChain,
-    Provider,
-)
+from baselith.core.models.fallback import AllProvidersFailedError, Provider
 from baselith.core.services.llm._fallback_support import (
     _breaker_open,
-    _chain_timeout,
     _clone_service,
     _settle,
     _stage_name,
-    _stage_timeout,
-    fatal_exception_types,
+    build_chain,
 )
 from baselith.core.services.llm._fallback_support import (
     parse_fallback_chain as parse_fallback_chain,  # re-export: see below
@@ -138,14 +135,8 @@ async def run_with_fallback(
             )
         )
 
-    chain: FallbackChain[tuple[str, int]] = FallbackChain(
-        stages,
-        stage_timeout_seconds=_stage_timeout(service),
-        total_timeout_seconds=_chain_timeout(service),
-        fatal_exceptions=fatal_exception_types(),
-    )
     try:
-        outcome = await chain.run()
+        outcome = await build_chain(service, stages).run()
     except AllProvidersFailedError as exc:
         raise LLMProviderError(str(exc)) from exc
     served_by, served_model = _settle(outcome, primary_name, model, "text")
@@ -230,14 +221,8 @@ async def maybe_run_structured_with_fallback(
             )
         )
 
-    chain: FallbackChain[object] = FallbackChain(
-        stages,
-        stage_timeout_seconds=_stage_timeout(service),
-        total_timeout_seconds=_chain_timeout(service),
-        fatal_exceptions=fatal_exception_types(),
-    )
     try:
-        outcome = await chain.run()
+        outcome = await build_chain(service, stages).run()
     except AllProvidersFailedError as exc:
         raise LLMProviderError(str(exc)) from exc
     served_by, served_model = _settle(outcome, primary_name, model, "structured")
@@ -327,14 +312,8 @@ async def maybe_run_messages_with_fallback(
             )
         )
 
-    chain: FallbackChain[object] = FallbackChain(
-        stages,
-        stage_timeout_seconds=_stage_timeout(service),
-        total_timeout_seconds=_chain_timeout(service),
-        fatal_exceptions=fatal_exception_types(),
-    )
     try:
-        outcome = await chain.run()
+        outcome = await build_chain(service, stages).run()
     except AllProvidersFailedError as exc:
         raise LLMProviderError(str(exc)) from exc
     served_by, served_model = _settle(outcome, primary_name, model, "messages")

@@ -28,6 +28,10 @@ PLUGIN_CONFIG_PATH_ENV = "PLUGIN_CONFIG_PATH"
 
 PluginConfigs = dict[str, dict[str, Any]]
 
+#: Keys of a plugin's block that speak to the host and not to the plugin:
+#: whether it runs at all, and whether it runs in a queue worker too.
+HOST_KEYS = frozenset({"enabled", "worker"})
+
 
 def resolve_plugin_config_path(cwd: Path | None = None) -> Path:
     """Return the config file path, refusing one outside the working directory.
@@ -121,11 +125,29 @@ def plugin_enabled(
     return bool(configs[key].get("enabled", True))
 
 
+def worker_plugin_configs(configs: PluginConfigs) -> PluginConfigs:
+    """The configuration as a queue worker reads it.
+
+    A block that says ``worker: false`` is switched off there: the plugin is for
+    the API alone, because it holds something there can be only one of (a poller, a
+    port, a child process) and does not check where it runs.
+
+    Args:
+        configs: The plugin configuration (``configs/plugins.yaml``).
+    """
+    return {
+        name: {**block, "enabled": False} if block.get("worker") is False else block
+        for name, block in configs.items()
+    }
+
+
 __all__ = [
     "DEFAULT_PLUGIN_CONFIG_PATH",
+    "HOST_KEYS",
     "PLUGIN_CONFIG_PATH_ENV",
     "PluginConfigs",
     "plugin_enabled",
     "read_plugin_configs",
     "resolve_plugin_config_path",
+    "worker_plugin_configs",
 ]

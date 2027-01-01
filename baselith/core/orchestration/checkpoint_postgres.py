@@ -7,8 +7,10 @@ connection pool from ``baselith.core.db.connection``, tenant-scoped rows, and id
 required).
 
 Writes are compare-and-swap on the ``version`` column and the per-run lease
-lives in the ``owner`` / ``lease_expires_at`` columns (migration 013); the SQL
-is in :mod:`baselith.core.orchestration.checkpoint_postgres_sql`.
+lives in the ``owner`` / ``lease_expires_at`` columns (migration 014), the count
+of resumptions without progress in ``resume_attempts`` (migration 023); the SQL
+is in :mod:`baselith.core.orchestration.checkpoint_postgres_sql` and the lease
+methods in :mod:`baselith.core.orchestration.checkpoint_postgres_lease`.
 
 Lease expiries are kept on the **database clock**, so replicas whose clocks
 disagree still agree on whether a lease is live. ``Checkpoint.lease_expires_at``
@@ -36,25 +38,20 @@ from baselith.core.orchestration.checkpoint import (
     MAX_RESUMABLE_LIMIT,
     Checkpoint,
 )
-from baselith.core.orchestration.checkpoint_errors import (
-    CheckpointConflictError,
-    CheckpointLeaseHeldError,
-)
+from baselith.core.orchestration.checkpoint_errors import CheckpointConflictError
 from baselith.core.orchestration.checkpoint_memory import summarize_run
+from baselith.core.orchestration.checkpoint_postgres_lease import CheckpointLeaseOps
 from baselith.core.orchestration.checkpoint_postgres_ops import (
     CheckpointBulkOps,
     atomic,
 )
 from baselith.core.orchestration.checkpoint_postgres_sql import (
-    _CLAIM,
     _HISTORY_INSERT,
     _HISTORY_LIST,
     _HISTORY_LOAD,
     _HISTORY_SNAPSHOT_FROM_LIVE,
     _HISTORY_TRIM,
     _LOAD,
-    _RELEASE,
-    _RENEW,
     _STEP_UPDATE,
     _UPSERT,
     _resumable_query,
@@ -73,11 +70,14 @@ CREATE TABLE IF NOT EXISTS agent_checkpoints (
     version INTEGER NOT NULL DEFAULT 0,
     updated_at TIMESTAMPTZ DEFAULT NOW(),
     owner TEXT,
-    lease_expires_at DOUBLE PRECISION
+    lease_expires_at DOUBLE PRECISION,
+    resume_attempts INTEGER NOT NULL DEFAULT 0
 );
 ALTER TABLE agent_checkpoints ADD COLUMN IF NOT EXISTS owner TEXT;
 ALTER TABLE agent_checkpoints
     ADD COLUMN IF NOT EXISTS lease_expires_at DOUBLE PRECISION;
+ALTER TABLE agent_checkpoints
+    ADD COLUMN IF NOT EXISTS resume_attempts INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS idx_agent_checkpoints_resumable
     ON agent_checkpoints(tenant_id, status);
 """
@@ -94,30 +94,20 @@ def _local_expiry(remaining: Any) -> float | None:
     return None if remaining is None else time.time() + float(remaining)
 
 
-def _clock_shift(now: float | None) -> float:
-    """Offset of a caller-supplied ``now`` from the local clock (0 when unset).
-
-    The lease methods keep their injectable ``now`` (tests drive expiry with
-    it); it is applied to the database clock as a shift, never as an absolute
-    time, so production calls (``now=None``) use the server clock unaltered.
-    """
-    return 0.0 if now is None else now - time.time()
-
-
 def _row_to_checkpoint(row: dict[str, Any]) -> Checkpoint:
     """The JSONB document with the authoritative columns laid over it.
 
     Lease statements update only the columns, so the document's copies of
-    ``version`` / ``owner`` / ``lease_expires_at`` may lag behind. The lease
-    column arrives as ``lease_remaining`` (server-clock seconds left) and is
-    converted to a local-clock expiry; a row carrying the absolute
-    ``lease_expires_at`` instead is taken as is.
+    ``version`` / ``owner`` / ``lease_expires_at`` / ``resume_attempts`` may lag
+    behind. The lease column arrives as ``lease_remaining`` (server-clock
+    seconds left) and is converted to a local-clock expiry; a row carrying the
+    absolute ``lease_expires_at`` instead is taken as is.
     """
     data = row["data"]
     # psycopg returns JSONB as a parsed object; tolerate a raw string too.
     if isinstance(data, str):
         data = jsoncodec.loads(data)
-    for column in ("version", "owner", "lease_expires_at"):
+    for column in ("version", "owner", "lease_expires_at", "resume_attempts"):
         if column in row:
             data[column] = row[column]
     if "lease_remaining" in row:
@@ -149,7 +139,7 @@ ALTER TABLE agent_checkpoint_history
 _OFFLOAD_THRESHOLD_BYTES = 256 * 1024
 
 
-class PostgresCheckpointStore(CheckpointBulkOps):
+class PostgresCheckpointStore(CheckpointLeaseOps, CheckpointBulkOps):
     """Durable checkpoint persistence backed by PostgreSQL.
 
     With ``history_enabled`` every save also appends an immutable snapshot row
@@ -233,6 +223,7 @@ class PostgresCheckpointStore(CheckpointBulkOps):
                     checkpoint.version,
                     checkpoint.owner,
                     _lease_remaining(checkpoint),
+                    checkpoint.resume_attempts,
                     expected,
                     checkpoint.owner,
                 ),
@@ -287,6 +278,7 @@ class PostgresCheckpointStore(CheckpointBulkOps):
             new_version,
             checkpoint.owner,
             _lease_remaining(checkpoint),
+            checkpoint.resume_attempts,
             checkpoint.run_id,
             expected,
             checkpoint.owner,
@@ -314,68 +306,6 @@ class PostgresCheckpointStore(CheckpointBulkOps):
         if not row or not isinstance(row, dict):
             return None
         return _row_to_checkpoint(row)
-
-    async def claim(
-        self,
-        run_id: str,
-        owner: str,
-        lease_seconds: float,
-        *,
-        now: float | None = None,
-    ) -> Checkpoint | None:
-        """Take the run's lease (see ``checkpoint_lease``); None when absent.
-
-        One conditional ``UPDATE ... RETURNING``: exactly one of two racing
-        claimants matches. Only a refused claim pays the second round trip
-        that tells "held" from "absent".
-
-        Expiry and the "has it expired" test both use the database clock, so
-        a replica with a skewed clock cannot take over a live lease.
-
-        Raises:
-            CheckpointLeaseHeldError: Another owner's lease is still live.
-        """
-        shift = _clock_shift(now)
-        async with get_async_cursor(row_factory=dict_row) as cur:
-            await cur.execute(
-                _CLAIM,
-                (owner, owner, shift + lease_seconds, run_id, owner, shift),
-            )
-            row = await cur.fetchone()
-            if not row or not isinstance(row, dict):
-                await cur.execute(_LOAD, (run_id,))
-                held = await cur.fetchone()
-                if not held or not isinstance(held, dict):
-                    return None
-                raise CheckpointLeaseHeldError(
-                    run_id,
-                    held.get("owner"),
-                    _local_expiry(held.get("lease_remaining")),
-                )
-        return _row_to_checkpoint(row)
-
-    async def renew_lease(
-        self,
-        run_id: str,
-        owner: str,
-        lease_seconds: float,
-        *,
-        now: float | None = None,
-    ) -> bool:
-        """Extend ``owner``'s lease; False when the run is no longer theirs.
-
-        The new expiry is the database clock plus ``lease_seconds``.
-        """
-        async with get_async_cursor() as cur:
-            await cur.execute(
-                _RENEW, (_clock_shift(now) + lease_seconds, run_id, owner)
-            )
-            return bool(cur.rowcount)
-
-    async def release_lease(self, run_id: str, owner: str) -> None:
-        """Clear the lease if ``owner`` still holds it."""
-        async with get_async_cursor() as cur:
-            await cur.execute(_RELEASE, (run_id, owner))
 
     async def delete(self, run_id: str) -> None:
         """Remove a checkpoint (e.g. after successful completion)."""

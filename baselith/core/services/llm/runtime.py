@@ -286,7 +286,7 @@ def get_llm_service() -> LLMService:
         LLMService: The shared service instance for this context.
     """
     # A live resolver wins; the bound policy is the fallback for processes that
-    # host no plugins (a queue worker), where the resolver was never installed
+    # started no plugin (most queue jobs), where the resolver was never installed
     # and the pin travels on the job instead. See baselith.core.services.llm.policy.
     policy = resolve_active_llm_policy() or get_bound_llm_policy()
     if policy is None:

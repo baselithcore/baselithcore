@@ -336,6 +336,7 @@ async def run_native_loop(agent: ReActAgent, query: str) -> ReActResult:
     through the agent's guarded executor, which overlaps the read-only ones.
     """
     from baselith.core.orchestration.checkpoint_scope import resolve_checkpoint
+    from baselith.core.orchestration.run_failure import steers_run
     from baselith.core.orchestration.run_inbox import RunInbox
     from baselith.core.reasoning.history_summary import compact_history_for_loop
     from baselith.core.reasoning.overflow_recovery import send_fitting
@@ -402,6 +403,8 @@ async def run_native_loop(agent: ReActAgent, query: str) -> ReActResult:
                 history,
             )
         except Exception as exc:
+            if steers_run(exc):
+                raise  # an exhausted budget ends the run, it is not an outage
             logger.error("ReAct native LLM call failed: %s", exc)
             return ReActResult(
                 final_answer=LLM_ERROR_ANSWER,

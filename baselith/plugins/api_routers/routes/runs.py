@@ -4,8 +4,9 @@ Run state-history, live-event and control API.
 Operator surface over versioned checkpoint snapshots
 (:mod:`baselith.core.orchestration.checkpoint_history`): inspect a run's state history,
 fetch the full state at a version, and fork a run from any recorded version
-into a fresh resumable run (rewind = fork at an earlier version, then resume
-via the orchestrator or ``POST /approvals/{run_id}/resume``). Also the run's
+into a fresh run that executes nothing until it is resumed (rewind = fork at an
+earlier version, then resume via the orchestrator or
+``POST /approvals/{run_id}/resume``). Also the run's
 structured event feed (``GET /runs/{run_id}/events``, which a client may attach
 to at any time) and the operator's stop button (``POST /runs/{run_id}/cancel``).
 
@@ -235,8 +236,8 @@ async def cancel(
 ) -> dict[str, Any]:
     """Stop a run, wherever it is. Idempotent and audited.
 
-    * **200 ``cancelled``** — the run was paused for approval or orphaned (no
-      executor holds it): it is now ``failed`` with ``error: cancelled`` and
+    * **200 ``cancelled``** — the run was paused for approval, orphaned (no
+      executor holds it) or a fork never started: it is now ``failed`` with ``error: cancelled`` and
       will not be resumed by the recovery sweep.
     * **202 ``cancel_requested``** — the run is executing; its task was told to
       stop (``delivered: local``), or the request was published for the replica
@@ -273,11 +274,14 @@ async def cancel(
     responses=problem_responses(401, 404, 422, 503),
 )
 async def fork(run_id: str, request: ForkRequest) -> dict[str, Any]:
-    """Fork a run from its state at a version into a fresh resumable run.
+    """Fork a run from its state at a version into a fresh run, not started.
 
     The fork keeps the recorded steps up to that version, so resuming it
     replays them without re-executing side effects and continues live from
-    the fork point.
+    the fork point. Until then it is ``not_started``: nothing executes, and
+    crash recovery leaves it alone. Start it with
+    ``POST /approvals/{run_id}/resume``, drop it with
+    ``POST /runs/{run_id}/cancel``.
     """
     store = require_store()
     forked = await fork_run(store, run_id, request.version, request.new_run_id)

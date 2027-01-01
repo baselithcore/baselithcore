@@ -41,6 +41,9 @@ class _Registry:
     def __init__(self, graph: dict[str, dict[str, str]]) -> None:
         self._graph = graph
 
+    def is_suppressed(self, name: str) -> bool:
+        return False
+
     def get_discovered_plugin(self, name: str) -> Any:
         if name not in self._graph:
             return None
@@ -57,7 +60,7 @@ class _HotReload:
         self._lifecycle = lifecycle
         self.enabled: list[str] = []
 
-    async def enable_plugin(self, name: str, _config: dict[str, Any]) -> bool:
+    async def activate_plugin(self, name: str, _config: dict[str, Any]) -> bool:
         self.enabled.append(name)
         self._lifecycle.states[name] = PluginState.ACTIVE
         return True
@@ -178,6 +181,7 @@ async def test_undiscovered_plugin_activation_refused() -> None:
 class _RecordingApp:
     def __init__(self) -> None:
         self.mounts: list[str] = []
+        self.router = SimpleNamespace(routes=[])
 
     def mount(self, path: str, app: Any, name: str = "") -> None:
         self.mounts.append(path)
@@ -245,13 +249,13 @@ async def test_auto_activate_without_config_file_activates_everything() -> None:
 @pytest.mark.asyncio
 async def test_auto_activate_isolates_a_failing_plugin() -> None:
     hooks, hot = _hooks_with_configs({"bad": {}, "good": {}}, {})
-    original = hot.enable_plugin
+    original = hot.activate_plugin
 
     async def _enable(name: str, config: dict[str, Any]) -> bool:
         if name == "bad":
             raise RuntimeError("boom")
         return await original(name, config)
 
-    hot.enable_plugin = _enable  # type: ignore[method-assign]
+    hot.activate_plugin = _enable  # type: ignore[method-assign]
     await hooks.auto_activate(_discoveries("bad", "good"))
     assert hot.enabled == ["good"]

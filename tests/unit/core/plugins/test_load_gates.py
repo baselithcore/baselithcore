@@ -8,9 +8,12 @@ from baselith.core.plugins.config_validation import (
 )
 from baselith.core.plugins.interface import Plugin, PluginMetadata
 from baselith.core.plugins.load_gates import (
+    GateStage,
+    GateViolation,
     compat_gate,
     config_gate,
     is_config_gate_enforced,
+    resolve_gate_stage,
 )
 from baselith.core.plugins.version import (
     check_plugin_compatibility,
@@ -121,6 +124,29 @@ class TestValidatePluginConfig:
         schema = {"type": "object", "properties": {"port": {"type": "integer"}}}
         problems = validate_plugin_config(schema, {"port": "not-an-int"})
         assert len(problems) == 1
+        assert "port" in problems[0] and "integer" in problems[0]
+
+    @pytest.mark.parametrize(
+        "rule",
+        [
+            {"type": "integer"},
+            {"type": "string", "minLength": 40},
+            {"enum": ["a", "b"]},
+            {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+        ],
+    )
+    def test_the_rejected_value_is_not_repeated(self, rule):
+        """The problems are logged and served by the admin API."""
+        schema = {"type": "object", "properties": {"api_key": rule}}
+        [problem] = validate_plugin_config(schema, {"api_key": "sk-secret"})
+        assert "api_key" in problem
+        assert "sk-secret" not in problem
+
+    def test_required_names_the_field_and_not_its_siblings(self):
+        schema = {"type": "object", "required": ["url"], "additionalProperties": False}
+        problems = validate_plugin_config(schema, {"api_key": "sk-secret"})
+        assert len(problems) == 2
+        assert "sk-secret" not in " ".join(problems)
 
     def test_invalid_schema_reported(self):
         problems = validate_plugin_config({"type": "not-a-real-type"}, {})
@@ -235,3 +261,45 @@ class TestOneSwitchOneAnswer:
     def test_the_legacy_name_is_fail_closed_on_an_unset_environment(self, monkeypatch):
         monkeypatch.delenv("BASELITH_ENFORCE_PLUGIN_CONFIG", raising=False)
         assert is_config_enforcement_enabled() is True
+
+
+class TestStage:
+    """``BASELITH_PLUGIN_LOAD_GATES``: report a violation, or refuse for it."""
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            (None, GateStage.WARN),
+            ("", GateStage.WARN),
+            ("warn", GateStage.WARN),
+            ("typo", GateStage.WARN),
+            (" ENFORCE ", GateStage.ENFORCE),
+            ("true", GateStage.ENFORCE),
+        ],
+    )
+    def test_reading_the_setting(self, monkeypatch, raw, expected):
+        if raw is None:
+            monkeypatch.delenv("BASELITH_PLUGIN_LOAD_GATES", raising=False)
+        else:
+            monkeypatch.setenv("BASELITH_PLUGIN_LOAD_GATES", raw)
+        assert resolve_gate_stage() is expected
+
+    @pytest.mark.parametrize("stage", list(GateStage))
+    def test_the_stage_decides_and_the_violation_is_collected(self, monkeypatch, stage):
+        monkeypatch.delenv("BASELITH_ENFORCE_PLUGIN_COMPAT", raising=False)
+        found: list[GateViolation] = []
+        plugin = _FakePlugin(_md(min_core_version="999.0.0"))
+        allowed = compat_gate(plugin, None, stage=stage, violations=found)
+        assert allowed is (stage is GateStage.WARN)
+        assert [(v.gate, v.refused) for v in found] == [("compat", not allowed)]
+
+    def test_dependencies_are_left_to_a_caller_that_passes_no_versions(self):
+        plugin = _FakePlugin(_md(plugin_dependencies={"absent": ">=1.0.0"}))
+        assert compat_gate(plugin, None) is True
+        assert compat_gate(plugin, {}) is False
+
+    def test_the_host_key_is_ignored_unless_the_schema_declares_it(self):
+        closed = {"type": "object", "additionalProperties": False}
+        assert config_gate(_FakePlugin(_md(), closed), {"enabled": True}) is True
+        declared = {"type": "object", "properties": {"enabled": {"type": "string"}}}
+        assert config_gate(_FakePlugin(_md(), declared), {"enabled": True}) is False

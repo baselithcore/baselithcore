@@ -28,12 +28,10 @@ from typing import TYPE_CHECKING, Any
 
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.idempotency import (
-    ToolCallInFlight,
-    claim_call,
-    derive_call_key,
     derive_idempotency_key,
     requires_idempotency,
 )
+from baselith.core.orchestration.tool_effects import claim_effect, refusal_for
 from baselith.core.orchestration.tool_output import (
     escape_untrusted_markers,
     sanitize_tool_output,
@@ -56,6 +54,7 @@ logger = get_logger(__name__)
 __all__ = [
     "ArgumentRewrite",
     "ToolArgumentError",
+    "ambient_tenant",
     "build_gate_context",
     "claim_ledger_entry",
     "dispatch_post_hook",
@@ -65,6 +64,7 @@ __all__ = [
     "new_run_id",
     "note_tool_outcome",
     "render_observation",
+    "shape_denial",
     "validate_arguments",
 ]
 
@@ -84,7 +84,7 @@ class ArgumentRewrite:
     args: Any
 
 
-def _ambient_tenant() -> str | None:
+def ambient_tenant() -> str | None:
     """The current tenant, or None when unset/unavailable.
 
     Strict tenant isolation raises when no tenant is bound; a ReAct agent can
@@ -107,7 +107,7 @@ def build_gate_context(agent: Any) -> dict[str, Any]:
     nothing still passes through the shared plugin-capability, rate-limit,
     pre-hook and audit steps.
     """
-    context: dict[str, Any] = {"tenant_id": _ambient_tenant()}
+    context: dict[str, Any] = {"tenant_id": ambient_tenant()}
     if agent._contract_validator is not None:
         context["contract_validator"] = agent._contract_validator
     if agent._autonomy_policy is not None:
@@ -147,6 +147,15 @@ def gate_denial(tool_name: str, exc: Exception) -> str:
     return (
         f"Error executing '{escape_untrusted_markers(tool_name)}': "
         f"{escape_untrusted_markers(str(exc))}"
+    )
+
+
+def shape_denial(tool_name: str) -> str:
+    """Refuse a call whose redacted arguments no longer fit the call's shape."""
+    from baselith.core.orchestration.hook_decisions import ToolHookDenied
+
+    return gate_denial(
+        tool_name, ToolHookDenied("redacted arguments do not match the call's shape")
     )
 
 
@@ -225,29 +234,33 @@ async def claim_ledger_entry(
     Returns:
         ``(key, replayed_observation)``. A non-None observation means the call
         must NOT run: either its outcome was already recorded (return it) or
-        another worker holds the claim right now (an error observation). A
-        ``None`` key means the ledger is not in play for this category.
+        nobody knows how an earlier attempt ended (an error observation). A
+        ``None`` key means the call is not recorded: the category needs no
+        ledger, or the ledger could not be reached.
     """
     if ledger is None or not requires_idempotency(tool.category):
         # ``None`` is a configured choice (ORCHESTRATOR_TOOL_LEDGER=off), not a
         # missing dependency: the call runs, unrecorded, as it did before the
         # ledger existed.
         return None, None
-    key = derive_call_key(run_id, tool.name, args, occurrence, tenant_id=tenant_id)
-    legacy_key = derive_idempotency_key(run_id, step, tool.name, args)
-    try:
-        held = await claim_call(
-            ledger, key, run_id=run_id, tool=tool.name, legacy_key=legacy_key
-        )
-    except Exception as exc:  # ledger trouble must not block the loop
-        logger.warning("tool_ledger_begin_failed tool=%s error=%s", tool.name, exc)
-        return None, None
-    if held is None:
-        return key, None
-    if held.is_replayable:
+    claim = await claim_effect(
+        ledger,
+        run_id=run_id,
+        tool=tool.name,
+        args=args,
+        occurrence=occurrence,
+        tenant_id=tenant_id,
+        legacy_key=derive_idempotency_key(run_id, step, tool.name, args),
+        idempotent=tool.idempotent,
+        block_repeats=tool.category_declared,
+    )
+    if claim.held is None:
+        return claim.key, None
+    key = claim.key or ""
+    if claim.held.is_replayable:
         logger.info("tool_ledger_replay tool=%s key=%s", tool.name, key[:12])
-        return key, str(held.result)
-    return key, gate_denial(tool.name, ToolCallInFlight(tool.name, key))
+        return key, str(claim.held.result)
+    return key, gate_denial(tool.name, refusal_for(tool.name, claim.held, key))
 
 
 def render_observation(tool_name: str, result: Any) -> tuple[str, bool]:
@@ -367,7 +380,7 @@ async def dispatch_post_hook(
                 tool_name=tool.name,
                 category=tool.normalized_category(),
                 phase="post",
-                tenant_id=_ambient_tenant(),
+                tenant_id=ambient_tenant(),
                 args_digest=args_digest(args) if args is not None else None,
                 metadata={"ok": ok, "elapsed_ms": round(elapsed_ms, 3)},
                 agent_id=agent_id,

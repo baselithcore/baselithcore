@@ -191,6 +191,26 @@ async def test_registry_requires_initialized_plugin():
     assert len(registry) == 1
 ```
 
+To test what the host does with a plugin — which state it ends in, what its routes
+answer after a `disable` — use the `plugin_host` fixture (`tests/plugin_host.py`). It
+writes sample plugins to a temporary directory and boots the real application through
+its lifespan, with no external service:
+
+```python
+def test_a_disabled_plugin_stops_serving(plugin_host):
+    plugin_host.add("demo", config={"colour": "red"})
+    plugin_host.start()
+    assert plugin_host.get("/api/demo/ping").json()["config"]["colour"] == "red"
+
+    plugin_host.post("demo", "disable")
+    assert plugin_host.state("demo") == "disabled"
+    assert plugin_host.get("/api/demo/ping").status_code == 503
+```
+
+`add()` takes the plugin's source, manifest fields, configuration block and `.env`.
+`start()` takes environment variables, for example
+`start(BASELITH_PLUGIN_LOAD_GATES="enforce")`.
+
 ---
 
 ## Integration Tests
@@ -343,6 +363,7 @@ Postgres, Redis and Qdrant services the `integration_test` CI job provides — s
 | ------- | ----- | ------------ |
 | `mock_llm_service` | autouse | Patches `baselith.core.services.llm.get_llm_service` with a `MagicMock` whose `generate_response` is an `AsyncMock` — see [Mocking LLM Services](#mocking-llm-services) |
 | `reset_circuit_breakers` | autouse | Resets every global circuit breaker to `CLOSED` so a tripped breaker cannot leak into the next test |
+| `plugin_host` | function | Boots the real application with sample plugins — see [Plugin Tests](#plugin-tests) |
 
 When a component resolves collaborators through the DI container, register a
 fake instance directly (`baselith/core/di/container.py`):

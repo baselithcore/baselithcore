@@ -62,11 +62,21 @@ def _forget(pools: dict[str, Any]) -> None:
             setattr(module, opened, False)
 
 
+async def _stop_what_the_job_started() -> None:
+    """Plugins, pending memory writes, audit events: see ``bootstrap.worker``.
+
+    Looked up, not imported: only a worker process has anything to stop.
+    """
+    bootstrap = sys.modules.get("baselith.core.bootstrap.worker")
+    if bootstrap is not None:
+        await bootstrap.wind_down()
+
+
 @contextmanager
 def job_loop() -> Iterator[asyncio.Runner]:
     """A runner whose loop closes the async pools opened on it before it ends.
 
-    A pool that was already open belongs to another loop and is left alone.
+    What the job started is stopped first: it may still need those pools. A pool that was already open belongs to another loop and is left alone.
     """
     before = [pool for pool in _pools().values() if not pool.closed]
     mine: dict[str, Any] = {}
@@ -75,6 +85,10 @@ def job_loop() -> Iterator[asyncio.Runner]:
             try:
                 yield runner
             finally:
+                try:
+                    runner.run(_stop_what_the_job_started())
+                except Exception as exc:  # RQ's job timeout can land here
+                    logger.warning("job_wind_down_failed error=%s", repr(exc))
                 mine = {
                     name: pool
                     for name, pool in _pools().items()

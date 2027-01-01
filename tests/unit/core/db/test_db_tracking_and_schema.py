@@ -154,15 +154,19 @@ def test_sync_tenant_binding_is_memoized_per_connection(monkeypatch) -> None:
 
 
 class _LockConn:
-    def __init__(self, *, fail_on_lock: bool = False) -> None:
+    def __init__(self, *, fail_on_lock: bool = False, refusals: int = 0) -> None:
         self.statements: list[tuple[str, Any]] = []
         self.closed = False
         self.fail_on_lock = fail_on_lock
+        self.refusals = refusals
 
-    def execute(self, query: str, params: Any = None) -> None:
-        if self.fail_on_lock and "pg_advisory_lock" in query:
+    def execute(self, query: str, params: Any = None) -> Any:
+        if self.fail_on_lock and "advisory_lock" in query:
             raise psycopg.OperationalError("lock refused")
         self.statements.append((query, params))
+        granted = self.refusals <= 0
+        self.refusals -= 1
+        return SimpleNamespace(fetchone=lambda: (granted,))
 
     def close(self) -> None:
         self.closed = True
@@ -190,12 +194,41 @@ def test_leader_lock_wraps_the_body_and_always_unlocks(lock_conn) -> None:
 
     with pytest.raises(RuntimeError, match="migration failed"):
         with schema._migration_leader_lock():
-            assert conn.statements == [("SELECT pg_advisory_lock(%s)", (key,))]
+            assert conn.statements == [("SELECT pg_try_advisory_lock(%s)", (key,))]
             raise RuntimeError("migration failed")
 
     assert connects == [(schema._storage_config.conninfo, True)]
     assert conn.statements[-1] == ("SELECT pg_advisory_unlock(%s)", (key,))
     assert conn.closed is True
+
+
+def test_a_waiter_polls_and_never_blocks_inside_a_statement(
+    lock_conn, monkeypatch
+) -> None:
+    """A blocked ``pg_advisory_lock`` holds the snapshot the leader waits for."""
+    conn, _ = lock_conn(refusals=3)
+    pauses: list[float] = []
+    monkeypatch.setattr(schema.time, "sleep", pauses.append)
+
+    with schema._migration_leader_lock():
+        queries = [q for q, _ in conn.statements]
+
+    assert queries == ["SELECT pg_try_advisory_lock(%s)"] * 4
+    assert pauses == [schema._MIGRATION_LOCK_POLL_SECONDS] * 3
+
+
+def test_a_waiter_that_runs_out_of_time_does_not_migrate(
+    lock_conn, monkeypatch
+) -> None:
+    conn, _ = lock_conn(refusals=10)
+    monkeypatch.setattr(schema, "_MIGRATION_LOCK_WAIT_SECONDS", 0.0)
+
+    with pytest.raises(TimeoutError, match="migration lock"):
+        with schema._migration_leader_lock():
+            pytest.fail("migrated while another process held the lock")
+
+    assert conn.closed is True
+    assert not any("unlock" in q for q, _ in conn.statements)
 
 
 def test_leader_lock_degrades_to_unlocked_when_the_lock_fails(lock_conn) -> None:
@@ -229,7 +262,7 @@ def test_upgrade_head_runs_alembic_inside_the_lock(lock_conn, monkeypatch) -> No
 
     schema.upgrade_head()
 
-    assert seen == [(sentinel_cfg, "head", ["SELECT pg_advisory_lock(%s)"])]
+    assert seen == [(sentinel_cfg, "head", ["SELECT pg_try_advisory_lock(%s)"])]
     assert conn.statements[-1][0] == "SELECT pg_advisory_unlock(%s)"
 
 

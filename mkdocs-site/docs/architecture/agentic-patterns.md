@@ -831,13 +831,14 @@ Three-tier hierarchy (`MemoryTier`, defined in
 | **LTM** | `long_term`        | Compressed, provider-backed | 500 items, TTL 7 days |
 
 ```python
-from baselith.core.memory import AgentMemory
+from baselith.core.memory import AgentMemory, RecallScope
 
 memory = AgentMemory()
 
-# Unified access
-context = await memory.get_context_async(max_tokens=2000)
-related = await memory.recall(query, limit=5)
+# Unified access, for the caller of the request
+scope = RecallScope(key="user:42")
+context = await memory.get_context_async(max_tokens=2000, scope=scope)
+related = await memory.recall(query, limit=5, scope=scope)
 ```
 
 !!! note "Post-response memory writes are bounded"
@@ -1043,7 +1044,7 @@ live under `baselith/core/` and stay out of the way of plugin code.
 | Streamed-output guarding (holdback window + opt-in moderation; whether the guard redacts private-key blocks is probed once per guard and configuration, not once per stream) | `baselith/core/orchestration/stream_guard.py` | `guard_stream`, `DEFAULT_HOLDBACK`, `moderate_stream`, `MODERATION_CHECK_INTERVAL`, `MODERATION_OVERLAP` | [Orchestration](../core-modules/orchestration.md#streaming-pipeline) |
 | Durable composite runners (child checkpoint scopes with their own occurrence counters; serialised store writes so concurrent units never race the version CAS; the run's checkpoint is ambient while a handler runs) — typed-agent model turns, crew tasks and manager turns, group-chat rounds, swarm decomposition / sub-tasks / synthesis, colony auctions and task results, Tree-of-Thoughts generation and evaluation calls, workflow node visits with node-scoped inner work (subgraphs included), streamed runs | `baselith/core/orchestration/checkpoint_scope.py`, `baselith/core/agent/_durable_turns.py`, `baselith/core/agent/_crew_durable.py`, `baselith/core/agent/group_chat.py`, `baselith/core/orchestration/handlers/swarm_handler.py`, `baselith/core/swarm/colony_batch.py`, `baselith/core/reasoning/tot/durable.py`, `baselith/core/workflows/durable.py`, `baselith/core/orchestration/stream_runs.py` | `CheckpointManager.scope`, `CheckpointScope` (`has_recorded_steps`), `current_checkpoint`, `bind_checkpoint`, `durable_step`, `Agent.run(checkpoint=...)`, `Crew.run(checkpoint=...)`, `GroupChat.run(checkpoint=...)`, `TreeOfThoughts.solve(checkpoint=...)`, `Colony.execute_batch`, `open_stream_run` | [Orchestration](../core-modules/orchestration.md#composite-runners-child-scopes-and-what-each-one-records) |
 | Stable run ids for retrying entry points (`POST /chat` from an authenticated caller's `Idempotency-Key`, RQ agent-run jobs from the job id; a completed run returns its answer through the output guard again, a failed one resumes) + completion notifiers for sweep-resumed job runs + graceful-shutdown yield (a drain cancellation leaves the run resumable, lease released) | `baselith/core/orchestration/run_ids.py`, `run_completion.py`, `mixins/_failure_paths.py`, `baselith/core/task_queue/jobs/agent_run.py` | `derive_run_id`, `process_with_stable_run_id`, `register_completion_notifier`, `notify_resumed_completion`, `agent_job_run_id`, `YIELDED_KEY` | [Orchestration](../core-modules/orchestration.md#stable-run-ids-for-chat-requests-and-queued-jobs) |
-| Crash-recovery sweep (one per fleet; each run claimed through its own lease, so only expired leases resume, and auto-resume is on by default with a durable backend) + stale-run sweep (heartbeat-aware, `awaiting_approval` never swept); with PostgreSQL down at boot the store init is deferred to a background retry instead of blocking startup | `baselith/core/orchestration/recovery.py`, `baselith/core/api/_recovery_startup.py` | `resume_interrupted_runs`, `RecoveryReport`, `sweep_stale_runs`, `StaleSweepReport`, `start_checkpoint_recovery` | [Orchestration](../core-modules/orchestration.md#stale-run-sweep-sweep_stale_runs) |
+| Crash-recovery sweep (one per fleet; each run claimed through its own lease, so only expired leases resume, and auto-resume is on by default with a durable backend; a run resumed three times without completing a step is failed) + stale-run sweep (heartbeat-aware, `awaiting_approval` never swept); with PostgreSQL down at boot the store init is deferred to a background retry instead of blocking startup | `baselith/core/orchestration/recovery.py`, `baselith/core/api/_recovery_startup.py` | `resume_interrupted_runs`, `RecoveryReport`, `sweep_stale_runs`, `StaleSweepReport`, `start_checkpoint_recovery` | [Orchestration](../core-modules/orchestration.md#stale-run-sweep-sweep_stale_runs) |
 | Plan-approve gate (rendered plan → human sign-off before execution; fail closed) (library API — not wired by default) | `baselith/core/planning/approval.py` | `approve_plan`, `render_plan_for_review`, `PlanRejectedError` | [Planning](../core-modules/planning.md#plan-approve-gate) |
 | Async agent runs on the task queue (202 + status poll, terminal `agent.completed`/`agent.failed` webhooks; a killed run is failed only when neither the queue nor the recovery sweep will run it again) | `baselith/core/task_queue/jobs/agent_run.py`, `baselith/core/task_queue/jobs/agent_run_death.py`, `baselith/plugins/api_routers/routes/async_runs.py` | `run_agent_task`, `POST /agent/async`, `GET /agent/status/{task_id}` | [Task Queue](../core-modules/task-queue.md#async-agent-runs-agentasync) |
 | Workflow catalog (directory-backed definitions, admin API, HMAC-signed inbound trigger with per-workflow keys, cron scheduling, workflows as MCP tools, approval pause/resume over HTTP) — opt-in via `WORKFLOWS_ENABLED` | `baselith/core/workflows/catalog.py`, `baselith/core/workflows/runtime.py`, `baselith/core/workflows/service.py`, `baselith/core/workflows/triggers.py`, `baselith/core/workflows/mcp_tools.py`, `baselith/plugins/api_routers/routes/workflows.py` | `WorkflowCatalog`, `WorkflowRuntime`, `WorkflowService`, `TriggerVerifier`, `derive_workflow_secret`, `baselith workflow` | [Workflow Catalog & API](../core-modules/workflow-catalog.md) |
@@ -1102,10 +1103,8 @@ live under `baselith/core/` and stay out of the way of plugin code.
     **structurally**, not only when configured as required checks in branch
     protection. Nondeterministic **LLM-as-judge** scoring runs on a schedule
     instead of gating merges: `.github/workflows/nightly-evals.yml` invokes
-    `scripts/run_judge_evals.py` (judge: `RelevanceEvaluator`), which skips
-    green when no provider credentials are configured, exits `1` on a
-    pass-rate regression, and uploads a JSON report artifact. Details:
-    [Evaluation](../core-modules/evaluation.md#the-shipped-ci-gate).
+    `scripts/run_judge_evals.py` (judge: `RelevanceEvaluator`). Details:
+    [Evaluation](../core-modules/evaluation.md#scheduled-judge-run).
 
 ### What is not gated
 

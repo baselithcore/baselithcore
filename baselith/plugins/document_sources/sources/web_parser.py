@@ -7,6 +7,7 @@ and collecting links from web pages.
 from __future__ import annotations
 
 import re
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 from urllib.parse import urljoin, urlparse
 
@@ -209,3 +210,29 @@ def parse_page(
     # Normalize lang to a plain str (it may be an AttributeValueList) or None.
     lang_val: str | None = str(lang) if lang is not None else None
     return text, title, lang_val, links[:MAX_LINKS_PER_PAGE]
+
+
+def page_metadata(
+    seed_url: str,
+    final_url: str,
+    title: str,
+    lang: str | None,
+    depth: int,
+) -> dict[str, str]:
+    """Build the metadata of a crawled page."""
+    parsed = urlparse(final_url)
+    timestamp = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+    metadata: dict[str, str] = {
+        "origin": "web",
+        "source": final_url,
+        "seed": seed_url,
+        "site": parsed.netloc,
+        "doc_type": "web",
+        "depth": str(depth),
+        "fetched_at": timestamp,
+    }
+    if title:
+        metadata["title"] = title
+    if lang:
+        metadata["language"] = lang
+    return metadata

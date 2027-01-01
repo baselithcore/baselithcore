@@ -30,6 +30,12 @@ The **ambient** checkpoint is a ``ContextVar`` the orchestrator binds while a
 flow handler runs (and composite runners re-bind to their own scope while a
 unit runs), so a crew or ToT search started from inside a handler finds the
 run's checkpoint without every call site threading it through.
+
+A unit started from inside a **step** needs one thing more. The step replays
+whole, so a resumed pass never re-enters it and never counts what was started
+there; counted against the ambient checkpoint, the next identical unit would land
+on the replayed one's records. :func:`enclosing_unit` therefore gives it a scope
+of the step itself.
 """
 
 from __future__ import annotations
@@ -54,11 +60,15 @@ __all__ = [
     "bind_checkpoint",
     "current_checkpoint",
     "durable_step",
+    "enclosing_unit",
+    "executing_step",
     "resolve_checkpoint",
     "save_checkpoint",
 ]
 
 _active: ContextVar[Any | None] = ContextVar("baselith_active_checkpoint", default=None)
+#: The scope of the step being executed; ``None`` directly inside a bound unit.
+_step: ContextVar[Any | None] = ContextVar("baselith_executing_step", default=None)
 
 
 def current_checkpoint() -> Any | None:
@@ -73,10 +83,34 @@ def bind_checkpoint(checkpoint: Any | None) -> Iterator[Any | None]:
         yield None
         return
     token = _active.set(checkpoint)
+    step_token = _step.set(None)  # what is bound now is the innermost unit
     try:
         yield checkpoint
     finally:
+        _step.reset(step_token)
         _active.reset(token)
+
+
+@contextlib.contextmanager
+def executing_step(root: Any, key: str) -> Iterator[None]:
+    """Name ``key`` as the step of ``root`` whose body runs inside the block."""
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+    token = _step.set(CheckpointScope(root, f"step:{digest}"))
+    try:
+        yield
+    finally:
+        _step.reset(token)
+
+
+def enclosing_unit() -> Any | None:
+    """What a unit of work started here belongs to (see module docstring).
+
+    Returns:
+        A scope of the step being executed, else the ambient checkpoint, else
+        ``None`` outside a durable run.
+    """
+    step = _step.get()
+    return step if step is not None else current_checkpoint()
 
 
 def resolve_checkpoint(explicit: Any | None) -> Any | None:
@@ -93,6 +127,7 @@ class _ScopeFactory:
     """Shared ``scope()``: one child per ``(name, identity)`` occurrence."""
 
     _child_scopes: CallOccurrences | None = None
+    _taken_paths: set[str] | None = None
 
     def _scope_path(self) -> str:
         raise NotImplementedError  # pragma: no cover - abstract
@@ -120,6 +155,46 @@ class _ScopeFactory:
         parent = self._scope_path()
         path = f"{parent}/{segment}" if parent else segment
         return CheckpointScope(self._scope_root(), path)
+
+    def adoptable_scope(self, name: str, identity: Any) -> CheckpointScope:
+        """A child scope for a unit that may not describe itself the same way twice.
+
+        :meth:`scope` finds a unit's records by its ``identity``. That is exact,
+        and for a unit whose identity holds text built on the spot (a prompt with
+        the time in it, or with memories recalled a moment ago) exactly wrong: on
+        a resume it matches nothing, and the unit repeats the effects it already
+        had. Here such a unit takes over the records nobody has claimed in this
+        pass, oldest first, among the units of the same ``name``. An exact match
+        always wins.
+
+        Args:
+            name: What the unit *is*; only records under the same name are ever
+                taken over. Must not contain ``/`` or ``:``.
+            identity: JSON-able description of this particular unit.
+        """
+        if self._taken_paths is None:
+            self._taken_paths = set()
+        taken = self._taken_paths
+        scope = self.scope(name, identity)
+        while scope.path in taken:  # taken over by a unit that came first
+            scope = self.scope(name, identity)
+        if not scope.has_recorded_steps():
+            orphan = next(
+                (path for path in self._recorded_units(name) if path not in taken), None
+            )
+            if orphan is not None:
+                scope = CheckpointScope(self._scope_root(), orphan)
+        taken.add(scope.path)
+        return scope
+
+    def _recorded_units(self, name: str) -> Iterator[str]:
+        """Paths of the recorded child units called ``name``, oldest first."""
+        parent = self._scope_path()
+        prefix = f"{parent}/{name}:" if parent else f"{name}:"
+        for entry in self._scope_root().checkpoint.trajectory:
+            tool = str(entry.get("tool", ""))
+            if tool.startswith(prefix):
+                yield prefix + tool[len(prefix) :].split("/", 1)[0]
 
 
 class ScopeHost(_ScopeFactory):
@@ -233,7 +308,6 @@ class CheckpointScope(_ScopeFactory):
         self.root = root
         self.path = path
         self._occurrences = CallOccurrences()
-        self._child_scopes = None
 
     def _scope_path(self) -> str:
         return self.path

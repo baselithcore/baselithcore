@@ -371,3 +371,34 @@ class TestResumeDurability:
 
         assert resp.status_code == 409
         assert seen == {}
+
+    def test_resume_starts_a_fork(self, client, monkeypatch):
+        import anyio
+
+        from baselith.core.orchestration.checkpoint_history import fork_run
+
+        store = InMemoryCheckpointStore(history_enabled=True)
+        monkeypatch.setattr(
+            approvals_module, "get_default_checkpoint_store", lambda: store
+        )
+
+        async def _seed():
+            await store.save(
+                Checkpoint(run_id="run-1", query="q", intent="test_intent")
+            )
+            await fork_run(store, "run-1", 1, "fork-1")
+
+        anyio.run(_seed)
+        seen: dict = {}
+
+        class _ChatService:
+            agent = self._real_orchestrator(store, seen)
+
+        import baselith.core.chat as chat_module
+
+        monkeypatch.setattr(chat_module, "chat_service", _ChatService())
+        resp = client.post("/approvals/fork-1/resume")
+
+        assert resp.status_code == 200
+        assert seen["checkpoint"].run_id == "fork-1"
+        assert anyio.run(store.load, "fork-1").status == "completed"

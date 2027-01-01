@@ -68,14 +68,17 @@ def follows_policy(method: _F) -> _F:
 
         @wraps(method)
         async def stream(self: Any, *args: Any, **kwargs: Any) -> Any:
+            from baselith.core.services.llm._closing import closing_stream
+
             target = governed_target(self)
             source = (
                 getattr(target, name)(*args, **kwargs)
                 if target is not self
                 else method(self, *args, **kwargs)
             )
-            async for item in source:
-                yield item
+            async with closing_stream(source):
+                async for item in source:
+                    yield item
 
         return stream  # type: ignore[return-value]
 

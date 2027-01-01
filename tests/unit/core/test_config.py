@@ -256,16 +256,16 @@ class TestProcessingConfig:
             assert config.web_documents_enabled is False
             assert config.spacy_model == "en_core_web_sm"
 
-    def test_pdf_ocr_backend_default_is_mineru(self):
+    def test_pdf_ocr_backend_default_is_auto(self):
         with patch.dict(os.environ, {}, clear=True):
             config = ProcessingConfig(_env_file=None)
-            assert config.pdf_ocr_backend == "mineru"
+            assert config.pdf_ocr_backend == "auto"
 
-    def test_pdf_ocr_backend_chandra_migrates_to_mineru(self):
+    def test_pdf_ocr_backend_chandra_migrates_to_auto(self):
         """Legacy 'chandra' env value must not break startup."""
         with patch.dict(os.environ, {"PDF_OCR_BACKEND": "chandra"}, clear=True):
             config = ProcessingConfig(_env_file=None)
-            assert config.pdf_ocr_backend == "mineru"
+            assert config.pdf_ocr_backend == "auto"
 
     def test_pdf_ocr_backend_invalid_value_raises(self):
         with patch.dict(os.environ, {"PDF_OCR_BACKEND": "nonexistent"}, clear=True):

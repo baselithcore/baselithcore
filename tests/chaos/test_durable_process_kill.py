@@ -15,7 +15,9 @@ lease, and then checks, against the database, that:
 * an owner that was only frozen, and wakes after the takeover, cannot run its
   next side effect or land a write, and neither can its stale state;
 * the recovery sweep leaves the abandoned run alone while the lease is live and
-  resumes it after.
+  resumes it after;
+* a run that kills every process that resumes it is closed once its allowance is
+  spent, and a healthy run interrupted with it is resumed all the same.
 
 Runs only against a real server, with the real-database opt-in (see
 ``tests/integration/test_tool_ledger_postgres.py``)::
@@ -47,6 +49,7 @@ import pytest
 
 from baselith.core.orchestration.checkpoint import (
     STATUS_COMPLETED,
+    STATUS_FAILED,
     STATUS_RUNNING,
     Checkpoint,
     CheckpointConflictError,
@@ -61,8 +64,10 @@ from baselith.core.orchestration.limits import LoopBudget
 from baselith.core.orchestration.recovery import resume_interrupted_runs
 from tests.chaos._durable_worker import (
     CHARGE,
+    POISON,
     SHIP,
     SIDE_EFFECTS_DDL,
+    SWEEP_INTENT,
     SideEffects,
     cursor_factory,
     drive,
@@ -193,13 +198,14 @@ def spawn(tmp_path: Path, schema: str) -> Iterator[Any]:
     """Start ``_durable_worker`` processes; none outlives the test."""
     workers: list[Worker] = []
 
-    def _spawn(mode: str, run_id: str, tenant: str) -> Worker:
+    def _spawn(mode: str, run_id: str, tenant: str, **settings: str) -> Worker:
         workdir = tmp_path / f"{mode}-{len(workers)}"
         workdir.mkdir()
         log = workdir / "worker.log"
         env = {
             **os.environ,
             "ORCHESTRATOR_CHECKPOINT_LEASE_SECONDS": str(LEASE_SECONDS),
+            **settings,
         }
         argv = [
             sys.executable,
@@ -427,3 +433,41 @@ async def test_recovery_sweep_resumes_the_killed_run_after_its_lease_expires(
     # Completed runs leave the resumable set: the next sweep has nothing to do.
     again = await resume_interrupted_runs(orchestrator, store, tenant_id=tenant)
     assert again.resumed == [] and again.skipped == []
+
+
+async def test_a_run_that_kills_every_process_is_closed_and_the_others_resume(
+    store: Any, spawn: Any, schema: str
+) -> None:
+    """Two interrupted runs: one SIGKILLs whatever resumes it, one is healthy."""
+    limit, lease = 2, 1.0
+    settings = {
+        "ORCHESTRATOR_RECOVERY_MAX_RESUME_ATTEMPTS": str(limit),
+        "ORCHESTRATOR_CHECKPOINT_LEASE_SECONDS": str(lease),
+    }
+    poison, tenant = _ids()
+    healthy = f"{poison}-healthy"
+    for run_id, query in ((poison, POISON), (healthy, "chaos: ship the order")):
+        await store.save(
+            Checkpoint(
+                run_id=run_id, query=query, intent=SWEEP_INTENT, tenant_id=tenant
+            )
+        )
+
+    for attempt in range(1, limit + 1):
+        killed = spawn("sweep", poison, tenant, **settings)
+        code = await asyncio.to_thread(killed.proc.wait, DEADLINE_SECONDS)
+        assert code == -signal.SIGKILL, killed.log.read_text(encoding="utf-8")
+        assert (await store.load(poison)).resume_attempts == attempt
+        assert (await store.load(healthy)).status == STATUS_RUNNING
+        await asyncio.sleep(lease + 0.3)  # a dead owner's lease has to run out
+
+    last = spawn("sweep", poison, tenant, **settings)
+    report = await asyncio.to_thread(last.result)
+
+    assert report["resumed"] == [healthy]
+    assert list(report["failed"]) == [poison]
+    closed = await store.load(poison)
+    assert closed.status == STATUS_FAILED and closed.owner is None
+    assert closed.error.startswith("resume_attempts_exhausted: ")
+    assert (await store.load(healthy)).status == STATUS_COMPLETED
+    assert _side_effects(schema, healthy) == [(CHARGE, last.pid), (SHIP, last.pid)]

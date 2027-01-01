@@ -79,12 +79,13 @@ Declared in `baselith.core.config.app`.
 | `ACTIVE_LEARNING_LIMIT` | `int` | `20` |  |
 | `ACTIVE_LEARNING_MAX_POSITIVE_RATE` | `float` | `0.6` |  |
 | `ACTIVE_LEARNING_MIN_TOTAL` | `int` | `4` |  |
-| `AGENT_MAX_TOKENS`<br>also accepts `LLM_BUDGET_MAX_TOKENS` | `int` | `10000` | Per-agent-run runaway cap, not a monthly budget: one chat run that burns more than this is aborted by CostControlMiddleware. |
+| `AGENT_MAX_TOKENS`<br>also accepts `LLM_BUDGET_MAX_TOKENS` | `int \| None` | *empty* | Deprecated, removed in 2.0: use ORCHESTRATOR_LOOP_MAX_TOKENS, the one token cap of a request. While set it is enforced next to it, so the lower of the two stops the run. Unset: no second cap. |
 | `ANALYSIS_CACHE_ENABLED` | `bool` | `True` | Deprecated, no effect: nothing reads it |
 | `ANALYSIS_CACHE_MAXSIZE` | `int` | `128` | Deprecated, no effect: nothing reads it |
 | `ANALYSIS_CACHE_TTL` | `float` | `86400.0` | Deprecated, no effect: nothing reads it |
 | `APP_TIMEZONE` | `str` | `Europe/Rome` |  |
 | `BASELITH_ROOT_REDIRECT` | `str` | *empty* | Site-relative path `GET /` redirects to. The framework serves nothing at the root: a deployment's homepage is one of the plugin SPAs it installed (`/&lt;plugin>/`), which core cannot guess, so `/` answers 404 until this names the landing. Empty (the default) keeps that 404 — no deployment gains a redirect it did not ask for. |
+| `CHAT_ERROR_STATUS_CODES` | `bool` | `False` | A failed run answers `POST /chat` with an error status (429 budget, 503 provider, 500 anything else) and ends `/chat/stream` with an `event: error` frame. Off: 200 with the failure notice as the answer, told apart by the body's `error` and `error_code`. On by default from 2.0. |
 | `CHAT_GUARDRAILS_BLOCK_KEYWORDS` | `Annotated[list[str], NoDecode]` | *computed* | List of prohibited keywords (Regex supported). NoDecode + csv_list so a comma-separated (or blank) value parses instead of raising a SettingsError out of the entire AppConfig — see :mod:`baselith.core.config._collections`. |
 | `CHAT_GUARDRAILS_BLOCK_MESSAGE` | `str` | `I cannot assist you with this request.` |  |
 | `CHAT_GUARDRAILS_ENABLED` | `bool` | `True` | Keyword guard of the opt-in baselith/core/chat RAG pipeline only |
@@ -130,6 +131,7 @@ Declared in `baselith.core.config.app`.
 | `PROJECT_PLANNER_ENABLE_TEST_CASES` | `bool` | `True` | Include test cases generation in the project planner agent. |
 | `SENTRY_DSN` :material-key: | `SecretStr \| None` | *empty* | A Sentry DSN embeds a project ingest key; wrap it per the SecretStr credential rule so it never leaks via repr()/model_dump()/logs. |
 | `SENTRY_PROFILES_SAMPLE_RATE` | `float` | `0.0` | Profiling is an investigation tool, not steady state: the profiler samples the interpreter at ~100 Hz for every profiled transaction, which is real CPU on a pod sized around one core. Off by default; raise it for the duration of an investigation and put it back. |
+| `SENTRY_SEND_CONTENT` | `bool` | `False` | Send the text around a failure to Sentry: exception messages, log lines, local variables, URLs. It holds prompts, tool arguments and tool results, and only credentials and e-mail addresses are masked in it. Off: Sentry gets where and what failed (exception class, file, line, route), and the log holds the rest. |
 | `SENTRY_TRACES_SAMPLE_RATE` | `float` | `0.1` | Sentry trace/profile sample rates. Defaults are conservative for production; raise to 1.0 only in pre-prod or for short investigations. |
 | `SERVICE_VERSION` | `str` | *computed* | Service version reported as the `service.version` resource attribute. Defaults to the installed package version. |
 | `SSE_HEARTBEAT_SECONDS` | `float` | `15.0` | Silence budget of an HTTP SSE stream (`/chat/stream`, `/runs/{id}/events`): after this long without an event a `: keepalive` comment frame goes out, so proxy and client idle timeouts do not drop a stream that is merely waiting on a slow model or tool. |
@@ -218,6 +220,7 @@ Declared in `baselith.core.config.chat`.
 | `CHAT_ENABLE_RERANKING` | `bool` | `True` | Enable document reranking |
 | `CHAT_ENABLE_RESPONSE_CACHE` | `bool` | `True` | Deprecated, no effect: nothing reads it; the chat answer cache is CHAT_RESPONSE_CACHE_ENABLED |
 | `CHAT_FINAL_TOP_K` | `int` | `5` | Final number of documents after reranking |
+| `CHAT_HISTORY_MAX_MESSAGE_CHARS` | `int` | `12000` | Longest question or answer replayed from the conversation history, in characters; the middle of a longer one is left out of the prompt (the stored turn stays whole). 0 replays them whole. |
 | `CHAT_HISTORY_TRIM_STEP` | `int` | `1` | Turns of conversation history dropped at once when the window (CHAT_MEMORY_MAX_TURNS) overflows. 1 slides it one turn per request; a larger value keeps the start of the history fixed between drops so a provider's prompt cache can read it back. |
 | `CHAT_INITIAL_SEARCH_K` | `int` | `20` | Deprecated, no effect: nothing reads it; the default retrieval handler asks the store for CHAT_FINAL_TOP_K chunks and the vector store widens its own candidate pool when re-ranking |
 | `CHAT_LONG_TERM_MEMORY_ENABLED` | `bool` | `False` | Give the chat Orchestrator an AgentMemory so runs recall past interactions and write new ones back. Off by default: it adds an embedding + store round-trip per request. Distinct from CHAT_MEMORY_ENABLED, which governs per-conversation history. |
@@ -573,6 +576,7 @@ Declared in `baselith.core.config.orchestration`.
 | `ORCHESTRATOR_LOOP_MAX_SECONDS` | `float` | `600.0` | Wall-clock deadline in seconds for one orchestrated request; also shrinks per-tool/LLM timeouts so a single slow call cannot outlive it. 0 disables the deadline. |
 | `ORCHESTRATOR_LOOP_MAX_TOKENS` | `int` | `400000` | Cumulative token cap (input + output, every LLM call) for one orchestrated request. 0 disables the cap. |
 | `ORCHESTRATOR_ORDERED_TOOL_CALLS` | `bool` | `True` | Within one model turn, overlap only the tool calls that cannot disturb each other: read-only tools, and tools declared concurrent=True. A call with effects (or of a tool that declares no category) waits for the calls before it and holds back the ones after it. Off, every call of a turn overlaps. |
+| `ORCHESTRATOR_RECOVERY_MAX_RESUME_ATTEMPTS` | `int` | `3` | Times the recovery sweep re-enters a run that completes no step in between before it marks the run failed with 'resume_attempts_exhausted', so a run that takes its process down stops coming back. A completed step starts the count again, and a resume somebody asked for is not counted. With 1, a run that only shared a process with a crashing one is failed as well. 0 turns the limit off. |
 | `ORCHESTRATOR_RECOVERY_RESUME_AFTER_SECONDS` | `float` | `300.0` | Minimum progress silence before the recovery sweep re-enters a 'running' checkpoint that carries no lease (written by a store without lease support, or before the upgrade). A leased run is re-entered only once its lease has expired, whatever its silence. |
 | `ORCHESTRATOR_RECOVERY_STALE_AFTER_SECONDS` | `float` | `1800.0` | Progress-silence threshold after which a 'running' checkpoint is marked failed by the stale-run sweep. |
 | `ORCHESTRATOR_RECOVERY_STALE_SWEEP_ENABLED` | `bool` | `True` | With checkpoint_resume_on_startup off, still sweep every recovery_sweep_interval_seconds and mark 'running' checkpoints silent for recovery_stale_after_seconds as failed, so runs orphaned by a crash are visible instead of 'running' forever. Nothing is resumed. With resume on, the recovery cycle already includes this sweep. |
@@ -722,7 +726,7 @@ Declared in `baselith.core.config.processing`.
 | `NOTION_API_TOKEN` :material-key: | `SecretStr \| None` | *empty* | The Notion document source is inert until a token is set. The token is an integration secret: it can read every page shared with that integration. |
 | `NOTION_MAX_PAGES` | `int` | `200` |  |
 | `NOTION_ROOT_PAGE_IDS` | `Annotated[tuple[str, ...], NoDecode]` | `()` | Pages to index with their sub-pages. Empty = every page shared with the integration. |
-| `PDF_OCR_BACKEND` | `Literal['auto', 'mineru', 'tesseract']` | `mineru` | OCR backend. MinerU is the default and needs the extra (pip install -e ".[mineru]") — heavy, and it downloads models on first use, so pre-fetch with `mineru-models-download`. Selected but not installed, OCR falls back to tesseract automatically; set 'tesseract' to avoid pulling the mineru/transformers stack at all. |
+| `PDF_OCR_BACKEND` | `Literal['auto', 'mineru', 'tesseract']` | `auto` | OCR backend. 'auto' uses MinerU when it is installed and tesseract otherwise. MinerU 3.x is not one of the extras: it needs a transformers 4.x with known vulnerabilities, so installing it is the operator's choice. 'mineru' falls back to tesseract too, with a warning. |
 | `SPACY_FALLBACK_LANGUAGE` | `str \| None` | *empty* |  |
 | `SPACY_MODEL` | `str` | `en_core_web_sm` |  |
 | `WEB_DOCUMENTS_ALLOWLIST` | `Annotated[list[str], NoDecode]` | *computed* |  |
@@ -948,7 +952,7 @@ Declared in `baselith.core.config.services`.
 | `LLM_ENABLE_CACHE` | `bool` | `True` | Enable the exact-match in-process LLM response cache (the semantic tier is SEMANTIC_CACHE_ENABLED) |
 | `LLM_ENABLE_NATIVE_TOOLS` | `bool` | `True` | Use providers' native tool-calling / structured-output APIs in LLMService.generate() (falls back to prompt coercion when off). |
 | `LLM_FALLBACK_CHAIN` | `str` | *empty* | Comma-separated ordered 'provider:model' fallback entries (e.g. 'openai:gpt-4o-mini,ollama:llama3.2'). Empty disables fallback. |
-| `LLM_FALLBACK_STAGE_TIMEOUT` | `float \| None` | *empty* | Per-stage timeout (seconds) for the fallback chain; unset means each stage may use the full request timeout. |
+| `LLM_FALLBACK_STAGE_TIMEOUT` | `float \| None` | *empty* | Per-stage timeout (seconds) for the fallback chain; unset means the stages share the time of the whole chain. |
 | `LLM_FALLBACK_TOTAL_TIMEOUT` | `float \| None` | *empty* | Wall-clock timeout (seconds) for the whole fallback chain; unset falls back to request_timeout. |
 | `LLM_GEMINI_API_KEY` :material-key:<br>also accepts `GEMINI_API_KEY`, `GOOGLE_API_KEY` | `SecretStr \| None` | *empty* | Dedicated Google Gemini API key (for policy-routed calls) |
 | `LLM_HUGGINGFACE_API_KEY` :material-key:<br>also accepts `HF_TOKEN` | `SecretStr \| None` | *empty* | Dedicated HuggingFace API key (for policy-routed calls) |
@@ -1211,4 +1215,4 @@ baselith config env        # unknown or misspelled variables in the environment
 baselith doctor            # connectivity and configuration diagnostics
 ```
 
-809 settings documented.
+813 settings documented.

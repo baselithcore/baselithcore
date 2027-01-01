@@ -37,7 +37,9 @@ from typing import Any
 
 from baselith.core.observability.logging import get_logger
 
+from ._initialize import as_plugin_error
 from ._module_paths import ensure_parent_packages as _ensure_parent_packages
+from ._route_guard import guard_new_routes, is_in_service
 from ._source_only import plugin_entry_spec
 from .config_file import PluginConfigs, plugin_enabled, read_plugin_configs
 from .discovery import (
@@ -160,6 +162,12 @@ _HOOKS_APPLIED: weakref.WeakKeyDictionary[Any, set[str]] = weakref.WeakKeyDictio
 _RESTART_REQUIRED: weakref.WeakKeyDictionary[Any, set[str]] = (
     weakref.WeakKeyDictionary()
 )
+#: Plugins whose mounted routes belong to an instance a reload replaced.
+_STALE_ROUTES: weakref.WeakKeyDictionary[Any, set[str]] = weakref.WeakKeyDictionary()
+#: Plugins whose hook added middleware, which nothing can take out again.
+_MIDDLEWARE_OWNERS: weakref.WeakKeyDictionary[Any, set[str]] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 def _hook_key(plugin_class: type[Plugin]) -> str:
@@ -178,14 +186,71 @@ def _applied_hooks(app: Any) -> set[str]:
     return _HOOKS_APPLIED.setdefault(app, set())
 
 
-def plugin_restart_required(app: Any, plugin_name: str) -> bool:
-    """True when ``plugin_name`` was enabled on ``app`` but needs a restart.
+def app_hook_applied(app: Any, plugin: Plugin) -> bool:
+    """Whether the plugin's ``setup_app_middleware`` already ran on ``app``."""
+    plugin_class = type(plugin)
+    return _overrides_setup_app_middleware(plugin_class) and (
+        _hook_key(plugin_class) in _applied_hooks(app)
+    )
 
-    Set when :func:`apply_late_app_hook` could not add the plugin's
-    middleware to an already-started app; the enable API reports it as
-    ``restart_required``.
+
+def _run_app_hook(app: Any, plugin_class: type[Plugin], plugin_name: str) -> None:
+    """Call the hook, guarding what it mounts and noting whether it adds middleware.
+
+    Raises:
+        Exception: Whatever the hook raised; ``SystemExit`` included, as a
+            :class:`~baselith.core.plugins._initialize.PluginInitError`.
     """
-    return plugin_name in _RESTART_REQUIRED.get(app, set())
+    installed = len(getattr(app, "user_middleware", ()))
+    try:
+        with guard_new_routes(app, plugin_name, is_in_service):
+            plugin_class.setup_app_middleware(app)
+    except SystemExit as exc:
+        raise as_plugin_error(exc) from exc
+    finally:
+        if len(getattr(app, "user_middleware", ())) > installed:
+            _MIDDLEWARE_OWNERS.setdefault(app, set()).add(plugin_name)
+
+
+def mark_routes_stale(app: Any, plugin_name: str) -> None:
+    """Record that the plugin's routes on ``app`` run replaced code."""
+    _STALE_ROUTES.setdefault(app, set()).add(plugin_name)
+
+
+def plugin_restart_reason(
+    app: Any, plugin_name: str, *, disabled: bool = False
+) -> str | None:
+    """Why ``plugin_name`` needs a restart of the process, if it does.
+
+    Args:
+        app: The application the plugin runs on.
+        plugin_name: The plugin's manifest name.
+        disabled: Whether the plugin is disabled, and should run nothing.
+
+    Returns:
+        The reason as the end of a sentence, or ``None``.
+    """
+    if disabled:
+        if plugin_name in _MIDDLEWARE_OWNERS.get(app, ()):
+            return "its app middleware keeps running until the process restarts"
+        return None
+    if plugin_name in _STALE_ROUTES.get(app, ()):
+        return (
+            "its routes still run the code loaded before the reload until the "
+            "process restarts"
+        )
+    if plugin_name in _RESTART_REQUIRED.get(app, ()):
+        return "set `enabled: true` in its config and restart to finish"
+    return None
+
+
+def plugin_restart_required(app: Any, plugin_name: str) -> bool:
+    """True when an enabled ``plugin_name`` needs a restart to be fully current.
+
+    Either :func:`apply_late_app_hook` could not add its middleware to the
+    started app, or a reload left its routes on the previous code.
+    """
+    return plugin_restart_reason(app, plugin_name) is not None
 
 
 def apply_late_app_hook(app: Any, plugin: Plugin) -> bool:
@@ -210,7 +275,7 @@ def apply_late_app_hook(app: Any, plugin: Plugin) -> bool:
     if key in applied:
         return False
     try:
-        plugin_class.setup_app_middleware(app)
+        _run_app_hook(app, plugin_class, plugin.metadata.name)
     except RuntimeError as exc:
         _RESTART_REQUIRED.setdefault(app, set()).add(plugin.metadata.name)
         logger.warning(
@@ -353,9 +418,9 @@ def apply_plugin_app_middleware(
 
         try:
             module = _load_plugin_module(item)
-        except Exception as exc:
+        except (Exception, SystemExit) as exc:
             logger.error(
-                "Could not load plugin %s for middleware setup: %s",
+                "Could not load plugin %s for middleware setup: %r",
                 item.name,
                 exc,
                 exc_info=True,
@@ -372,7 +437,7 @@ def apply_plugin_app_middleware(
             continue
 
         try:
-            plugin_class.setup_app_middleware(app)
+            _run_app_hook(app, plugin_class, plugin_name)
             _applied_hooks(app).add(_hook_key(plugin_class))
             applied += 1
             logger.info("🔌 Plugin app-middleware applied: %s", item.name)

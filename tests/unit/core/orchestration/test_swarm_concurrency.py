@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
-import baselith.core.orchestration.handlers.swarm_handler as sh
+import baselith.core.orchestration.handlers.swarm_execution as sh
 from baselith.core.config.swarm import SwarmConfig
 from baselith.core.orchestration.handlers.swarm_handler import SwarmHandler
 
@@ -41,7 +41,7 @@ async def test_subtask_fanout_respects_concurrency_cap(monkeypatch):
     live = 0
     peak = 0
 
-    async def _slow_execute(task_def, agent):
+    async def _slow_execute(task_def, agent, context=None):
         nonlocal live, peak
         live += 1
         peak = max(peak, live)

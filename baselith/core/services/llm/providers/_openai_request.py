@@ -24,6 +24,8 @@ from collections.abc import AsyncGenerator
 from types import SimpleNamespace
 from typing import Any
 
+from baselith.core.resilience.dependency_timeout import restart_dependency_timeout
+from baselith.core.services.llm.providers._unsupported import report_unsupported
 from baselith.core.services.llm.usage import Usage
 
 __all__ = [
@@ -96,12 +98,14 @@ def apply_reasoning_defaults(
 
     Returns:
         dict: *request*, with ``reasoning_effort`` set where the model takes it
-        and a non-default ``temperature`` dropped for reasoning models.
+        and a non-default ``temperature`` left out, with a warning, for
+        reasoning models.
     """
     if reasoning_effort and not _NON_REASONING.match(model):
         request.setdefault("reasoning_effort", reasoning_effort)
     if _REASONING.match(model) and request.get("temperature", 1) != 1:
         del request["temperature"]
+        report_unsupported("openai", model, ["temperature"])
     return request
 
 
@@ -225,6 +229,7 @@ async def stream_chat_chunks(
     ) as response:
         stream = await response.parse(to=AsyncStream[object])
         async for chunk in stream:
+            restart_dependency_timeout()
             if isinstance(chunk, dict):
                 yield chunk
 

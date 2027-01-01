@@ -245,3 +245,52 @@ async def test_budget_429_marks_the_scope_as_work_done():
     await middleware(scope, receive, send)
     assert sent[0]["status"] == 429
     assert scope["baselith.work_done"] is True
+
+
+class TestTokenAuthority:
+    """One token cap per request: the run's budget, or the same value here."""
+
+    @pytest.fixture(autouse=True)
+    def _loop_cap(self, monkeypatch):
+        from types import SimpleNamespace
+
+        monkeypatch.setattr(
+            "baselith.core.config.orchestration.get_orchestration_config",
+            lambda: SimpleNamespace(loop_max_tokens=100),
+        )
+
+    def test_inside_a_run_the_controller_only_counts(self):
+        controller = CostController()
+        controller.initialize()
+        controller.track_tokens(5000, budgeted=True)
+        assert controller.get_stats().tokens_used == 5000
+
+    def test_outside_a_run_the_loop_cap_applies(self):
+        controller = CostController()
+        controller.initialize()
+        controller.track_tokens(100)
+        with pytest.raises(BudgetExceededError):
+            controller.track_tokens(1)
+
+    def test_an_explicit_cap_is_enforced_in_both_cases(self):
+        controller = CostController(agent_max_tokens=10)
+        controller.initialize()
+        with pytest.raises(BudgetExceededError):
+            controller.track_tokens(11, budgeted=True)
+
+    def test_a_deprecated_cap_is_named_at_startup(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from baselith.core.bootstrap import process as module
+
+        seen: list[dict] = []
+        logger = SimpleNamespace(warning=lambda event, **kw: seen.append(kw))
+        monkeypatch.setattr(module, "logger", logger)
+        for value, expected in ((None, 0), (10000, 1)):
+            config = SimpleNamespace(agent_max_tokens=value)
+            monkeypatch.setattr(
+                "baselith.core.config.get_app_config", lambda c=config: c
+            )
+            module.warn_deprecated_settings()
+            assert len(seen) == expected
+        assert seen[0]["use_instead"] == "ORCHESTRATOR_LOOP_MAX_TOKENS"

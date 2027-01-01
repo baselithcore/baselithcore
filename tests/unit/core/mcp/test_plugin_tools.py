@@ -113,7 +113,11 @@ class _Registry:
 
 
 def _hooks(server: MCPServer | None) -> tuple[PluginRuntimeHooks, _Lifecycle]:
-    app = SimpleNamespace(state=SimpleNamespace(), include_router=lambda *a, **k: None)
+    app = SimpleNamespace(
+        state=SimpleNamespace(),
+        router=SimpleNamespace(routes=[]),
+        include_router=lambda *a, **k: None,
+    )
     if server is not None:
         app.state.mcp_server = server
     lifecycle = _Lifecycle()

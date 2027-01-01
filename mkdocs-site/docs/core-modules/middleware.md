@@ -128,7 +128,7 @@ adds, in order:
 | `StaticCacheMiddleware` | `optimization.py` | `Cache-Control` for `/static` and `/console` (header pre-encoded once at construction) |
 | `SmartGzipMiddleware` | `optimization.py` | Gzip compression, skipping `/chat/stream` and `/v1/chat/stream` |
 | `IdempotencyMiddleware` | `idempotency.py` | Replay the stored response for a repeated `Idempotency-Key` on a mutating request — added before Tenant/CORS so it runs *inside* them (tenant context already set) |
-| `PluginActivationMiddleware` | `plugin_activation.py` | Lazily activate plugins on first matching request; a plugin whose activation failed is answered `503` + `Retry-After` for 60 s without a new attempt (an RFC 9457 problem document, `code: "plugin_unavailable"`) |
+| `PluginActivationMiddleware` | `plugin_activation.py` | Lazily activate plugins on first matching request; a plugin whose activation failed is answered `503` + `Retry-After` for 60 s without a new attempt (an RFC 9457 problem document, `code: "plugin_unavailable"`). A plugin an operator disabled is not activated; its [routes answer `503` themselves](plugins.md#what-a-disabled-plugin-answers) |
 | `TenantMiddleware` | `tenant.py` | Derive tenant context from the auth user |
 | `PluginContextMiddleware` | `plugin_context.py` | Attribute each request to its owning plugin (LLM policy seam) |
 | `QuotaMiddleware` | `quota.py` | Enforce per-identity + per-tenant usage quotas (`429` when exhausted) |
@@ -223,7 +223,8 @@ registry scraped at `/metrics`: `http_requests_total{method, route, status}`,
 `http_requests_in_progress{method, route}`. The `route` label is the matched
 path *template* (e.g. `/api/plugins/{plugin_name}`) read from the scope the
 router mutates in place — never the raw URL — so per-id paths collapse into one
-series; unmatched requests bucket under `__unmatched__` and unusual verbs under
+series, and everything below a mount is one `/<mount>/{path}`; unmatched requests
+bucket under `__unmatched__` and unusual verbs under
 `OTHER`, keeping the label set bounded regardless of traffic. See
 [HTTP RED metrics](../advanced/observability.md#http-red-metrics-automatic).
 
@@ -421,7 +422,16 @@ stats = cost_controller.get_stats()
 ```
 
 `CostController` raises `BudgetExceededError` when a budget is exceeded
-(`agent_max_tokens`, `graph_query_limit`, `graph_max_hops`). The middleware
+(tokens, `graph_query_limit`, `graph_max_hops`).
+
+Tokens have **one** cap, `ORCHESTRATOR_LOOP_MAX_TOKENS` (400,000), and the run's
+`LoopBudget` enforces it. While a run counts a call, the controller only keeps the
+total for the cost report (the `budgeted=True` argument of `track_tokens`). A model call
+made outside any run, from a route that asks the model directly, is held to the same
+cap here. `AGENT_MAX_TOKENS` is a second cap enforced next to it, so the lower of the two
+stops the run. It is unset by default, deprecated since 1.10 and removed in 2.0.
+
+The middleware
 catches it and, if the response has not started, returns `429` as an RFC 9457
 problem document (`code: "budget_exceeded"`, `title: "Quota exceeded"`, a
 fixed `detail` that never names the configured thresholds, the request's

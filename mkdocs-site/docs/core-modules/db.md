@@ -508,10 +508,12 @@ first request that touches it, long after the rollout reported healthy, so
 production refuses to start. Deployments that roll out first and migrate out
 of band afterwards set `DB_SCHEMA_CHECK=warn` explicitly.
 
-A database **ahead** of the packaged head — stamped with a revision this
-package does not know, because a newer image already migrated it — only warns,
-in every mode. That is a rollback or an old pod restarting mid rolling deploy,
-not a stale schema, and refusing to start would make the rollback impossible.
+A database **ahead** of the packaged head — stamped with a later revision,
+because a newer image already migrated it — only warns, in every mode. That is a
+rollback or an old pod restarting mid rolling deploy, not a stale schema, and
+refusing to start would make the rollback impossible. An unknown revision that is
+*not* a later one counts as a mismatch, as in the table above. See
+[how the two are told apart](#a-database-from-a-later-release).
 
 A check that cannot *run* — PostgreSQL unreachable, the revision unreadable —
 only warns, in every mode: an unreachable database is an outage the app rides
@@ -753,6 +755,7 @@ inspects migrations resolves them through `baselith.core.db.migration_config`:
 | --- | --- |
 | `migrations_dir()` | The installed `baselith/core/db/migrations` directory; raises `MigrationsNotFoundError` when `env.py` or `versions/` is missing |
 | `build_alembic_config()` | An Alembic `Config` whose `script_location` is that directory. It reads no `alembic.ini`, so it does not depend on the cwd |
+| `is_newer_revision(revision, head)` | Whether a revision this package does not ship comes from a later release |
 | `migration_heads()` | The head revision(s), after loading every revision module — the cheapest proof the scripts are importable |
 
 `schema.upgrade_head()` applies them under the migration advisory lock;
@@ -762,8 +765,37 @@ startup check compares the database revision against the same packaged head,
 and `baselith doctor` **fails** its `DB Migrations` check when the scripts
 cannot be located or loaded.
 
-The repository-root `alembic.ini` remains for developers and for the Helm
-migration Job, which run the `alembic` CLI directly: its
+#### Processes that migrate together
+
+Any number of processes may call `upgrade_head()` at once: workers, replicas,
+`baselith db migrate` while the API boots. One gets the lock and migrates, the
+others ask for it again every half second and then find nothing to do. They poll
+with `pg_try_advisory_lock` because a session blocked inside `pg_advisory_lock`
+keeps a snapshot open, and `CREATE INDEX CONCURRENTLY` in the leader would wait
+for it until `lock_timeout` failed the migration. After 30 minutes a waiter raises
+`TimeoutError` instead of migrating next to a leader that is still at work. Releases up to 1.10.0 still
+wait the old way, so during a rolling upgrade do not let their pods migrate at
+boot (`DB_MIGRATIONS_ON_STARTUP=false`, which the Helm chart sets).
+
+#### A database from a later release
+
+When the code is rolled back and the schema is not, Alembic finds a revision it
+cannot look up. `upgrade_head()` then decides from the number the revision id
+starts with:
+
+| Database revision | Result |
+| --- | --- |
+| A single one, numbered after the packaged head (`024_…` against `023_…`) | Nothing is applied, `database_schema_newer_than_package` is logged at `warning`, startup continues |
+| Anything else this package does not ship: no number, a number not after the head, several rows | `database_schema_revision_unknown` is logged at `error` and Alembic's `CommandError` is raised |
+
+The number is the only evidence there is, so every new revision id must start with
+the next number (a test checks the packaged chain), and an invented id with a high
+number is taken for a later release. The
+[rollback runbook](../advanced/runbooks.md#rolling-back-a-release) has the
+procedure, including for releases up to 1.10.0, which fail in both cases.
+
+The repository-root `alembic.ini` remains for developers, who run the `alembic`
+CLI directly (it takes no lock): its
 `script_location = %(here)s/baselith/core/db/migrations` points at the same directory,
 relative to the ini itself. New revisions still come from `alembic revision`
 at the repository root.
@@ -911,10 +943,14 @@ digest or a bounded prefix.
 `updated_at` is deliberately **not** indexed on `tool_invocations` or
 `agent_checkpoints`: it is rewritten on every tool completion and every
 checkpoint step, and an index on it would turn each of those updates non-HOT.
-The same goes for the run-lease columns migration 013 adds to
+The same goes for the run-lease columns migration 014 adds to
 `agent_checkpoints` (`owner`, `lease_expires_at`): the lease heartbeat rewrites
 `lease_expires_at` every third of a lease, and recovery reads it only for the
-handful of rows `list_resumable` already returned.
+handful of rows `list_resumable` already returned. `resume_attempts`
+(`023_checkpoint_resume_attempts`, `INTEGER NOT NULL DEFAULT 0`) has no index for the
+same reason. Its default is a constant, so adding it rewrites no row, and the previous
+release works on the upgraded table because its statements name their columns. It
+counts the [resumptions without progress](orchestration.md#a-run-that-never-advances).
 The ledger sweep therefore bounds `created_at` as well — `created_at` is never
 later than `updated_at`, so the extra predicate removes nothing and turns a
 full-table seq scan (3 354 buffers) into an index range scan (3 buffers). The

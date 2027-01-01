@@ -297,7 +297,8 @@ credentials, cut to 4 000 characters. A retention sweep deletes records older
 than `EVAL_ONLINE_RETENTION_DAYS` (30; `0` keeps them) every hour; the Postgres
 sweep runs as the `system` maintenance identity, deleting in bounded batches
 (`RETENTION_DELETE_BATCH_ROWS`, one commit each) so a large store never runs one
-long statement. The record listing is served by the read replica when
+long statement. The records of a tenant with a
+[destruction hold](privacy.md#destruction-holds) wait until it is released. The record listing is served by the read replica when
 `DB_REPLICA_URL` is set.
 
 ### Read API
@@ -636,12 +637,33 @@ The repository wires this runner into CI as a **blocking job** (`evals` in
   goes back to being fixtures only.
 - The LLM-as-judge path (`run_regression_async`) is deliberately *not* part of
   the merge gate — judge scoring needs credentials and is non-deterministic;
-  run it manually or on a schedule.
+  it [runs on a schedule](#scheduled-judge-run).
 
 Recommended workflow: a nightly job replays a fixed corpus of recorded
 prompts through the orchestrator, persists the resulting outputs and
 trajectories, and runs the regression suite as a final gate before the
 deployment pipeline.
+
+### Scheduled judge run {#scheduled-judge-run}
+
+`.github/workflows/nightly-evals.yml` runs `scripts/run_judge_evals.py` every night: the
+same 30 cases, each scored three times by `RelevanceEvaluator` and judged on the median.
+It needs two repository settings, the variable `JUDGE_EVALS_MODEL` (an OpenAI model name)
+and the secret `OPENAI_API_KEY`. Without the variable the job is skipped.
+
+A run ends in one status, written to the `judge-eval-report` artifact:
+
+| Status | Exit | Meaning |
+| --- | --- | --- |
+| `PASSED` | `0` | At least 80% of the cases sent to the judge were scored (`--min-judged`) and the pass rate holds |
+| `FAILED` | `1` | The pass rate is too low, a scenario no longer replays, or the judge answered for too few cases |
+| `FAILED` | `2` | The eval assets do not load |
+| `NOT_CONFIGURED` | `3` | No credentials or no model: nothing was judged |
+| `SKIPPED` | `0` | `--dry-run` |
+
+The report also carries the provider, the model, the number of samples, the hash of the
+judge prompt and of the corpus, and the commit: two runs are comparable only when those
+match.
 
 ### Replayed scenarios (`evals/scenarios/`) {#replayed-scenarios}
 

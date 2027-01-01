@@ -129,14 +129,14 @@ class ProcessingConfig(AliasedSettings):
 
     # === OCR ===
     pdf_ocr_backend: Literal["auto", "mineru", "tesseract"] = Field(
-        default="mineru",
+        default="auto",
         alias="PDF_OCR_BACKEND",
         description=(
-            "OCR backend. MinerU is the default and needs the extra "
-            '(pip install -e ".[mineru]") — heavy, and it downloads models on '
-            "first use, so pre-fetch with `mineru-models-download`. Selected "
-            "but not installed, OCR falls back to tesseract automatically; set "
-            "'tesseract' to avoid pulling the mineru/transformers stack at all."
+            "OCR backend. 'auto' uses MinerU when it is installed and "
+            "tesseract otherwise. MinerU 3.x is not one of the extras: it "
+            "needs a transformers 4.x with known vulnerabilities, so installing "
+            "it is the operator's choice. 'mineru' falls back to tesseract too, "
+            "with a warning."
         ),
     )
     mineru_backend: Literal[
@@ -247,12 +247,12 @@ class ProcessingConfig(AliasedSettings):
     @field_validator("pdf_ocr_backend", mode="before")
     @classmethod
     def _migrate_legacy_ocr_backend(cls, value: object) -> object:
-        """Map the removed 'chandra' backend to 'mineru' instead of failing startup."""
+        """Map the removed 'chandra' backend to 'auto' instead of failing startup."""
         if isinstance(value, str) and value.strip().lower() == "chandra":
             logger.warning(
-                "PDF_OCR_BACKEND='chandra' is no longer supported; using 'mineru'."
+                "PDF_OCR_BACKEND='chandra' is no longer supported; using 'auto'."
             )
-            return "mineru"
+            return "auto"
         return value
 
 

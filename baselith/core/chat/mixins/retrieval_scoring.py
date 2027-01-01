@@ -93,7 +93,7 @@ class RetrievalScoringMixin:
                 seen_list = sorted({doc for doc in seen_docs if isinstance(doc, str)})
                 to_fill = self.service.FINAL_TOP_K - len(state.ranked_hits)
                 qv = state.query_vector
-                if qv is not None and indexed_items:
+                if qv is not None and (state.ranked_hits or indexed_items):
                     group_filter = None
                     if seen_list:
                         # Lazy import: qdrant-client is an optional extra; this

@@ -39,7 +39,11 @@ from baselith.core.services.llm._telemetry import (
 )
 from baselith.core.services.llm.tool_calling import LLMResult
 from baselith.core.services.llm.usage import Usage, billed_usage
-from baselith.core.services.llm.usage_sinks import UsageReport, emit_usage_report
+from baselith.core.services.llm.usage_sinks import (
+    UsageReport,
+    emit_usage_report,
+    finish_ledger_write,
+)
 
 if TYPE_CHECKING:
     from baselith.core.services.llm.service import LLMService
@@ -48,6 +52,7 @@ logger = get_logger(__name__)
 
 __all__ = [
     "account_turn",
+    "book_turn",
     "charge_usage_to_budget",
     "record_usage_cost",
     "set_usage_span_attributes",
@@ -126,7 +131,7 @@ async def record_usage_cost(
     """Book one turn's dollar cost on the ambient tenant's cumulative ledger.
 
     The one ledger :func:`account_turn` cannot book itself (it is sync and
-    this is async), and the one every path has to remember — it is what
+    this is async); :func:`book_turn` does both. It is what
     :func:`baselith.core.quotas.cost_enforcement.enforce_tenant_cost_budget` gates the
     *next* call on. Priced independently of the ``LoopBudget`` charge, which
     returns 0 outside an orchestrated request: background jobs meter too.
@@ -207,8 +212,7 @@ def account_turn(
             failover happened, and mislabels every Gen AI metric when it did.
 
     Returns:
-        Usage: The billed four-bucket record, for the caller's remaining
-        ledger — the tenant's cumulative cost, via :func:`record_usage_cost`.
+        Usage: The billed four-bucket record.
     """
     # The provider's metered record when it reported one; the legacy
     # "total minus an estimate of the prompt" derivation otherwise.
@@ -242,3 +246,47 @@ def account_turn(
     # (no-op outside an orchestrated request).
     charge_usage_to_budget(model, billed)
     return billed
+
+
+async def book_turn(
+    service: LLMService,
+    span: Any,
+    *,
+    model: str,
+    result: LLMResult,
+    input_tokens: int,
+    started: float,
+    provider: str | None = None,
+) -> Usage:
+    """:func:`account_turn`, plus the tenant's cumulative ledger.
+
+    The tenant's ledger is written whatever ``account_turn`` raises, and even
+    if the caller is cancelled meanwhile: the turn that puts a run over its
+    budget has been generated and paid for like the ones before it.
+
+    Args:
+        service: See :func:`account_turn`, as for the other arguments.
+
+    Returns:
+        Usage: The billed four-bucket record.
+
+    Raises:
+        BudgetExceededError: The turn put the request over one of its budgets.
+    """
+    billed = billed_usage(
+        result.usage,
+        fallback_input=input_tokens,
+        fallback_total=result.tokens_used,
+    )
+    try:
+        return account_turn(
+            service,
+            span,
+            model=model,
+            result=result,
+            input_tokens=input_tokens,
+            started=started,
+            provider=provider,
+        )
+    finally:
+        await finish_ledger_write(record_usage_cost(model, billed))

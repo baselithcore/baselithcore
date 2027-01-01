@@ -275,11 +275,15 @@ Two different grammars apply:
 
 !!! warning "Fail-closed by default"
     Core-version bounds and `plugin_dependencies` are checked when the plugin loads
-    (`baselith/core/plugins/load_gates.py`), and an unsatisfied declaration **skips the plugin**.
+    (`baselith/core/plugins/load_gates.py`). An unsatisfied dependency **refuses the
+    plugin**. An unsatisfied core bound, or a configuration that breaks the plugin's
+    schema, refuses it in the bulk loader; on a running host it is a warning until a
+    later release, or until the operator sets `BASELITH_PLUGIN_LOAD_GATES=enforce`.
     `BASELITH_ENFORCE_PLUGIN_COMPAT=false` (or `0`/`no`/`off`) is the explicit downgrade
     back to warn-only, meant for booting a deployment while a manifest is corrected —
     setting it to `true` changes nothing, because that is already the default.
-    `BASELITH_ENFORCE_PLUGIN_CONFIG` reads the same way for the config-schema gate.
+    `BASELITH_ENFORCE_PLUGIN_CONFIG` reads the same way for the config-schema gate. See
+    [Load-time Admission Gates](../core-modules/plugins.md#load-time-admission-gates).
 
     `plugin_dependencies` are part of the gate, so **disabling a dependency disables its
     dependents**: turning `browser_agent` off in `configs/plugins.yaml` now skips

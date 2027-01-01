@@ -712,6 +712,59 @@ pull-request-only, so the release job cannot commit here. Follows
 ## [Unreleased]
 
 ### Fixed
+- **Nothing a user typed leaves for Sentry or the worker log.** An event says where and what
+  failed, without exception messages, log text, local variables or request data;
+  `SENTRY_SEND_CONTENT=true` sends the text too, masked. The worker log names a job by its id and
+  function, not by its arguments.
+- **A queued run is read by who queued it**: `GET /agent/status/{task_id}` answers 404 to a
+  colleague of the same tenant, as `/agent/runs/{run_id}` already did.
+- **A retention sweep keeps what a destruction hold covers**, and a tenant purge under a hold
+  deletes nothing and raises `TenantPurgeHeldError`. Holds that cannot be read delete nothing.
+- **A fork executes only when somebody resumes it.** It is created `not_started`; crash recovery
+  used to start it by itself and repeat the effects after the fork point.
+- **Requests below a mounted app share one `route` metric label**, `/<mount>/{path}`: an anonymous
+  client could create a series per request.
+- **The document index is filled at the first start with the default settings**, for the platform
+  tenant. A document is written again when the embedding model, the chunking, the collection or the
+  tenant changes, files with the same name in different folders are separate documents, and a source
+  that is unreadable or lists nothing no longer empties the index. The first run after the upgrade
+  embeds every document again.
+- **Older code starts on the schema of a newer release**, so a release can be rolled back without
+  touching the database. A revision that is neither known nor later is refused.
+- **A process waiting to migrate no longer makes the one that is migrating fail** on
+  `CREATE INDEX CONCURRENTLY`. After 30 minutes it stops with an error.
+- **`backup-db.sh` and `restore-db.sh` work from cron and with any database name or user.** An
+  incomplete dump and a target that is not empty are refused.
+- **The graph backup scripts accept a URL with a password**, and the restore refuses a graph that
+  holds data and stops at the first error.
+- **The load test and the scheduled judge evaluation can fail.** Both reported success when the
+  model did not answer.
+- **The HTTP alerts are right at low traffic**: one 5xx no longer fires `HighErrorRate`, a real
+  outage with few requests does, and `HighMemoryUsage` compares with the container limit.
+- **A failed run no longer looks like an answer.** `ChatResponse` gains `error` and
+  `error_code`, the run is recorded as `failed` and its text stays out of the history and the
+  memory. With `CHAT_ERROR_STATUS_CODES=true` (the default from 2.0) a failed `/chat` run answers
+  429, 503 or 500, and a stream ends with `event: error`. A queued agent run that returns a
+  failure fails its job.
+- **A tool call whose answer was lost is never repeated on a guess.** A time limit, a broken
+  connection or a stopped process leaves the call `unknown` in the tool ledger, for the typed
+  `Agent`, the ReAct loops and the workflow `TOOL` and `HTTP` nodes; `baselith ledger list` and
+  `resolve` settle it. Only `read_only` tools and those declared `idempotent=True` are retried. An
+  agent built inside a durable request records its steps in that request.
+- **One user's memories no longer reach another's prompt through an unscoped recall**, and a chat
+  request can only name a collection that is exposed (`kb_label`, 403 otherwise).
+- **A request has one token cap**, `ORCHESTRATOR_LOOP_MAX_TOKENS` (400,000). The second one, 10,000
+  by default, stopped agent runs after a few turns.
+- **The queue worker starts like the API**: plugins, logging, audit trail, tracing and compliance
+  checks. An agent run queued with `POST /agent/async` used to find no plugin, and the audit
+  records, traces and log lines of a job were lost when its process ended.
+- **A provider that hangs leaves time for the next one in the fallback chain**, and counts as a
+  failure for its circuit breaker. An interrupted stream is recorded in the tenant's spend. Every
+  provider receives the same parameters and reports the same error classes.
+- **Crash recovery gives up a run that takes its process down**: three resumes without a completed
+  step, then `failed` with `resume_attempts_exhausted`.
+- **A disabled plugin stops serving its routes**, a plugin whose `initialize()` hangs or calls
+  `sys.exit()` no longer stops the boot, and `enable` and `reload` use the configured block.
 - **An interrupted tenant binding no longer leaves a pooled connection on the
   wrong tenant.** In the `session` scope of `DB_RLS_TENANT_SCOPE` the last-applied
   tenant is remembered on the connection. A checkout cancelled while
@@ -791,6 +844,10 @@ pull-request-only, so the release job cannot commit here. Follows
   bake into an image.
 
 ### Added
+- `baselith ledger list|resolve`, `ToolDefinition(idempotent=True)`, `process_role()`,
+  `SHARED_SCOPE`, `SENTRY_SEND_CONTENT`, `CHAT_ERROR_STATUS_CODES`, `CHAT_HISTORY_MAX_MESSAGE_CHARS`,
+  `BASELITH_PLUGIN_LOAD_GATES`, `BASELITH_PLUGIN_INIT_TIMEOUT` and
+  `ORCHESTRATOR_RECOVERY_MAX_RESUME_ATTEMPTS`.
 - **Provider endpoints for clients that speak the wire protocol directly.**
   `baselith.core.services.llm.direct_endpoint(config, provider, model)` returns
   where a client with no SDK sends a call, and in which protocol
@@ -832,7 +889,19 @@ pull-request-only, so the release job cannot commit here. Follows
 
 ### Changed
 
+- `PDF_OCR_BACKEND` is `auto` by default: MinerU when it is installed, Tesseract otherwise. The
+  `mineru` extra is gone, because its 3.x line needs a `transformers` with known vulnerabilities.
+- The Helm migration Job runs `baselith db migrate`, which takes the same lock as the API.
+- `/health/ready` reports `services.index`. It does not decide readiness.
+- Importing `baselith.core.evaluation` or `baselith.core.lifecycle` loads a submodule only when it
+  is used.
 - Raised the project test-coverage gate.
+
+### Deprecated
+
+- `recall()` without `scope=`: the argument is required from 2.0.
+- `AGENT_MAX_TOKENS` and `LLM_BUDGET_MAX_TOKENS`: removed in 2.0, use
+  `ORCHESTRATOR_LOOP_MAX_TOKENS`.
 
 ### Fixed
 - **vLLM streams stay live with thinking switched off.** With

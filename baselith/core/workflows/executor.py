@@ -433,9 +433,10 @@ class WorkflowExecutor:
                 raise
             except Exception as exc:
                 from baselith.core.orchestration.autonomy import ApprovalPendingError
+                from baselith.core.orchestration.idempotency import ToolCallInFlight
 
-                if isinstance(exc, ApprovalPendingError):
-                    raise  # durable pause — never a retryable failure
+                if isinstance(exc, ApprovalPendingError | ToolCallInFlight):
+                    raise  # a durable pause, or an effect nobody may repeat
                 if attempt >= max(0, node.retries):
                     raise
                 delay = node.retry_backoff * (2**attempt)

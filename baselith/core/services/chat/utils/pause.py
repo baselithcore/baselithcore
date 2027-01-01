@@ -1,4 +1,4 @@
-"""A run paused for human approval, as the chat edge reports it.
+"""A run that paused for approval or failed, as the chat edge reports it.
 
 The orchestrator answers a durable approval pause with ``error: False``,
 ``awaiting_approval: True``, the ``run_id`` and the gated ``pending_approval``
@@ -12,7 +12,9 @@ from __future__ import annotations
 
 from typing import Any
 
-__all__ = ["pause_fields"]
+from baselith.core.orchestration.run_failure import result_error_code
+
+__all__ = ["outcome_fields", "pause_fields"]
 
 
 def pause_fields(result: dict[str, Any]) -> dict[str, Any]:
@@ -32,3 +34,16 @@ def pause_fields(result: dict[str, Any]) -> dict[str, Any]:
         "run_id": str(run_id) if run_id is not None else None,
         "pending_approval": dict(pending) if isinstance(pending, dict) else None,
     }
+
+
+def outcome_fields(result: dict[str, Any]) -> dict[str, Any]:
+    """The ``ChatResponse`` fields that say what became of the run.
+
+    Adds to :func:`pause_fields` whether the run failed (``error``) and why
+    (``error_code``): the text of a failed run reads like any other answer.
+
+    Args:
+        result: An orchestrator result.
+    """
+    code = result_error_code(result)
+    return {**pause_fields(result), "error": code is not None, "error_code": code}

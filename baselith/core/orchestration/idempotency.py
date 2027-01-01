@@ -40,8 +40,12 @@ Four properties are load-bearing:
   ``complete`` leaves a row that says "this may have happened". Replaying it is
   a decision for the caller, not something the ledger silently allows.
 * **A ``failed`` row is re-claimable.** The effect did not land, so the retry
-  that follows must be allowed to run — only ``in_flight`` and ``completed``
-  hold the key.
+  that follows must be allowed to run — ``in_flight``, ``unknown`` and
+  ``completed`` hold the key.
+* **``unknown`` is an outcome.** The call was made and its answer was lost (a
+  deadline, a connection that broke, a process that stopped). Nothing repeats it
+  until a person resolves the row (``baselith ledger resolve``); see
+  :mod:`baselith.core.orchestration.tool_effects` for what counts as lost.
 
 **Key schemes.** :func:`derive_call_key` (content-addressed, ``v2``) is what
 every writer uses. :func:`derive_idempotency_key` is the positional scheme it
@@ -79,6 +83,7 @@ __all__ = [
     "ToolCallInFlight",
     "ToolLedger",
     "ToolOutcome",
+    "ToolOutcomeUnknown",
     "claim_call",
     "derive_call_key",
     "derive_idempotency_key",
@@ -87,7 +92,7 @@ __all__ = [
 
 logger = get_logger(__name__)
 
-OutcomeStatus = Literal["in_flight", "completed", "failed"]
+OutcomeStatus = Literal["in_flight", "completed", "failed", "unknown"]
 
 #: Default cap for the in-process ledger. A long-lived worker must not grow an
 #: unbounded dict of every tool call it has ever made.
@@ -106,8 +111,26 @@ class ToolCallInFlight(RuntimeError):
     def __init__(self, tool: str, key: str = "") -> None:
         self.tool = tool
         self.key = key
-        super().__init__(
-            f"tool '{tool}' is already in flight for this run; not re-executed"
+        super().__init__(self._describe(tool))
+
+    @staticmethod
+    def _describe(tool: str) -> str:
+        return f"tool '{tool}' is already in flight for this run; not re-executed"
+
+
+class ToolOutcomeUnknown(ToolCallInFlight):
+    """An earlier attempt at this call ended without anyone knowing how.
+
+    The same rule as its parent (neither repeat it nor report a result), with the
+    difference that waiting does not help: a person has to find out.
+    """
+
+    @staticmethod
+    def _describe(tool: str) -> str:
+        return (
+            f"the outcome of an earlier '{tool}' call is unknown: it may have taken "
+            "effect, so it was not repeated. A person has to check it "
+            "(baselith ledger list)"
         )
 
 
@@ -172,15 +195,20 @@ class ToolOutcome:
     def is_replayable(self) -> bool:
         """Whether the recorded result may be returned instead of re-executing.
 
-        Only a completed call qualifies. ``in_flight`` means the process died
-        mid-call and nobody knows whether the effect landed; ``failed`` means it
-        did not, so a retry is the correct behaviour.
+        Only a completed call qualifies. ``in_flight`` and ``unknown`` mean
+        nobody knows whether the effect landed; ``failed`` means it did not, so
+        a retry is the correct behaviour.
         """
         return self.status == "completed"
 
 
 class ToolLedger(Protocol):
-    """Records tool-call intent and outcome, keyed by an idempotency key."""
+    """Records tool-call intent and outcome, keyed by an idempotency key.
+
+    A ledger may also offer ``async mark_unknown(key, reason)``, as both shipped
+    ones do. It is optional, so a ledger written before it keeps working: a call
+    whose answer was lost then stays ``in_flight``, which holds the key too.
+    """
 
     async def lookup(self, key: str) -> ToolOutcome | None:
         """The recorded outcome for ``key``, or ``None`` when unseen."""
@@ -244,6 +272,15 @@ class InMemoryToolLedger:
             key, ToolOutcome(status="failed", error=error, recorded_at=time.time())
         )
 
+    async def mark_unknown(self, key: str, reason: str) -> None:
+        """Record that the call's answer was lost; a recorded outcome stands."""
+        existing = self._entries.get(key)
+        if existing is None or existing.status == "in_flight":
+            self._put(
+                key,
+                ToolOutcome(status="unknown", error=reason, recorded_at=time.time()),
+            )
+
     def _put(self, key: str, outcome: ToolOutcome) -> None:
         self._entries[key] = outcome
         self._entries.move_to_end(key)
@@ -268,7 +305,7 @@ async def claim_call(
 
     * ``completed``: its result is copied onto ``key`` and returned, so the
       effect is replayed rather than repeated;
-    * ``in_flight``: returned as held (the effect may have landed), and the
+    * ``in_flight`` / ``unknown``: returned as held (the effect may have landed), and the
       claim just taken on ``key`` is released as ``failed`` so a later retry,
       once the legacy row resolves, is not locked out;
     * ``failed`` or absent: the caller owns the call.

@@ -415,8 +415,8 @@ repos:
       # boots the app in three throwaway interpreters (~4 s, offline, no
       # Postgres/Redis), so it runs at push, not at commit. It needs the app's
       # own dependencies, hence `language: system` like config-surface. The CI
-      # `quality_gates` job runs the commit stage only, so this one is a local
-      # gate by design: the scheduled perf-smoke run is the CI-side signal.
+      # `quality_gates` job installs no app dependencies, so there the same
+      # script runs in `python_test`.
       - id: bench-budget
         name: bench-budget
         entry: python scripts/check_bench_budget.py

@@ -72,8 +72,8 @@ def ambient_job_meta() -> dict[str, Any]:
     """Identity + routing facts a queued job must carry with it.
 
     A job runs later, in another process, with none of the context its
-    enqueuer had: no tenant, no plugin attribution, and — in a worker, which
-    hosts no plugins — no per-plugin LLM policy resolver at all. Anything the
+    enqueuer had: no tenant, no plugin attribution, and — in most jobs, which
+    start no plugin — no per-plugin LLM policy resolver at all. Anything the
     work depends on has to travel *with* the work, or the same code silently
     behaves differently in the background than it does under a request.
 
@@ -126,6 +126,11 @@ def ambient_job_meta() -> dict[str, Any]:
     except Exception as exc:
         logger.debug(f"Ambient LLM policy unavailable: {exc}")
     return meta
+
+
+def _describe(func: Callable) -> str:
+    """What RQ calls a job in its logs: its default quotes the arguments too."""
+    return f"{func.__module__}.{func.__name__}"
 
 
 def _merge_meta(meta: dict[str, Any] | None) -> dict[str, Any]:
@@ -224,6 +229,7 @@ class TaskScheduler:
 
             retry_config = Retry(max=retries, interval=retry_intervals(retries, delay))
 
+        kwargs.setdefault("description", _describe(func))
         job_meta = _merge_meta(meta)
         tenant_id = job_meta.get("tenant_id")
         counted = False
@@ -265,13 +271,14 @@ class TaskScheduler:
                 release(get_queue_redis_connection(), tenant_id, job_id)
             raise
 
-        # Initialize task status. The owning tenant is recorded with it so a
-        # status read can refuse a caller from another tenant.
+        # Initialize task status, with whose job it is: a status read refuses
+        # anyone else.
         get_task_tracker().set_status(
             job.id,
             TaskStatus.QUEUED,
             message=f"Queued in {queue_name}",
             tenant_id=job_meta.get("tenant_id"),
+            principal=job_meta.get("principal"),
         )
 
         logger.info(f"Enqueued task {func.__name__} -> job {job.id}")
@@ -325,6 +332,7 @@ class TaskScheduler:
 
         queue = get_queue(queue_name)
 
+        kwargs.setdefault("description", _describe(func))
         job_meta = _merge_meta(kwargs.pop("meta", None))
         job = queue.enqueue_at(
             scheduled_time,
@@ -343,6 +351,7 @@ class TaskScheduler:
             TaskStatus.PENDING,
             message=f"Scheduled for {scheduled_time.isoformat()}",
             tenant_id=job_meta.get("tenant_id"),
+            principal=job_meta.get("principal"),
         )
 
         logger.info(f"Scheduled task {func.__name__} for {scheduled_time}")

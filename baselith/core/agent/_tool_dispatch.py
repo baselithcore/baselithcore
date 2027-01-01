@@ -29,6 +29,7 @@ Split from ``agent.py`` for the file-size cap.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
 import time
@@ -42,20 +43,21 @@ from baselith.core.agent._safety import (
 from baselith.core.agent._tool_ledger import (
     EMPTY_RESULT_NOTE as _EMPTY_RESULT_NOTE,
 )
-from baselith.core.agent._tool_ledger import ledger_keys as _ledger_keys
-from baselith.core.agent._tool_ledger import replayed as _replayed
+from baselith.core.agent._tool_ledger import claim_prepared, settle
 from baselith.core.agent._tool_specs import build_tool_specs, system_prompt_for
 from baselith.core.observability.logging import get_logger
-from baselith.core.orchestration.idempotency import (
-    claim_call,
+from baselith.core.orchestration.tool_effects import (
+    OUTCOME_UNKNOWN_NOTE,
+    effect_of_result,
 )
 from baselith.core.orchestration.tool_output import escape_untrusted_markers
 from baselith.core.reasoning.react_failure import (
     control_flow_errors,
     failure_fragment,
-    release_claim,
+    lost_answer,
 )
 from baselith.core.reasoning.react_tool_gate import (
+    ambient_tenant,
     dispatch_post_hook,
     gate_denial,
     invalid_arguments_message,
@@ -78,21 +80,6 @@ __all__ = [
     "run_prepared_call",
     "system_prompt_for",
 ]
-
-
-def _ambient_tenant() -> str | None:
-    """The current tenant, or None when unset/unavailable.
-
-    Strict tenant isolation raises when nothing is bound, and an ``Agent.run``
-    outside a request (CLI, eval harness, background job) is a normal case; the
-    tenant only scopes the rate limiter and the audit record.
-    """
-    try:
-        from baselith.core.context import get_current_tenant_id
-
-        return get_current_tenant_id()
-    except Exception:  # silent-ok: an unbound tenant is a normal CLI/eval case
-        return None
 
 
 def gate_context(agent: Agent) -> dict[str, Any]:
@@ -127,7 +114,7 @@ def gate_context(agent: Agent) -> dict[str, Any]:
         get_request_gate,
     )
 
-    context: dict[str, Any] = {"tenant_id": _ambient_tenant()}
+    context: dict[str, Any] = {"tenant_id": ambient_tenant()}
     budget = get_active_budget()
     if budget is not None:
         context["loop_budget"] = budget
@@ -415,13 +402,25 @@ async def run_prepared_call(
         tuple[str, bool]: ``(observation, is_error)``.
     """
     started = time.perf_counter()
-    keys = _ledger_keys(agent, definition, call, run_id, step, occurrence, tenant_id)
+    key, held = await claim_prepared(
+        agent,
+        definition,
+        call,
+        run_id=run_id,
+        step=step,
+        occurrence=occurrence,
+        tenant_id=tenant_id,
+    )
     run_call = (
         call
         if run_arguments is None
         else dataclasses.replace(call, arguments=run_arguments)
     )
-    observation, ok, raw = await _dispatch(agent, definition, run_call, run_id, keys)
+    if held is not None:
+        observation, ok = held
+        raw: Any = observation
+    else:
+        observation, ok, raw = await _dispatch(agent, definition, run_call, key)
     await dispatch_post_hook(
         agent,
         definition,
@@ -436,27 +435,9 @@ async def run_prepared_call(
 
 
 async def _dispatch(
-    agent: Agent,
-    definition: ToolDefinition,
-    call: ToolCall,
-    run_id: str | None,
-    keys: tuple[str, str] | None,
+    agent: Agent, definition: ToolDefinition, call: ToolCall, key: str | None
 ) -> tuple[str, bool, Any]:
-    """Run the tool (or replay it), render it; also the raw value for hooks."""
-    key = keys[0] if keys is not None else None
-    ledger = agent._ledger() if keys is not None else None
-    if keys is not None and ledger is not None:
-        held = await claim_call(
-            ledger,
-            keys[0],
-            run_id=run_id or "",
-            tool=call.name,
-            legacy_key=keys[1],
-        )
-        if held is not None:
-            observation, ok = _replayed(call.name, keys[0], held)
-            return observation, ok, observation
-
+    """Run the tool, render it, record its outcome; also the raw value for hooks."""
     try:
         from baselith.core.agent._tool_runtime import invoke_tool
 
@@ -465,15 +446,23 @@ async def _dispatch(
         # Run control, not a tool failure (a nested agent that paused for
         # approval, a cap that was hit): the run stops here, so the model is
         # told nothing and the claim is released for the resume.
-        if key is not None and ledger is not None:
-            await release_claim(ledger, key, exc)
+        await settle(agent, definition, key, "failed", _interrupted(exc))
+        raise
+    except asyncio.CancelledError as exc:
+        await settle(agent, definition, key, "unknown", _interrupted(exc))
         raise
     except Exception as exc:
         logger.warning(f"agent tool {call.name} failed: {exc}")
-        if key is not None and ledger is not None:
-            # Record the failure so the key is re-claimable: the effect did not
-            # land, and a retry of this run must be allowed to try again.
-            await ledger.fail(key, str(exc))
+        # A failure that says the effect did not land frees the key for a retry
+        # of this run; a lost answer does not.
+        lost = lost_answer(definition, exc)
+        await settle(
+            agent,
+            definition,
+            key,
+            "unknown" if lost else "failed",
+            str(exc) or type(exc).__name__,
+        )
         # The prefix and the tool name are the runtime's; what the tool said
         # (an HTTP tool may put the remote body in its exception) is bounded,
         # scanned and sealed in the untrusted envelope.
@@ -481,6 +470,8 @@ async def _dispatch(
             f"Error: tool {escape_untrusted_markers(call.name)} failed: "
             f"{failure_fragment(call.name, str(exc), fallback=type(exc).__name__)}"
         )
+        if lost:
+            failure = f"{failure}\n{OUTCOME_UNKNOWN_NOTE}"
         return failure, False, failure
 
     observation, ok = render_observation(call.name, _renderable(raw))
@@ -491,10 +482,12 @@ async def _dispatch(
         # a ``tool_result`` block, and an empty content block is a 400 on some
         # providers. Runtime narration, so it stays outside the envelope.
         observation = _EMPTY_RESULT_NOTE
-    if key is not None and ledger is not None:
-        # The rendered observation is what is stored, so a replay returns text
-        # that is already bounded, scanned and wrapped — re-wrapping it would
-        # nest a second envelope around content the model already trusts as
-        # data.
-        await ledger.complete(key, observation)
+    # The rendered observation is what is stored, so a replay returns text that
+    # is already bounded, scanned and wrapped — re-wrapping it would nest a
+    # second envelope around content the model already trusts as data.
+    await settle(agent, definition, key, effect_of_result(raw, ok), observation)
     return observation, ok, raw
+
+
+def _interrupted(cause: BaseException) -> str:
+    return f"interrupted: {type(cause).__name__}"

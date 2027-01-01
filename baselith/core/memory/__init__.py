@@ -18,6 +18,7 @@ from .hierarchy import HierarchicalMemory, HierarchyConfig, MemoryTier, TierConf
 from .interfaces import ContextProvider, MemoryProvider
 from .manager import AgentMemory
 from .metrics import MemoryMetrics, MemoryMetricsCollector
+from .mixins.search import SHARED_SCOPE, RecallScope
 
 # Supermemory intelligent memory layer
 from .supermemory_provider import SupermemoryContextProvider, SupermemoryProvider
@@ -78,6 +79,8 @@ __all__ = [
     # Core types
     "MemoryType",
     "MemoryItem",
+    "RecallScope",
+    "SHARED_SCOPE",
     "MemoryEntry",
     "MemoryProvider",
     "ContextProvider",

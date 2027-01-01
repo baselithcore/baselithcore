@@ -411,7 +411,7 @@ print(config.strict_tenant_isolation)   # True       (STRICT_TENANT_ISOLATION)
 print(config.telemetry_enabled)         # False      (TELEMETRY_ENABLED)
 print(config.telemetry_traces_sample_rate)  # 1.0 dev / 0.1 production (TELEMETRY_TRACES_SAMPLE_RATE)
 print(config.cost_control_enabled)      # True       (COST_CONTROL_ENABLED)
-print(config.agent_max_tokens)          # 10000      (AGENT_MAX_TOKENS)
+print(config.chat_error_status_codes)   # False      (CHAT_ERROR_STATUS_CODES)
 print(config.timezone)                  # ZoneInfo (derived from APP_TIMEZONE)
 ```
 
@@ -438,10 +438,14 @@ TELEMETRY_DB_SPANS_ENABLED=false    # a span per SQL statement, never its text
 # ENVIRONMENT resolves to production (unknown names count as production).
 # TELEMETRY_TRACES_SAMPLE_RATE=
 SENTRY_DSN=
+SENTRY_SEND_CONTENT=false           # true: also send error and log text to Sentry, masked
 
 # Cost control
 COST_CONTROL_ENABLED=true          # Alias: LLM_BUDGET_ENABLED
-AGENT_MAX_TOKENS=10000             # Alias: LLM_BUDGET_MAX_TOKENS
+# The token cap of a request is ORCHESTRATOR_LOOP_MAX_TOKENS (400000).
+# AGENT_MAX_TOKENS / LLM_BUDGET_MAX_TOKENS, a second cap next to it, is unset
+# by default, deprecated since 1.10 and removed in 2.0.
+CHAT_ERROR_STATUS_CODES=false      # true: a failed /chat run answers 429, 503 or 500
 
 APP_TIMEZONE=Europe/Rome
 
@@ -513,7 +517,7 @@ LLM_VLLM_ENABLE_THINKING=            # false = no reasoning before the answer on
 LLM_API_KEY=sk-...                   # Alias: LLM_OPENAI_API_KEY
 LLM_OPENAI_REASONING_EFFORT=none       # Default reasoning_effort on OpenAI requests (empty = not sent; skipped for gpt-3/gpt-4)
 LLM_OPENAI_API=chat                   # Wire API of the openai provider: chat (Chat Completions) or responses (Responses API)
-LLM_FALLBACK_STAGE_TIMEOUT=          # Per-stage bound for LLM_FALLBACK_CHAIN (unset = none)
+LLM_FALLBACK_STAGE_TIMEOUT=          # Per-stage bound for LLM_FALLBACK_CHAIN (unset = a share of the total)
 LLM_FALLBACK_TOTAL_TIMEOUT=          # Whole-chain wall clock (unset = LLM_REQUEST_TIMEOUT)
 LLM_ENABLE_NATIVE_TOOLS=true         # Native tool-calling in LLMService.generate() (default on)
 LLM_VLLM_LIVE_STREAM_MODELS=         # Regex of vLLM models known not to reason inline (stream live)
@@ -550,6 +554,7 @@ VECTORSTORE_HIERARCHICAL_CHUNKS=false  # Search small chunks, return the passage
 
 CHAT_SPECULATIVE_RETRIEVAL=false     # Search while the intent is classified; cancelled if not retrieval
 CHAT_HISTORY_TRIM_STEP=1             # Turns dropped at once when CHAT_MEMORY_MAX_TURNS overflows (1 = slide)
+CHAT_HISTORY_MAX_MESSAGE_CHARS=12000 # Longest past message replayed; the middle of a longer one is left out (0 = whole)
 ```
 
 !!! note "Two chat switches for time to first token"

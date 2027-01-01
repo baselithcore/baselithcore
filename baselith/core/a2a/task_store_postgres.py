@@ -21,6 +21,7 @@ polled through the server.
 from __future__ import annotations
 
 import time
+from collections.abc import Sequence
 from typing import Any
 
 from psycopg.rows import dict_row
@@ -95,6 +96,7 @@ DELETE FROM a2a_tasks WHERE task_id IN (
     SELECT task_id FROM a2a_tasks
     WHERE status IN ('completed', 'canceled', 'failed', 'rejected')
       AND updated_at < %s
+      AND NOT (tenant_id || chr(31) = ANY(%s))
     LIMIT %s
 )
 """
@@ -228,7 +230,11 @@ class PostgresTaskStore(TaskStore):
         return [task_id for task_id in task_ids if task_id in failed]
 
     async def purge_terminal(
-        self, older_than_seconds: float, *, now: float | None = None
+        self,
+        older_than_seconds: float,
+        *,
+        now: float | None = None,
+        held: Sequence[str] = (),
     ) -> int:
         """Delete terminal tasks not updated for ``older_than_seconds``.
 
@@ -236,9 +242,13 @@ class PostgresTaskStore(TaskStore):
         selected: a task a worker or a client is still waiting on is never
         touched. Bounded batches (``RETENTION_DELETE_BATCH_ROWS``), one commit
         each, as the ``system`` maintenance identity (retention spans tenants).
+
+        The rows of a tenant named in ``held`` (the keys under a destruction hold,
+        :func:`~baselith.core.privacy.holds.held_keys`) are kept: none says whom
+        it is about.
         """
         cutoff = (time.time() if now is None else now) - older_than_seconds
         with system_tenant_scope():
             return await delete_in_batches(
-                _PURGE_TERMINAL, (cutoff,), cursor_factory=get_async_cursor
+                _PURGE_TERMINAL, (cutoff, list(held)), cursor_factory=get_async_cursor
             )

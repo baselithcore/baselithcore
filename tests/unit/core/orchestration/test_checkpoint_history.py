@@ -7,6 +7,7 @@ import pytest
 
 from baselith.core.config.orchestration import OrchestrationConfig
 from baselith.core.orchestration.checkpoint import (
+    STATUS_NOT_STARTED,
     STATUS_RUNNING,
     Checkpoint,
     CheckpointManager,
@@ -111,7 +112,7 @@ class TestHistoryHelpers:
         await store.save(Checkpoint(run_id="r1"))
         assert await fork_run(store, "r1", 42) is None
 
-    async def test_fork_creates_fresh_running_run(self):
+    async def test_fork_creates_fresh_run_that_is_not_started(self):
         store = InMemoryCheckpointStore(history_enabled=True)
         cp = Checkpoint(run_id="r1", tenant_id="t1", query="q", intent="qa_docs")
         mgr = CheckpointManager(store, cp)
@@ -133,7 +134,7 @@ class TestHistoryHelpers:
         assert fork is not None and fork.run_id == "fork-1"
 
         loaded = await store.load("fork-1")
-        assert loaded.status == STATUS_RUNNING
+        assert loaded.status == STATUS_NOT_STARTED
         assert loaded.answer is None and loaded.error is None
         assert loaded.pending_approval is None
         assert loaded.query == "q" and loaded.tenant_id == "t1"

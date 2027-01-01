@@ -316,7 +316,7 @@ async def decide(
     responses=problem_responses(401, 404, 409, 500, 503),
 )
 async def resume(run_id: str) -> dict[str, Any]:
-    """Resume a checkpointed run (typically after a recorded decision).
+    """Resume a checkpointed run: after a recorded decision, or to start a fork.
 
     Completed tool steps replay from the checkpoint; the approval gate
     consumes the recorded decision and the run continues or aborts.

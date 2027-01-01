@@ -30,6 +30,7 @@ from baselith.core.observability.metrics import (
     GUARDRAIL_LATENCY_SECONDS,
     GUARDRAIL_REDACTIONS_TOTAL,
 )
+from baselith.core.orchestration.run_failure import ERROR_CODE_KEY, INPUT_BLOCKED
 from baselith.core.utils.env_flags import env_bool
 
 logger = get_logger(__name__)
@@ -101,6 +102,7 @@ def guard_input(query: str) -> dict[str, Any] | None:
         "response": f"Request blocked by input guardrails: {reason}",
         "intent": "blocked_by_guardrails",
         "error": True,
+        ERROR_CODE_KEY: INPUT_BLOCKED,
     }
 
 
@@ -162,6 +164,7 @@ async def _moderate_input(query: str) -> dict[str, Any] | None:
         "response": "Request blocked by content moderation.",
         "intent": "blocked_by_moderation",
         "error": True,
+        ERROR_CODE_KEY: INPUT_BLOCKED,
     }
 
 
@@ -222,6 +225,7 @@ async def _classify_input_taxonomy(query: str) -> dict[str, Any] | None:
         ),
         "intent": "blocked_by_taxonomy",
         "error": True,
+        ERROR_CODE_KEY: INPUT_BLOCKED,
     }
 
 

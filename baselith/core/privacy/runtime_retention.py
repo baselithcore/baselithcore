@@ -18,6 +18,12 @@ positively, so a run ``running`` or ``awaiting_approval``, an A2A task a worker
 or a client is waiting on, a pending webhook delivery or outbox entry, and an
 ``in_flight`` or ``failed`` ledger row can never match, however old.
 
+**Destruction holds.** None of these tables has a column for the person. A run
+records who started it, and a ledger row is tied to its run, so those of a person
+under hold are left out. An A2A task, a webhook delivery and an outbox entry name
+nobody: while their tenant has any hold, they wait. Holds that cannot be read fail
+every step, with nothing deleted.
+
 **Memories learned from conversations** are swept here too, on their own setting
 (``USER_MEMORY_RETENTION_DAYS``), which has no "keep forever".
 
@@ -37,6 +43,7 @@ from typing import Any
 
 from baselith.core.config.retention import RetentionConfig, get_retention_config
 from baselith.core.observability.logging import get_logger
+from baselith.core.privacy.holds import held_keys
 
 logger = get_logger(__name__)
 
@@ -149,10 +156,17 @@ def _user_memory_days() -> int:
 
 
 async def _purge(store: Any, method: str, *args: Any, **kwargs: Any) -> int | None:
-    """Call ``store.<method>``; ``None`` when the store has no such operation."""
+    """Call ``store.<method>``; ``None`` when the store has no such operation.
+
+    ``held`` is passed only when something is: a store that cannot leave rows out
+    then refuses the argument, and its step fails instead of deleting them.
+    """
     operation: Callable[..., Awaitable[int]] | None = getattr(store, method, None)
     if store is None or not callable(operation):
         return None
+    held = await held_keys()
+    if held:
+        kwargs["held"] = held
     return int(await operation(*args, **kwargs))
 
 
@@ -197,7 +211,8 @@ async def sweep_runtime_retention(
         return await _purge(_outbox(), "purge_dead", days * _DAY)
 
     async def _user_memories(days: int) -> int | None:
-        return await _purge(_user_memory_service(), "purge_expired", days * _DAY)
+        # It reads the holds itself, and has a column for the person.
+        return int(await _user_memory_service().purge_expired(days * _DAY))
 
     steps: dict[str, Callable[[int], Awaitable[int | None]]] = {
         "checkpoints": _checkpoints,

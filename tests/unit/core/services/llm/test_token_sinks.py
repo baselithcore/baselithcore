@@ -99,7 +99,9 @@ def test_sink_fires_even_when_budget_check_raises(
     import baselith.core.services.llm._telemetry as telemetry
 
     class _Boom:
-        def track_tokens(self, count: int, model: str = "unknown") -> None:
+        def track_tokens(
+            self, count: int, model: str = "unknown", *, budgeted: bool = True
+        ) -> None:
             raise RuntimeError("budget exceeded")
 
     monkeypatch.setattr(telemetry, "cost_controller", _Boom())

@@ -1,7 +1,9 @@
 """The idempotency-ledger half of a typed agent's tool dispatch.
 
-Split from :mod:`baselith.core.agent._tool_dispatch` (module size cap): the key
-a call is claimed under and the observation a held claim replays as.
+Split from :mod:`baselith.core.agent._tool_dispatch` (module size cap): the claim
+made before a call, the observation a held claim replays as, and the record of
+how the call ended. What counts as an effect nobody knows about is decided in
+:mod:`baselith.core.orchestration.tool_effects`, for every loop alike.
 """
 
 from __future__ import annotations
@@ -11,10 +13,14 @@ from typing import TYPE_CHECKING, Any
 
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.idempotency import (
-    ToolCallInFlight,
-    derive_call_key,
     derive_idempotency_key,
     requires_idempotency,
+)
+from baselith.core.orchestration.tool_effects import (
+    EffectState,
+    claim_effect,
+    refusal_for,
+    settle_effect,
 )
 from baselith.core.reasoning.react_tool_gate import gate_denial
 
@@ -26,40 +32,10 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 
 logger = get_logger(__name__)
 
-__all__ = ["EMPTY_RESULT_NOTE", "ledger_keys", "replayed", "resolve_ledger"]
+__all__ = ["EMPTY_RESULT_NOTE", "claim_prepared", "resolve_ledger", "settle"]
 
 #: Stands in for a tool that succeeded and returned nothing to show.
 EMPTY_RESULT_NOTE = "(tool returned no output)"
-
-
-def ledger_keys(
-    agent: Agent,
-    definition: ToolDefinition,
-    call: ToolCall,
-    run_id: str | None,
-    step: int,
-    occurrence: int,
-    tenant_id: str | None,
-) -> tuple[str, str] | None:
-    """``(key, legacy_key)`` for this call, or ``None`` when it needs none.
-
-    Three conditions must hold: a ledger is available, the caller gave a
-    stable ``run_id`` (without one there is nothing to deduplicate against — a
-    fresh id per attempt is a different call by definition), and the tool is
-    not ``read_only``.
-    """
-    if not run_id or not requires_idempotency(definition.category):
-        return None
-    if agent._ledger() is None:
-        return None
-    if tenant_id is None:
-        from baselith.core.context import get_tenant_or_default
-
-        tenant_id = get_tenant_or_default()
-    key = derive_call_key(
-        run_id, call.name, call.arguments, occurrence, tenant_id=tenant_id
-    )
-    return key, derive_idempotency_key(run_id, step, call.name, call.arguments)
 
 
 def resolve_ledger(agent: Agent) -> ToolLedger | None:
@@ -100,15 +76,83 @@ def resolve_ledger(agent: Agent) -> ToolLedger | None:
     return agent._tool_ledger
 
 
-def replayed(tool_name: str, key: str, held: Any) -> tuple[str, bool]:
+async def claim_prepared(
+    agent: Agent,
+    definition: ToolDefinition,
+    call: ToolCall,
+    *,
+    run_id: str | None,
+    step: int,
+    occurrence: int,
+    tenant_id: str | None,
+) -> tuple[str | None, tuple[str, bool] | None]:
+    """Claim an approved call in the ledger, before it runs.
+
+    Three conditions must hold for a claim: a ledger is available, the run has a
+    stable ``run_id`` (without one there is nothing to deduplicate against: a
+    fresh id per attempt is a different call by definition), and the tool is not
+    ``read_only``. A ledger that cannot be reached is not a fourth one: the call
+    runs, unrecorded, exactly as in the ReAct loop.
+
+    Returns:
+        ``(key, outcome)``. ``outcome`` is the ``(observation, ok)`` to return in
+        the tool's place, or ``None`` when the call may run; ``key`` is what
+        :func:`settle` records the result under, or ``None``.
+    """
+    if not run_id or not requires_idempotency(definition.category):
+        return None, None
+    ledger = agent._ledger()
+    if ledger is None:
+        return None, None
+    if tenant_id is None:
+        from baselith.core.context import get_tenant_or_default
+
+        tenant_id = get_tenant_or_default()
+    claim = await claim_effect(
+        ledger,
+        run_id=run_id,
+        tool=call.name,
+        args=call.arguments,
+        occurrence=occurrence,
+        tenant_id=tenant_id,
+        legacy_key=derive_idempotency_key(run_id, step, call.name, call.arguments),
+        idempotent=definition.idempotent,
+        block_repeats=definition.category_declared,
+    )
+    if claim.held is None:
+        return claim.key, None
+    return claim.key, _replayed(call.name, claim.key or "", claim.held)
+
+
+async def settle(
+    agent: Agent,
+    definition: ToolDefinition,
+    key: str | None,
+    state: EffectState,
+    detail: Any,
+) -> None:
+    """Record how a claimed call ended; a ledger failure is logged, not raised."""
+    if key is None:
+        return
+    await settle_effect(
+        agent._ledger(),
+        key,
+        state,
+        detail,
+        tool=definition.name,
+        idempotent=definition.idempotent,
+    )
+
+
+def _replayed(tool_name: str, key: str, held: Any) -> tuple[str, bool]:
     """Turn a held ledger entry into an observation without re-running."""
     if not held.is_replayable:
-        # Claimed by someone else and unresolved. Re-running an effectful call
-        # on a maybe is the defect the ledger exists to prevent, so the model
-        # is told rather than the tool being called again.
-        in_flight = ToolCallInFlight(tool_name, key)
-        logger.warning(str(in_flight))
-        return gate_denial(tool_name, in_flight), False
+        # Claimed already, and nobody knows how it ended. Re-running an effectful
+        # call on a maybe is the defect the ledger exists to prevent, so the
+        # model is told rather than the tool being called again.
+        refusal = refusal_for(tool_name, held, key)
+        logger.warning(str(refusal))
+        return gate_denial(tool_name, refusal), False
     logger.info(f"agent tool {tool_name} replayed from ledger")
     observation = (
         held.result

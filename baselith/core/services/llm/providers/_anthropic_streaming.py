@@ -21,6 +21,7 @@ from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING, Any
 
 from baselith.core.observability.logging import get_logger
+from baselith.core.resilience.dependency_timeout import restart_dependency_timeout
 from baselith.core.services.llm.cost_control import estimate_tokens
 from baselith.core.services.llm.errors import map_provider_exception
 from baselith.core.services.llm.exceptions import describe_exception
@@ -277,6 +278,7 @@ async def stream_text(
             # input, so collapsing them into one number misprices the turn.
             prompt_usage = Usage()
             async for chunk in stream:
+                restart_dependency_timeout()
                 ctype = getattr(chunk, "type", "")
                 if ctype == "message_start":
                     # Exact prompt-side usage, cache buckets included.

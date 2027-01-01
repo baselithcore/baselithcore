@@ -339,3 +339,50 @@ class TestWebhookTenant:
         assert ran is True
         assert webhooks.tenants == ["acme"]
         assert get_current_tenant_id() != "acme"  # the binding does not leak
+
+
+class _Failed:
+    """A response of a run that reported its failure instead of raising."""
+
+    answer = "Error processing request: provider 503"
+    metadata: dict = {}
+    error = True
+
+    def __init__(self, code):
+        self.error_code = code
+
+
+class TestReportedFailure:
+    """A run that returns a failure fails the job like one that raised."""
+
+    def _run_with(self, monkeypatch, code, retries_left):
+        async def fake_chat(req, **_kwargs):
+            return _Failed(code)
+
+        job = _Job(retries_left=retries_left)
+        monkeypatch.setattr(job_module, "_handle_chat", fake_chat)
+        monkeypatch.setattr(job_module, "get_current_job", lambda: job)
+        with pytest.raises(job_module.AgentRunFailedError, match="provider 503"):
+            job_module.run_agent_task("hello")
+        return job
+
+    def test_it_is_retried_while_attempts_are_left(self, harness, monkeypatch):
+        tracker, webhooks = harness
+        job = self._run_with(monkeypatch, "provider_unavailable", 2)
+        assert tracker.completed == [] and tracker.failed == []
+        assert tracker.retrying == [("job-1", 2)] and job.retries_left == 2
+        assert webhooks.emitted == []
+
+    def test_the_last_attempt_fails_the_job(self, harness, monkeypatch):
+        tracker, webhooks = harness
+        self._run_with(monkeypatch, "provider_unavailable", 0)
+        assert tracker.completed == [] and len(tracker.failed) == 1
+        assert [event for event, _ in webhooks.emitted] == ["agent.failed"]
+
+    @pytest.mark.parametrize("code", ["budget_exceeded", "input_blocked"])
+    def test_what_a_retry_would_repeat_is_not_retried(self, code, harness, monkeypatch):
+        tracker, webhooks = harness
+        job = self._run_with(monkeypatch, code, 2)
+        assert job.retries_left == 0, "RQ would have run the same failure again"
+        assert tracker.retrying == [] and len(tracker.failed) == 1
+        assert [event for event, _ in webhooks.emitted] == ["agent.failed"]

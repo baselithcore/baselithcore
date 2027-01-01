@@ -288,23 +288,23 @@ class LLMConfig(LLMExtensionSettings):
         "(e.g. 'openai:gpt-4o-mini,ollama:llama3.2'). Empty disables fallback.",
     )
 
-    # Per-stage latency bound for the chain above. Without one, every stage may
-    # spend the full ``request_timeout``, so a chain ending at a slow local
-    # model can hold one HTTP request open for minutes — long past the point a
-    # reverse proxy (60s by default in nginx) has given up. With it, a stage
-    # that overruns becomes a failed attempt and the chain moves on.
+    # Per-stage latency bound for the chain above. Without one, the stages share
+    # the time of the whole chain (``baselith.core.models.stage_time``), so one
+    # that hangs leaves time for the next. Set it to fit a slow local model, or
+    # a reverse proxy (60s by default in nginx). A stage that overruns becomes a
+    # failed attempt and the chain moves on.
     fallback_stage_timeout: float | None = Field(
         default=None,
         gt=0,
         description="Per-stage timeout (seconds) for the fallback chain; "
-        "unset means each stage may use the full request timeout.",
+        "unset means the stages share the time of the whole chain.",
     )
 
-    # Bounds the *whole* chain, which nothing else does when no per-stage
-    # timeout is set: each stage may spend ``request_timeout`` across
-    # ``retry_max_attempts`` plus backoff, so three stages run for many
-    # minutes. Unset means ``request_timeout`` — a chain has no business
-    # outliving its request. Stages that no longer fit are skipped.
+    # Bounds the *whole* chain, retries and backoff included, and is the time
+    # the stages share when no per-stage timeout is set. Unset means
+    # ``request_timeout`` — a chain has no business outliving its request. Raise
+    # it when a slow model in the chain needs more than its share. Stages that
+    # no longer fit are skipped.
     fallback_total_timeout: float | None = Field(
         default=None,
         gt=0,

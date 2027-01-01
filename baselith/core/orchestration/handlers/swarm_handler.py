@@ -11,25 +11,17 @@ Use cases:
 - Collaborative problem-solving
 """
 
-import asyncio
 import hashlib
 from collections.abc import Callable
 from typing import Any
 
 from baselith.core.config.swarm import SwarmConfig
-from baselith.core.observability.agent_spans import agent_span
 from baselith.core.observability.logging import get_logger
-from baselith.core.orchestration.autonomy import ApprovalPendingError
-from baselith.core.orchestration.checkpoint_errors import CheckpointConflictError
 from baselith.core.orchestration.checkpoint_scope import (
     bind_checkpoint,
     current_checkpoint,
     durable_step,
     resolve_checkpoint,
-)
-from baselith.core.orchestration.enforcement import (
-    enforce_iteration,
-    enforce_tool_invocation,
 )
 from baselith.core.orchestration.handlers import BaseFlowHandler
 
@@ -47,8 +39,6 @@ from baselith.core.orchestration.handlers.swarm_agents import (
 from baselith.core.orchestration.handlers.swarm_agents import (
     build_synthesis_prompt,
     decompose_task,
-    gather_memory_context,
-    resolve_agent_persona,
 )
 from baselith.core.orchestration.handlers.swarm_agents import (
     max_dynamic_subtasks as max_dynamic_subtasks,
@@ -63,18 +53,21 @@ from baselith.core.orchestration.handlers.swarm_colony import (
     ColonyScopeMixin,
     request_colony_scope,
 )
-from baselith.core.swarm.colony import Colony
-from baselith.core.swarm.types import (
-    AgentProfile,
-    Capability,
-    Task,
-    TaskPriority,
+from baselith.core.orchestration.handlers.swarm_execution import (
+    SubtaskExecutionMixin,
 )
+from baselith.core.orchestration.run_failure import (
+    ERROR_CODE_KEY,
+    failure_code,
+    steers_run,
+)
+from baselith.core.swarm.colony import Colony
+from baselith.core.swarm.types import AgentProfile, Capability
 
 logger = get_logger(__name__)
 
 
-class SwarmHandler(ColonyScopeMixin, BaseFlowHandler):
+class SwarmHandler(SubtaskExecutionMixin, ColonyScopeMixin, BaseFlowHandler):
     """
     Handler for 'collaborative_task' intent.
 
@@ -169,8 +162,11 @@ class SwarmHandler(ColonyScopeMixin, BaseFlowHandler):
             profile = AgentProfile(
                 id=f"virtual_{spec.role}",
                 name=spec.name,
+                # The role is a capability too: a decomposition asks for
+                # "research" or "analysis", not for what those agents can do.
                 capabilities=[
-                    Capability(name=cap, proficiency=0.9) for cap in spec.capabilities
+                    Capability(name=cap, proficiency=0.9)
+                    for cap in dict.fromkeys((spec.role, *spec.capabilities))
                 ],
             )
             target.register_agent(profile)
@@ -237,16 +233,17 @@ class SwarmHandler(ColonyScopeMixin, BaseFlowHandler):
                 "coordination_stats": self._colony.get_stats(),
                 "metadata": {
                     "subtasks_count": len(sub_tasks),
-                    "agents_used": len(set(r.get("agent") for r in sub_results)),
+                    "failed_subtasks": sum(not r.get("success") for r in sub_results),
+                    "agents_used": len({r.get("agent") for r in sub_results} - {None}),
                     "approach": "swarm_collaborative",
                 },
             }
 
-        except (ApprovalPendingError, CheckpointConflictError):
-            raise  # a durable pause / lost lease: the execution mixin's call
         except Exception as e:
+            if steers_run(e):
+                raise  # a pause, a lost lease or a spent budget: the mixin's call
             logger.error(f"Error in SwarmHandler: {e}", exc_info=True)
-            return self._error_response(str(e))
+            return {**self._error_response(str(e)), ERROR_CODE_KEY: failure_code(e)}
         finally:
             for agent_id in dynamic_agent_ids:
                 self._colony.unregister_agent(agent_id)
@@ -271,169 +268,6 @@ class SwarmHandler(ColonyScopeMixin, BaseFlowHandler):
             [] if dynamic_agent_ids is None else dynamic_agent_ids,
             **({"checkpoint": checkpoint} if checkpoint is not None else {}),
         )
-
-    async def _execute_subtasks(
-        self,
-        sub_tasks: list[dict[str, Any]],
-        original_query: str,
-        context: dict[str, Any] | None = None,
-    ) -> list[dict[str, Any]]:
-        """
-        Execute sub-tasks through the swarm colony in parallel.
-
-        Orchestrates the dispatch of tasks to available virtual agents
-        and collects their individual results.
-
-        Args:
-            sub_tasks: List of task specifications.
-            original_query: The root goal for context.
-            context: Orchestration context carrying the per-request loop
-                budget; each sub-task is counted against the iteration and
-                tool-call caps (fail-closed) so a runaway decomposition cannot
-                fan out unbounded LLM work.
-
-        Returns:
-            List[Dict[str, Any]]: Aggregated results from all executed tasks.
-        """
-        results = []
-
-        async def execute_single(task_def: dict[str, Any]) -> dict[str, Any]:
-            """Auction one sub-task to a capable agent and run it."""
-            # Enforce the per-request loop budget: each sub-task is one
-            # iteration + one tool call. Raises BudgetExceededError when a cap
-            # is hit, which surfaces as a failed sub-task result below.
-            enforce_iteration(context)
-            await enforce_tool_invocation(
-                context,
-                f"swarm_subtask:{task_def.get('capability', 'analysis')}",
-            )
-
-            task = Task(
-                description=task_def["description"],
-                required_capabilities=[task_def.get("capability", "analysis")],
-                priority=TaskPriority.NORMAL,
-                parameters={"original_query": original_query},
-            )
-
-            # Submit to colony
-            assigned_agent = await self._colony.submit_task(task)
-            if not assigned_agent:
-                return {
-                    "task": task_def["description"],
-                    "agent": None,
-                    "result": "No agent available",
-                    "success": False,
-                }
-
-            # Get agent profile
-            agent = self._colony.get_agent(assigned_agent)
-            if not agent:
-                return {
-                    "task": task_def["description"],
-                    "agent": assigned_agent,
-                    "result": "Agent not found",
-                    "success": False,
-                }
-
-            # Execute task with LLM (simulating agent execution). The agent
-            # span records this sub-agent under the flow handler that spawned
-            # it — the one place a real agent-to-agent edge is observable.
-            with agent_span(agent.name, kind="swarm"):
-                result = await self._execute_with_agent(task_def, agent)
-
-            # Mark task complete
-            self._colony.complete_task(task.id, success=True, result=result)
-
-            return {
-                "task": task_def["description"],
-                "agent": agent.name,
-                "result": result,
-                "success": True,
-            }
-
-        # Execute sub-tasks in parallel, but bound concurrency: each sub-task is
-        # a full LLM call, so gathering an entire large decomposition at once
-        # would open that many simultaneous provider calls (429 storm + a cost
-        # spike the per-request loop budget does not gate, since it caps the
-        # TOTAL count, not how many run concurrently). The semaphore is created
-        # here so it binds to the running loop.
-        max_concurrency = max(1, self.colony_config.max_concurrent_subtasks)
-        semaphore = asyncio.Semaphore(max_concurrency)
-        checkpoint = current_checkpoint()
-
-        async def _bounded(index: int, task_def: dict[str, Any]) -> dict[str, Any]:
-            async with semaphore:
-                # A recorded sub-task replays: no auction, no LLM call, no
-                # budget charge. Failures raise out of the step unrecorded.
-                result: dict[str, Any] = await durable_step(
-                    checkpoint,
-                    "swarm_subtask",
-                    {"index": index, "task": task_def},
-                    lambda: execute_single(task_def),
-                    category="swarm",
-                )
-                return result
-
-        tasks_async = [_bounded(i, t) for i, t in enumerate(sub_tasks)]
-        results = await asyncio.gather(*tasks_async, return_exceptions=True)
-
-        # Handle exceptions
-        processed_results: list[dict[str, Any]] = []
-        for i, r in enumerate(results):
-            if isinstance(r, BaseException):
-                processed_results.append(
-                    {
-                        "task": sub_tasks[i]["description"],
-                        "agent": None,
-                        "result": f"Error: {r!s}",
-                        "success": False,
-                    }
-                )
-            elif isinstance(r, dict):
-                processed_results.append(r)
-
-        return processed_results
-
-    async def _execute_with_agent(
-        self, task_def: dict[str, Any], agent: AgentProfile
-    ) -> str:
-        """
-        Execute a task with memory-aware virtual agent.
-        """
-        if not self.llm_service:
-            return f"[{agent.name}] Analysis not available without LLM."
-
-        # 1. Fetch memory context from the request's colony (recall + GraphRAG).
-        memory_context = await gather_memory_context(
-            self._colony, task_def["description"]
-        )
-
-        # 2. Persona + per-agent model override (cheap executor / strong
-        #    reviewer split), from the profile metadata or the static spec.
-        system_prompt, model_override = resolve_agent_persona(
-            self._virtual_agents, agent
-        )
-
-        prompt = f"""{system_prompt}
-
-{memory_context}
-
-Assigned task: {task_def["description"]}
-
-Provide a detailed response, incorporating relevant memories and relationship data if provided.
-"""
-        try:
-            answer: str = await self.llm_service.generate_response(
-                prompt, model=model_override
-            )
-            return answer
-        except Exception as e:
-            logger.warning(
-                "swarm_agent_llm_call_failed",
-                extra={"agent": agent.name},
-                exc_info=True,
-            )
-            return f"[{agent.name}] Error: {e!s}"
 
     async def _synthesize_results(
         self,
@@ -472,18 +306,18 @@ Provide a detailed response, incorporating relevant memories and relationship da
                 category="swarm",
             )
             return synthesis
-        except CheckpointConflictError:
-            raise
         except Exception as e:
+            if steers_run(e):
+                raise
             logger.error(f"Synthesis failed: {e}")
-            # Fallback
+            # Fallback: the contributions are real answers, only not merged.
             return results_text if results_text else "Synthesis not available."
 
     def _fallback_response(self, query: str) -> dict[str, Any]:
         """Generate the fallback result used when decomposition fails."""
         return {
-            "response": f"I couldn't decompose the request into sub-tasks. "
-            f"Trying with a direct approach: {query}",
+            "response": f"I couldn't decompose the request into sub-tasks: {query}",
+            "error": True,
             "sub_results": [],
             "coordination_stats": self._colony.get_stats(),
             "metadata": {"approach": "fallback"},

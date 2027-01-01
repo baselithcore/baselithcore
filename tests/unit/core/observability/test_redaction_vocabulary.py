@@ -26,7 +26,7 @@ from baselith.core.observability.redaction import (
     redact_sensitive,
     redact_url_credentials,
 )
-from baselith.core.observability.sentry import _before_send
+from baselith.core.observability.sentry import _before_send_content
 
 NEW_KEYS = [
     "pwd",
@@ -72,7 +72,8 @@ class TestEveryPassKnowsEveryName:
     @pytest.mark.parametrize("key", NEW_KEYS)
     def test_sentry(self, key):
         event = {"extra": {key: "hunter2", "harmless": 1}}
-        assert _before_send(event, {})["extra"] == {key: "[REDACTED]", "harmless": 1}
+        sent = _before_send_content(event, {})
+        assert sent["extra"] == {key: "[REDACTED]", "harmless": 1}
 
     def test_connectors_reuse_the_shared_redaction(self):
         assert connector_redact("pwd=hunter2 private_key=k", ()) == (

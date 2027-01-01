@@ -174,7 +174,7 @@ class IntentClassifier:
         """
         Pull intent definitions from active plugins. Loaded lazily on first query.
         """
-        if self._plugin_intents_loaded or not self.plugin_registry:
+        if self._plugin_intents_loaded or self.plugin_registry is None:
             return
 
         try:

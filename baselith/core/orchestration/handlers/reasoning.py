@@ -7,11 +7,17 @@ Orchestrates complex logical reasoning using Tree-of-Thought flows.
 from typing import Any
 
 from baselith.core.observability.logging import get_logger
-from baselith.core.orchestration.autonomy import DESTRUCTIVE, ApprovalPendingError
-from baselith.core.orchestration.checkpoint_errors import CheckpointConflictError
+from baselith.core.orchestration.autonomy import DESTRUCTIVE
 from baselith.core.orchestration.checkpoint_inputs import UNRESOLVED_TOOLS_KEY
 from baselith.core.orchestration.enforcement import enforce_iteration
 from baselith.core.orchestration.handlers import BaseFlowHandler
+from baselith.core.orchestration.run_failure import (
+    ERROR_CODE_KEY,
+    INVALID_REQUEST,
+    PROVIDER_UNAVAILABLE,
+    failure_code,
+    steers_run,
+)
 from baselith.core.reasoning.tot.answer import compose_answer
 from baselith.core.reasoning.tot.engine import TreeOfThoughtsAsync
 from baselith.core.services.llm import get_llm_service
@@ -89,7 +95,7 @@ class ReasoningHandler(BaseFlowHandler):
 
             # Count this reasoning flow against the per-request loop budget
             # (fail-closed): raises BudgetExceededError when the iteration cap
-            # is reached, caught below as a graceful error response.
+            # is reached, which ends the run as a budget refusal.
             enforce_iteration(context)
 
             requested = context.get("strategy")
@@ -98,6 +104,7 @@ class ReasoningHandler(BaseFlowHandler):
                 return {
                     "response": f"Unsupported reasoning strategy: {requested!r}.",
                     "error": True,
+                    ERROR_CODE_KEY: INVALID_REQUEST,
                     "metadata": {
                         "error": "unsupported_strategy",
                         "requested_strategy": requested,
@@ -135,15 +142,16 @@ class ReasoningHandler(BaseFlowHandler):
                 )
             return await self._run_tot(query, context, requested)
 
-        except (ApprovalPendingError, CheckpointConflictError):
-            # Durable HITL pause, or a run another executor now owns — not a
-            # reasoning error. Propagate so the execution mixin handles it.
-            raise
         except Exception as e:
+            if steers_run(e):
+                # A durable HITL pause, a run another executor now owns or an
+                # exhausted budget: the execution mixin ends or parks the run.
+                raise
             logger.error(f"Error in Reasoning Handler: {e}")
             return {
                 "response": "Sorry, an error occurred during reasoning.",
                 "error": True,
+                ERROR_CODE_KEY: failure_code(e),
                 "metadata": {"error": str(e)},
             }
 
@@ -297,6 +305,7 @@ class ReasoningHandler(BaseFlowHandler):
             # An LLM outage is a failed request, not an answer: flag it so the
             # orchestrator and callers do not record it as a successful turn.
             response["error"] = True
+            response[ERROR_CODE_KEY] = PROVIDER_UNAVAILABLE
             response["metadata"]["error"] = result.error
         return response
 

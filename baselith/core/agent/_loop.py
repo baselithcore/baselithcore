@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
+from baselith.core.agent._ambient_checkpoint import inherited_checkpoint
 from baselith.core.agent._durable_turns import durable_turn, turn_identity
 from baselith.core.agent._nested import published_gate
 from baselith.core.agent._repeat_guard import (
@@ -203,9 +204,14 @@ def drive_run(
     :func:`~baselith.core.orchestration.hook_identity.identified_stream` so
     it never leaks into the consumer. The ledger and the checkpoint still see
     only ``run_id`` / ``checkpoint``.
+
+    Inside a durable request, an agent given no ``checkpoint`` records under the
+    request's (:mod:`baselith.core.agent._ambient_checkpoint`).
     """
     from baselith.core.orchestration.hook_identity import identified_stream
 
+    if checkpoint is None:
+        checkpoint = inherited_checkpoint(agent, prompt, history)
     events = drive(
         agent,
         prompt,

@@ -18,7 +18,7 @@ used when ``enable_native_tools`` is on AND the provider implements
 runs and its result is replayed as a buffered event sequence — the consumer
 contract is identical either way. Deadline enforcement
 (``stream_within_deadline``) and token/cost accounting match the sibling
-paths.
+paths, a stream that ends before its ``StreamEnd`` included.
 """
 
 from __future__ import annotations
@@ -29,22 +29,15 @@ from typing import TYPE_CHECKING, Any
 
 from baselith.core.lifecycle.deterministic import get_llm_override_kwargs
 from baselith.core.observability.logging import get_logger
-from baselith.core.services.llm._accounting import (
-    charge_usage_to_budget,
-    record_usage_cost,
-)
+from baselith.core.services.llm._closing import closing_stream
 from baselith.core.services.llm._deadline import stream_within_deadline
 from baselith.core.services.llm._provider_call import stream_in_provider_slot
-from baselith.core.services.llm._telemetry import (
-    gen_ai_provider_for,
-    record_genai_metrics,
-    report_tokens_to_middleware,
-)
+from baselith.core.services.llm._stream_accounting import StreamMeter
+from baselith.core.services.llm._telemetry import report_tokens_to_middleware
 from baselith.core.services.llm.cost_control import estimate_tokens_async
 from baselith.core.services.llm.rate_limit import acquire_llm_call_slot
 from baselith.core.services.llm.stop_reasons import apply_stop_reason
 from baselith.core.services.llm.tool_calling import LLMResult, LLMToolSpec, ToolChoice
-from baselith.core.services.llm.usage import billed_usage
 
 if TYPE_CHECKING:
     from baselith.core.services.llm.service import LLMService
@@ -110,8 +103,6 @@ async def generate_stream_events(
     on both branches (the buffered one through ``service.generate``). Providers
     without a thinking API ignore it.
     """
-    import time
-
     from baselith.core.services.llm._late_binding import governed_target
 
     # A funnel-issued service answers for whoever is calling now.
@@ -177,60 +168,55 @@ async def generate_stream_events(
     extra.update(get_llm_override_kwargs(service.config.provider))
 
     assert provider_stream is not None  # guaranteed by use_native above
-    started = time.perf_counter()
+    provider_name: str = service.config.provider
+    meter = StreamMeter(service, model=model, prompt=prompt, prompt_tokens=input_tokens)
     # The terminal event is held back until the turn is accounted for and the
     # stop-reason policy has run: it carries the authoritative result, so
     # ``truncated`` must already be set when the consumer sees it, and a
     # refusal must raise *instead of* delivering a result.
     final_event: StreamEnd | None = None
-    final: LLMResult | None = None
-    events = stream_in_provider_slot(
-        service,
-        lambda: provider_stream(
-            prompt, model, tools=tools, tool_choice=tool_choice, **extra
-        ),
+    events = stream_within_deadline(
+        stream_in_provider_slot(
+            service,
+            lambda: provider_stream(
+                prompt, model, tools=tools, tool_choice=tool_choice, **extra
+            ),
+        )
     )
-    async for event in stream_within_deadline(events):
-        if isinstance(event, StreamEnd):
-            final_event = event
-            final = event.result
-            continue
-        yield event
+    try:
+        meter.usage.begin(provider_name, model)
+        async with closing_stream(events):
+            async for event in events:
+                meter.answered_by(provider_name, model)
+                if isinstance(event, StreamEnd):
+                    final_event = event
+                    continue
+                if isinstance(event, TextDelta):
+                    meter.add(event.text)
+                elif isinstance(event, ToolCallDelta):
+                    meter.add(event.arguments_delta)
+                yield event
 
-    if final is not None:
-        # The middleware ledger already booked the estimated prompt side, so
-        # only the remainder of the total may be added there; pricing and
-        # metrics use the provider's metered split when it reported one.
-        output_tokens = max(final.tokens_used - input_tokens, 0)
-        billed = billed_usage(
-            final.usage,
-            fallback_input=input_tokens,
-            fallback_total=final.tokens_used,
-        )
-        report_tokens_to_middleware(output_tokens, model=model)
-        if service.cost_tracker:
-            service.cost_tracker.track_tokens(output_tokens, model=model)
-        record_genai_metrics(
-            gen_ai_provider_for(service.config),
-            model,
-            input_tokens=billed.input_tokens,
-            output_tokens=billed.output_tokens,
-            cache_read_tokens=billed.cache_read_tokens,
-            cache_write_tokens=billed.cache_write_tokens,
-            duration_seconds=time.perf_counter() - started,
-        )
-        # Charge real dollar cost against the ambient per-request LoopBudget
-        # (no-op outside an orchestrated request), every bucket at its own
-        # rate, then book the turn on the tenant's cumulative ledger — the
-        # ledger the pre-call gate above reads on the next call.
-        charge_usage_to_budget(model, billed)
-        await record_usage_cost(model, billed)
-
-        # Stop-reason policy last: the turn is accounted for either way (it was
-        # billed), and only then may a refusal abort the consumer.
-        apply_stop_reason(final, model=model, allow_refusal=allow_refusal)
+        if final_event is not None:
+            final = final_event.result
+            if final.usage is not None:
+                meter.usage.append(final.usage)
+            # The middleware ledger already booked the estimated prompt side,
+            # so only the remainder of the total may be added there; pricing
+            # and metrics use the provider's metered split when it reported one.
+            output_tokens = meter.add("", final.tokens_used)
+            report_tokens_to_middleware(output_tokens, model=model)
+            if service.cost_tracker:
+                service.cost_tracker.track_tokens(max(output_tokens, 0), model=model)
+            await meter.settle()
+    except BaseException as exc:
+        await meter.settle(exc)
+        raise
 
     if final_event is not None:
+        # Stop-reason policy last: the turn is accounted for either way (it was
+        # billed), and only then may a refusal abort the consumer.
+        apply_stop_reason(final_event.result, model=model, allow_refusal=allow_refusal)
         yield final_event
 
 

@@ -35,7 +35,9 @@ logger = get_logger(__name__)
 _PUBLIC_ERRORS = frozenset(
     {"cancelled", "interrupted_by_shutdown", "checkpoint_conflict"}
 )
-_BUDGET_ERROR = "budget_exceeded"
+#: Codes the runtime follows with a detail (``<code>: <detail>``): only the code
+#: is public.
+_DETAILED_ERRORS = ("budget_exceeded", "resume_attempts_exhausted")
 
 #: Feeds one user may hold open at once in this process. An open feed keeps a
 #: subscription and reads the run's checkpoint again on every quiet interval,
@@ -143,8 +145,8 @@ def public_event(event: AgentEvent) -> AgentEvent:
     error = event.data.get("error")
     if error in _PUBLIC_ERRORS:
         return event
-    is_budget = isinstance(error, str) and error.startswith(f"{_BUDGET_ERROR}:")
-    code = _BUDGET_ERROR if is_budget else "failed"
+    stated = str(error).partition(":")[0]
+    code = stated if stated in _DETAILED_ERRORS else "failed"
     return event.model_copy(
         update={"data": {**event.data, "error": code}, "content": None}
     )

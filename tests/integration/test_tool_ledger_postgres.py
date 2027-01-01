@@ -344,3 +344,76 @@ class TestTenantIsolation:
             enabled = cur.fetchone()
         assert POLICY in policies
         assert enabled is not None and enabled[0] is True
+
+
+class TestUnknownOutcome:
+    """The state a lost answer leaves, and the operator surface over it."""
+
+    async def _unknown(self, ledger: Any, run_id: str, n: int = 0) -> str:
+        key = derive_call_key(run_id, "charge_card", {"n": n}, 0)
+        assert await ledger.begin(key, run_id=run_id, tool="charge_card") is None
+        await ledger.mark_unknown(key, "timed out")
+        return key
+
+    async def test_it_holds_the_key_and_survives_the_purge(self, ledger, ledger_table):
+        key = await self._unknown(ledger, ledger_table)
+        held = await ledger.begin(key, run_id=ledger_table, tool="charge_card")
+        assert held is not None and held.status == "unknown"
+        await ledger.purge_completed_before(0)
+        assert await ledger.lookup(key) is not None
+
+    async def test_a_recorded_outcome_is_not_undone(self, ledger, ledger_table):
+        key = derive_call_key(ledger_table, "charge_card", {}, 0)
+        await ledger.begin(key, run_id=ledger_table, tool="charge_card")
+        await ledger.complete(key, "receipt")
+        await ledger.mark_unknown(key, "late")
+        held = await ledger.lookup(key)
+        assert held is not None and held.status == "completed"
+
+    async def test_an_operator_lists_and_settles_it(self, ledger, ledger_table):
+        happened = await self._unknown(ledger, ledger_table, 1)
+        did_not = await self._unknown(ledger, f"{ledger_table}/crew:1:0", 2)
+        running = derive_call_key(ledger_table, "mail", {}, 0)
+        await ledger.begin(running, run_id=ledger_table, tool="mail")
+        try:
+            mine = await ledger.list_unresolved(run_id=ledger_table)
+            assert {call.key for call in mine} == {happened, did_not, running}
+            only = await ledger.list_unresolved(
+                run_id=ledger_table, statuses=("unknown",)
+            )
+            assert {call.key for call in only} == {happened, did_not}
+            assert only[0].error == "timed out"
+            settled = await ledger.list_unresolved(
+                run_id=ledger_table, min_age_seconds=3600
+            )
+            assert settled == []
+
+            done = await ledger.resolve(happened, happened=True, result="r-7", note="x")
+            assert done is not None and done.status == "completed"
+            held = await ledger.begin(happened, run_id=ledger_table, tool="charge_card")
+            assert held is not None and held.is_replayable and held.result == "r-7"
+
+            await ledger.resolve(did_not, happened=False, note="checked")
+            claimed = await ledger.begin(did_not, run_id=ledger_table, tool="c")
+            assert claimed is None
+
+            # Settled already: a second answer changes nothing.
+            assert await ledger.resolve(happened, happened=False) is None
+        finally:
+            await ledger.fail(did_not, "cleanup")
+            _delete_runs(f"{ledger_table}/%")
+
+    async def test_a_run_id_is_not_a_pattern(self, ledger, ledger_table):
+        await self._unknown(ledger, f"{ledger_table}/x")
+        try:
+            assert await ledger.list_unresolved(run_id="itest-%") == []
+            assert await ledger.list_unresolved(run_id="itest_%") == []
+        finally:
+            _delete_runs(f"{ledger_table}/%")
+
+
+def _delete_runs(pattern: str) -> None:
+    import psycopg
+
+    with psycopg.connect(_conninfo(), autocommit=True) as conn, conn.cursor() as cur:
+        cur.execute(f"DELETE FROM {TABLE} WHERE run_id LIKE %s", (pattern,))

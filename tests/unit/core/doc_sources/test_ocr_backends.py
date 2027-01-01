@@ -21,9 +21,19 @@ def sample_image_path():
 class TestSelectOcrBackends:
     """Tests for _select_ocr_backends."""
 
-    def test_auto_returns_mineru_then_tesseract(self):
-        with patch.object(ocr_backends, "PDF_OCR_BACKEND", "auto"):
+    def test_auto_prefers_an_installed_mineru(self):
+        with (
+            patch.object(ocr_backends, "PDF_OCR_BACKEND", "auto"),
+            patch.object(ocr_backends, "find_spec", return_value=object()),
+        ):
             assert ocr_backends._select_ocr_backends() == ["mineru", "tesseract"]
+
+    def test_auto_does_not_try_a_missing_mineru(self):
+        with (
+            patch.object(ocr_backends, "PDF_OCR_BACKEND", "auto"),
+            patch.object(ocr_backends, "find_spec", return_value=None),
+        ):
+            assert ocr_backends._select_ocr_backends() == ["tesseract"]
 
     def test_mineru_returns_mineru_then_tesseract(self):
         with patch.object(ocr_backends, "PDF_OCR_BACKEND", "mineru"):
@@ -52,6 +62,7 @@ class TestRunPdfOcr:
     def test_falls_back_to_tesseract_when_mineru_fails(self, sample_pdf_path):
         with (
             patch.object(ocr_backends, "PDF_OCR_BACKEND", "auto"),
+            patch.object(ocr_backends, "find_spec", return_value=object()),
             patch.object(
                 ocr_backends, "run_pdf_ocr_mineru", return_value=None
             ) as mock_mineru,
@@ -66,6 +77,7 @@ class TestRunPdfOcr:
     def test_returns_none_when_all_backends_fail(self, sample_pdf_path):
         with (
             patch.object(ocr_backends, "PDF_OCR_BACKEND", "auto"),
+            patch.object(ocr_backends, "find_spec", return_value=object()),
             patch.object(ocr_backends, "run_pdf_ocr_mineru", return_value=None),
             patch.object(ocr_backends, "_run_pdf_ocr_tesseract", return_value=None),
         ):
@@ -101,6 +113,7 @@ class TestRunImageOcr:
     def test_falls_back_to_tesseract_when_mineru_fails(self, sample_image_path):
         with (
             patch.object(ocr_backends, "PDF_OCR_BACKEND", "auto"),
+            patch.object(ocr_backends, "find_spec", return_value=object()),
             patch.object(ocr_backends, "run_image_ocr_mineru", return_value=None),
             patch.object(
                 ocr_backends,
@@ -113,6 +126,7 @@ class TestRunImageOcr:
     def test_returns_none_when_all_backends_fail(self, sample_image_path):
         with (
             patch.object(ocr_backends, "PDF_OCR_BACKEND", "auto"),
+            patch.object(ocr_backends, "find_spec", return_value=object()),
             patch.object(ocr_backends, "run_image_ocr_mineru", return_value=None),
             patch.object(ocr_backends, "_run_image_ocr_tesseract", return_value=None),
         ):

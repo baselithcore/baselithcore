@@ -6,6 +6,7 @@ Demonstrates how to interact with the core AgentMemory system.
 import json
 from typing import Any
 
+from baselith.core.memory.mixins.search import SHARED_SCOPE
 from baselith.core.memory.types import MemoryType
 from baselith.core.observability.logging import get_logger
 
@@ -73,15 +74,20 @@ class ExampleMemory:
             return []
 
         try:
+            # Items are stored without an owner, so they are knowledge every
+            # user of the tenant shares. Memories of one user carry a
+            # ``memory_scope`` and are read with ``RecallScope(key=...)``.
             results = await self._memory.recall(
                 query=query,
                 memory_type=MemoryType.LONG_TERM,
                 limit=limit,
-                filters={"type": "example_item"},
+                scope=SHARED_SCOPE,
             )
 
             items = []
             for res in results:
+                if res.metadata.get("type") != "example_item":
+                    continue
                 if isinstance(res.content, str):
                     try:
                         items.append(json.loads(res.content))

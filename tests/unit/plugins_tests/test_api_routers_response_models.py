@@ -145,7 +145,9 @@ class TestAsyncRuns:
             },
         }
         tracker = SimpleNamespace(
-            get_status_for_tenant=lambda task_id, tenant_id: records.get(task_id)
+            get_status_for_caller=lambda task_id, tenant_id, caller: records.get(
+                task_id
+            )
         )
         monkeypatch.setattr(async_runs_module, "_enqueue", lambda q, c: "job-1")
         monkeypatch.setattr(async_runs_module, "_tracker", lambda: tracker)

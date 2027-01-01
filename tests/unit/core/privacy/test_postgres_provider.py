@@ -137,9 +137,9 @@ class TestRetention:
         assert "DELETE FROM feedback" in cursors[0].calls[0][0]
         assert "DELETE FROM interactions" in cursors[1].calls[0][0]
         assert "DELETE FROM chat_feedback" in cursors[2].calls[0][0]
-        # Retention is global (all tenants): only the cutoff is bound, no tenant.
-        assert cursors[1].calls[0][1][:-1] == (3600,)
-        assert "tenant_id" not in cursors[1].calls[0][0]
+        # Retention is global (all tenants): the cutoff and what is held, no tenant.
+        assert cursors[1].calls[0][1][:-1] == (3600, [])
+        assert "tenant_id = " not in cursors[1].calls[0][0]
         # ...and every statement is one bounded batch: the size is the last bind.
         assert all("LIMIT %s" in c.calls[0][0] for c in cursors)
         assert cursors[1].calls[0][1][-1] == 5000

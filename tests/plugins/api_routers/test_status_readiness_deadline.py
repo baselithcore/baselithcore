@@ -64,6 +64,7 @@ async def test_unreachable_db_answers_503_within_deadline(monkeypatch) -> None:
         "database": False,
         "redis": False,
         "vectorstore": False,
+        "index": True,
     }
     assert elapsed < 2.0
 

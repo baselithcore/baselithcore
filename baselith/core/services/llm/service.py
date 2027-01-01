@@ -383,9 +383,10 @@ class LLMService(ProviderCallMixin):
             BudgetExceededError: If token limit is exceeded
             LLMProviderError: If there's an error with the provider
         """
+        from baselith.core.services.llm._closing import closing_stream
         from baselith.core.services.llm._streaming import stream_response
 
-        async for chunk in stream_response(
+        chunks = stream_response(
             self,
             prompt,
             model=model,
@@ -393,8 +394,10 @@ class LLMService(ProviderCallMixin):
             temperature=temperature,
             max_tokens=max_tokens,
             effort=effort,
-        ):
-            yield chunk
+        )
+        async with closing_stream(chunks):
+            async for chunk in chunks:
+                yield chunk
 
     async def close(self) -> None:
         """

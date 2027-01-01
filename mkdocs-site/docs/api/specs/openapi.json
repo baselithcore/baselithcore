@@ -472,7 +472,6 @@
           "file": {
             "contentMediaType": "application/octet-stream",
             "description": "txt, md, csv, tsv, json, pdf, docx, xlsx or pptx",
-            "format": "binary",
             "title": "File",
             "type": "string"
           },
@@ -528,7 +527,6 @@
           "file": {
             "contentMediaType": "application/octet-stream",
             "description": "txt, md, csv, tsv, json, pdf, docx, xlsx or pptx",
-            "format": "binary",
             "title": "File",
             "type": "string"
           },
@@ -631,7 +629,7 @@
       },
       "ChatResponse": {
         "additionalProperties": true,
-        "description": "Agent response model.\nContains the answer, metadata, and optional sources.\n\nA run paused for human approval is an outcome of its own, not an answer:\n``awaiting_approval`` is true, ``run_id`` names the run to decide and\nresume (``/approvals/{run_id}``), ``pending_approval`` carries the gated\n``tool_name`` and ``category``, and ``answer`` is only the pause notice.",
+        "description": "Agent response model.\nContains the answer, metadata, and optional sources.\n\nA run paused for human approval is an outcome of its own, not an answer:\n``awaiting_approval`` is true, ``run_id`` names the run to decide and\nresume (``/approvals/{run_id}``), ``pending_approval`` carries the gated\n``tool_name`` and ``category``, and ``answer`` is only the pause notice.\n\nA failed run is not an answer either: ``error`` is true, ``error_code``\nsays why (``budget_exceeded``, ``provider_unavailable``, ``input_blocked``,\n``invalid_request`` or ``run_failed``) and ``answer`` is only the failure notice.",
         "properties": {
           "answer": {
             "title": "Answer",
@@ -652,6 +650,22 @@
               }
             ],
             "title": "Conversation Id"
+          },
+          "error": {
+            "default": false,
+            "title": "Error",
+            "type": "boolean"
+          },
+          "error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code"
           },
           "metadata": {
             "anyOf": [
@@ -1990,7 +2004,7 @@
           },
           "restart_required": {
             "default": false,
-            "description": "Enabled, but its app middleware cannot join the running app: set `enabled: true` in the plugin config and restart.",
+            "description": "The action took effect, but part of the plugin needs a restart of the process to follow: its routes still run the code loaded before a reload, or its app middleware could not be added to (or removed from) the running app. `message` says which.",
             "title": "Restart Required",
             "type": "boolean"
           },
@@ -2154,7 +2168,7 @@
                 "type": "null"
               }
             ],
-            "description": "Optional plugin configuration",
+            "description": "Configuration to use instead of the plugin's block in the plugin config file. `{}` is an explicit, empty configuration.",
             "title": "Config"
           }
         },
@@ -2249,7 +2263,7 @@
                 "type": "null"
               }
             ],
-            "description": "Optional new configuration",
+            "description": "Configuration to use instead of the plugin's block in the plugin config file. `{}` is an explicit, empty configuration.",
             "title": "Config"
           }
         },
@@ -3196,7 +3210,7 @@
         "type": "object"
       },
       "RunForked": {
-        "description": "``POST /runs/{run_id}/fork`` \u2014 the fresh, resumable fork.",
+        "description": "``POST /runs/{run_id}/fork`` \u2014 the fresh fork, waiting to be resumed.",
         "properties": {
           "run_id": {
             "title": "Run Id",
@@ -3211,6 +3225,7 @@
             "type": "integer"
           },
           "status": {
+            "description": "``not_started``: the fork executes nothing until it is resumed with ``POST /approvals/{run_id}/resume``.",
             "title": "Status",
             "type": "string"
           },
@@ -6131,7 +6146,7 @@
     "/agent/status/{task_id}": {
       "get": {
         "deprecated": true,
-        "description": "Current TaskTracker record for the run.\n\n404 when the id is unknown *or* belongs to another tenant \u2014 the two are\ndeliberately indistinguishable.",
+        "description": "Current TaskTracker record for a run you queued.\n\n404 when the id is unknown *or* the run is somebody else's, in your tenant or\nin another \u2014 deliberately indistinguishable.",
         "operationId": "async_run_status_agent_status__task_id__get",
         "parameters": [
           {
@@ -6676,7 +6691,7 @@
     "/api/plugins/reload-all": {
       "post": {
         "deprecated": true,
-        "description": "Reload all active plugins.\n\nReturns:\n    Dictionary mapping plugin names to reload status",
+        "description": "Reload all active plugins, each with its block in the plugin config file.\n\nReturns:\n    Reload status per plugin, and the plugins whose routes run the previous\n    code until the process restarts",
         "operationId": "reload_all_plugins_api_plugins_reload_all_post",
         "responses": {
           "200": {
@@ -6929,7 +6944,7 @@
     "/api/plugins/{plugin_name}/disable": {
       "post": {
         "deprecated": true,
-        "description": "Disable an active plugin.\n\nArgs:\n    plugin_name: Name of the plugin to disable\n\nReturns:\n    Action response with success status",
+        "description": "Disable an active plugin for this process (not persisted to config).\n\nIts routes answer `503` until it is enabled again, and neither a request nor\nan intent activates it.\n\nArgs:\n    plugin_name: Name of the plugin to disable\n\nReturns:\n    Action response; ``restart_required`` flags app middleware that stays.",
         "operationId": "disable_plugin_api_plugins__plugin_name__disable_post",
         "parameters": [
           {
@@ -6973,7 +6988,7 @@
     "/api/plugins/{plugin_name}/enable": {
       "post": {
         "deprecated": true,
-        "description": "Enable a disabled plugin for this process (not persisted to config).\n\nArgs:\n    plugin_name: Name of the plugin to enable\n    request: Enable request with optional configuration\n\nReturns:\n    Action response; ``restart_required`` flags pending app middleware.",
+        "description": "Enable a plugin for this process (not persisted to config).\n\nWithout a `config` in the body the plugin gets its block in the plugin\nconfig file.\n\nArgs:\n    plugin_name: Name of the plugin to enable\n    request: Optional configuration to use instead\n\nReturns:\n    Action response; ``restart_required`` flags pending app middleware.",
         "operationId": "enable_plugin_api_plugins__plugin_name__enable_post",
         "parameters": [
           {
@@ -6990,11 +7005,18 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/PluginEnableRequest"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PluginEnableRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Request"
               }
             }
-          },
-          "required": true
+          }
         },
         "responses": {
           "200": {
@@ -7027,7 +7049,7 @@
     "/api/plugins/{plugin_name}/reload": {
       "post": {
         "deprecated": true,
-        "description": "Reload a plugin (hot-reload).\n\nArgs:\n    plugin_name: Name of the plugin to reload\n    request: Reload request with optional new configuration\n\nReturns:\n    Action response with success status",
+        "description": "Reload a plugin (hot-reload).\n\nWithout a `config` in the body the plugin gets its block in the plugin\nconfig file.\n\nArgs:\n    plugin_name: Name of the plugin to reload\n    request: Optional configuration to use instead\n\nReturns:\n    Action response; ``restart_required`` is set when the plugin has routes,\n    which run the previous code until the process restarts.",
         "operationId": "reload_plugin_api_plugins__plugin_name__reload_post",
         "parameters": [
           {
@@ -7044,11 +7066,18 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/PluginReloadRequest"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PluginReloadRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Request"
               }
             }
-          },
-          "required": true
+          }
         },
         "responses": {
           "200": {
@@ -7351,7 +7380,7 @@
     "/approvals/{run_id}/resume": {
       "post": {
         "deprecated": true,
-        "description": "Resume a checkpointed run (typically after a recorded decision).\n\nCompleted tool steps replay from the checkpoint; the approval gate\nconsumes the recorded decision and the run continues or aborts.\n\nThe run is re-entered under the tenant that **owns the checkpoint**, not\nthe operator's ambient tenant: this route is admin-authenticated, so the\nrequest carries whatever tenant the admin credentials resolve to, and a\nresumed run inheriting it would read and write another tenant's memory\nand storage. Same binding the crash-recovery sweep applies.\n\nThe request inputs the run started with (strategy, tool names, history,\nattachment references\u2026) are restored from the checkpoint by the\norchestrator, exactly as on a crash-recovery resume. A run another\nexecutor is still running (live lease) answers **409** and is untouched.",
+        "description": "Resume a checkpointed run: after a recorded decision, or to start a fork.\n\nCompleted tool steps replay from the checkpoint; the approval gate\nconsumes the recorded decision and the run continues or aborts.\n\nThe run is re-entered under the tenant that **owns the checkpoint**, not\nthe operator's ambient tenant: this route is admin-authenticated, so the\nrequest carries whatever tenant the admin credentials resolve to, and a\nresumed run inheriting it would read and write another tenant's memory\nand storage. Same binding the crash-recovery sweep applies.\n\nThe request inputs the run started with (strategy, tool names, history,\nattachment references\u2026) are restored from the checkpoint by the\norchestrator, exactly as on a crash-recovery resume. A run another\nexecutor is still running (live lease) answers **409** and is untouched.",
         "operationId": "resume_approvals__run_id__resume_post",
         "parameters": [
           {
@@ -7475,7 +7504,7 @@
     "/chat": {
       "post": {
         "deprecated": true,
-        "description": "Main endpoint for querying the agent.\nDelegated to ChatService which handles retrieval, reranking, caching, and response generation.\n\nAn authenticated caller's ``Idempotency-Key`` names the run: a retry with\nthe same key resumes the durable run, or returns its answer when it\nalready finished. A retry while the first attempt still executes\nelsewhere answers **409**. Without a key, or from an anonymous caller,\nevery request is a fresh run.",
+        "description": "Main endpoint for querying the agent.\nDelegated to ChatService which handles retrieval, reranking, caching, and response generation.\n\nAn authenticated caller's ``Idempotency-Key`` names the run: a retry with\nthe same key resumes the durable run, or returns its answer when it\nalready finished. A retry while the first attempt still executes\nelsewhere answers **409**. Without a key, or from an anonymous caller,\nevery request is a fresh run.\n\nA failed run answers 200 with ``error`` and ``error_code`` set, or the\nmatching error status under ``CHAT_ERROR_STATUS_CODES`` (see ``_outcome``).",
         "operationId": "chat_chat_post",
         "requestBody": {
           "content": {
@@ -8530,7 +8559,7 @@
     },
     "/health/ready": {
       "get": {
-        "description": "Readiness probe \u2014 checks critical dependencies (no auth).\n\nReturns HTTP 503 when the database is unreachable so Kubernetes removes the\npod from Service endpoints (traffic draining) until it recovers. Redis and\nthe vector store are reported but advisory: the framework degrades without\nthem, so they do not gate readiness.\n\nEach check is bounded by ``HEALTH_READY_PROBE_TIMEOUT``, so a hung\ndependency yields a prompt 503 rather than a probe the kubelet times out.\nThe outcome \u2014 failure included \u2014 is cached for ``HEALTH_READY_CACHE_TTL``\nseconds, and concurrent callers during a refresh wait for the one check in\nflight instead of each starting their own.\n\nOnce the process has received SIGTERM/SIGINT (:func:`is_draining`) it\nanswers 503 at once, without touching the cache or the dependencies: a\ndraining pod must leave the endpoints even while its database is fine,\nor the proxy keeps routing new requests to a server that is closing.",
+        "description": "Readiness probe \u2014 checks critical dependencies (no auth).\n\nReturns HTTP 503 when the database is unreachable so Kubernetes removes the\npod from Service endpoints (traffic draining) until it recovers. Redis and\nthe vector store are reported but advisory: the framework degrades without\nthem, so they do not gate readiness. Neither does ``index``, which is false\nwhen this process's last indexing run failed or was partial.\n\nEach check is bounded by ``HEALTH_READY_PROBE_TIMEOUT``, so a hung\ndependency yields a prompt 503 rather than a probe the kubelet times out.\nThe outcome \u2014 failure included \u2014 is cached for ``HEALTH_READY_CACHE_TTL``\nseconds, and concurrent callers during a refresh wait for the one check in\nflight instead of each starting their own.\n\nOnce the process has received SIGTERM/SIGINT (:func:`is_draining`) it\nanswers 503 at once, without touching the cache or the dependencies: a\ndraining pod must leave the endpoints even while its database is fine,\nor the proxy keeps routing new requests to a server that is closing.",
         "operationId": "readiness_health_ready_get",
         "responses": {
           "200": {
@@ -10740,7 +10769,7 @@
     "/runs/{run_id}/cancel": {
       "post": {
         "deprecated": true,
-        "description": "Stop a run, wherever it is. Idempotent and audited.\n\n* **200 ``cancelled``** \u2014 the run was paused for approval or orphaned (no\n  executor holds it): it is now ``failed`` with ``error: cancelled`` and\n  will not be resumed by the recovery sweep.\n* **202 ``cancel_requested``** \u2014 the run is executing; its task was told to\n  stop (``delivered: local``), or the request was published for the replica\n  that executes it (``delivered: broadcast``, Redis run-events bridge on).\n  The in-flight model call and async tool calls stop where they await; a\n  tool running on a thread finishes and its result is discarded; a remote\n  MCP tool is not told to stop. Watch ``GET /runs/{run_id}/events`` for the\n  terminal ``error: cancelled``.\n* **200 ``already_finished``** \u2014 the run had completed or failed.\n* **404** \u2014 no such run. **409** \u2014 ``run_executing_elsewhere`` (another\n  replica executes it and the cross-replica bridge is off) or\n  ``run_changed`` (the run kept changing under the write). **503** \u2014 the\n  process is shutting down.\n\nCancelling a run that was queued for a worker process is not covered: only\nruns executing in an API process (or paused / orphaned in the store) are.",
+        "description": "Stop a run, wherever it is. Idempotent and audited.\n\n* **200 ``cancelled``** \u2014 the run was paused for approval, orphaned (no\n  executor holds it) or a fork never started: it is now ``failed`` with ``error: cancelled`` and\n  will not be resumed by the recovery sweep.\n* **202 ``cancel_requested``** \u2014 the run is executing; its task was told to\n  stop (``delivered: local``), or the request was published for the replica\n  that executes it (``delivered: broadcast``, Redis run-events bridge on).\n  The in-flight model call and async tool calls stop where they await; a\n  tool running on a thread finishes and its result is discarded; a remote\n  MCP tool is not told to stop. Watch ``GET /runs/{run_id}/events`` for the\n  terminal ``error: cancelled``.\n* **200 ``already_finished``** \u2014 the run had completed or failed.\n* **404** \u2014 no such run. **409** \u2014 ``run_executing_elsewhere`` (another\n  replica executes it and the cross-replica bridge is off) or\n  ``run_changed`` (the run kept changing under the write). **503** \u2014 the\n  process is shutting down.\n\nCancelling a run that was queued for a worker process is not covered: only\nruns executing in an API process (or paused / orphaned in the store) are.",
         "operationId": "cancel_runs__run_id__cancel_post",
         "parameters": [
           {
@@ -10993,7 +11022,7 @@
     "/runs/{run_id}/fork": {
       "post": {
         "deprecated": true,
-        "description": "Fork a run from its state at a version into a fresh resumable run.\n\nThe fork keeps the recorded steps up to that version, so resuming it\nreplays them without re-executing side effects and continues live from\nthe fork point.",
+        "description": "Fork a run from its state at a version into a fresh run, not started.\n\nThe fork keeps the recorded steps up to that version, so resuming it\nreplays them without re-executing side effects and continues live from\nthe fork point. Until then it is ``not_started``: nothing executes, and\ncrash recovery leaves it alone. Start it with\n``POST /approvals/{run_id}/resume``, drop it with\n``POST /runs/{run_id}/cancel``.",
         "operationId": "fork_runs__run_id__fork_post",
         "parameters": [
           {
@@ -12318,7 +12347,7 @@
     },
     "/v1/agent/status/{task_id}": {
       "get": {
-        "description": "Current TaskTracker record for the run.\n\n404 when the id is unknown *or* belongs to another tenant \u2014 the two are\ndeliberately indistinguishable.",
+        "description": "Current TaskTracker record for a run you queued.\n\n404 when the id is unknown *or* the run is somebody else's, in your tenant or\nin another \u2014 deliberately indistinguishable.",
         "operationId": "agent_async_run_status",
         "parameters": [
           {
@@ -12624,7 +12653,7 @@
     },
     "/v1/api/plugins/reload-all": {
       "post": {
-        "description": "Reload all active plugins.\n\nReturns:\n    Dictionary mapping plugin names to reload status",
+        "description": "Reload all active plugins, each with its block in the plugin config file.\n\nReturns:\n    Reload status per plugin, and the plugins whose routes run the previous\n    code until the process restarts",
         "operationId": "plugin_management_reload_all_plugins",
         "responses": {
           "200": {
@@ -12870,7 +12899,7 @@
     },
     "/v1/api/plugins/{plugin_name}/disable": {
       "post": {
-        "description": "Disable an active plugin.\n\nArgs:\n    plugin_name: Name of the plugin to disable\n\nReturns:\n    Action response with success status",
+        "description": "Disable an active plugin for this process (not persisted to config).\n\nIts routes answer `503` until it is enabled again, and neither a request nor\nan intent activates it.\n\nArgs:\n    plugin_name: Name of the plugin to disable\n\nReturns:\n    Action response; ``restart_required`` flags app middleware that stays.",
         "operationId": "plugin_management_disable_plugin",
         "parameters": [
           {
@@ -12913,7 +12942,7 @@
     },
     "/v1/api/plugins/{plugin_name}/enable": {
       "post": {
-        "description": "Enable a disabled plugin for this process (not persisted to config).\n\nArgs:\n    plugin_name: Name of the plugin to enable\n    request: Enable request with optional configuration\n\nReturns:\n    Action response; ``restart_required`` flags pending app middleware.",
+        "description": "Enable a plugin for this process (not persisted to config).\n\nWithout a `config` in the body the plugin gets its block in the plugin\nconfig file.\n\nArgs:\n    plugin_name: Name of the plugin to enable\n    request: Optional configuration to use instead\n\nReturns:\n    Action response; ``restart_required`` flags pending app middleware.",
         "operationId": "plugin_management_enable_plugin",
         "parameters": [
           {
@@ -12930,11 +12959,18 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/PluginEnableRequest"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PluginEnableRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Request"
               }
             }
-          },
-          "required": true
+          }
         },
         "responses": {
           "200": {
@@ -12966,7 +13002,7 @@
     },
     "/v1/api/plugins/{plugin_name}/reload": {
       "post": {
-        "description": "Reload a plugin (hot-reload).\n\nArgs:\n    plugin_name: Name of the plugin to reload\n    request: Reload request with optional new configuration\n\nReturns:\n    Action response with success status",
+        "description": "Reload a plugin (hot-reload).\n\nWithout a `config` in the body the plugin gets its block in the plugin\nconfig file.\n\nArgs:\n    plugin_name: Name of the plugin to reload\n    request: Optional configuration to use instead\n\nReturns:\n    Action response; ``restart_required`` is set when the plugin has routes,\n    which run the previous code until the process restarts.",
         "operationId": "plugin_management_reload_plugin",
         "parameters": [
           {
@@ -12983,11 +13019,18 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/PluginReloadRequest"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PluginReloadRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Request"
               }
             }
-          },
-          "required": true
+          }
         },
         "responses": {
           "200": {
@@ -13287,7 +13330,7 @@
     },
     "/v1/approvals/{run_id}/resume": {
       "post": {
-        "description": "Resume a checkpointed run (typically after a recorded decision).\n\nCompleted tool steps replay from the checkpoint; the approval gate\nconsumes the recorded decision and the run continues or aborts.\n\nThe run is re-entered under the tenant that **owns the checkpoint**, not\nthe operator's ambient tenant: this route is admin-authenticated, so the\nrequest carries whatever tenant the admin credentials resolve to, and a\nresumed run inheriting it would read and write another tenant's memory\nand storage. Same binding the crash-recovery sweep applies.\n\nThe request inputs the run started with (strategy, tool names, history,\nattachment references\u2026) are restored from the checkpoint by the\norchestrator, exactly as on a crash-recovery resume. A run another\nexecutor is still running (live lease) answers **409** and is untouched.",
+        "description": "Resume a checkpointed run: after a recorded decision, or to start a fork.\n\nCompleted tool steps replay from the checkpoint; the approval gate\nconsumes the recorded decision and the run continues or aborts.\n\nThe run is re-entered under the tenant that **owns the checkpoint**, not\nthe operator's ambient tenant: this route is admin-authenticated, so the\nrequest carries whatever tenant the admin credentials resolve to, and a\nresumed run inheriting it would read and write another tenant's memory\nand storage. Same binding the crash-recovery sweep applies.\n\nThe request inputs the run started with (strategy, tool names, history,\nattachment references\u2026) are restored from the checkpoint by the\norchestrator, exactly as on a crash-recovery resume. A run another\nexecutor is still running (live lease) answers **409** and is untouched.",
         "operationId": "approvals_resume",
         "parameters": [
           {
@@ -13410,7 +13453,7 @@
     },
     "/v1/chat": {
       "post": {
-        "description": "Main endpoint for querying the agent.\nDelegated to ChatService which handles retrieval, reranking, caching, and response generation.\n\nAn authenticated caller's ``Idempotency-Key`` names the run: a retry with\nthe same key resumes the durable run, or returns its answer when it\nalready finished. A retry while the first attempt still executes\nelsewhere answers **409**. Without a key, or from an anonymous caller,\nevery request is a fresh run.",
+        "description": "Main endpoint for querying the agent.\nDelegated to ChatService which handles retrieval, reranking, caching, and response generation.\n\nAn authenticated caller's ``Idempotency-Key`` names the run: a retry with\nthe same key resumes the durable run, or returns its answer when it\nalready finished. A retry while the first attempt still executes\nelsewhere answers **409**. Without a key, or from an anonymous caller,\nevery request is a fresh run.\n\nA failed run answers 200 with ``error`` and ``error_code`` set, or the\nmatching error status under ``CHAT_ERROR_STATUS_CODES`` (see ``_outcome``).",
         "operationId": "chat",
         "requestBody": {
           "content": {
@@ -14377,7 +14420,7 @@
     },
     "/v1/health/ready": {
       "get": {
-        "description": "Readiness probe \u2014 checks critical dependencies (no auth).\n\nReturns HTTP 503 when the database is unreachable so Kubernetes removes the\npod from Service endpoints (traffic draining) until it recovers. Redis and\nthe vector store are reported but advisory: the framework degrades without\nthem, so they do not gate readiness.\n\nEach check is bounded by ``HEALTH_READY_PROBE_TIMEOUT``, so a hung\ndependency yields a prompt 503 rather than a probe the kubelet times out.\nThe outcome \u2014 failure included \u2014 is cached for ``HEALTH_READY_CACHE_TTL``\nseconds, and concurrent callers during a refresh wait for the one check in\nflight instead of each starting their own.\n\nOnce the process has received SIGTERM/SIGINT (:func:`is_draining`) it\nanswers 503 at once, without touching the cache or the dependencies: a\ndraining pod must leave the endpoints even while its database is fine,\nor the proxy keeps routing new requests to a server that is closing.",
+        "description": "Readiness probe \u2014 checks critical dependencies (no auth).\n\nReturns HTTP 503 when the database is unreachable so Kubernetes removes the\npod from Service endpoints (traffic draining) until it recovers. Redis and\nthe vector store are reported but advisory: the framework degrades without\nthem, so they do not gate readiness. Neither does ``index``, which is false\nwhen this process's last indexing run failed or was partial.\n\nEach check is bounded by ``HEALTH_READY_PROBE_TIMEOUT``, so a hung\ndependency yields a prompt 503 rather than a probe the kubelet times out.\nThe outcome \u2014 failure included \u2014 is cached for ``HEALTH_READY_CACHE_TTL``\nseconds, and concurrent callers during a refresh wait for the one check in\nflight instead of each starting their own.\n\nOnce the process has received SIGTERM/SIGINT (:func:`is_draining`) it\nanswers 503 at once, without touching the cache or the dependencies: a\ndraining pod must leave the endpoints even while its database is fine,\nor the proxy keeps routing new requests to a server that is closing.",
         "operationId": "status_readiness",
         "responses": {
           "200": {
@@ -16562,7 +16605,7 @@
     },
     "/v1/runs/{run_id}/cancel": {
       "post": {
-        "description": "Stop a run, wherever it is. Idempotent and audited.\n\n* **200 ``cancelled``** \u2014 the run was paused for approval or orphaned (no\n  executor holds it): it is now ``failed`` with ``error: cancelled`` and\n  will not be resumed by the recovery sweep.\n* **202 ``cancel_requested``** \u2014 the run is executing; its task was told to\n  stop (``delivered: local``), or the request was published for the replica\n  that executes it (``delivered: broadcast``, Redis run-events bridge on).\n  The in-flight model call and async tool calls stop where they await; a\n  tool running on a thread finishes and its result is discarded; a remote\n  MCP tool is not told to stop. Watch ``GET /runs/{run_id}/events`` for the\n  terminal ``error: cancelled``.\n* **200 ``already_finished``** \u2014 the run had completed or failed.\n* **404** \u2014 no such run. **409** \u2014 ``run_executing_elsewhere`` (another\n  replica executes it and the cross-replica bridge is off) or\n  ``run_changed`` (the run kept changing under the write). **503** \u2014 the\n  process is shutting down.\n\nCancelling a run that was queued for a worker process is not covered: only\nruns executing in an API process (or paused / orphaned in the store) are.",
+        "description": "Stop a run, wherever it is. Idempotent and audited.\n\n* **200 ``cancelled``** \u2014 the run was paused for approval, orphaned (no\n  executor holds it) or a fork never started: it is now ``failed`` with ``error: cancelled`` and\n  will not be resumed by the recovery sweep.\n* **202 ``cancel_requested``** \u2014 the run is executing; its task was told to\n  stop (``delivered: local``), or the request was published for the replica\n  that executes it (``delivered: broadcast``, Redis run-events bridge on).\n  The in-flight model call and async tool calls stop where they await; a\n  tool running on a thread finishes and its result is discarded; a remote\n  MCP tool is not told to stop. Watch ``GET /runs/{run_id}/events`` for the\n  terminal ``error: cancelled``.\n* **200 ``already_finished``** \u2014 the run had completed or failed.\n* **404** \u2014 no such run. **409** \u2014 ``run_executing_elsewhere`` (another\n  replica executes it and the cross-replica bridge is off) or\n  ``run_changed`` (the run kept changing under the write). **503** \u2014 the\n  process is shutting down.\n\nCancelling a run that was queued for a worker process is not covered: only\nruns executing in an API process (or paused / orphaned in the store) are.",
         "operationId": "runs_cancel",
         "parameters": [
           {
@@ -16813,7 +16856,7 @@
     },
     "/v1/runs/{run_id}/fork": {
       "post": {
-        "description": "Fork a run from its state at a version into a fresh resumable run.\n\nThe fork keeps the recorded steps up to that version, so resuming it\nreplays them without re-executing side effects and continues live from\nthe fork point.",
+        "description": "Fork a run from its state at a version into a fresh run, not started.\n\nThe fork keeps the recorded steps up to that version, so resuming it\nreplays them without re-executing side effects and continues live from\nthe fork point. Until then it is ``not_started``: nothing executes, and\ncrash recovery leaves it alone. Start it with\n``POST /approvals/{run_id}/resume``, drop it with\n``POST /runs/{run_id}/cancel``.",
         "operationId": "runs_fork",
         "parameters": [
           {

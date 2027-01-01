@@ -12,9 +12,10 @@ those snapshots into LangGraph-style time-travel primitives:
 * :func:`get_state_history` — version-ascending summaries of a run's states.
 * :func:`get_state` — the full checkpoint exactly as it was at a version.
 * :func:`fork_run` — copy the state at a version into a **new** run: the fork
-  starts ``running`` with the source's recorded steps up to that point, so
-  resuming it replays those steps (no side effects re-executed) and continues
-  live from the fork point. Rewind = fork at an earlier version.
+  carries the source's recorded steps up to that point, so resuming it replays
+  those steps (no side effects re-executed) and continues live from the fork
+  point. Rewind = fork at an earlier version. A fork is born ``not_started``:
+  nothing executes, crash recovery included, until it is resumed by its id.
 
 History support is duck-typed like the ``save_step`` fast-path: stores expose
 optional ``list_snapshots`` / ``load_snapshot`` methods; against a store
@@ -29,7 +30,7 @@ from typing import Any
 
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.checkpoint import (
-    STATUS_RUNNING,
+    STATUS_NOT_STARTED,
     Checkpoint,
     CheckpointStore,
 )
@@ -104,7 +105,7 @@ async def fork_run(
     version: int,
     new_run_id: str | None = None,
 ) -> Checkpoint | None:
-    """Fork a run from its state at ``version`` into a fresh resumable run.
+    """Fork a run from its state at ``version`` into a fresh run, not started.
 
     The fork keeps the source's query/intent/budget/inputs and — crucially — the
     ``steps`` idempotency map recorded up to the snapshot, so
@@ -112,6 +113,10 @@ async def fork_run(
     re-executing side effects and diverges live after the fork point.
     Terminal fields (``answer``/``error``/``pending_approval``) are cleared
     and the version counter restarts at 0 for the new run.
+
+    The fork is only written, never executed: its status is ``not_started``, which
+    the recovery sweep does not pick up. A fork made to inspect a failure would
+    otherwise repeat, unasked, the effects that follow the fork point.
 
     Returns:
         The persisted fork checkpoint, or ``None`` when the source run or
@@ -125,7 +130,7 @@ async def fork_run(
         tenant_id=snapshot.tenant_id,
         query=snapshot.query,
         intent=snapshot.intent,
-        status=STATUS_RUNNING,
+        status=STATUS_NOT_STARTED,
         step=snapshot.step,
         budget=snapshot.budget,
         trajectory=snapshot.trajectory,

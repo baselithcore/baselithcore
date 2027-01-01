@@ -29,7 +29,7 @@ sequenceDiagram
     CS->>O: process(query, context)
     O->>O: guard_input_async(query), LoopBudget
     par memory recall
-        O->>M: recall(query, limit=5) + get_context_async()
+        O->>M: recall(query, limit=5, scope) + get_context_async(scope)
         M-->>O: memory_context, recent_history
     and intent classification
         O->>I: classify(query)
@@ -263,9 +263,10 @@ route skips this step unless you construct the `Orchestrator` yourself with
 `memory_manager=...`.
 
 ```python
+scope = resolve_memory_scope(context)   # this caller, or this conversation
 memories, recent_history = await asyncio.gather(
-    memory_manager.recall(query, limit=5),
-    memory_manager.get_context_async(max_tokens=context_tokens),
+    recall_for_caller(memory_manager, query, 5, scope),
+    memory_manager.get_context_async(max_tokens=context_tokens, scope=scope),
 )
 context["memory_context"] = "\n".join(f"- {m.content}" for m in memories)
 context["recent_history"] = recent_history
@@ -388,7 +389,7 @@ if not handler:
         "response": f"No handler available for intent: {intent}",
         "intent": intent,
         "error": True,
-    }
+    }   # recorded as a failed run, error_code "run_failed"
 ```
 
 Handlers can also be registered directly: `register_handler(intent, handler,
@@ -548,6 +549,13 @@ class ChatResponse(BaseModel):
     metadata: dict[str, Any] | None = None
     sources: list[dict[str, Any]] | None = None
     conversation_id: str | None = None
+    # A paused run: the answer is only the pause notice.
+    awaiting_approval: bool = False
+    run_id: str | None = None
+    pending_approval: dict[str, Any] | None = None
+    # A failed run: the answer is only the failure notice.
+    error: bool = False
+    error_code: str | None = None
 
     model_config = ConfigDict(extra="allow")
 ```
@@ -584,7 +592,7 @@ replays it or resumes the run. See
 | Frame | When | Payload |
 | --- | --- | --- |
 | `data: <line>` | once per model chunk | A chunk containing newlines becomes one `data:` line per line — exactly how a compliant client reassembles it. |
-| `event: error` | the source raised mid-stream | `data: {"code":"stream_failed","detail":"stream failed","request_id":"…"}` — deliberately fixed apart from the request id; the exception can carry provider detail, prompt fragments or credentials, and it is already in the log under that id. |
+| `event: error` | the source raised mid-stream, or the run failed | `data: {"code":"stream_failed","detail":"stream failed","request_id":"…"}` (with `CHAT_ERROR_STATUS_CODES=true` also a run that failed, with its own `code`, such as `budget_exceeded`) — deliberately fixed apart from the request id; the exception can carry provider detail, prompt fragments or credentials, and it is already in the log under that id. |
 | `event: sources` | opt-in (`X-Baselith-Stream-Events: sources`), the run cited documents and the stream ended on its own; after the last chunk, before `done` | `data: {"sources":[…]}` — the citations `POST /chat` returns. Withheld from clients that did not ask, because a client released before the decoders learned to skip unknown named events reads every frame other than `done`/`error` as answer text. |
 | `event: done` | **always**, last | `data: [DONE]`, matching the convention every OpenAI-compatible SSE client already implements. |
 | `: keepalive` | every `SSE_HEARTBEAT_SECONDS` (default 15) of silence | An SSE comment: no event, ignored by every client, but traffic that keeps proxy idle timeouts from dropping a stream waiting on a slow model. |

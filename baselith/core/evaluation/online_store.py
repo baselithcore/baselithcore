@@ -18,6 +18,7 @@ from __future__ import annotations
 import time
 import uuid
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
@@ -97,8 +98,13 @@ class OnlineEvalStore(Protocol):
         """The newest records first, optionally for one intent and tenant."""
         ...
 
-    async def purge_before(self, cutoff: float) -> int:
-        """Delete records created before *cutoff* (unix seconds); return the count."""
+    async def purge_before(self, cutoff: float, *, held: Sequence[str] = ()) -> int:
+        """Delete records created before *cutoff* (unix seconds); return the count.
+
+        The records of a tenant named in ``held`` (the keys under a destruction
+        hold, :func:`~baselith.core.privacy.holds.held_keys`) are kept: a record
+        holds a question and its answer, and does not say who asked.
+        """
         ...
 
 
@@ -130,8 +136,12 @@ class InMemoryOnlineEvalStore:
         ]
         return rows[: max(0, limit)]
 
-    async def purge_before(self, cutoff: float) -> int:
-        kept = [r for r in self._records if r.created_at >= cutoff]
+    async def purge_before(self, cutoff: float, *, held: Sequence[str] = ()) -> int:
+        kept = [
+            r
+            for r in self._records
+            if r.created_at >= cutoff or f"{r.tenant_id}\x1f" in held
+        ]
         removed = len(self._records) - len(kept)
         self._records.clear()
         self._records.extend(kept)
@@ -146,6 +156,8 @@ async def purge_expired(
 ) -> int:
     """Delete the records older than *retention_days* (``0`` keeps everything).
 
+    The records of a tenant with a destruction hold are kept until it is released.
+
     Args:
         store: The store to sweep.
         retention_days: ``EVAL_ONLINE_RETENTION_DAYS``.
@@ -153,13 +165,19 @@ async def purge_expired(
 
     Returns:
         The number of records deleted; 0 when retention is off or the sweep
-        failed (counted as ``mas_eval_online_failures_total{stage="retention"}``).
+        failed, unreadable holds included (counted as ``mas_eval_online_failures_total{stage="retention"}``).
     """
     if retention_days <= 0:
         return 0
     cutoff = (now if now is not None else time.time()) - retention_days * _DAY_SECONDS
     try:
-        removed = await store.purge_before(cutoff)
+        from baselith.core.privacy.holds import held_keys
+
+        held = await held_keys()
+        # Passed only when there is something to keep: a store that cannot leave
+        # records out then fails the sweep instead of deleting them.
+        keep = {"held": held} if held else {}
+        removed = await store.purge_before(cutoff, **keep)
     except Exception as exc:
         record_failure("retention")
         logger.warning("online_eval_retention_failed: %s", exc)

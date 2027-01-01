@@ -40,7 +40,7 @@ PINNED_CHOKEPOINT_CALL_SITES: frozenset[tuple[str, str]] = frozenset(
         # Typed agent (``Agent``): ``gate_tool_call`` / ``execute_tool``.
         ("baselith/core/agent/_tool_dispatch.py", "_gate"),
         # Swarm handler: one gate per task, inside the per-task closure.
-        ("baselith/core/orchestration/handlers/swarm_handler.py", "execute_single"),
+        ("baselith/core/orchestration/handlers/swarm_execution.py", "_execute_single"),
         # ``ParallelToolExecutor``.
         ("baselith/core/orchestration/parallel.py", "_execute_single"),
         # ReAct loop.

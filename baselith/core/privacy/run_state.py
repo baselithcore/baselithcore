@@ -33,7 +33,9 @@ the retention sweep (:class:`~baselith.core.privacy.provider.RetentionProvider`)
 when ``PRIVACY_RETENTION_DAYS`` is set, finished (``completed``/``failed``) runs,
 their history snapshots and completed tool-ledger rows older than that horizon
 are deleted along with the interactions. Runs that are ``running`` or
-``awaiting_approval`` are never touched. The sweep is global (every tenant), like
+``awaiting_approval`` are never touched, and neither are the runs and the ledger
+rows of a person under a destruction hold; while a tenant has a hold, its rows that
+cannot be tied to a person wait too. The sweep is global (every tenant), like
 the rest of retention. A backend that cannot purge (the in-memory and SQLite
 stores) simply keeps its runs.
 """
@@ -44,6 +46,7 @@ from typing import Any
 
 from baselith.core.context import get_tenant_or_default
 from baselith.core.observability.logging import get_logger
+from baselith.core.privacy.holds import held_keys
 
 logger = get_logger(__name__)
 
@@ -185,18 +188,27 @@ class RunStateDataProvider:
         Returns:
             Runs and ledger rows removed; ``0`` when checkpointing is off or the
             store cannot purge.
+
+        Raises:
+            HoldsUnavailableError: The destruction holds could not be read, so
+                nothing was deleted.
         """
+        held = await held_keys()
+        # Only when there is something to keep: a store that cannot leave rows out
+        # then refuses the argument, and the sweep fails instead of deleting them.
+        keep = {"held": held} if held else {}
         removed = 0
+        # The ledger first: its rows are tied to a person through their run.
+        if _ledger_in_use():
+            removed += await _purge_ledger(older_than_seconds, keep)
         store = _checkpoint_store()
         purge = getattr(store, "purge_terminal", None)
         if callable(purge):
-            removed += int(await purge(float(older_than_seconds)))
-        if _ledger_in_use():
-            removed += await _purge_ledger(older_than_seconds)
+            removed += int(await purge(float(older_than_seconds), **keep))
         return removed
 
 
-async def _purge_ledger(older_than_seconds: int) -> int:
+async def _purge_ledger(older_than_seconds: int, keep: dict[str, list[str]]) -> int:
     """Completed tool-ledger rows older than the horizon (``0`` without a ledger)."""
     from baselith.core.orchestration.ledger_factory import get_tool_ledger
 
@@ -204,7 +216,7 @@ async def _purge_ledger(older_than_seconds: int) -> int:
     purge = getattr(ledger, "purge_completed_before", None)
     if not callable(purge):
         return 0
-    return int(await purge(float(older_than_seconds)))
+    return int(await purge(float(older_than_seconds), **keep))
 
 
 def register_run_state_provider() -> None:

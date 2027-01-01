@@ -11,6 +11,8 @@ unknown                                   :class:`RunNotFoundError`
 ``completed`` / ``failed``                nothing (``already_finished``)
 ``awaiting_approval``                     failed as ``cancelled``, its pending
                                           request dropped (``cancelled``)
+``not_started`` (a fork)                  failed as ``cancelled``: it can no
+                                          longer be mistaken for one to resume
 ``running``, lease expired or unowned     failed as ``cancelled``, so the
 (an orphan the sweep has not met yet)     recovery sweep never resumes it
 ``running``, registered in this process   its task is cancelled
@@ -181,7 +183,7 @@ async def _decide(store: Any, checkpoint: Any, reason: str | None) -> CancelResu
         if await _broadcast(run_id, reason):
             return CancelResult(run_id, "cancel_requested", "broadcast")
         raise RunExecutingElsewhereError(run_id)
-    # Paused for approval, or ``running`` with nobody holding the lease: no
+    # Paused for approval, a fork never started, or ``running`` unleased: no
     # executor will ever write this run again, so end it in the store.
     await _fail_cancelled(store, checkpoint)
     return CancelResult(run_id, "cancelled")

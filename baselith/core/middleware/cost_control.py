@@ -64,11 +64,25 @@ class BudgetExceededError(Exception):
     pass
 
 
+def _loop_token_cap() -> int | None:
+    """``ORCHESTRATOR_LOOP_MAX_TOKENS``; ``None`` when it is disabled (0)."""
+    from baselith.core.config.orchestration import get_orchestration_config
+
+    cap = get_orchestration_config().loop_max_tokens
+    return cap if cap > 0 else None
+
+
 class CostController:
     """
     Controller for tracking and limiting computational costs.
 
     Uses contextvars for thread-safe/async-safe state management.
+
+    Tokens have one authority, the run's ``LoopBudget``: while one counts a call
+    this controller only keeps the total for the cost report. A call made
+    outside any run (a route that asks the model directly) is held to the same
+    cap here. An explicit ``agent_max_tokens`` is a second, deprecated ceiling
+    enforced in both cases.
 
     Example:
         ```python
@@ -84,7 +98,7 @@ class CostController:
     def __init__(
         self,
         enabled: bool = True,
-        agent_max_tokens: int = 10000,
+        agent_max_tokens: int | None = None,
         graph_query_limit: int = 100,
         graph_max_hops: int = 5,
         sql_query_limit: int = 0,
@@ -105,13 +119,17 @@ class CostController:
         """Get current statistics (if initialized)."""
         return _cost_context.get()
 
-    def track_tokens(self, count: int, model: str = "unknown") -> None:
+    def track_tokens(
+        self, count: int, model: str = "unknown", *, budgeted: bool = False
+    ) -> None:
         """
         Increment token counter.
 
         Args:
             count: Number of tokens used
             model: Model name for logging
+            budgeted: A ``LoopBudget`` counts these tokens too and enforces
+                the request's cap on them.
 
         Raises:
             BudgetExceededError: If token budget is exceeded
@@ -122,12 +140,13 @@ class CostController:
 
         stats.tokens_used += count
 
-        if stats.tokens_used > self.agent_max_tokens:
-            logger.error(
-                f"🛑 BUDGET EXCEEDED: Tokens {stats.tokens_used} > {self.agent_max_tokens}"
-            )
+        cap = self.agent_max_tokens
+        if cap is None and not budgeted:
+            cap = _loop_token_cap()
+        if cap is not None and stats.tokens_used > cap:
+            logger.error(f"🛑 BUDGET EXCEEDED: Tokens {stats.tokens_used} > {cap}")
             raise BudgetExceededError(
-                f"Token limit exceeded: {stats.tokens_used}/{self.agent_max_tokens}"
+                f"Token limit exceeded: {stats.tokens_used}/{cap}"
             )
 
     def track_query(self, cypher: str) -> None:

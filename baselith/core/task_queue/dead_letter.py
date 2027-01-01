@@ -410,6 +410,7 @@ class DeadLetterQueue:
             func_ref,
             *args,
             **kwargs,
+            description=func_ref,  # RQ's default quotes the arguments in its log
             meta={
                 "tenant_id": record.tenant_id,
                 "replayed_from": record.job_id,

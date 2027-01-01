@@ -29,7 +29,7 @@ from baselith.core.observability import get_tracer
 from baselith.core.observability.genai_semconv import provider_attributes
 from baselith.core.observability.logging import get_logger
 from baselith.core.resilience import retry
-from baselith.core.services.llm._accounting import account_turn, record_usage_cost
+from baselith.core.services.llm._accounting import book_turn
 
 # The coercion path lives in ``_coercion`` (module size cap); its historical
 # private names stay importable from here.
@@ -314,7 +314,7 @@ async def generate_structured(
             # and the request budget. (The native path never lands here — its
             # refusal is raised by ``apply_stop_reason`` *after* accounting.)
             billing_model = qualified_model_id(serving_provider, serving_model)
-            billed = account_turn(
+            await book_turn(
                 service,
                 span,
                 model=billing_model,
@@ -327,7 +327,6 @@ async def generate_structured(
                 started=started,
                 provider=serving_provider,
             )
-            await record_usage_cost(billing_model, billed)
             raise
         except (LoopBudgetExceededError, RateLimitError):
             span.set_attribute("gen_ai.baselith.error", "budget_or_rate_limit")
@@ -342,7 +341,9 @@ async def generate_structured(
         # The model that answered, provider-namespaced when local: see
         # ``baselith.core.models.pricing.qualified_model_id``.
         billing_model = qualified_model_id(serving_provider, serving_model)
-        billed = account_turn(
+        # Every ledger, the tenant's cumulative one included: a deployment whose
+        # agents use tool calling spends here, and its cost cap reads it.
+        await book_turn(
             service,
             span,
             model=billing_model,
@@ -351,16 +352,6 @@ async def generate_structured(
             started=started,
             provider=serving_provider,
         )
-        # Book the cost on the tenant's cumulative ledger, exactly as the text
-        # and streaming paths do. ``account_turn`` deliberately stops at the
-        # per-request ledgers (middleware, metrics, LoopBudget) and hands back
-        # the billed split for this; structured generation never took it, so a
-        # deployment whose agents use tool calling metered a fraction of its
-        # real spend and the tenant cost cap never tripped. Priced
-        # independently of the LoopBudget charge, which returns 0 outside an
-        # orchestrated request — background jobs meter too. Never raises.
-        await record_usage_cost(billing_model, billed)
-
         # Stop-reason policy last: the call is accounted for either way (it was
         # billed), and only then does a refusal abort the caller.
         return apply_stop_reason(result, model=model, allow_refusal=allow_refusal)

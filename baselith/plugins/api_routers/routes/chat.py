@@ -58,9 +58,12 @@ from baselith.core.middleware import require_scope
 from baselith.core.middleware import require_user as require_user
 from baselith.core.models.chat import ChatRequest, ChatResponse
 from baselith.core.observability.logging import get_logger
-from baselith.core.observability.setup import request_id_ctx
 from baselith.core.transparency import TransparencyService, get_transparency_service
-from baselith.core.utils import jsoncodec
+from baselith.plugins.api_routers.routes._outcome import (
+    failed_run_problem,
+    sse_error_event,
+    stream_failure,
+)
 from baselith.plugins.api_routers.routes._sse import (
     DEFAULT_HEARTBEAT_SECONDS,
     HEARTBEAT,
@@ -91,16 +94,6 @@ STREAM_MAX_CHUNK_BYTES = 64 * 1024
 # compatible SSE client already implements.
 SSE_DONE_EVENT = "event: done\ndata: [DONE]\n\n"
 
-# In-band failure notice. Response headers are long gone by the time a provider
-# read fails mid-stream, so a 200 that simply stops is indistinguishable from a
-# dropped socket. The payload is a fixed JSON object — a stable ``code``, the
-# fixed ``detail`` and the ``request_id`` an operator greps the log for: the
-# exception text can carry provider detail, prompt fragments or credentials,
-# and it is already in the log, keyed by that request id.
-SSE_ERROR_CODE = "stream_failed"
-SSE_ERROR_DETAIL = "stream failed"
-
-
 # Opens a stream whose earlier partial text (held by a reconnecting client)
 # will not be continued: the client discards it and renders what follows.
 SSE_RESET_EVENT = 'event: reset\ndata: {"reason":"regenerated"}\n\n'
@@ -114,20 +107,6 @@ def last_event_id(request: Request) -> int:
     except ValueError:
         return 0
     return value if value > 0 else 0
-
-
-def sse_error_payload(request_id: str | None = None) -> str:
-    """The JSON ``data:`` of the in-band ``event: error`` frame."""
-    rid = request_id if request_id is not None else request_id_ctx.get(None)
-    return jsoncodec.dumps(
-        {"code": SSE_ERROR_CODE, "detail": SSE_ERROR_DETAIL, "request_id": rid}
-    ).decode()
-
-
-def sse_error_event(event_id: int | None = None, request_id: str | None = None) -> str:
-    """Render the in-band ``event: error`` frame."""
-    id_line = f"id: {event_id}\n" if event_id is not None else ""
-    return f"{id_line}event: error\ndata: {sse_error_payload(request_id)}\n\n"
 
 
 # Fallback when the app config predates CHAT_STREAM_TIMEOUT_SECONDS (legacy
@@ -229,7 +208,9 @@ def stable_chat_run_id(request: Request) -> str | None:
     response_model=ChatResponse,
     responses=problem_responses(401, 403, 409, 422, 429, 503),
 )
-async def chat(req: ChatRequest, request: Request, response: Response) -> ChatResponse:
+async def chat(
+    req: ChatRequest, request: Request, response: Response
+) -> ChatResponse | Response:
     """
     Main endpoint for querying the agent.
     Delegated to ChatService which handles retrieval, reranking, caching, and response generation.
@@ -239,15 +220,22 @@ async def chat(req: ChatRequest, request: Request, response: Response) -> ChatRe
     already finished. A retry while the first attempt still executes
     elsewhere answers **409**. Without a key, or from an anonymous caller,
     every request is a fresh run.
+
+    A failed run answers 200 with ``error`` and ``error_code`` set, or the
+    matching error status under ``CHAT_ERROR_STATUS_CODES`` (see ``_outcome``).
     """
     from baselith.core.orchestration.checkpoint_errors import (
         CheckpointLeaseHeldError,
     )
 
+    run_id = chat_run_id(request)
     try:
-        result = await chat_service.handle_chat_async(req, run_id=chat_run_id(request))
+        result = await chat_service.handle_chat_async(req, run_id=run_id)
     except CheckpointLeaseHeldError as exc:
         raise still_running(exc.run_id) from exc
+    problem = failed_run_problem(result, request, run_id)
+    if problem is not None:
+        return problem
     for key, value in _apply_transparency(result, get_transparency_service()).items():
         response.headers[key] = value
     return result
@@ -340,6 +328,7 @@ async def sse_stream(
     skip_events: int = 0,
     reset: bool = False,
     sources: Callable[[int], str | None] | None = None,
+    failure: Callable[[], str | None] | None = None,
 ) -> AsyncIterator[str]:
     """Frame a chat stream as SSE, bounded by the client and by the clock.
 
@@ -364,6 +353,8 @@ async def sse_stream(
             text from an earlier attempt is superseded).
         sources: Renders the ``event: sources`` frame for an ``id:`` (``None``:
             nothing cited); called once, only when the source ended on its own.
+        failure: The code of a run that failed (``None``: it did not), asked
+            once the source ended; ends the stream with ``event: error``.
 
     Yields:
         SSE-framed events numbered with ``id:`` from 1, always ending with the
@@ -422,7 +413,10 @@ async def sse_stream(
         # closed; neither may replace the response we are writing.
         await reader.aclose()
 
-    if finished and sources is not None and (cited := sources(event_id + 1)):
+    if finished and failure is not None and (code := failure()):
+        event_id += 1
+        yield sse_error_event(event_id, code)
+    elif finished and sources is not None and (cited := sources(event_id + 1)):
         event_id += 1
         yield cited
     yield sse_done_event(event_id + 1)
@@ -492,6 +486,7 @@ async def chat_stream(req: ChatRequest, request: Request) -> SSEResponse:
             skip_events=resumed_from if replayed else 0,
             reset=resumed_from > 0 and not replayed,
             sources=sources,
+            failure=stream_failure(stream),
         ),
         headers=headers,
     )

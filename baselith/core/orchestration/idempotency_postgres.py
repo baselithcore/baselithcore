@@ -40,19 +40,45 @@ trail lives in :mod:`baselith.core.observability.audit_chain`.
 from __future__ import annotations
 
 import json
-from typing import Any
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any, Final
 
 from psycopg.rows import dict_row
 
-from baselith.core.context import get_current_tenant_id
+from baselith.core.context import get_tenant_or_default
 from baselith.core.db.batched_delete import delete_in_batches
 from baselith.core.db.connection import get_async_cursor
 from baselith.core.observability.logging import get_logger
+from baselith.core.orchestration.checkpoint_erasure import RUN_IS_NOT_HELD
 from baselith.core.orchestration.idempotency import ToolOutcome
 
 logger = get_logger(__name__)
 
-__all__ = ["PostgresToolLedger"]
+__all__ = ["UNRESOLVED_STATUSES", "PostgresToolLedger", "UnresolvedCall"]
+
+#: The states in which nobody knows whether the effect happened.
+UNRESOLVED_STATUSES: Final = ("in_flight", "unknown")
+
+
+@dataclass(frozen=True)
+class UnresolvedCall:
+    """One row of the operator surface. The arguments are not stored, so not here."""
+
+    key: str
+    run_id: str
+    tool: str
+    tenant_id: str
+    status: str
+    error: str | None = None
+    created_at: float = 0.0
+    updated_at: float = 0.0
+
+
+def _escape_like(text: str) -> str:
+    """``text`` as a literal inside a ``LIKE`` pattern."""
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
 
 _LOOKUP = """
 SELECT status, result, error,
@@ -91,6 +117,38 @@ SET status = 'failed', error = %s, updated_at = now()
 WHERE key = %s
 """
 
+# Only over ``in_flight``: the owner of the call may have written its real
+# outcome in the meantime, and that one stands.
+_MARK_UNKNOWN = """
+UPDATE tool_invocations
+SET status = 'unknown', error = %s, updated_at = now()
+WHERE key = %s AND status = 'in_flight'
+"""
+
+# The operator surface. Newest first, so a bounded page shows what just broke.
+# The NULL casts are what lets one statement serve both filters.
+_LIST_UNRESOLVED = """
+SELECT key, run_id, tool, tenant_id, status, error,
+       EXTRACT(EPOCH FROM created_at)::float8 AS created_at,
+       EXTRACT(EPOCH FROM updated_at)::float8 AS updated_at
+FROM tool_invocations
+WHERE status = ANY(%s)
+  AND (%s::text IS NULL OR run_id = %s OR run_id LIKE %s)
+  AND updated_at <= now() - make_interval(secs => %s)
+ORDER BY created_at DESC
+LIMIT %s
+"""
+
+# Conditional on the row still being unresolved: two operators answering the
+# same question must not overwrite one another, and neither may overwrite the
+# outcome the call itself recorded.
+_RESOLVE = """
+UPDATE tool_invocations
+SET status = %s, result = %s, error = %s, updated_at = now()
+WHERE key = %s AND status IN ('in_flight', 'unknown')
+RETURNING run_id, tool, tenant_id
+"""
+
 # ``updated_at`` is not indexed — deliberately: every completion rewrites it,
 # and an index on it would turn each of those updates non-HOT. ``created_at``
 # is indexed (009) and is never later than ``updated_at`` (a row is created,
@@ -109,6 +167,25 @@ DELETE FROM tool_invocations WHERE key IN (
     LIMIT %s
 )
 """
+
+# The same while something is under a destruction hold (the other three values are
+# its keys). A row names no person, only a run: where its tenant has a hold, it goes
+# only if its run is still there to say whose it is, and is not held. Apart from
+# ``_PURGE`` because a deployment can keep this ledger and its runs elsewhere.
+# What is spliced in is a constant.
+_PURGE_UNDER_HOLD = f"""
+DELETE FROM tool_invocations WHERE key IN (
+    SELECT key FROM tool_invocations AS t
+    WHERE status = 'completed'
+      AND created_at < now() - make_interval(secs => %s)
+      AND updated_at < now() - make_interval(secs => %s)
+      AND (NOT (tenant_id || chr(31) = ANY(%s)) OR EXISTS (
+          SELECT 1 FROM agent_checkpoints AS c
+          WHERE c.run_id = t.run_id AND c.tenant_id = t.tenant_id
+            AND {RUN_IS_NOT_HELD}))
+    LIMIT %s
+)
+"""  # noqa: S608  # nosec B608 - constants only
 
 
 def _decode_result(raw: Any) -> Any:
@@ -131,15 +208,18 @@ class PostgresToolLedger:
 
     Args:
         tenant_id: Rows are written under this tenant; ``None`` resolves the
-            ambient tenant per call via :func:`baselith.core.context.get_current_tenant_id`,
-            which is what a request-scoped agent loop wants.
+            ambient tenant per call, which is what a request-scoped agent loop
+            wants. A run started outside a request (a script, the CLI) belongs to
+            ``default``, as its checkpoint does: raising here instead left such a
+            run with no ledger at all. Under ``DB_RLS_ENABLED`` an unbound call is
+            still refused, by the connection.
     """
 
     def __init__(self, tenant_id: str | None = None) -> None:
         self._tenant_id = tenant_id
 
     def _tenant(self) -> str:
-        return self._tenant_id or get_current_tenant_id()
+        return self._tenant_id or get_tenant_or_default()
 
     async def lookup(self, key: str) -> ToolOutcome | None:
         """The recorded outcome for ``key``, or ``None`` when unseen."""
@@ -189,22 +269,96 @@ class PostgresToolLedger:
         async with get_async_cursor() as cur:
             await cur.execute(_FAIL, (error, key))
 
-    async def purge_completed_before(self, max_age_seconds: float) -> int:
+    async def mark_unknown(self, key: str, reason: str) -> None:
+        """Record that the call's answer was lost; a recorded outcome stands."""
+        async with get_async_cursor() as cur:
+            await cur.execute(_MARK_UNKNOWN, (reason, key))
+
+    async def list_unresolved(
+        self,
+        *,
+        run_id: str | None = None,
+        statuses: Sequence[str] = UNRESOLVED_STATUSES,
+        min_age_seconds: float = 0.0,
+        limit: int = 50,
+    ) -> list[UnresolvedCall]:
+        """Calls nobody knows the outcome of, newest first.
+
+        Args:
+            run_id: Only this run's calls, those made in its inner scopes (a
+                crew task, a workflow node) included.
+            statuses: ``in_flight``, ``unknown`` or both.
+            min_age_seconds: Leave out rows touched more recently: an
+                ``in_flight`` row a few seconds old is most likely a call that
+                is simply running.
+            limit: Most rows to return.
+        """
+        pattern = None if run_id is None else f"{_escape_like(run_id)}/%"
+        async with get_async_cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                _LIST_UNRESOLVED,
+                (
+                    list(statuses),
+                    run_id,
+                    run_id,
+                    pattern,
+                    max(0.0, min_age_seconds),
+                    max(1, limit),
+                ),
+            )
+            rows = await cur.fetchall()
+        return [UnresolvedCall(**row) for row in rows]
+
+    async def resolve(
+        self, key: str, *, happened: bool, result: Any = None, note: str = ""
+    ) -> UnresolvedCall | None:
+        """Record what a person found out about an unresolved call.
+
+        Args:
+            key: The row's key, from :meth:`list_unresolved`.
+            happened: ``True`` closes the call as completed: a later attempt gets
+                ``result`` instead of running it. ``False`` marks it failed, and a
+                later attempt may run it.
+            result: What a replay of the call should return.
+            note: Why, kept on the row.
+
+        Returns:
+            The call that was resolved, or ``None`` when no unresolved row has
+            this key (resolved already, or finished on its own).
+        """
+        status = "completed" if happened else "failed"
+        payload = json.dumps(result, default=str) if happened else None
+        async with get_async_cursor(row_factory=dict_row) as cur:
+            await cur.execute(_RESOLVE, (status, payload, note or None, key))
+            row = await cur.fetchone()
+        return None if row is None else UnresolvedCall(key=key, status=status, **row)
+
+    async def purge_completed_before(
+        self, max_age_seconds: float, *, held: Sequence[str] = ()
+    ) -> int:
         """Drop completed rows older than ``max_age_seconds``.
 
-        ``in_flight`` and ``failed`` rows are kept regardless of age: the first
-        is an unresolved question an operator should see, the second is the
-        record that a retry is permitted.
+        ``in_flight``, ``unknown`` and ``failed`` rows are kept regardless of
+        age: the first two are an unresolved question an operator should see,
+        the last is the record that a retry is permitted.
 
         Args:
             max_age_seconds: Retention window; should exceed the longest
                 redelivery window of the task queue in front of the loop.
+            held: The keys under a destruction hold
+                (:func:`~baselith.core.privacy.holds.held_keys`), whose rows are
+                kept.
 
         Returns:
             Number of rows deleted.
         """
+        params: tuple[Any, ...] = (max_age_seconds, max_age_seconds)
+        if held:
+            params += (list(held),) * 3
         deleted = await delete_in_batches(
-            _PURGE, (max_age_seconds, max_age_seconds), cursor_factory=get_async_cursor
+            _PURGE_UNDER_HOLD if held else _PURGE,
+            params,
+            cursor_factory=get_async_cursor,
         )
         if deleted:
             logger.info(f"tool ledger purged {deleted} completed rows")

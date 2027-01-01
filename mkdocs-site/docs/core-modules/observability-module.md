@@ -636,6 +636,7 @@ OTel Gen AI semantic conventions (`gen_ai_client_*`). All are defined in
 | `mas_memory_writes_dropped_total` | Counter   | Post-response memory writes dropped because the background backlog (1024) was full |
 | `mas_usage_sink_failures_total`   | Counter   | Billed-turn reports a registered usage sink failed to accept, labelled `sink` (a lost ledger write) |
 | `mas_privacy_retention_sweeps_total` | Counter | Retention sweeps by `outcome`: `ok`, `failed` (a provider raised, expired data may remain) or `error` (the sweep itself raised); alert on anything but `ok` |
+| `mas_recovery_resume_exhausted_total` | Counter | Runs crash recovery closed as failed because they were resumed as often as allowed without completing a step; each one probably took a process down every time, so alert on any increase |
 
 This is a representative subset — see `metrics.py` for the full set
 (indexing runs, feedback, guardrails, online evaluation, HTTP RED, etc.).

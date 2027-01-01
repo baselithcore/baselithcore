@@ -23,6 +23,7 @@ from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 from baselith.core.observability.logging import get_logger
+from baselith.core.resilience.dependency_timeout import restart_dependency_timeout
 from baselith.core.services.llm.cost_control import estimate_tokens
 from baselith.core.services.llm.exceptions import LLMProviderError
 from baselith.core.services.llm.providers._openai_responses_result import (
@@ -92,6 +93,7 @@ async def stream_text(
     final: Any = None
     try:
         async for event in stream:
+            restart_dependency_timeout()
             kind = getattr(event, "type", None)
             if kind == "response.output_text.delta":
                 chunk = str(getattr(event, "delta", "") or "")

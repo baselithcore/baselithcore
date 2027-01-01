@@ -27,6 +27,7 @@ from baselith.core.services.llm.model_capabilities import (
     clamp_effort,
     default_max_tokens,
 )
+from baselith.core.services.llm.providers._unsupported import report_unsupported
 from baselith.core.services.llm.thinking import resolve_thinking
 from baselith.core.services.llm.tool_calling import ToolChoice
 
@@ -95,7 +96,7 @@ def sampling_kwargs(model: str, kwargs: dict[str, Any]) -> dict[str, Any]:
 
     Only parameters the caller passed explicitly are considered — an injected
     default would override the model's own tuning for every caller that never
-    asked for one — and they are dropped (with a debug line) on families that
+    asked for one — and they are left out (with a warning) on families that
     reject them, because sending one fails the whole request.
 
     Args:
@@ -105,20 +106,13 @@ def sampling_kwargs(model: str, kwargs: dict[str, Any]) -> dict[str, Any]:
     Returns:
         dict: The subset to include in the request.
     """
-    allowed = capabilities_for(model).supports_sampling_params
-    out: dict[str, Any] = {}
-    for name in SAMPLING_PARAMS:
-        value = kwargs.get(name)
-        if value is None:
-            continue
-        if not allowed:
-            logger.debug(
-                "anthropic_sampling_param_dropped",
-                extra={"model": model, "param": name},
-            )
-            continue
-        out[name] = value
-    return out
+    asked = {
+        name: kwargs[name] for name in SAMPLING_PARAMS if kwargs.get(name) is not None
+    }
+    if capabilities_for(model).supports_sampling_params:
+        return asked
+    report_unsupported("anthropic", model, asked)
+    return {}
 
 
 def build_request_kwargs(
@@ -140,6 +134,8 @@ def build_request_kwargs(
         dict: Request fragment to merge into the ``messages.create`` call.
     """
     request: dict[str, Any] = sampling_kwargs(model, kwargs)
+    if kwargs.get("seed") is not None:
+        report_unsupported("anthropic", model, ["seed"])
     plan = resolve_thinking(
         effort=kwargs.get("effort"),
         thinking_budget=kwargs.get("thinking_budget"),

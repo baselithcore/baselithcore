@@ -175,10 +175,13 @@ constraint parser (`baselith/core/plugins/version.py`): a full `MAJOR.MINOR.PATC
 single operator (`==`, `!=`, `>`, `>=`, `<`, `<=`, `^`, `~`). `plugin_dependencies` is a
 **mapping** of plugin name → constraint, not a list.
 
-These constraints are evaluated when the plugin loads, not at install time, and the gate
-is **fail-closed**: an unsatisfied constraint skips the plugin
-(`baselith/core/plugins/load_gates.py`). `BASELITH_ENFORCE_PLUGIN_COMPAT=false` is the explicit
-downgrade back to warn-only, for booting while a manifest is corrected. Because
+These constraints are evaluated when the plugin loads, not at install time
+(`baselith/core/plugins/load_gates.py`). An unsatisfied `plugin_dependencies` entry refuses the
+plugin. A core bound that excludes the running core is a warning on a running host until a
+later release; `BASELITH_PLUGIN_LOAD_GATES=enforce` refuses the plugin already, and
+`BASELITH_ENFORCE_PLUGIN_COMPAT=false` keeps it a warning, for booting while a manifest is
+corrected (see
+[Load-time Admission Gates](../core-modules/plugins.md#load-time-admission-gates)). Because
 `plugin_dependencies` are part of the check, disabling a plugin also skips anything that
 depends on it.
 

@@ -21,6 +21,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Final
 
 from baselith.core.observability.logging import get_logger
+from baselith.core.orchestration.tool_effects import EffectState, effect_of_failure
 from baselith.core.orchestration.tool_output import (
     escape_untrusted_markers,
     sanitize_tool_output,
@@ -29,16 +30,17 @@ from baselith.core.orchestration.tool_output import (
 )
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
-    from baselith.core.orchestration.idempotency import ToolLedger
+    from baselith.core.reasoning.react_types import ToolDefinition
 
 logger = get_logger(__name__)
 
 __all__ = [
     "MAX_FAILURE_CHARS",
+    "ToolObservation",
     "control_flow_errors",
     "failure_fragment",
     "failure_observation",
-    "release_claim",
+    "lost_answer",
 ]
 
 #: Longest tool-authored failure text kept (characters, before the cut marker).
@@ -87,6 +89,31 @@ def failure_observation(name: str, exc: Exception) -> str:
     )
 
 
+def lost_answer(tool: ToolDefinition, exc: BaseException) -> bool:
+    """Whether ``exc`` leaves the effect of a call to ``tool`` unknown.
+
+    Never for a tool that may be repeated: for a read there is no effect to
+    wonder about, and an ``idempotent`` tool can simply be called again.
+    """
+    return not tool.may_repeat and effect_of_failure(exc) == "unknown"
+
+
+class ToolObservation(str):
+    """An observation that also says what is known about the call's effect.
+
+    The text alone cannot: a payment that was refused and one whose answer was
+    lost are both an ``Error ...`` line to the model. Plain text everywhere it is
+    shown or stored; only the ledger half of the executor reads ``effect``.
+    """
+
+    effect: EffectState
+
+    def __new__(cls, text: str, effect: EffectState) -> ToolObservation:
+        observation = super().__new__(cls, text)
+        observation.effect = effect
+        return observation
+
+
 def control_flow_errors() -> tuple[type[BaseException], ...]:
     """The exceptions that steer a run, which a tool body must never absorb.
 
@@ -114,23 +141,3 @@ def control_flow_errors() -> tuple[type[BaseException], ...]:
     from baselith.core.orchestration.limits import BudgetExceededError
 
     return (ApprovalPendingError, BudgetExceededError, CheckpointConflictError)
-
-
-async def release_claim(ledger: ToolLedger, key: str, cause: BaseException) -> None:
-    """Free the ledger claim of a call that run control cut short.
-
-    The effect did not land, and the run will be resumed: leaving the claim
-    ``in_flight`` would make the resume read its own interrupted call as one
-    some other executor is still running, and refuse it. Best effort -- a
-    ledger that cannot be written must not replace the exception the caller is
-    about to see.
-
-    Args:
-        ledger: The ledger that holds the claim.
-        key: The claim's key.
-        cause: The control-flow exception that interrupted the call.
-    """
-    try:
-        await ledger.fail(key, f"interrupted: {type(cause).__name__}")
-    except Exception as exc:
-        logger.warning(f"tool ledger could not release an interrupted call: {exc}")

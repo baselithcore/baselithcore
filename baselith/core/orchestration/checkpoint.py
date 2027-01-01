@@ -55,7 +55,7 @@ from baselith.core.orchestration.checkpoint_errors import (
 )
 from baselith.core.orchestration.checkpoint_gates import ApprovalGateMixin
 from baselith.core.orchestration.checkpoint_lease import LeaseHolder
-from baselith.core.orchestration.checkpoint_scope import ScopeHost
+from baselith.core.orchestration.checkpoint_scope import ScopeHost, executing_step
 
 if TYPE_CHECKING:  # re-exported below through the module __getattr__ shim
     from baselith.core.orchestration.checkpoint_approvals import (
@@ -72,8 +72,9 @@ STATUS_RUNNING = "running"
 STATUS_COMPLETED = "completed"
 STATUS_FAILED = "failed"
 STATUS_AWAITING_APPROVAL = "awaiting_approval"
+STATUS_NOT_STARTED = "not_started"  # a fork, until someone resumes it by id
 
-# States a run can be resumed from (crash recovery + human-in-the-loop pause).
+# States a run is live in: what ``list_resumable`` returns (no ``not_started``).
 RESUMABLE_STATUSES = (STATUS_RUNNING, STATUS_AWAITING_APPROVAL)
 
 #: Default bound on :meth:`CheckpointStore.list_resumable`. A crash that leaves
@@ -99,7 +100,7 @@ class Checkpoint:
         query: The user query that started the run.
         intent: Classified intent (restored on resume so classification isn't
             re-run).
-        status: ``running`` | ``completed`` | ``failed``.
+        status: One of the ``STATUS_*`` lifecycle states above.
         step: Highest replay cursor reached (progress indicator).
         budget: ``LoopBudgetSnapshot`` as a dict, refreshed on every step
             save; restored so caps continue across resume rather than
@@ -118,6 +119,8 @@ class Checkpoint:
         lease_expires_at: Unix time the owner's lease runs out.
         version: Compare-and-swap counter: a save succeeds only while the
             stored version still equals this one.
+        resume_attempts: Times crash recovery re-entered the run since its
+            last completed step (see :mod:`baselith.core.orchestration.recovery_attempts`).
         created_at / updated_at: Unix timestamps.
     """
 
@@ -138,6 +141,7 @@ class Checkpoint:
     owner: str | None = None
     lease_expires_at: float | None = None
     version: int = 0
+    resume_attempts: int = 0
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
 
@@ -164,6 +168,7 @@ class Checkpoint:
             "inputs": self.inputs,
             "owner": self.owner,
             "lease_expires_at": self.lease_expires_at,
+            "resume_attempts": self.resume_attempts,
         }
 
     def head_dict(self) -> dict[str, Any]:
@@ -201,6 +206,7 @@ _CHECKPOINT_FIELDS = {
     "owner",
     "lease_expires_at",
     "version",
+    "resume_attempts",
     "created_at",
     "updated_at",
 }
@@ -270,6 +276,8 @@ class CheckpointManager(ApprovalGateMixin, LeaseHolder, ScopeHost):
         self.checkpoint = checkpoint
         self.budget = budget
         self._init_lease(owner, lease_seconds)
+        #: This pass has ended; whatever still runs is no longer part of the run.
+        self.finished = False
         # Replay cursor for the *current* pass: trajectory order, and the
         # legacy positional key. Reset to 0 each pass.
         self._cursor = 0
@@ -373,17 +381,25 @@ class CheckpointManager(ApprovalGateMixin, LeaseHolder, ScopeHost):
             )
             return recorded["result"]
 
+        if self.finished:
+            return await fn()
         # Fence the side effect: an attempt that lost its lease must not run it.
         await self.ensure_lease()
         # The tool span attributes the call to whichever agent is running, so a
         # topology view can draw agent-to-tool edges. Replayed steps get no
         # span: nothing executed, and a zero-duration bar would misreport the
         # run's real cost.
-        with tool_span(tool_name, attributes={"baselith.step.cursor": cursor}):
+        with (
+            tool_span(tool_name, attributes={"baselith.step.cursor": cursor}),
+            executing_step(self, key),
+        ):
             result = await fn()
         publish_run_event(
             self.run_id, EventType.TOOL_RESULT, {**step_meta, "replayed": False}
         )
+        if self.finished:
+            # Work the handler left running: recording it would reopen the run.
+            return result
         stored_args = args if persisted_args is None else persisted_args
         entry = {
             "tool_name": tool_name,
@@ -402,6 +418,7 @@ class CheckpointManager(ApprovalGateMixin, LeaseHolder, ScopeHost):
         self.checkpoint.trajectory.append(trajectory_entry)
         self.checkpoint.step = max(self.checkpoint.step, cursor + 1)
         self.checkpoint.status = STATUS_RUNNING
+        self.checkpoint.resume_attempts = 0  # the run advanced
         self._sync_budget()
         self.extend_local_lease()
         # Incremental when the store supports it; serialised either way, so
@@ -423,6 +440,7 @@ class CheckpointManager(ApprovalGateMixin, LeaseHolder, ScopeHost):
 
     async def complete(self, answer: Any | None = None) -> None:
         """Mark the run completed and persist the final state."""
+        self.finished = True
         self.checkpoint.status = STATUS_COMPLETED
         self.checkpoint.answer = answer
         self._sync_budget()
@@ -430,6 +448,7 @@ class CheckpointManager(ApprovalGateMixin, LeaseHolder, ScopeHost):
 
     async def fail(self, error: str) -> None:
         """Mark the run failed and persist, so it can be inspected or resumed."""
+        self.finished = True
         self.checkpoint.status = STATUS_FAILED
         self.checkpoint.error = error
         self._sync_budget()
@@ -466,6 +485,7 @@ __all__ = [
     "STATUS_AWAITING_APPROVAL",
     "STATUS_COMPLETED",
     "STATUS_FAILED",
+    "STATUS_NOT_STARTED",
     "STATUS_RUNNING",
     "ApprovalPrincipal",
     "Checkpoint",

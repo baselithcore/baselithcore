@@ -60,6 +60,7 @@ class RunState:
         checkpoint: The whole checkpoint, only when the projection had to load it
             (a store without ``run_states``); the sweeps then reuse it instead of
             loading the run a second time. ``None`` from a store that projects.
+        resume_attempts: Times recovery re-entered it since its last step.
     """
 
     run_id: str
@@ -71,6 +72,7 @@ class RunState:
     loop_progress_at: float
     yielded: bool
     checkpoint: Any = field(default=None, compare=False, repr=False)
+    resume_attempts: int = 0
 
     @property
     def last_progress_at(self) -> float:
@@ -103,6 +105,7 @@ def state_from_checkpoint(checkpoint: Any) -> RunState:
         updated_at=_number(getattr(checkpoint, "updated_at", 0.0)),
         loop_progress_at=_number(plugin_data.get(_PROGRESS_KEY)),
         yielded=bool(plugin_data.get(YIELDED_KEY)),
+        resume_attempts=int(getattr(checkpoint, "resume_attempts", 0) or 0),
         checkpoint=checkpoint,
     )
 
@@ -126,6 +129,7 @@ def state_from_row(row: Mapping[str, Any], *, now: float | None = None) -> RunSt
         updated_at=_number(row.get("doc_updated_at")),
         loop_progress_at=_number(row.get("loop_progress")),
         yielded=bool(row.get("yielded")),
+        resume_attempts=int(row.get("resume_attempts") or 0),
     )
 
 

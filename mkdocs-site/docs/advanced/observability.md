@@ -462,7 +462,9 @@ The `route` label is the matched **path template** (e.g.
 `/api/plugins/{plugin_name}`), taken from the matched route's compiled
 `path_format` (FastAPI injects `scope["route"]`) — never the raw URL — so
 per-id paths collapse to one series; plain Starlette routes without
-`scope["route"]` fall back to a reconstruction from `scope["path_params"]`. Unmatched requests (404
+`scope["route"]` fall back to a reconstruction from `scope["path_params"]`. Below a
+mount (a plugin's static files or SPA) the label is the mount path and a
+placeholder, `/<plugin>/{path}`, whatever was requested. Unmatched requests (404
 scans) bucket under `__unmatched__` and unusual verbs under `OTHER`, keeping
 cardinality bounded regardless of traffic. The `/metrics` and `/static` paths
 are excluded. These series feed the availability/latency SLO recording +
@@ -567,7 +569,7 @@ For production systems, real-time error tracking is essential to capture unhandl
 While logs capture "what happened", Sentry provides:
 
 - **Automatic Grouping**: Identical errors are grouped to reduce noise.
-- **Breadcrumbs**: A timeline of events leading up to an error (including previous logs).
+- **Breadcrumbs**: A timeline of events leading up to an error (which logger or service, at what level, when).
 - **Environment Context**: Browser, OS, and server version information.
 - **Performance Monitoring**: Distributed tracing integrated with error reports.
 
@@ -589,18 +591,42 @@ SENTRY_TRACES_SAMPLE_RATE=0.1
 # around one core, and it answers a question you only ask during an
 # investigation. Raise it for the investigation, then put it back.
 SENTRY_PROFILES_SAMPLE_RATE=0.0
+# Send the text of errors, logs and extras, masked. See "What an event holds".
+SENTRY_SEND_CONTENT=false
 ```
 
-sentry-sdk 2 and 3 are both supported. The SDK is initialized without personal
-data (`send_default_pii=False` on 2, the equivalent `data_collection` switches on
-3: no user identity, cookies, query data, job arguments or model inputs and
-outputs) and with a `before_send` scrubber that redacts sensitive request headers (`Authorization`, `Cookie`,
-`X-API-Key`, …) and any keys whose name contains a credential keyword
-(`password`, `pwd`, `token`, `secret`, `api_key`, `private_key`, `jwt`,
-`session`, …) from request payloads, contexts, extras, and exception frame
-variables before transmission. It reads the same keyword list as log masking
-(see [Log masking](../core-modules/observability-module.md#log-masking)), so a
-name masked in the logs is masked in Sentry too.
+sentry-sdk 2 and 3 are both supported.
+
+#### What an event holds
+
+An agent's variables, messages and errors are made of what people asked it, what
+it read and what it answered. None of that is a credential, so no list of names
+finds it. By default an event therefore says **where** something failed, never what
+was being handled:
+
+| Sent | Not sent |
+| --- | --- |
+| The exception class, and every frame: file, function, line and source lines | The exception's message, and the values of local variables |
+| The logger, file and line of a log record, and its level | Its text |
+| Breadcrumbs: category, level, time, HTTP method and status | Their message, URLs, queries |
+| The method and route of the request, and headers such as `User-Agent` | URL, query string, cookies, body, every other header |
+| Spans: operation, timing, status, database system | Their description, SQL, cache keys, prompts and answers |
+| Numbers and booleans passed as `extra`; your tags, masked | Text passed as `extra`, contexts you set, the user |
+
+Text that is withheld reads `[WITHHELD]`. The full message of an error is in the
+application log, under the same time and trace id.
+
+`SENTRY_SEND_CONTENT=true` sends the text too: exception messages, log lines, local
+variables, breadcrumbs, URLs, extras and contexts, after the same masking as the
+logs. Credentials and e-mail addresses are masked, and everything else people typed
+is sent. Turn it on only if your agreement with Sentry (or your own Sentry server)
+covers that content. A local variable whose name contains `header` is replaced
+whole, because whoever runs a model gateway chooses the names of its headers.
+Request bodies are not sent in either mode.
+
+Masking reads the same keyword list as log masking (see
+[Log masking](../core-modules/observability-module.md#log-masking)), so a name
+masked in the logs is masked in Sentry too.
 
 On sentry-sdk 3, `SENTRY_PROFILES_SAMPLE_RATE` is drawn once per process instead
 of once per transaction: with `0.1`, one worker process in ten profiles all of its
@@ -611,14 +637,6 @@ Google Gen AI, Cohere, Hugging Face, LangChain, LangGraph, Pydantic AI) are not
 enabled: turning one on imports the SDK it patches, about 90 MiB on a deployment
 that uses neither OpenAI nor Anthropic. Model calls are traced by the framework's
 own telemetry.
-
-In frame variables one rule is added: a local whose name contains `header`
-(`headers`, `extra_headers`, `auth_header`, …) is replaced whole. The headers a
-request to a model gateway carries are named by whoever runs the gateway, so a
-header's name says nothing about whether its value is a credential, and the frame
-that builds a provider request is the one an upstream failure captures. The
-headers of the inbound request are not affected: they are still scrubbed name by
-name and stay readable.
 
 ### Advanced Usage
 
@@ -873,17 +891,25 @@ Recording rules expose the SLIs (`slo:http_error_ratio:rate5m/30m/1h/6h`,
 - `LatencyBudgetBurnFast` — fast burn of the 1s latency budget.
 - `HighApiLatencyP99` — P99 > 4s for 5m.
 
+Each burn alert also wants more than two failed (or slow) requests in its long
+window: on a quiet service a single one is a large share of the traffic. There is
+no minimum on the traffic itself, so an outage that only a few requests meet still
+pages. With no traffic both ratios are 0.
+
 Validate after edits with `promtool check rules deploy/prometheus/slo-rules.yml`.
+`deploy/prometheus/tests/http-rules.test.yml` runs these rules and the Helm
+chart's over idle, low and high traffic; its header has the command, and
+`tests/unit/test_prometheus_rules.py` runs it wherever `promtool` is installed.
 
 The shipped rules (`deploy/prometheus/alert-rules.yml`, group
 `baselith-core-alerts`):
 
 | Alert | Condition | For | Severity |
 |---|---|---|---|
-| `HighErrorRate` | 5xx share of `http_requests_total` > 5% | 2m | critical |
+| `HighErrorRate` | 5xx share of `http_requests_total` > 5%, and more than two 5xx in 5 minutes | 2m | critical |
 | `HighApiLatency` | p95 of `http_request_duration_seconds` > 2s | 2m | warning |
 | `HighCpuUsage` | `process_cpu_seconds_total` rate > 80% | 5m | warning |
-| `HighMemoryUsage` | resident / virtual memory > 85% | 5m | warning |
+| `HighMemoryUsage` | resident memory > 85% of the `api` container limit in `compose.prod.yaml` (1 GiB) | 5m | warning |
 
 A second group, `baselith-core-quality`, pages on answer quality — see
 [Alerting on answer quality](#alerting-on-answer-quality).
@@ -893,12 +919,16 @@ groups:
   - name: baselith-core-alerts
     rules:
       - alert: HighErrorRate
-        expr: rate(http_requests_total{status=~"5.."}[5m]) / rate(http_requests_total[5m]) > 0.05
+        expr: |
+          sum(rate(http_requests_total{status=~"5.."}[5m]))
+          / sum(rate(http_requests_total[5m])) > 0.05
+          and
+          sum(increase(http_requests_total{status=~"5.."}[5m])) > 2
         for: 2m
         labels:
           severity: critical
         annotations:
-          summary: "High HTTP error rate on {{ $labels.instance }}"
+          summary: "High HTTP error rate"
 
       - alert: HighApiLatency
         expr: histogram_quantile(0.95, sum(rate(http_request_duration_seconds_bucket[5m])) by (le)) > 2.0

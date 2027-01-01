@@ -25,7 +25,13 @@ Three ways out of the handler, three different obligations:
   is stale: nothing is written — a ``fail()`` would clobber the newer state —
   and the caller gets an error result.
 * **Anything else** — mark the checkpoint failed but keep it, so the run stays
-  resumable and its completed tool steps replay instead of re-executing.
+  resumable and its completed tool steps replay instead of re-executing. A
+  handler that *returned* an error result failed just the same
+  (:func:`record_failed_result`): recorded as completed, its error text would
+  be replayed to the next attempt as the answer.
+
+Every error result carries an ``error_code``
+(:mod:`baselith.core.orchestration.run_failure`).
 
 Split from :mod:`baselith.core.orchestration.mixins.execution` for the module size cap.
 """
@@ -42,6 +48,14 @@ from baselith.core.orchestration.checkpoint_lease import YIELDED_KEY
 from baselith.core.orchestration.checkpoint_scope import save_checkpoint
 from baselith.core.orchestration.limits import BudgetExceededError
 from baselith.core.orchestration.run_events import EventType, publish_run_event
+from baselith.core.orchestration.run_failure import (
+    BUDGET_EXCEEDED,
+    ERROR_CODE_KEY,
+    RUN_FAILED,
+    failure_code,
+    failure_reason,
+    result_error_code,
+)
 
 try:
     from baselith.core.events import EventNames, get_event_bus
@@ -54,14 +68,18 @@ logger = get_logger(__name__)
 
 #: What an operator-cancelled run tells its caller.
 CANCELLED_RESPONSE = "Run cancelled."
+#: Answer to a cap breach whose exception text names the configured thresholds.
+BUDGET_RESPONSE = "Request aborted: request budget exceeded"
 
 __all__ = [
+    "BUDGET_RESPONSE",
     "CANCELLED_RESPONSE",
     "cancelled_result",
     "handle_budget_exceeded",
     "handle_cancellation",
     "handle_checkpoint_conflict",
     "handle_handler_error",
+    "record_failed_result",
 ]
 
 
@@ -91,6 +109,7 @@ async def handle_budget_exceeded(
         "response": f"Request aborted: {exc.reason}",
         "intent": intent,
         "error": True,
+        ERROR_CODE_KEY: BUDGET_EXCEEDED,
         "budget_exceeded": exc.reason,
         "budget": exc.snapshot.__dict__,
     }
@@ -152,6 +171,7 @@ def cancelled_result(intent: str | None, run_id: str | None) -> dict[str, Any]:
         "response": CANCELLED_RESPONSE,
         "intent": intent,
         "error": True,
+        ERROR_CODE_KEY: RUN_FAILED,
         "cancelled": True,
         "run_id": run_id,
     }
@@ -187,8 +207,32 @@ def handle_checkpoint_conflict(
         "response": "Request stopped: this run is being executed elsewhere.",
         "intent": intent,
         "error": True,
+        ERROR_CODE_KEY: RUN_FAILED,
         "checkpoint_conflict": True,
     }
+
+
+async def record_failed_result(
+    result: dict[str, Any], checkpoint_mgr: Any | None, events_run_id: str | None
+) -> dict[str, Any]:
+    """End a run whose handler returned an error result: failed, not completed."""
+    result.setdefault(ERROR_CODE_KEY, result_error_code(result))
+    reason = failure_reason(result)
+    logger.warning(
+        "run_failed",
+        extra={
+            "intent": result.get("intent"),
+            "run_id": events_run_id,
+            "error_code": result[ERROR_CODE_KEY],
+        },
+    )
+    if checkpoint_mgr is not None:
+        try:
+            await checkpoint_mgr.fail(reason)
+        except Exception as cp_err:
+            logger.warning(f"Failed to persist checkpoint failure: {cp_err}")
+    publish_run_event(events_run_id, EventType.ERROR, {"error": reason})
+    return result
 
 
 async def handle_handler_error(
@@ -200,11 +244,12 @@ async def handle_handler_error(
 ) -> dict[str, Any]:
     """Fail the checkpoint, emit the failure event, return the error result."""
     logger.error(f"Handler error for intent {intent}: {exc}")
+    code = failure_code(exc)
     # Mark failed but keep the checkpoint — a resumable run survives the crash
     # and completed steps replay instead of re-executing.
     if checkpoint_mgr is not None:
         try:
-            await checkpoint_mgr.fail(str(exc))
+            await checkpoint_mgr.fail(f"{code}: {exc}")
         except Exception as cp_err:
             logger.warning(f"Failed to persist checkpoint failure: {cp_err}")
 
@@ -224,9 +269,11 @@ async def handle_handler_error(
         except Exception as e_emit:
             logger.warning(f"Failed to emit failure event: {e_emit}")
 
-    publish_run_event(events_run_id, EventType.ERROR, {"error": str(exc)})
+    publish_run_event(events_run_id, EventType.ERROR, {"error": f"{code}: {exc}"})
+    budget = code == BUDGET_EXCEEDED
     return {
-        "response": f"Error processing request: {exc!s}",
+        "response": BUDGET_RESPONSE if budget else f"Error processing request: {exc!s}",
         "intent": intent,
         "error": True,
+        ERROR_CODE_KEY: code,
     }

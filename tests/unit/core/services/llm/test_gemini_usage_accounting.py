@@ -223,9 +223,10 @@ class TestGenerateStream:
             p async for p in provider.generate_stream("hi", MODEL, usage_sink=sink)
         ]
 
-        assert [text for text, _ in pieces] == ["a", "b"]
+        # The last chunk has no text and the billed figure: it is passed on too.
+        assert [text for text, _ in pieces] == ["a", "b", ""]
         # The running count is the cumulative figure, the first chunk's included.
-        assert [tokens for _, tokens in pieces] == [1001, 1040]
+        assert [tokens for _, tokens in pieces] == [1001, 1040, 1500]
         assert sink == [
             Usage(input_tokens=600, output_tokens=500, cache_read_tokens=400)
         ]

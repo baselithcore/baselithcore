@@ -238,7 +238,7 @@ def cmd_migrate(json_output: bool = False) -> int:
         console.print(result.stderr.rstrip(), style="red")
 
     if result.returncode == 0:
-        print_success("Database migrations applied.")
+        print_success("No database migration left to apply.")
     else:
         print_error("Database migrations failed", f"Exit code {result.returncode}")
     return result.returncode

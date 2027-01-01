@@ -3,19 +3,16 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 from typing import Any
 
 from baselith.core.observability.logging import get_logger
-from baselith.core.plugins.init_scope import plugin_init_scope
 
+from ._enable import ConfigProvider, EnableMixin
 from ._hotreload_deps import (
     build_dependency_graph,
-    check_dependencies,
     find_dependent_plugins,
     sort_names_by_dependencies,
 )
-from .interface import Plugin
 from .lifecycle import PluginLifecycleManager, PluginState
 from .lifecycle_events import emit_lifecycle_event
 from .loader import PluginLoader
@@ -25,7 +22,7 @@ from .registry import PluginRegistry
 logger = get_logger(__name__)
 
 
-class HotReloadController:
+class HotReloadController(EnableMixin):
     """
     Manages runtime plugin enable/disable/reload without server restart.
 
@@ -33,6 +30,10 @@ class HotReloadController:
     - Hot-reload individual plugins
     - Safe enable/disable with dependency checking
     - Resource cleanup on unload
+
+    A plugin's HTTP routes are mounted once per process: after a reload they
+    still run the code they were mounted with, which the management API reports
+    as ``restart_required``.
 
     A reload is **not** transactional. The outgoing generation is disabled,
     unloaded and its modules purged *before* the new one is enabled, so a
@@ -65,6 +66,7 @@ class HotReloadController:
         # Set via set_backstage_exporter() after construction.
         self._backstage_exporter: Any = None
         self._runtime_activation_hook: Any = None
+        self._config_provider: ConfigProvider | None = None
 
     def set_backstage_exporter(self, exporter: Any) -> None:
         """
@@ -80,6 +82,15 @@ class HotReloadController:
     def set_runtime_activation_hook(self, hook: Any) -> None:
         """Register an app-specific callback executed after a plugin is enabled."""
         self._runtime_activation_hook = hook
+
+    def set_config_provider(self, provider: ConfigProvider) -> None:
+        """Register where a plugin's configuration comes from.
+
+        Args:
+            provider: Called with the plugin's manifest name and directory name
+                when ``enable`` or ``reload`` was given no configuration.
+        """
+        self._config_provider = provider
 
     def resolve_plugin_name(self, plugin_name: str) -> str:
         """Map a caller-supplied plugin name onto its canonical manifest name.
@@ -110,109 +121,6 @@ class HotReloadController:
             return plugin_name
         discovery = self.loader.resource_analyzer.discover_plugin(plugin_dir)
         return discovery.name if discovery else plugin_name
-
-    async def _do_enable(
-        self, plugin_name: str, config: dict[str, Any] | None = None
-    ) -> bool:
-        """
-        Inner enable logic — must be called with ``_reload_lock`` already held.
-        """
-        plugin_name = self.resolve_plugin_name(plugin_name)
-        state = self.lifecycle.get_state(plugin_name)
-
-        if state == PluginState.ACTIVE:
-            logger.info(f"Plugin {plugin_name} is already active")
-            return True
-
-        if state not in (
-            PluginState.DISCOVERED,
-            PluginState.DISABLED,
-            PluginState.FAILED,
-            PluginState.LOADED,
-            None,
-        ):
-            logger.error(f"Cannot enable plugin {plugin_name} in state {state}")
-            return False
-
-        start_time = self._metrics.record_load_start(plugin_name)
-        lifecycle_name = plugin_name
-
-        try:
-            existing_instance = self.lifecycle.get_plugin_instance(plugin_name)
-            needs_load = state in (PluginState.DISCOVERED, None) or (
-                state == PluginState.FAILED and existing_instance is None
-            )
-            plugin = existing_instance
-            if needs_load:
-                try:
-                    plugin_dir = self.loader.resolve_plugin_dir(plugin_name)
-                except FileNotFoundError:
-                    logger.error("Plugin directory not found for %s", plugin_name)
-                    return False
-
-                plugin = await self.loader.load_plugin(
-                    plugin_dir, config=config, initialize=False
-                )
-                if not plugin:
-                    await self.lifecycle.transition_to_failed(
-                        plugin_name, Exception("Failed to load plugin")
-                    )
-                    return False
-
-            # The loader keys lifecycle state by the plugin's *manifest* name,
-            # which may differ from the config/directory key used to enable it
-            # (e.g. dir ``my_plugin`` vs manifest ``MyPlugin``, or
-            # ``browser_agent`` vs ``browser-agent``). Prefer the instance we
-            # just loaded / already hold; only fall back to a name lookup.
-            if plugin is None:
-                plugin = self.lifecycle.get_plugin_instance(plugin_name)
-            if not plugin:
-                logger.error(f"Plugin {plugin_name} instance not found")
-                return False
-
-            # Lifecycle state/metadata is keyed by the manifest name used at
-            # load time (``plugin.metadata.name``), which may differ from the
-            # config/dir key (``plugin_name``) — e.g. dir ``browser_agent`` vs
-            # manifest ``browser-agent``. Use the canonical name for state
-            # transitions so we mutate the same metadata record the loader
-            # created instead of KeyError-ing on a missing one.
-            lifecycle_name = (
-                getattr(getattr(plugin, "metadata", None), "name", None) or plugin_name
-            )
-
-            if not await self._check_dependencies(plugin):
-                await self.lifecycle.transition_to_failed(
-                    lifecycle_name, Exception("Unmet dependencies")
-                )
-                return False
-
-            await self.lifecycle.transition_to_initializing(lifecycle_name)
-            with plugin_init_scope():
-                await plugin.initialize(config or {})
-            if self.registry.get(plugin_name) is None:
-                self.registry.register(plugin)
-            self.registry.unsuppress_discovered_plugin(plugin_name)
-
-            if self._backstage_exporter is not None:
-                self._backstage_exporter.register_plugin_hook(self.lifecycle, plugin)
-
-            if self._runtime_activation_hook is not None:
-                hook_result = self._runtime_activation_hook(plugin)
-                if inspect.isawaitable(hook_result):
-                    await hook_result
-
-            await self.lifecycle.transition_to_active(lifecycle_name)
-            self._metrics.record_load_complete(plugin_name, start_time, success=True)
-            self._metrics.record_enable(plugin_name)
-            logger.info(f"Successfully enabled plugin: {plugin_name}")
-            return True
-
-        except Exception as e:
-            logger.error(f"Failed to enable plugin {plugin_name}: {e}", exc_info=True)
-            await self.lifecycle.transition_to_failed(lifecycle_name, e)
-            self._metrics.record_load_complete(plugin_name, start_time, success=False)
-            self._metrics.record_error(plugin_name, e)
-            return False
 
     async def _do_disable(self, plugin_name: str) -> bool:
         """
@@ -257,16 +165,44 @@ class HotReloadController:
         self, plugin_name: str, config: dict[str, Any] | None = None
     ) -> bool:
         """
-        Enable a disabled plugin.
+        Enable a plugin at an operator's request.
 
         Args:
             plugin_name: Name of plugin to enable
-            config: Optional configuration override
+            config: Configuration to use instead of the one the host holds
 
         Returns:
             True if successfully enabled
         """
         async with self._reload_lock:
+            ok = await self._do_enable(plugin_name, config)
+        await emit_lifecycle_event("enable", plugin_name, ok)
+        return ok
+
+    async def activate_plugin(
+        self, plugin_name: str, config: dict[str, Any] | None = None
+    ) -> bool:
+        """
+        Enable a plugin because traffic needs it.
+
+        Same as :meth:`enable_plugin`, except that a plugin an operator took out
+        of service stays out: a request or an intent is not a decision to bring
+        it back.
+
+        Args:
+            plugin_name: Name of plugin to activate
+            config: Configuration to use instead of the one the host holds
+
+        Returns:
+            True if the plugin is active
+        """
+        async with self._reload_lock:
+            # Under the lock: a disable may have been queued ahead of this call.
+            if self.registry.is_suppressed(self.resolve_plugin_name(plugin_name)):
+                logger.info(
+                    f"Plugin {plugin_name} is not in service; not activating it"
+                )
+                return False
             ok = await self._do_enable(plugin_name, config)
         await emit_lifecycle_event("enable", plugin_name, ok)
         return ok
@@ -294,7 +230,7 @@ class HotReloadController:
 
         Args:
             plugin_name: Name of plugin to reload
-            config: Optional new configuration
+            config: Configuration to use instead of the one the host holds
 
         Returns:
             True if successfully reloaded
@@ -367,10 +303,6 @@ class HotReloadController:
                 await emit_lifecycle_event("reload", plugin_name, False)
                 return False
 
-    async def _check_dependencies(self, plugin: Plugin) -> bool:
-        """Whether every dependency of ``plugin`` is registered and active."""
-        return check_dependencies(plugin, self.registry, self.lifecycle)
-
     def find_dependent_plugins(self, plugin_name: str) -> list[str]:
         """Public: the **active** plugins that depend on ``plugin_name``.
 
@@ -398,7 +330,8 @@ class HotReloadController:
         Reload all active plugins.
 
         Args:
-            configs: Optional new configurations per plugin
+            configs: Configurations to use, per plugin, instead of the ones the
+                host holds
 
         Returns:
             Dictionary mapping plugin names to reload success status

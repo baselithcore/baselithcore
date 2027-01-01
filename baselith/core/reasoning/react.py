@@ -44,6 +44,7 @@ from typing import Any
 from baselith.core.loops.stall import StallGuard
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.checkpoint_scope import resolve_checkpoint
+from baselith.core.orchestration.run_failure import steers_run
 from baselith.core.orchestration.run_inbox import RunInbox
 from baselith.core.reasoning.output_recall import output_store_for, recall_scope
 from baselith.core.reasoning.react_tools import ToolExecutionMixin
@@ -442,6 +443,8 @@ class ReActAgent(ToolExecutionMixin):
             )
             return response
         except Exception as exc:
+            if steers_run(exc):
+                raise  # an exhausted budget ends the run, it is not an outage
             logger.error("ReAct LLM call failed: %s", exc)
             raise ReActLLMError("llm_error", LLM_ERROR_ANSWER) from exc
 

@@ -6,8 +6,10 @@ the TaskTracker. Terminal webhooks (``agent.completed`` / ``agent.failed``)
 are emitted by the job itself, so subscribers need not poll at all. Queue
 infrastructure being down surfaces as 503, never a hang.
 
-The status record is tenant-scoped: it stores the tenant that enqueued the
-run, and a poll from any other tenant gets the same 404 as an unknown id.
+The status record holds the answer, so it is read by whoever queued the run and
+by nobody else, under the rule of ``/agent/runs/{run_id}``: a colleague, an
+administrator, an agent polling a run its client did not queue and a run that
+recorded nobody all get the 404 of an unknown id.
 The queue and tracker are synchronous Redis clients, so both calls run in a
 worker thread (``asyncio.to_thread`` copies the request's context, tenant
 included) instead of blocking the event loop.
@@ -21,7 +23,9 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
 from baselith.core.api.versioning import V1_PREFIX, api_v1_enabled
+from baselith.core.auth.principal import AgentPrincipal, principal_from_user
 from baselith.core.auth.scopes import SCOPE_CHAT_READ, SCOPE_CHAT_WRITE
+from baselith.core.auth.types import AuthUser
 from baselith.core.context import get_current_tenant_id
 from baselith.core.middleware import require_scope
 from baselith.core.middleware import require_user as require_user
@@ -56,6 +60,12 @@ def _tracker():
     from baselith.core.task_queue.status import get_task_tracker
 
     return get_task_tracker()
+
+
+def _caller(request: Request) -> AgentPrincipal | None:
+    """Who is asking, or ``None`` where the deployment authenticates nobody."""
+    user = getattr(request.state, "user", None)
+    return principal_from_user(user) if isinstance(user, AuthUser) else None
 
 
 def status_path(task_id: str, root_path: str = "") -> str:
@@ -116,16 +126,17 @@ async def submit_async_run(
     response_model_exclude_unset=True,
     responses=problem_responses(401, 403, 404, 503),
 )
-async def async_run_status(task_id: str) -> dict:
-    """Current TaskTracker record for the run.
+async def async_run_status(task_id: str, request: Request) -> dict:
+    """Current TaskTracker record for a run you queued.
 
-    404 when the id is unknown *or* belongs to another tenant — the two are
-    deliberately indistinguishable.
+    404 when the id is unknown *or* the run is somebody else's, in your tenant or
+    in another — deliberately indistinguishable.
     """
     tenant_id = get_current_tenant_id()
+    caller = _caller(request)
 
     def _read() -> dict | None:
-        return _tracker().get_status_for_tenant(task_id, tenant_id)
+        return _tracker().get_status_for_caller(task_id, tenant_id, caller)
 
     try:
         status = await asyncio.to_thread(_read)

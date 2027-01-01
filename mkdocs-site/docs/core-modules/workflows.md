@@ -393,7 +393,8 @@ returning an empty list.
 
 The output is `{"status", "ok", "content_type", "body"}`; `body` is parsed JSON
 for JSON responses and text otherwise. A non-2xx status fails the node (so
-`retries` applies) unless `allow_error_status` is set.
+`retries` applies) unless `allow_error_status` is set. A `POST` or `PATCH` whose answer
+never came is not retried: see [One effect per node visit](#one-effect-per-node-visit).
 
 The URL is attacker-influenced, so the node uses the framework's [egress
 screening](../advanced/security.md): scheme and host checks, DNS resolution
@@ -721,7 +722,7 @@ code it calls.
 | Feature                 | Description                                                          |
 | ----------------------- | -------------------------------------------------------------------- |
 | **Timeouts**            | Per-node `timeout` field (`asyncio.wait_for`); a timeout fails the node |
-| **Per-node retry**      | `retries` + `retry_backoff` fields: extra attempts with exponential backoff; timeouts are never retried |
+| **Per-node retry**      | `retries` + `retry_backoff` fields: extra attempts with exponential backoff; timeouts, and calls with effects whose answer was lost, are never retried |
 | **Parallel + fan-in**   | `PARALLEL` nodes fan out to all outgoing edges, concurrently; branches halt at their convergence `MERGE` node, which then executes **once** with the list of branch outputs and the chain continues past it. Branches must converge on the same `MERGE` (or none). The first branch to fail cancels the others and the run waits for them to stop before it reports the failure. In [durable mode](#durable-execution-checkpoint-replay) branches run sequentially in edge order unless `ORCHESTRATOR_DURABLE_PARALLEL` is on ([details](#concurrent-durable-fan-out)) |
 | **Subgraphs**           | `SUBGRAPH` nodes run a nested `WorkflowDefinition` (own context and `max_steps` budget); the nested output becomes the node output and a failed nested run fails the node. In [durable mode](#durable-execution-checkpoint-replay) the nested workflow runs under the node visit's scope, so its finished inner nodes replay |
 | **Condition branching** | Safe AST-based expression evaluation (`baselith/core/workflows/conditions.py`); edges are chosen by their `condition_label` (`"true"`/`"false"`) |
@@ -756,6 +757,7 @@ Semantics to know:
   by node and occurrence (`v2:workflow:<node>:<hash>:<n>`), not by position,
   so a loop that visits a node twice records two steps and a resumed run
   matches them in visit order of that node alone.
+- **One effect per node visit.** See [below](#one-effect-per-node-visit).
 - **Work inside a node is durable too.** Each visit gets its own child scope
   of the run's checkpoint (`baselith/core/workflows/durable.py`; see
   [composite runners](orchestration.md#composite-runners-child-scopes-and-what-each-one-records)).
@@ -782,6 +784,24 @@ Semantics to know:
   branches run concurrently.
 
 Without a `checkpoint` argument, execution behavior is unchanged.
+
+#### One effect per node visit
+
+A `TOOL` node and an `HTTP` node that writes act on the outside world, and a run resumed
+after a crash used to send the request again. Their calls now go through the
+[tool ledger](orchestration.md#cross-process-tool-idempotency-idempotencypy), keyed by the
+node visit (`baselith/core/workflows/node_effects.py`):
+
+| The earlier attempt | What a resumed run, or `retries`, does |
+|---|---|
+| finished | replays its output |
+| reported an error (an HTTP error status, an exception of the tool) | makes the call again |
+| lost its answer (a time limit, a connection that broke, a stopped process, a response over `max_response_bytes`) | does not repeat it: the node fails with `ToolOutcomeUnknown`, and a person settles the call with [`baselith ledger`](../api/cli.md#ledger-settle-calls-with-no-known-outcome) |
+
+`GET`, `HEAD`, `OPTIONS`, `PUT` and `DELETE` are always safe to repeat; `POST` and `PATCH`
+are not. For a `TOOL` node, `config["category"] = "read_only"` says there is nothing to
+protect, and `config["idempotent"] = true` says that repeating the call is harmless.
+Without a checkpoint nothing is recorded, but a lost answer is still not retried.
 
 #### Concurrent durable fan-out
 

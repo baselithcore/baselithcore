@@ -7,11 +7,11 @@ from pathlib import Path
 from typing import Any
 
 from baselith.core.observability.logging import get_logger
-from baselith.core.plugins.init_scope import plugin_init_scope
 from baselith.core.utils.logsafe import sanitize_log_value
 
 from ._audit import audit_plugin_load
-from ._env import apply_plugin_env
+from ._env import merge_plugin_dotenv
+from ._initialize import as_plugin_error, initialize_plugin
 from ._module_paths import ensure_parent_packages as _ensure_parent_packages
 from ._resolve import safe_plugin_path, sort_by_dependencies
 from ._source_only import plugin_entry_spec
@@ -189,7 +189,8 @@ class PluginLoader:
         # Manifest-supplied, so untrusted: log the escaped name only.
         safe_name = sanitize_log_value(plugin_name)
         package_name = plugin_dir.name
-        config = config or {}
+        # Kept when empty: the caller reads the .env values merged into it.
+        config = {} if config is None else config
 
         # Track loading state if lifecycle manager available
         if self.lifecycle_manager:
@@ -242,27 +243,14 @@ class PluginLoader:
             if not enforce_plugin_signature(plugin_name, expected_hash, signature):
                 return None
 
-            # Look for a plugin-specific .env file. Loaded only after the
-            # integrity check passes so an untrusted plugin directory cannot
-            # inject environment variables into the process. What it may then
-            # set is decided by the shared policy in baselith.core.plugins._env: only the
-            # plugin's own <DIRNAME>_ namespace (plus the exact keys its manifest
-            # declares) reaches os.environ, and framework-global controls are
-            # refused outright. An allowlist rather than a denylist, because
-            # .env sits outside the integrity-hashed surface and no denylist can
-            # enumerate every process-wide variable the venv's libraries read.
-            plugin_env = plugin_dir / ".env"
-            if plugin_env.exists() and not plugin_env.is_symlink():
-                declared_env = tuple(
-                    discovery.metadata.environment_variables if discovery else ()
-                )
-                apply_plugin_env(
-                    plugin_env,
-                    plugin_name,
-                    config,
-                    plugin_dir_name=package_name,
-                    declared_env_keys=declared_env,
-                )
+            # Only after the integrity check, so an untrusted plugin directory
+            # cannot inject environment variables into the process.
+            merge_plugin_dotenv(
+                plugin_dir,
+                plugin_name,
+                config,
+                discovery.metadata.environment_variables if discovery else (),
+            )
 
             # Try to import plugin.py first, then fall back to __init__.py
             plugin_file = plugin_dir / "plugin.py"
@@ -337,8 +325,7 @@ class PluginLoader:
                 if self.lifecycle_manager:
                     await self.lifecycle_manager.transition_to_initializing(plugin_name)
 
-                with plugin_init_scope():
-                    await plugin_instance.initialize(config)
+                await initialize_plugin(plugin_instance, config)
 
                 # Track active state
                 if self.lifecycle_manager:
@@ -351,7 +338,8 @@ class PluginLoader:
 
             return plugin_instance
 
-        except Exception as e:
+        except (Exception, SystemExit) as raised:
+            e = as_plugin_error(raised)
             hint = missing_dependency_hint(e)
             logger.error(f"Failed to load plugin {safe_name}: {e}{hint}", exc_info=True)
             # Track failed state

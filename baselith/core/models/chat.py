@@ -161,6 +161,10 @@ class ChatResponse(BaseModel):
     ``awaiting_approval`` is true, ``run_id`` names the run to decide and
     resume (``/approvals/{run_id}``), ``pending_approval`` carries the gated
     ``tool_name`` and ``category``, and ``answer`` is only the pause notice.
+
+    A failed run is not an answer either: ``error`` is true, ``error_code``
+    says why (``budget_exceeded``, ``provider_unavailable``, ``input_blocked``,
+    ``invalid_request`` or ``run_failed``) and ``answer`` is only the failure notice.
     """
 
     answer: str
@@ -170,5 +174,7 @@ class ChatResponse(BaseModel):
     awaiting_approval: bool = False
     run_id: str | None = None
     pending_approval: dict[str, Any] | None = None
+    error: bool = False
+    error_code: str | None = None
 
     model_config = ConfigDict(extra="allow")

@@ -60,6 +60,7 @@ baselith/core/orchestration/
 ├── idempotency_postgres.py  # Postgres-backed ToolLedger (tool_invocations)
 ├── ledger_factory.py        # Ledger resolution (ORCHESTRATOR_TOOL_LEDGER)
 ├── recovery.py              # Crash recovery: re-enter interrupted runs via process(resume=True)
+├── recovery_attempts.py     # How often a run is re-entered without progress, and how it is closed
 ├── run_events.py            # Structured per-run_id AgentEvent stream (stream_run_events)
 ├── run_events_bridge.py     # Redis bridge fanning run events (and cancels, user messages) out across replicas
 ├── run_event_log.py         # Expiring Redis log of a run's progress + the catch-up of a reconnecting feed
@@ -1295,7 +1296,17 @@ the run's manager as the ambient checkpoint (`current_checkpoint()` /
 `bind_checkpoint()`), and a runner re-binds its own scope while a unit runs.
 A crew, group chat or Tree-of-Thoughts search started anywhere inside a
 handler therefore records itself without the call site passing anything; each
-also takes an explicit `checkpoint=` that wins over the ambient one.
+also takes an explicit `checkpoint=` that wins over the ambient one. A typed `Agent` that
+a handler builds for itself does the same: it records its turns and calls under a scope of
+the request's checkpoint. Before, such an agent paused for approval durably but recorded
+nothing, so a run with two approvals made the first payment again after the second.
+On a resume the agent is recognised by what it is (name, tools, model, output type), then
+by its prompt: a prompt that carries the time or a recalled memory still finds its records
+(`CheckpointScope.adoptable_scope`).
+
+A unit started from inside a *step* (an agent called by a tool) belongs to that step
+(`enclosing_unit()`), because the step replays whole and its inner units are not counted
+again.
 `durable_step(checkpoint, name, args, fn)` is the helper for code that is
 durable only when a checkpoint exists: it runs `fn` directly otherwise.
 
@@ -1520,8 +1531,16 @@ sweep](#stale-run-sweep-sweep_stale_runs) still sees a wedged loop as silent.
 
 A store without the three optional lease methods (`claim` / `renew_lease` / `release_lease`) keeps
 working without leases. On Postgres the lease lives in the `owner` /
-`lease_expires_at` columns that [migration 013](db.md) adds; an SQLite file
+`lease_expires_at` columns that [migration 014](db.md) adds; an SQLite file
 created by an older release gains its columns on open.
+
+**The recovery sweep claims with `claim_resume`.** It is `claim` plus one: the same
+conditional update also adds 1 to `resume_attempts`, so a refused claim counts
+nothing, and the count is stored before anything of the run executes. The sweep then
+leaves its lease to the attempt, which takes it over under the same owner id.
+`cancel_resume(run_id, owner)` undoes it, for a run that was not re-entered after
+all. Both methods are optional. What the count is for:
+[a run that never advances is given up](#a-run-that-never-advances).
 
 !!! info "Who creates the table"
     `initialize()` skips its DDL when `DB_RUNTIME_DDL` is off — the
@@ -1547,8 +1566,8 @@ async def handle(self, query, context):
 
 | Component | Role |
 |-----------|------|
-| `Checkpoint` | JSON-serializable run snapshot (`to_dict`/`from_dict`); `inputs`, `owner`, `lease_expires_at` carry the request inputs and the lease |
-| `CheckpointStore` | Protocol: `save` / `load` / `delete` / `list_resumable`; `save` is compare-and-swap on `version`. Optional: `save_step`, and the lease trio `claim` / `renew_lease` / `release_lease` |
+| `Checkpoint` | JSON-serializable run snapshot (`to_dict`/`from_dict`); `inputs`, `owner`, `lease_expires_at` carry the request inputs and the lease; `resume_attempts` counts the recovery sweep's resumptions since the last completed step |
+| `CheckpointStore` | Protocol: `save` / `load` / `delete` / `list_resumable`; `save` is compare-and-swap on `version`. Optional: `save_step`, the lease trio `claim` / `renew_lease` / `release_lease`, and the counted claim `claim_resume` / `cancel_resume` |
 | `CheckpointConflictError` / `CheckpointLeaseHeldError` | A stale write was refused / a run is owned by another live executor (`checkpoint_errors`) |
 | `InMemoryCheckpointStore` | In-process store for single-process use and tests (`checkpoint_memory`); copies state in and out; optional `max_entries` retained-run bound (`None` = unbounded, the constructor default) |
 | `PostgresCheckpointStore` | Durable `agent_checkpoints` (JSONB) backend |
@@ -1698,7 +1717,8 @@ await ledger.complete(key, result)
 | `CallOccurrences` | Per-pass counter of identical `(tool, args)` requests; a resumed pass starts at zero again |
 | `claim_call` | `begin` plus the compatibility read of a row written under the legacy key |
 | `derive_idempotency_key` | **Legacy** positional key over `(run_id, step, tool, canonical args)`; read-only, kept so pre-upgrade rows stay derivable |
-| `ToolLedger` | Protocol: `lookup` / `begin` / `complete` / `fail` |
+| `ToolLedger` | Protocol: `lookup` / `begin` / `complete` / `fail`, plus the optional `mark_unknown(key, reason)` for a call whose answer was lost. `fail` is not called for one, since it frees the key |
+| `tool_effects` | The rule every loop applies: `claim_effect` before the call, `settle_effect` after it, `effect_of_failure` to read what an exception says about the effect ([below](#when-the-answer-is-lost)) |
 | `InMemoryToolLedger` | Bounded in-process ledger; dedupes a retry inside one worker only |
 | `PostgresToolLedger` | Durable `tool_invocations` table shared by every replica (`idempotency_postgres.py`) |
 | `requires_idempotency` | `False` only for `read_only`; an unknown category is effectful |
@@ -1713,6 +1733,48 @@ effect did not land, so the retry must be allowed. `in_flight` is **not**
 `completed` — a crash between the two leaves a row saying "this may have
 happened", and re-running an effectful call on a maybe is the defect the ledger
 exists to prevent.
+
+#### When the answer is lost
+
+A call that failed is not always a call that did nothing. A payment whose response never
+arrived was perhaps taken. `baselith/core/orchestration/tool_effects.py` tells three
+cases apart, for the typed `Agent`, both ReAct loops and the workflow nodes:
+
+| What happened | Recorded as | What a later attempt does |
+|---|---|---|
+| The call returned, even partially (`partial(...)`) | `completed` | Gets the recorded result |
+| The call reported an error: an HTTP error status, `fail(...)`, an exception of its own, a connection that was never made | `failed` | May make the call |
+| The answer was lost: the time limit passed, the connection broke once open, the task was cancelled or the process stopped half-way | `unknown` | Does **not** make the call |
+
+An `unknown` call is never repeated by the runtime. The model reads that the outcome is
+unknown and that it must not repeat the call, and if it asks for the identical call
+again in the same run, the call is refused (`ToolOutcomeUnknown`). Somebody has to look
+at the other system and record what happened:
+
+```bash
+baselith ledger list
+baselith ledger resolve 3fa9c1d2 --happened --result '{"charge": "ch_123"}'
+baselith ledger resolve 3fa9c1d2 --did-not-happen
+```
+
+After `--happened` a later attempt gets the result you gave and does not repeat the call;
+after `--did-not-happen` it may make it. See [CLI › `ledger`](../api/cli.md#ledger-settle-calls-with-no-known-outcome).
+
+**A tool that may be repeated.** Declare `ToolDefinition(..., idempotent=True)` when the
+other side deduplicates the call (an idempotency key, for example) or when the call sets a
+value instead of adding one. Such a tool is retried after a transient failure, and runs
+again after a lost answer. A `read_only` tool always may. Every other tool is **not
+retried automatically** any more, because a connection that broke after the request went
+out looks the same as one that broke before.
+
+Two limits to know:
+
+- This is not exactly-once delivery, which cannot be had without the other system's help.
+  It is the promise that the runtime never repeats an effect on a guess. A tool that
+  catches its own timeout and returns an ordinary error still reports `failed`: raise
+  `EffectUnknownError` from `baselith.core.orchestration.tool_effects` in that case.
+- A model told that a call failed may ask for it again with *different* arguments. That is
+  a different call, and it runs.
 
 **Why content, and why an occurrence.** The legacy key embedded the call's
 ordinal in the run, so a retry whose model took a different path — the normal
@@ -1744,8 +1806,9 @@ window, not an audit log. The sweep bounds `created_at` as well as
 range-scans `ix_tool_invocations_created_at` rather than the whole ledger;
 `updated_at` itself stays unindexed to keep completions HOT updates.
 
-The typed `Agent` consumes it **by default** — it no longer has to be handed
-one:
+Workflow `TOOL` and `HTTP` nodes use it too, with the node visit as the key: see
+[Workflows](workflows.md#one-effect-per-node-visit). The typed `Agent` consumes it **by
+default** — it no longer has to be handed one:
 
 ```python
 agent = Agent(tools=[charge_card])
@@ -2355,6 +2418,47 @@ later sweep. A queued job's completion notifier still runs, so its poller sees
 `failed`. A run that the resume finished, paused, handed back for shutdown or
 that another executor holds is left alone, judged on its fresh row.
 
+<a id="a-run-that-never-advances"></a>
+
+**A run that never advances is given up.** A run that takes its process down (out of
+memory, a crash in native code) leaves nothing to judge: its checkpoint stays
+`running`, its lease runs out, and the next sweep would resume it again and lose
+another replica. So the sweep counts each resumption before it makes it, and a run
+already resumed `ORCHESTRATOR_RECOVERY_MAX_RESUME_ATTEMPTS` times (default 3) without
+completing a step is failed instead of resumed once more. The other runs of the
+cycle go on as usual.
+
+| | |
+|---|---|
+| Error on the checkpoint, and in `RecoveryReport.failed` | `resume_attempts_exhausted: resumed 3 times without completing a step (limit 3)` |
+| Last event of the run | `error`, with `error: "resume_attempts_exhausted"` and `resume_attempts` |
+| Metric | `mas_recovery_resume_exhausted_total` |
+| Log line (warning) | `recovery_run_given_up run=… resume_attempts=… limit=…` |
+| A queued run | Its task becomes `failed` and `agent.failed` is sent, through the same notifier as a stale run |
+
+- **Progress starts the count again.** A step that completes for the first time puts it
+  back to 0. A step replayed from the checkpoint does not: every resume replays them.
+- **Only the sweep counts.** A decided approval, an explicit `process(resume=True)` or
+  `process_stream(resume=True)`, a request sent again under its `Idempotency-Key`, a
+  workflow run resumed through the API and the retry of a queued job (which has its
+  own limit) neither use up the allowance nor restore it.
+- **A suspect runs alone.** A run that was already resumed without completing a step may
+  be what brings the process down. It is resumed after the others, one at a time,
+  those with the lowest count first, so that it does not use up the allowance of a
+  healthy run beside it. This cannot help with a limit of 1: a healthy run that was
+  in the process when it crashed is failed too.
+- **A run handed back by a shutdown counts too** (next paragraph). A run that blocks its
+  process until it is told to stop looks the same. Raise the limit if deployments can
+  interrupt the same step of a run four times in a row.
+- **A workflow run that found no free slot** was not resumed, so it is not counted.
+- **`0` turns the limit off**, and nothing is counted. A store without `claim_resume` and
+  `cancel_resume` has no limit either. `resume_interrupted_runs` and
+  `run_recovery_cycle` take `max_resume_attempts=` in place of the setting.
+
+To run a closed run again once you know why it crashed, resume it explicitly with its
+`run_id`: its completed steps are still recorded. If it crashes again before it completes
+a new step, the sweep does not resume it.
+
 **A graceful shutdown hands runs back.** A rolling deploy sends SIGTERM, the
 server waits out its graceful-shutdown timeout and then cancels whatever is
 still running. That cancellation used to fail every in-flight run with
@@ -2407,7 +2511,7 @@ the optional `run_states(run_ids)` method (the Postgres store, one
 `run_id = ANY(...)` query that reads each document once on the server and ships
 none of it) feeds both sweeps from that projection
 (`checkpoint_projection.RunState`); any other store falls back to loading each
-run, as before, and the sweep then reuses that load instead of repeating it. Only
+run, as before, and the resume pass then reuses that load instead of repeating it. Only
 a run that is actually going to be resumed (the query is what is re-entered) or
 failed is loaded whole, and it is judged again on that fresh row, so a run that
 moved after the projection is neither re-entered nor failed. The stale sweep
@@ -2516,11 +2620,22 @@ history = await get_state_history(store, "run-42")
 past = await get_state(store, "run-42", version=3)   # full Checkpoint at v3
 
 # Rewind = fork at an earlier version: the fork keeps the steps recorded up
-# to v3, starts `running`, and resuming it replays those steps (no side
+# to v3 and is born `not_started`. Resuming it replays those steps (no side
 # effects re-executed) then diverges live after the fork point.
 fork = await fork_run(store, "run-42", version=3, new_run_id="run-42-alt")
 await orch.process(fork.query, run_id="run-42-alt", resume=True)
 ```
+
+**A fork starts only when someone resumes it.** Writing the fork executes nothing,
+and crash recovery leaves a `not_started` run alone: a fork made to look into a
+failure would otherwise repeat, unasked, the effects that follow the fork point.
+An explicit resume claims the run's lease, so of several callers one starts it and
+the others get `CheckpointLeaseHeldError` (HTTP `409`), and records it `running`
+before anything executes. From then on it is a run like any other, and is recovered
+if its process dies. A fork of a catalog workflow run is started by
+`POST /workflows/runs/{run_id}/resume`. `list_runs(store, status="not_started")`
+finds the forks still waiting; no retention sweep removes them, so cancel the ones
+you no longer need.
 
 Snapshot support is duck-typed like `save_step` (optional
 `list_snapshots` / `load_snapshot` store methods): the helpers degrade to
@@ -2543,8 +2658,8 @@ The `api_routers` plugin mounts the operator-facing **`/runs` API** alongside
 - `GET /runs/{run_id}/history` — version-ascending snapshot summaries.
 - `GET /runs/{run_id}/history/{version}` — full state at that version.
 - `POST /runs/{run_id}/fork` — `{"version": N, "new_run_id": ...?}` → fork
-  the run from that state; resume it via the orchestrator or
-  `POST /approvals/{run_id}/resume`.
+  the run from that state. The fork answers `status: not_started` and waits:
+  resume it via the orchestrator or `POST /approvals/{run_id}/resume`.
 - `GET /runs/{run_id}/events` — SSE stream of the run's structured events,
   attachable at any time (see below).
 - `POST /runs/{run_id}/cancel` — stop a run (see
@@ -2598,6 +2713,7 @@ before it streams anything:
 | `failed` | one `error` frame, then the stream ends; a cancelled run reads `error: cancelled` |
 | `awaiting_approval` | one `human` frame (`tool_name`, `category` only), then the stream ends |
 | `running` | tailed live, as before |
+| `not_started` (a fork) | open and quiet until the fork is resumed, then tailed live |
 
 The single frame is rebuilt from the checkpoint, so it is marked: its SSE `id`
 is `synthetic:<run_id>:<status>` and its data carries
@@ -2707,7 +2823,8 @@ replica:
 | unknown | nothing | `404` |
 | `completed` / `failed` | nothing | `200` `already_finished` |
 | `awaiting_approval` | stored as `failed` with `error: cancelled`, its pending request dropped, `error: cancelled` published | `200` `cancelled` |
-| `running`, no live lease (an orphan the recovery sweep has not met yet) | the same, so the sweep never resumes it | `200` `cancelled` |
+| `not_started` (a fork nobody resumed) | stored as `failed` with `error: cancelled` | `200` `cancelled` |
+| `running`, no live lease (an orphan the recovery sweep has not met yet) | the same as for a paused run, so the sweep never resumes it | `200` `cancelled` |
 | `running`, executing in this process | its task is cancelled | `202` `cancel_requested`, `delivered: local` |
 | `running`, executing on another replica, Redis bridge on | a control message is published for it | `202` `cancel_requested`, `delivered: broadcast` |
 | `running`, executing on another replica, no bridge | nothing safe to do | `409` `run_executing_elsewhere` |
@@ -2791,7 +2908,7 @@ user's [cancel](#cancelling-a-live-run):
 | The run is … | What happens |
 | --- | --- |
 | unknown, or started by someone else | `RunNotFoundError` |
-| `completed`, `failed` or being cancelled | `RunFinishedError` |
+| `completed`, `failed` or being cancelled, or a fork not started | `RunFinishedError` |
 | executing in this process | its own checkpoint manager stores the message, in line with its other writes |
 | executing on another replica | handed over on `control:run:<run_id>` as `{"op": "message", "id": …, "text": …}`; accepted once it is seen on the checkpoint, otherwise `RunExecutingElsewhereError` |
 | `awaiting_approval`, or `running` with no live lease | written to the checkpoint under its version, read when the run resumes |

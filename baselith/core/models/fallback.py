@@ -16,9 +16,7 @@ can log a structured trail for observability.
 
 from __future__ import annotations
 
-import asyncio
 import inspect
-import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TypeVar
@@ -109,6 +107,7 @@ class FallbackChain[T]:
         fatal_exceptions: tuple[type[BaseException], ...] = (),
         stage_timeout_seconds: float | None = None,
         total_timeout_seconds: float | None = None,
+        share_timeout_seconds: float | None = None,
     ) -> None:
         """Args:
         providers: Ordered stages, tried in sequence on failure.
@@ -126,6 +125,10 @@ class FallbackChain[T]:
             the chain when no per-stage timeout is configured: three stages ×
             (SDK timeout + retry backoff) otherwise runs for many minutes,
             long past the point the caller and any reverse proxy gave up.
+        share_timeout_seconds: Time to divide among the stages when no
+            per-stage timeout is set, so a stage that hangs leaves some for
+            the ones behind it (:func:`~baselith.core.models.stage_time.stage_share`).
+            Normally the chain budget. None lets a stage use all of it.
         """
         if not providers:
             raise ValueError("FallbackChain requires at least one provider")
@@ -136,18 +139,20 @@ class FallbackChain[T]:
         self._fatal_exceptions = fatal_exceptions
         self._stage_timeout_seconds = stage_timeout_seconds
         self._total_timeout_seconds = total_timeout_seconds
-
-    def _remaining(self, started: float) -> float | None:
-        """Seconds left in the chain budget, or None when unbounded."""
-        if self._total_timeout_seconds is None:
-            return None
-        return self._total_timeout_seconds - (time.monotonic() - started)
+        self._share_timeout_seconds = share_timeout_seconds
 
     async def run(self, *args: object, **kwargs: object) -> FallbackOutcome[T]:
         """Run the chain. Returns the first successful provider's result."""
+        from baselith.core.models.stage_time import StageClock
+
         attempts: list[ProviderAttempt] = []
-        started = time.monotonic()
-        for provider in self._providers:
+        clock = StageClock(
+            len(self._providers),
+            stage_seconds=self._stage_timeout_seconds,
+            total_seconds=self._total_timeout_seconds,
+            share_seconds=self._share_timeout_seconds,
+        )
+        for index, provider in enumerate(self._providers):
             if provider.is_open is not None and provider.is_open():
                 attempts.append(
                     ProviderAttempt(
@@ -163,7 +168,7 @@ class FallbackChain[T]:
                 )
                 continue
 
-            remaining = self._remaining(started)
+            remaining = clock.remaining()
             if remaining is not None and remaining <= 0:
                 attempts.append(
                     ProviderAttempt(
@@ -179,20 +184,13 @@ class FallbackChain[T]:
                 )
                 continue
 
-            timeout = (
-                provider.timeout_seconds
-                if provider.timeout_seconds is not None
-                else self._stage_timeout_seconds
+            # An open breaker takes no time, so its stage is not waited for.
+            stages_left = 1 + sum(
+                later.is_open is None or not later.is_open()
+                for later in self._providers[index + 1 :]
             )
-            # Never let one stage outlive the chain budget.
-            if remaining is not None:
-                timeout = remaining if timeout is None else min(timeout, remaining)
             try:
-                # `asyncio.timeout(None)` is a no-op deadline, so one statement
-                # covers both the bounded and the unbounded stage. The awaited
-                # value is a fresh coroutine, never an existing task, so the
-                # context manager cancels exactly what `wait_for` did.
-                async with asyncio.timeout(timeout):
+                async with clock.limit(stages_left, provider.timeout_seconds):
                     result = await _invoke(provider.call, *args, **kwargs)
             except Exception as exc:
                 if isinstance(exc, self._fatal_exceptions):

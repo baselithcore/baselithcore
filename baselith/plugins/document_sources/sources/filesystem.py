@@ -7,7 +7,8 @@ Implementation of DocumentSource for local directory and file scanning.
 from __future__ import annotations
 
 import asyncio
-from pathlib import Path
+import os
+from pathlib import Path, PurePosixPath
 from typing import Any, AsyncIterator, Iterator
 
 from baselith.core.config import get_processing_config
@@ -15,9 +16,9 @@ from baselith.core.nlp.spacy_utils import extract_spacy_metadata, is_spacy_avail
 from baselith.core.observability.logging import get_logger
 
 from .. import readers
-from ..models import DocumentItem
+from ..models import DocumentItem, SourceListing
 from ..utils import compute_fingerprint
-from .labels import build_kb_label
+from .labels import build_kb_label, build_name_label
 from .registry import register_source
 
 logger = get_logger(__name__)
@@ -91,24 +92,74 @@ class FilesystemDocumentSource:
         allowed = extensions or DOCUMENTS_EXTENSIONS
         self._extensions = tuple(ext.lower() for ext in allowed)
         self._spacy_ready = is_spacy_available()
+        self.listing = SourceListing()
 
     def _iter_files_sync(self) -> Iterator[Path]:
         """
         Synchronously iterate over all valid files in the root directory.
 
+        A folder that cannot be listed (missing root, unmounted volume, no
+        permission) and a file that cannot be reached are recorded in
+        ``self.listing``. ``os.walk`` rather than ``rglob``, which skips an
+        unreadable folder without a word.
+
         Yields:
             Path objects for each file that matches the allowed extensions.
         """
-        if not self._root.exists():
-            logger.warning(f"[filesystem] Document folder not found: {self._root}")
-            return
 
-        for path in sorted(self._root.rglob("*")):
-            if not path.is_file():
-                continue
+        def unlisted(exc: OSError) -> None:
+            reason = f"cannot list {exc.filename}: {exc.strerror}"
+            logger.warning(f"[filesystem] {reason}")
+            self.listing.mark_incomplete(reason)
+
+        found: list[Path] = []
+        for folder, _, names in os.walk(self._root, onerror=unlisted):
+            found.extend(Path(folder, name) for name in names)
+
+        for path in sorted(found):
             if path.suffix.lower() not in self._extensions:
                 continue
-            yield path
+            try:
+                path.stat()
+            except OSError as exc:
+                # Deleted since the folder was listed, unless a link is left
+                # pointing at something out of reach.
+                if path.is_symlink() or not isinstance(exc, FileNotFoundError):
+                    logger.warning(f"[filesystem] Cannot reach {path}: {exc}")
+                    self._mark_unread(path)
+                continue
+            if path.is_file():
+                yield path
+
+    def _relative(self, path: Path) -> Path | None:
+        """``path`` under the root, links resolved; ``None`` when outside it."""
+        try:
+            return path.resolve().relative_to(self._root.resolve())
+        except (OSError, RuntimeError, ValueError):
+            return None
+
+    def _mark_unread(self, path: Path) -> None:
+        relative = self._relative(path)
+        if relative is not None:
+            self.listing.unread.add(build_kb_label(relative))
+
+    def current_uid(self, document_id: str, metadata: dict[str, Any]) -> str | None:
+        """The uid this source gives today to a document it stored earlier.
+
+        Args:
+            document_id: The id the document is stored under.
+            metadata: Its stored metadata.
+
+        Returns:
+            The current uid, which differs from ``document_id`` for a document
+            stored by an earlier release; ``None`` when the id is not one this
+            source would have given to that path.
+        """
+        if metadata.get("origin") != "filesystem":
+            return None
+        relative = PurePosixPath(str(metadata.get("relative_path") or ""))
+        uid = build_kb_label(relative)
+        return uid if document_id in (uid, build_name_label(relative)) else None
 
     def _read_file_sync(self, path: Path) -> str | None:
         """
@@ -219,30 +270,21 @@ class FilesystemDocumentSource:
             A dictionary of metadata fields.
         """
         doc_type = self.EXTENSION_DOC_TYPE.get(path.suffix.lower(), "document")
-        try:
-            relative_path: str | Path = path.relative_to(self._root)
-        except ValueError:
-            relative_path = path.name
+        # Links resolved on both sides: a root reached through one used to
+        # lose the folders and keep the file name only.
+        relative_path = self._relative(path) or Path(path.name)
 
         metadata: dict[str, Any] = {
             "origin": "filesystem",
             "source": str(path),
-            "relative_path": str(relative_path).replace("\\", "/"),
+            "relative_path": relative_path.as_posix(),
             "filename": path.name,
             "title": self._derive_title(content, path),
             "doc_type": doc_type,
         }
 
-        try:
-            parent_rel = (
-                path.parent.relative_to(self._root)
-                if path.parent != self._root
-                else None
-            )
-        except ValueError:
-            parent_rel = None
-        if parent_rel:
-            metadata["category"] = str(parent_rel).replace("\\", "/")
+        if len(relative_path.parts) > 1:
+            metadata["category"] = relative_path.parent.as_posix()
 
         if self._spacy_ready:
             spacy_metadata = extract_spacy_metadata(content)
@@ -266,12 +308,10 @@ class FilesystemDocumentSource:
         # not a string prefix: ``str(path).startswith(str(root))`` accepted
         # ``/data/docs-private/x`` for root ``/data/docs``, and resolving first
         # means a symlink inside the root cannot point the reader outside it.
-        try:
-            path = path.resolve()
-            if not path.is_relative_to(self._root.resolve()):
-                return None
-        except Exception:
+        relative = self._relative(path)
+        if relative is None:
             return None
+        path = path.resolve()
 
         loop = asyncio.get_running_loop()
         read_result = await loop.run_in_executor(
@@ -292,9 +332,16 @@ class FilesystemDocumentSource:
             None, self._document_metadata, path, content
         )
         metadata.update(reader_metadata)
+        if "ingestion_chunks" in reader_metadata:
+            # This reader cuts the chunks itself: its settings decide them as
+            # much as the text does.
+            fingerprint += (
+                f":{_proc_config.docling_target_chunk_tokens}"
+                f":{_proc_config.docling_context_tokens}"
+            )
 
         return DocumentItem(
-            uid=build_kb_label(path),
+            uid=build_kb_label(relative),
             content=content,
             fingerprint=fingerprint,
             metadata=metadata,
@@ -304,18 +351,28 @@ class FilesystemDocumentSource:
         """
         Scan the filesystem and yield document items.
 
+        A file that is there but gives no text is noted in ``self.listing``, so
+        the version already indexed is kept.
+
         Yields:
             DocumentItem objects for each relevant file found.
         """
+        self.listing = SourceListing()
         # iter files sync is fast enough (filesystem metadata)
         # but reading them is slow and blocking.
         loop = asyncio.get_running_loop()
         files = await loop.run_in_executor(None, list, self._iter_files_sync())
 
         for path in files:
-            item = await self.read_item(path)
+            try:
+                item = await self.read_item(path)
+            except Exception as exc:
+                logger.warning(f"[filesystem] Error reading {path}: {exc}")
+                item = None
             if item:
                 yield item
+            else:
+                self._mark_unread(path)
 
     def close(self) -> None:
         """Release any resources held by the source."""

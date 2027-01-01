@@ -37,6 +37,7 @@ from baselith.core.orchestration.mixins._failure_paths import (
     handle_cancellation,
     handle_checkpoint_conflict,
     handle_handler_error,
+    record_failed_result,
 )
 from baselith.core.orchestration.mixins._flow_events import (
     FLOW_EVENT_KEY,
@@ -344,11 +345,12 @@ class ExecutionMixin:
 
         if not handler:
             logger.warning(f"No handler registered for intent: {intent}")
-            return {
+            missing = {
                 "response": f"No handler available for intent: {intent}",
                 "intent": intent,
                 "error": True,
             }
+            return await record_failed_result(missing, checkpoint_mgr, events_run_id)
 
         # Execute handler — bound to its owning plugin so downstream seams
         # (e.g. the central per-plugin LLM policy) attribute the work to it,
@@ -373,7 +375,8 @@ class ExecutionMixin:
             #    is one EPISODIC item owned by the caller; with a persistent
             #    provider that is an embedding + vector upsert, which awaiting
             #    here would add AFTER the answer is already computed.
-            if self.memory_manager:
+            failed = bool(result.get("error"))
+            if self.memory_manager and not failed:
                 self._schedule_memory_write(
                     query, result.get("response", ""), intent, context
                 )
@@ -389,8 +392,10 @@ class ExecutionMixin:
                     start_time=start_time,
                     run_id=events_run_id,
                     budget=budget,
-                    success=not result.get("error", False),
+                    success=not failed,
                 )
+            if failed:
+                return await record_failed_result(result, checkpoint_mgr, events_run_id)
 
             # Persist final budget + mark the checkpoint completed.
             if checkpoint_mgr is not None:

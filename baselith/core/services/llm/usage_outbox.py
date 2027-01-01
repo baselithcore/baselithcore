@@ -1,12 +1,13 @@
 """Hand billed LLM usage from a queue worker to the process that runs sinks.
 
 A usage sink (:func:`~baselith.core.services.llm.register_usage_sink`) observes
-every billed turn, but only in the process that registered it. A queue worker
-hosts no plugins, so a plugin's sink never runs there: whatever a job spends
-(a plugin calling the funnel from its job, a model measured outside it and
-reported with :func:`~baselith.core.services.llm.report_external_usage`) was
+every billed turn, but only in the process that registered it. Most jobs run
+with no plugin started, so a plugin's sink does not run there: whatever a job
+spends (a plugin calling the funnel from its job, a model measured outside it
+and reported with :func:`~baselith.core.services.llm.report_external_usage`) was
 invisible to every per-plugin ledger, and a plugin whose AI work all happens in
-jobs showed up as having spent nothing.
+jobs showed up as having spent nothing. An agent job does start the plugins; its
+turns take the same route, and only that one, so each is counted once.
 
 The outbox closes that gap in two halves, both bounded and best-effort:
 
@@ -33,7 +34,6 @@ import json
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -52,7 +52,7 @@ from baselith.core.services.llm.usage import Usage
 from baselith.core.services.llm.usage_sinks import (
     UsageReport,
     emit_usage_report,
-    register_usage_sink,
+    hand_off_usage,
 )
 
 logger = get_logger(__name__)
@@ -149,34 +149,21 @@ def outbox_enabled() -> bool:
     return os.getenv(ENV_SWITCH, "true").strip().lower() not in _FALSE_TOKENS
 
 
-# The records of the job running in this context, ``None`` outside a job. A
-# context variable rather than a global: the work horse runs one job at a time,
-# but tasks and threads the job starts inherit it, and nothing else sees it.
-_job_usage: ContextVar[list[OutboxRecord] | None] = ContextVar(
-    "baselith_job_usage", default=None
-)
-
-
-def _collect(report: UsageReport) -> None:
-    """Usage sink: note the turn when a job is collecting, otherwise do nothing."""
-    bucket = _job_usage.get()
-    if bucket is None:
-        return
+def _record(report: UsageReport) -> OutboxRecord:
+    """The turn, with the identity bound where it was billed."""
     usage = report.usage
-    bucket.append(
-        OutboxRecord(
-            model=report.model,
-            input_tokens=usage.input_tokens,
-            output_tokens=usage.output_tokens,
-            cache_read_tokens=usage.cache_read_tokens,
-            cache_write_tokens=usage.cache_write_tokens,
-            estimated=usage.estimated,
-            batch=report.batch,
-            requests=report.requests,
-            tenant_id=report.tenant_id,
-            user_id=get_current_user_id() or None,
-            plugin=get_current_plugin() or None,
-        )
+    return OutboxRecord(
+        model=report.model,
+        input_tokens=usage.input_tokens,
+        output_tokens=usage.output_tokens,
+        cache_read_tokens=usage.cache_read_tokens,
+        cache_write_tokens=usage.cache_write_tokens,
+        estimated=usage.estimated,
+        batch=report.batch,
+        requests=report.requests,
+        tenant_id=report.tenant_id,
+        user_id=get_current_user_id() or None,
+        plugin=get_current_plugin() or None,
     )
 
 
@@ -213,18 +200,17 @@ def collect_job_usage(connection: Any) -> Iterator[list[OutboxRecord]]:
 
     Args:
         connection: A Redis client (the worker's own connection); ``None``
-            collects nothing.
+            collects nothing. Then, and with the outbox switched off, the turns
+            reach whatever sinks this process has.
     """
     if connection is None or not outbox_enabled():
         yield []
         return
-    register_usage_sink(_collect)  # idempotent
     bucket: list[OutboxRecord] = []
-    token = _job_usage.set(bucket)
     try:
-        yield bucket
+        with hand_off_usage(lambda report: bucket.append(_record(report))):
+            yield bucket
     finally:
-        _job_usage.reset(token)
         push_records(connection, bucket)
 
 

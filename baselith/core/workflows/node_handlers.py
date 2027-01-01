@@ -8,6 +8,8 @@ argument and are bound with ``functools.partial`` at registration time.
 from __future__ import annotations
 
 import inspect
+from collections.abc import Awaitable, Callable
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from baselith.core.observability.logging import get_logger
@@ -15,6 +17,7 @@ from baselith.core.observability.logging import get_logger
 from .builder import NodeType, WorkflowDefinition, WorkflowNode
 from .conditions import _safe_condition
 from .durable import current_node_scope
+from .node_effects import run_effect
 from .node_gate import tool_category
 
 if TYPE_CHECKING:
@@ -203,9 +206,8 @@ async def handle_tool(
     arguments = node.config.get("arguments")
     if arguments is None:
         last_output = context.get_last_output()
-        return await _call_tool(
-            fn, await _enforce_tool_gate(node, fn, context, last_output)
-        )
+        run_args = await _enforce_tool_gate(node, fn, context, last_output)
+        return await _run_tool(node, context, partial(_call_tool, fn, run_args))
     # Named arguments (templated against the run scope), for tools that take
     # keyword parameters - the shape plugin tools are registered in.
     from ._scope import build_scope, render_value
@@ -221,7 +223,25 @@ async def handle_tool(
         raise PermissionError(
             f"Tool node {node.id!r}: redacted arguments are not a mapping"
         )
-    return await _call_tool(fn, **run_kwargs)
+    return await _run_tool(node, context, partial(_call_tool, fn, **run_kwargs))
+
+
+async def _run_tool(
+    node: WorkflowNode, context: ExecutionContext, call: Callable[[], Awaitable[Any]]
+) -> Any:
+    """Make the node's approved call once per visit (:mod:`.node_effects`).
+
+    ``config['idempotent']`` is the author's word that repeating the call is
+    harmless, as ``ToolDefinition.idempotent`` is for a model's tool.
+    """
+    return await run_effect(
+        node,
+        context,
+        call,
+        tool=node.tool_id or node.id,
+        category=tool_category(node),
+        idempotent=node.config.get("idempotent") is True,
+    )
 
 
 async def _call_tool(fn: Any, *args: Any, **kwargs: Any) -> Any:
@@ -300,8 +320,6 @@ def install_defaults(executor: WorkflowExecutor) -> None:
     Handlers that need the executor (registries, ``services``, nested runs)
     are bound to it with ``functools.partial``.
     """
-    from functools import partial
-
     from . import nodes_ai, nodes_code, nodes_data, nodes_http, nodes_list
 
     handlers = executor._handlers

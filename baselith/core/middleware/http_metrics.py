@@ -13,10 +13,13 @@ as Prometheus series on the default registry scraped by ``/metrics``:
 (FastAPI injects the matched route into the scope) — never the raw URL — so
 per-id paths collapse to one series. Plain Starlette routes that do not inject
 ``scope["route"]`` fall back to a reconstruction from ``scope["path_params"]``.
-Unmatched requests (404 probes, scanners) bucket under ``__unmatched__`` and
-unusual verbs under ``OTHER``, keeping the label set bounded regardless of
-traffic. Written as pure ASGI (never ``BaseHTTPMiddleware``) so it does not break
-streaming or cancellation.
+Below a mount (a plugin's SPA or static files) whatever follows the mount path is
+one placeholder, ``/<mount>/{path}``: that part is the client's to invent, and an
+anonymous one could otherwise create a series per request. Unmatched requests
+(404 probes, scanners) bucket under ``__unmatched__`` and unusual verbs under
+``OTHER``, keeping the label set bounded regardless of traffic. Written as pure
+ASGI (never ``BaseHTTPMiddleware``) so it does not break streaming or
+cancellation.
 """
 
 from __future__ import annotations
@@ -45,9 +48,10 @@ def _route_template(scope: Scope) -> str:
     """Return a low-cardinality route label for ``scope``.
 
     Prefers the matched route's compiled ``path_format`` (FastAPI sets
-    ``scope["route"]`` on match); falls back to rebuilding the template from
-    ``path_params`` for plain Starlette routes, and to ``__unmatched__`` when
-    no endpoint matched (so 404 scans cannot explode the label set).
+    ``scope["route"]`` on match); falls back to ``<mount>/{path}`` inside a
+    mounted app, to rebuilding the template from ``path_params`` for plain
+    Starlette routes, and to ``__unmatched__`` when no endpoint matched (so 404
+    scans cannot explode the label set).
     """
     if scope.get("endpoint") is None:
         return "__unmatched__"
@@ -59,12 +63,17 @@ def _route_template(scope: Scope) -> str:
     # from path_params. String replacement can mangle a value that repeats an
     # earlier path token, but these routes are static/param-free in practice.
     path = scope.get("path") or "/"
+    # Starlette sets ``app_root_path`` when a Mount matches, and appends the mount
+    # path to ``root_path``.
+    mounted = "app_root_path" in scope
+    if mounted:
+        path = scope.get("root_path", "").removeprefix(scope["app_root_path"])
     params = scope.get("path_params") or {}
     for name, value in params.items():
         text = str(value)
         if text:
             path = path.replace(text, "{" + name + "}", 1)
-    return path
+    return f"{path}/{{path}}" if mounted else path
 
 
 class HTTPMetricsMiddleware:

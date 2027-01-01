@@ -25,10 +25,17 @@ from baselith.core.orchestration.durable_fanout import (
     concurrent_steps_allowed,
     run_durable_fanout,
 )
+from baselith.core.orchestration.tool_effects import (
+    OUTCOME_UNKNOWN_NOTE,
+    EffectState,
+    effect_of_result,
+)
 from baselith.core.orchestration.tool_output import escape_untrusted_markers
 from baselith.core.reasoning.react_failure import (
+    ToolObservation,
     control_flow_errors,
     failure_observation,
+    lost_answer,
 )
 from baselith.core.reasoning.react_ledger import ToolLedgerMixin, observation_is_error
 from baselith.core.reasoning.react_tool_gate import (
@@ -39,6 +46,7 @@ from baselith.core.reasoning.react_tool_gate import (
     invalid_arguments_message,
     note_tool_outcome,
     render_observation,
+    shape_denial,
 )
 from baselith.core.reasoning.react_types import ToolDefinition
 from baselith.core.reasoning.tool_ordering import overlap_groups
@@ -64,15 +72,6 @@ def _unknown_tool_message(name: str, tools: dict[str, ToolDefinition]) -> str:
     return (
         f"Error: unknown tool '{escape_untrusted_markers(name)}'. "
         f"Available tools: {list(tools)}"
-    )
-
-
-def _shape_denial(name: str) -> str:
-    """Refuse a call whose redacted arguments no longer fit the call's shape."""
-    from baselith.core.orchestration.hook_decisions import ToolHookDenied
-
-    return gate_denial(
-        name, ToolHookDenied("redacted arguments do not match the call's shape")
     )
 
 
@@ -181,7 +180,7 @@ class ToolExecutionMixin(ToolLedgerMixin):
             run_kwargs = kwargs
             if isinstance(gated, ArgumentRewrite):
                 if not isinstance(gated.args, dict):
-                    observations[index] = _shape_denial(tool.name)
+                    observations[index] = shape_denial(tool.name)
                     continue
                 run_kwargs = gated.args
             runnable.append((index, tool, kwargs, run_kwargs))
@@ -390,13 +389,17 @@ class ToolExecutionMixin(ToolLedgerMixin):
                     tool, args, kwargs, run_args=tuple(gated.args)
                 )
             # Never fall back to the unredacted arguments.
-            return _shape_denial(tool.name)
+            return shape_denial(tool.name)
         return await self._invoke_tool(tool, args, kwargs)
 
     async def _invoke_tool_uncheckpointed(
         self, tool: ToolDefinition, args: tuple[Any, ...], kwargs: dict[str, Any]
     ) -> str:
         """Run an already-gated tool, applying timeout, retries and rendering.
+
+        Only a call that may be repeated is retried (``read_only``, or declared
+        ``idempotent``): a connection that broke after the request went out looks
+        the same as one that broke before, and retrying sent the mail twice.
 
         Split from :meth:`_run_tool_guarded` so a multi-tool turn can gate its
         calls in order and then overlap only the invocations.
@@ -408,6 +411,7 @@ class ToolExecutionMixin(ToolLedgerMixin):
         # bounded, scanned and sealed by ``_failure_observation``.
         safe_name = escape_untrusted_markers(name)
         started = time.perf_counter()
+        retries = self._tool_retries if tool.may_repeat else 0
 
         async def _invoke() -> Any:
             if inspect.iscoroutinefunction(tool.fn):
@@ -419,7 +423,9 @@ class ToolExecutionMixin(ToolLedgerMixin):
             async with asyncio.timeout(timeout):
                 return await coro
 
-        async def _finish(observation: str, ok: bool, raw: Any = None) -> str:
+        async def _finish(
+            observation: str, ok: bool, effect: EffectState, raw: Any = None
+        ) -> str:
             await dispatch_post_hook(
                 self,
                 tool,
@@ -428,9 +434,16 @@ class ToolExecutionMixin(ToolLedgerMixin):
                 args=kwargs or list(args),
                 result=observation if raw is None else raw,
             )
-            return observation
+            return ToolObservation(observation, effect)
 
-        for attempt in range(self._tool_retries + 1):
+        async def _failed(observation: str, exc: BaseException) -> str:
+            if not lost_answer(tool, exc):
+                return await _finish(observation, False, "failed")
+            return await _finish(
+                f"{observation}\n{OUTCOME_UNKNOWN_NOTE}", False, "unknown"
+            )
+
+        for attempt in range(retries + 1):
             try:
                 result = await _invoke()
                 # SkillResult is unpacked (snapshot to the model, success to
@@ -438,12 +451,14 @@ class ToolExecutionMixin(ToolLedgerMixin):
                 # sealed in the untrusted envelope.
                 observation, ok = render_observation(name, result)
                 # Hooks read the tool's own value, not the envelope around it.
-                return await _finish(observation, ok, result)
+                return await _finish(
+                    observation, ok, effect_of_result(result, ok), result
+                )
             except control_flow_errors():
                 # Run control, not a tool failure. First on purpose:
                 # ``ApprovalPendingError`` is an ``OSError`` and would be retried.
                 raise
-            except TimeoutError:
+            except TimeoutError as exc:
                 # Also reachable via a tool's own socket timeout (builtin
                 # TimeoutError subclasses OSError, so this clause must come
                 # first) — hence the None-safe wording.
@@ -453,27 +468,27 @@ class ToolExecutionMixin(ToolLedgerMixin):
                     else ""
                 )
                 logger.warning("Tool '%s' timed out%s", name, after)
-                return await _finish(
-                    f"Error executing '{safe_name}': timed out{after}", False
+                return await _failed(
+                    f"Error executing '{safe_name}': timed out{after}", exc
                 )
             except (ConnectionError, OSError) as exc:
-                if attempt < self._tool_retries:
+                if attempt < retries:
                     delay = self._retry_backoff * (2**attempt)
                     logger.warning(
                         "Tool '%s' transient failure (%s), retry %d/%d in %.1fs",
                         name,
                         type(exc).__name__,
                         attempt + 1,
-                        self._tool_retries,
+                        retries,
                         delay,
                     )
                     await asyncio.sleep(delay)
                     continue
                 logger.warning("Tool '%s' raised %s: %s", name, type(exc).__name__, exc)
-                return await _finish(failure_observation(name, exc), False)
+                return await _failed(failure_observation(name, exc), exc)
             except Exception as exc:
                 logger.warning("Tool '%s' raised %s: %s", name, type(exc).__name__, exc)
-                return await _finish(failure_observation(name, exc), False)
+                return await _failed(failure_observation(name, exc), exc)
         # Unreachable: every path in the loop returns.
         return f"Error executing '{safe_name}': exhausted retries"
 

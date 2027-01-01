@@ -370,7 +370,8 @@ skipped, and with it the resident memory of the model and of `torch`.
 ### True HuggingFace Streaming (2026-08)
 
 `HuggingFaceProvider.generate_stream` bridges its sync generators through a
-worker thread + `asyncio.Queue`, yielding each chunk as the model produces it.
+worker thread + `asyncio.Queue`, yielding each chunk as the model produces it. When
+the caller leaves, the worker closes the hosted stream at the next chunk it receives.
 Previously it materialized the whole generation into a list before the first
 yield — TTFT equal to full-generation latency and the entire response buffered
 in RAM. Every other provider already streamed correctly.

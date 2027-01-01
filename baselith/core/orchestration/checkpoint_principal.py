@@ -105,20 +105,33 @@ def run_started_by(checkpoint: Any, caller: AgentPrincipal | None) -> bool:
     """Whether ``caller`` is the identity that started ``checkpoint``'s run.
 
     Reads only the principal the server recorded when the run started, never
-    ``inputs.user_id``, which the caller's own context supplies. Both the user
-    and the tenant must match. A delegation (an agent acting for the user) owns
-    only the runs started through its own client, while the user it acts for
-    owns those too. Anything that cannot be proven (an anonymous caller, a run
-    that recorded nobody, an unreadable record) is not ownership.
+    ``inputs.user_id``, which the caller's own context supplies. The rule is
+    :func:`started_by`.
 
     Args:
         checkpoint: The run's stored checkpoint.
         caller: The principal of the authenticated request.
     """
-    if caller is None or caller.user_id is None:
-        return False
     record = (checkpoint.inputs or {}).get(PRINCIPAL_KEY)
-    if record is None:
+    return started_by(record, checkpoint.tenant_id, caller)
+
+
+def started_by(
+    record: object, tenant_id: str | None, caller: AgentPrincipal | None
+) -> bool:
+    """Whether ``caller`` is the identity ``record`` names as who started the work.
+
+    Both the user and the tenant must match. A delegation (an agent acting for the
+    user) owns only what was started through its own client, while the user it
+    acts for owns that too. Anything that cannot be proven (an anonymous caller,
+    work that recorded nobody, an unreadable record) is not ownership.
+
+    Args:
+        record: The principal stored with a run or a queued job, or ``None``.
+        tenant_id: The tenant the run or the job itself is stored under.
+        caller: The principal of the authenticated request.
+    """
+    if caller is None or caller.user_id is None or record is None:
         return False
     starter = AgentPrincipal.from_dict(record)
     if starter.user_id != caller.user_id:
@@ -126,7 +139,7 @@ def run_started_by(checkpoint: Any, caller: AgentPrincipal | None) -> bool:
     tenant = caller.tenant_id or _DEFAULT_TENANT
     if (starter.tenant_id or _DEFAULT_TENANT) != tenant:
         return False
-    if checkpoint.tenant_id and checkpoint.tenant_id != tenant:
+    if tenant_id and tenant_id != tenant:
         return False
     if caller.delegated:
         return caller.client_id is not None and starter.client_id == caller.client_id
@@ -165,5 +178,6 @@ __all__ = [
     "record_run_principal",
     "resumed_principal",
     "run_started_by",
+    "started_by",
     "stored_principal",
 ]

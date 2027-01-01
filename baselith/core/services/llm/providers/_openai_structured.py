@@ -58,7 +58,8 @@ async def generate_structured(
         tools: Tools the model may call.
         tool_choice: Selection policy (defaults to auto when tools present).
         response_format: Optional structured-output constraint.
-        **kwargs: ``system``, ``temperature``, ``max_tokens``.
+        **kwargs: ``system``, ``temperature``, ``max_tokens``, ``top_p``,
+            ``seed`` and ``extra_body``.
 
     Returns:
         LLMResult: text and/or structured tool calls with token usage.
@@ -72,10 +73,9 @@ async def generate_structured(
         messages.append({"role": "user", "content": prompt})
 
         request_kwargs: dict[str, Any] = {"model": model, "messages": messages}
-        if "temperature" in kwargs:
-            request_kwargs["temperature"] = kwargs["temperature"]
-        if kwargs.get("extra_body"):
-            request_kwargs["extra_body"] = kwargs["extra_body"]
+        for name in ("temperature", "top_p", "seed", "extra_body"):
+            if kwargs.get(name) is not None:
+                request_kwargs[name] = kwargs[name]
         # Chat Completions moved to max_completion_tokens; the reasoning
         # models reject the old name outright.
         cap = token_cap(kwargs)

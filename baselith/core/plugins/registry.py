@@ -111,11 +111,19 @@ class PluginRegistry(
         self._activation_callback = callback
 
     async def ensure_plugin_active(self, plugin_name: str) -> bool:
-        """Ensure a registered plugin has completed initialization."""
+        """Ensure a registered plugin has completed initialization.
+
+        Returns:
+            ``False`` when the plugin is unknown, could not be activated, or was
+            taken out of service by an operator: a request or an intent never
+            brings a disabled plugin back.
+        """
         plugin = self.get(plugin_name)
         if plugin is not None and plugin.is_initialized():
             return True
         if plugin is None and plugin_name not in self._discovered_plugins:
+            return False
+        if self.is_suppressed(plugin_name):
             return False
         if self._activation_callback is None:
             raise RuntimeError(
@@ -176,11 +184,18 @@ class PluginRegistry(
             )
 
     def suppress_discovered_plugin(self, plugin_name: str) -> None:
-        """Hide discovered placeholders for a disabled plugin."""
+        """Take a plugin out of service: hide its placeholders, never activate it."""
         with self._lock:
-            if plugin_name in self._discovered_plugins:
-                self._suppressed_discovered_plugins.add(plugin_name)
-                self._route_snapshot = None  # suppressed set changed → invalidate
+            self._suppressed_discovered_plugins.add(plugin_name)
+            self._route_snapshot = None  # suppressed set changed → invalidate
+
+    def is_suppressed(self, plugin_name: str) -> bool:
+        """Whether an operator took the plugin out of service.
+
+        True from a ``disable`` (or the start of a ``reload``) until the plugin
+        is enabled again; a reload that fails leaves it set.
+        """
+        return plugin_name in self._suppressed_discovered_plugins
 
     def unsuppress_discovered_plugin(self, plugin_name: str) -> None:
         """Expose discovered placeholders again for an enabled plugin."""
@@ -301,19 +316,12 @@ class PluginRegistry(
                     )
 
                 # 3. Lifecycle Stop: shutdown the plugin, isolated. A raising
-                #    shutdown() must not abort teardown half-way — the
-                #    components are already unwired above, so bailing out here
-                #    leaves an entry for a plugin that serves nothing, still
-                #    answers health checks, and cannot be re-registered because
-                #    the name is taken. The sharp case: a plugin that spawns
-                #    background work from inside shutdown() and lets the
-                #    nursery's ``PluginTaskClosedError`` escape (the refusal is
-                #    correct — the enclosing ``closing`` block is what makes it
-                #    so). ``hotreload._do_disable`` isolates its call the same
-                #    way.
+                #    shutdown() must not abort teardown half-way: the components
+                #    are already unwired above, so bailing out here would leave
+                #    an entry that serves nothing and blocks re-registration.
                 try:
                     await plugin.shutdown()
-                except Exception:
+                except (Exception, SystemExit):
                     logger.error(
                         "Plugin %s raised during shutdown(); unregistering it "
                         "anyway — its components are already unwired.",

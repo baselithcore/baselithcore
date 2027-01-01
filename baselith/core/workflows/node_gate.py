@@ -43,6 +43,7 @@ if TYPE_CHECKING:
 __all__ = [
     "HTTP_TOOL_NAME",
     "CODE_TOOL_NAME",
+    "IDEMPOTENT_HTTP_METHODS",
     "SAFE_HTTP_METHODS",
     "gate_active",
     "gate_code_call",
@@ -58,6 +59,9 @@ CODE_TOOL_NAME: Final = "workflow_code"
 
 #: HTTP methods that only read.
 SAFE_HTTP_METHODS: Final = frozenset({"GET", "HEAD", "OPTIONS"})
+
+#: HTTP methods that write, and may be sent again: they name a state, not an act.
+IDEMPOTENT_HTTP_METHODS: Final = frozenset({"PUT", "DELETE"})
 
 
 def tool_category(node: WorkflowNode) -> str:

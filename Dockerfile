@@ -101,10 +101,8 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 # human-readable mirror of the spec surface (and as the subject of the
 # `requirements_sync` gate), it is just no longer what the image installs.
 #
-# The extras are the capability groups the image bakes in. `mineru` is
-# deliberately absent (it conflicts with `huggingface`, see [tool.uv] conflicts
-# in pyproject.toml), and two more were removed once the built image was
-# actually inspected, because they could not work inside it:
+# The extras are the capability groups the image bakes in. Two were removed once
+# the built image was actually inspected, because they could not work inside it:
 #
 #   * `ocr` (pytesseract, pdf2image). Both are thin wrappers around SYSTEM
 #     binaries — `tesseract` and poppler's `pdftoppm` — and no stage here
@@ -622,7 +620,7 @@ COPY --from=app /install-app /install-app
 # configs/plugins.yaml on every plugin enable/disable, and a plugin may persist
 # state under its own directory.
 COPY --chown=appuser:appuser backend.py ./
-# Alembic config for the pre-deploy Job's `alembic upgrade head`. The scripts
+# Alembic config for the bare `alembic` CLI (`alembic downgrade`). The scripts
 # themselves live in baselith/core/db/migrations (copied with baselith/ below); alembic.ini
 # points there relative to itself, and the in-app ensure_schema() and
 # `baselith db migrate` locate them through the package, not the cwd.
@@ -641,8 +639,8 @@ COPY --chown=appuser:appuser configs/ configs/
 #
 # Nothing the image runs needs any of it. The API entrypoint is
 # `uvicorn backend:app`, the worker is `baselith queue worker` (a console
-# script from /install-app), and the migration Job runs `alembic upgrade head`
-# against alembic.ini + baselith/core/db/migrations/, both copied above. Verified by grepping
+# script from /install-app), and the migration Job runs `baselith db migrate`
+# against baselith/core/db/migrations/, copied above. Verified by grepping
 # baselith/core/, backend.py, the compose files and every Helm template for a reference
 # to scripts/ — the only one was this COPY.
 #

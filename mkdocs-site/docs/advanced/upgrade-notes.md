@@ -15,6 +15,313 @@ v0.4.0 module moves, see the [Migration Guide](migration-guide.md).
 
 ---
 
+## The document index is rebuilt once
+
+What a running deployment can notice. Items 1 and 5 may ask something of you.
+
+1. **The first indexing run after the upgrade embeds every document again**, unchanged
+   ones too, because the existing index may be incomplete. It costs one embedding pass
+   over your documents and is announced once in the log (`No usable index registry for
+   …`). It starts on its own at start-up; with `INDEX_BOOTSTRAP_ENABLED=false` it starts
+   with your next `POST /reindex`. Other tenants' indexes are rebuilt by their own next
+   run.
+2. **The index is filled at start-up with the default settings.** The start-up run used to
+   fail under strict tenant isolation, and the log was the only place that said so.
+3. **Document ids of files change**, because files with the same name in different folders
+   used to overwrite each other. The same run removes the old copies once the new ones are
+   written. A document id you saved elsewhere (a citation, a link) no longer resolves.
+   Documents sent through the knowledge API keep their ids and are not touched.
+4. **Changing the embedding model, the chunking or the collection now rebuilds the index**
+   at the next run. It used to leave the old vectors in place.
+5. **A source that cannot be read, or that lists nothing, no longer empties the index.** If
+   you relied on that to clear it, see
+   [Stale Document Cleanup](../core-modules/services.md#stale-document-cleanup).
+6. **Rolling back rebuilds the index again**, under the old ids, and the release you roll
+   back to does not remove the documents written under the new ones. Drop the collection
+   before you start it.
+
+---
+
+## A release can be rolled back without touching the database
+
+What a running deployment can notice. Items 1 and 3 may ask something of you.
+
+1. **Going back to 1.10.0 or earlier needs `DB_MIGRATIONS_ON_STARTUP=false`** (with Helm also
+   `migrations.enabled=false`): those releases stop at a schema they do not know. Later ones
+   start on it and say so in the log. **Remove the setting when you upgrade again.** See
+   [Rolling back a release](runbooks.md#rolling-back-a-release).
+2. **A process that waits for another one's migrations gives up after 30 minutes** with an
+   error. During the upgrade itself, a process of 1.10.0 or earlier that is waiting for the
+   lock can still make the new one fail: let the old ones finish starting first.
+3. **`backup-db.sh` reads `configs/.env.production` and the postgres container.** **If a value
+   is only exported in your shell, write it in that file**: cron does not see it, and the
+   backup fails. Dumps made earlier can still be restored.
+4. **`restore-db.sh` and `restore_graph_backup.py` refuse a target that holds data.** The
+   runbook shows how to set the current database aside; the graph script has `--clear`.
+
+---
+
+## The `mineru` extra is gone
+
+What a running deployment can notice. Item 2 may ask something of you.
+
+1. **`PDF_OCR_BACKEND` is `auto` by default**: MinerU when it is installed, Tesseract
+   otherwise. No published image contains MinerU, so there nothing changes except that the
+   warning about the missing package is gone.
+2. **`pip install "baselith-core[mineru]"` no longer installs MinerU.** Its 3.x line needs a
+   `transformers` with known vulnerabilities that will not be fixed there. **If you use it,
+   install it yourself**: see
+   [Migration guide › MinerU is no longer an extra](migration-guide.md#mineru-is-no-longer-an-extra).
+
+---
+
+## Text stays in the deployment, and holds stop the sweeps
+
+What a running deployment can notice. Items 1, 2 and 5 may ask something of you.
+
+1. **Sentry events carry no free text.** Exception messages, log lines, local variables and
+   request data used to reach Sentry with what users typed and, in some cases, credentials. An
+   event now has the exception class, the file and line, the route and the ids. **Sentry rules
+   that match the text of a message stop matching: match on the class or the location.**
+   `SENTRY_SEND_CONTENT=true` sends the text, masked.
+2. **`GET /agent/status/{task_id}` answers only the user who queued the run.** Anybody else, an
+   administrator included, gets `404`. **A run queued before the upgrade has no recorded owner:
+   it still runs, but it cannot be polled.**
+3. **Retention keeps what a destruction hold covers.** Rows that name nobody (chat feedback,
+   A2A tasks, webhook deliveries, online evaluations) wait while their tenant has any hold.
+4. **Purging a tenant under a hold stops** before anything is deleted and names the holds.
+5. **Holds that cannot be read delete nothing**, and the sweep reports a failure. A store of
+   your own without the `held` argument fails its sweep while something is held: **add the
+   argument**, see [Privacy](../core-modules/privacy.md).
+
+---
+
+## A fork waits to be resumed
+
+What a running deployment can notice. Items 1 and 2 may ask something of you.
+
+1. **`POST /runs/{id}/fork` returns `status: not_started`**, and nothing executes until you call
+   `POST /approvals/{id}/resume` (`POST /workflows/runs/{id}/resume` for a workflow). Before,
+   crash recovery picked the fork up within minutes. **If you relied on that, resume it.**
+2. **Forks made before the upgrade are still `running`** and will be recovered. **Cancel the ones
+   you do not want to run** before you upgrade.
+3. Retention never removes a fork that was not started: cancel it when you are done with it.
+
+---
+
+## Alerts that hold at low traffic
+
+1. **`HighErrorRate` is about the whole deployment**: it no longer has an `instance` label. An
+   Alertmanager route that matches on it needs changing.
+2. **The `route` label of a mounted app is `/<mount>/{path}`.** A dashboard that filters on a
+   longer path below a mount finds nothing.
+3. **`HighMemoryUsage` compares with 1 GiB**, the limit of the `api` service in
+   `compose.prod.yaml`. Change the two together.
+
+---
+
+## A failed run says that it failed
+
+What a running deployment can notice. Items 2 and 5 may ask something of you.
+
+1. **`POST /chat` has two more fields, `error` and `error_code`.** A failed run used to look
+   like an answer whose text was an error message. The codes are `budget_exceeded`,
+   `provider_unavailable`, `run_failed`, `input_blocked` and `invalid_request`. Both SDKs
+   carry the fields.
+2. **The HTTP status is still `200`, and becomes an error status in 2.0**: `429` for a
+   budget, `503` for a provider that is down, `500` for the rest. A refused request stays
+   `200`. Set `CHAT_ERROR_STATUS_CODES=true` to have it now: `/chat/stream` then ends a failed
+   run with `event: error`, and the WebSocket with an `error` frame. Check that your client
+   retries a `503` and not a `429`.
+3. **A failed run is recorded as failed.** Its checkpoint used to say `completed`, so a retry
+   with the same `Idempotency-Key` got the error text back. Now the retry runs again. In
+   `/runs` you will see more `failed` runs than before: they failed before too.
+4. **The text of a failed or refused run no longer enters the conversation history or the
+   memory**, for a stream too.
+5. **A queued agent run that returns a failure fails its job.** It was `completed`, with the
+   webhook `agent.completed` and the error text as the answer. It is now retried like any
+   failed job, and ends `failed` with `agent.failed`. A refused request or a spent budget is
+   not retried. **If you read `agent.completed` only, subscribe to `agent.failed` too.**
+6. **A reasoning run whose model is down fails** instead of answering with the user's own
+   question, and a collaborative task in which no agent succeeded fails instead of
+   answering "No results".
+
+See [REST API › `POST /chat`](../api/rest.md#post-chat-send-message).
+
+---
+
+## One token cap per request
+
+What a running deployment can notice. Item 1 may ask something of you.
+
+1. **A request may use 400,000 tokens instead of 10,000.** Two caps counted the same tokens,
+   and the lower one, `AGENT_MAX_TOKENS=10000`, stopped agent runs after a few turns. Now
+   `ORCHESTRATOR_LOOP_MAX_TOKENS` is the only one. **If your `.env` sets `AGENT_MAX_TOKENS` or
+   `LLM_BUDGET_MAX_TOKENS`, that cap still applies: remove the line**, or keep it knowing that
+   it goes away in 2.0. The limit in money did not change: a run still stops at $0.50.
+2. **A model call made outside any run is held to the same cap.**
+3. **A very long message in the history is shortened** to 12,000 characters, its start and its
+   end, in the prompt only (`CHAT_HISTORY_MAX_MESSAGE_CHARS`, `0` for no limit). A history
+   that would take more than half of the token cap loses its oldest turns. Before, such a
+   conversation failed on every new message.
+
+See [Middleware › Cost control](../core-modules/middleware.md).
+
+---
+
+## A caller reads its own memories, and only the exposed collections
+
+What a running deployment can notice. Items 1 and 2 may ask something of you.
+
+1. **`kb_label` in a chat request must name an exposed collection.** A client could name any
+   collection of the vector store, the one with agent memories included. Now only the default
+   collection and those in `KNOWLEDGE_COLLECTIONS` are accepted, and another answers `403`.
+   **If your clients send `kb_label`, list those collections.**
+2. **`recall()` without `scope=` is deprecated.** It returns the memories of every user of the
+   tenant. It works as before, raises a `DeprecationWarning`, and the argument is required from
+   2.0. In a plugin, pass the caller's scope or `SHARED_SCOPE`: see
+   [Memory › Owner scoping](../core-modules/memory.md#owner-scoping-recallscope).
+3. **The outcomes of a simulation belong to the user who ran it.** Earlier ones have no owner,
+   so the whole tenant still recalls them. They carry `type: simulation_outcome` in their
+   metadata: delete them if that matters to you.
+
+---
+
+## A call with effects is not repeated on a guess
+
+What a running deployment can notice. Items 1 and 2 may change how some runs end.
+
+1. **A tool call whose answer was lost is not made again.** When a tool with effects timed
+   out, or its connection broke after the request went out, the next attempt made the call
+   again, and a payment could be taken twice. The call is now recorded as `unknown`, and the
+   same call is refused until somebody settles it with `baselith ledger`.
+   **Run `baselith ledger list` from time to time, or after an incident.**
+2. **Only a tool that may be repeated is retried automatically**: one declared `read_only`, or
+   with the new `idempotent=True`. A tool that declares no category counts as one with effects.
+   If yours only reads, say so, or a broken connection is no longer retried.
+3. **A workflow run resumed after a crash does not send a `POST` or `PATCH` again**, nor does it
+   call a tool node twice. Declare `idempotent: true` in the node's configuration where a repeat
+   is harmless.
+4. **An agent a handler builds inside a request records its steps in that request.** After an
+   approval, such a run used to start from the top and repeat what it had done.
+5. **A `ToolLedger` of your own is no longer told of a lost answer through `fail`.** The entry
+   stays `in_flight`, so the call is still not repeated. Add `async mark_unknown(key, reason)`
+   if your ledger records or reports such a call.
+6. **No migration is needed.** During a rolling upgrade the earlier version reads `unknown` as
+   a call in progress and does not repeat it either.
+
+See [Orchestration › When the answer is lost](../core-modules/orchestration.md#when-the-answer-is-lost).
+
+---
+
+## The queue worker starts like the API
+
+What a running deployment can notice. Items 1 to 3 may ask something of you.
+
+1. **A queued agent run finds your plugins.** Before, it had none of their intents, tools or
+   policies. **A plugin's `initialize()` now also runs in the worker, once per agent job.** If
+   one of yours opens a port, or starts a poller or a scheduler there, add `worker: false` to its
+   block in `configs/plugins.yaml`, or guard that part with `process_role()`: see [Creating plugins › Background tasks](../plugins/creating-plugins.md#background-tasks).
+2. **A worker refuses to start where the API would**: `AUDIT_CHAIN_REQUIRE_KEY` is set and there
+   is no key, or `BASELITH_COMPLIANCE_PROFILE_STRICT` is on and the configuration has a gap. Give the
+   worker the same variables and secrets as the API before you upgrade it.
+3. **The audit records, traces and log lines of a job are no longer lost.** With the durable
+   audit trail on, the worker must be able to write its file.
+4. **The worker logs at the configured level and format** (JSON at INFO in production), with
+   secrets masked. A log filter written for its old lines needs a look.
+5. **A worker loads the enabled plugins once, when it starts**, and keeps their code in memory
+   so that no job has to import it. With the bundled plugins this took about 0.75 s in a local
+   measurement.
+
+See [Task queue › What a worker sets up](../core-modules/task-queue.md#what-a-worker-sets-up).
+
+---
+
+## A provider that hangs leaves time for the next one
+
+What a running deployment can notice. Items 1 and 2 may ask something of you.
+
+1. **With a fallback chain, a provider has a share of the time to begin its answer**: 60 s with
+   one fallback behind it, 40 s with two, out of the default 120 s. Before, the first one could
+   use it all. An answer that is arriving is not cut. **If a slow local model is your primary,
+   set `LLM_FALLBACK_STAGE_TIMEOUT` to what it needs**, or raise `LLM_FALLBACK_TOTAL_TIMEOUT`.
+   Without a chain nothing changes.
+2. **The recorded spend of a tenant goes up.** An interrupted stream, and the turn that took a
+   run over its budget, were billed by the provider and recorded nowhere. If a tenant is close to
+   its monthly budget, it may reach it sooner.
+3. **A provider that hangs opens its circuit breaker**, and a client that disconnects no longer
+   counts for or against it. A half-open breaker always closes or opens again.
+4. **Opening a stream is tried three times** when the provider answers `429` or `5xx`.
+5. **Ollama honours `LLM_MAX_TOKENS`, `temperature` and `seed`**, which it ignored: a long answer may
+   now stop at the limit. Ollama and HuggingFace report errors like the other providers, so a model
+   that does not exist (`404`) fails at once instead of moving to the next stage. Hosted
+   HuggingFace models are called through the chat-completion route.
+6. **New warning `llm_parameter_not_supported`**, once for each provider, model and parameter that the
+   provider has no field for.
+
+See [Services › LLM](../core-modules/services.md#one-contract-for-every-provider).
+
+---
+
+## A run that crashes its process is given up
+
+What a running deployment can notice. Item 1 may change how some runs end.
+
+1. **Crash recovery resumes a run at most three times without progress.** A run that took its
+   process down was resumed by every sweep and could take down one replica after another.
+   Now the sweep counts, and when the run was resumed three times without completing a new
+   step it is marked `failed` with `resume_attempts_exhausted`. A completed step starts the
+   count again. Approvals, explicit resumes, retried requests and retried jobs are not
+   counted. **A run whose same step is interrupted four times in a row, by crashes or
+   deployments, now fails**: raise `ORCHESTRATOR_RECOVERY_MAX_RESUME_ATTEMPTS`, or set `0`
+   for no limit, as before.
+2. **A run that was already resumed without progress is resumed after the others, alone.**
+   After a crash, recovering several of them takes longer than it did.
+3. **New metric `mas_recovery_resume_exhausted_total`.** Any increase deserves a look.
+4. **Migration `023_checkpoint_resume_attempts`** adds a column with a constant default to
+   `agent_checkpoints`; no row is rewritten. Apply it before the new version starts. The
+   previous version ignores the column, so a rollback needs no downgrade. SQLite files gain
+   it when they are opened.
+
+See [Orchestration › Crash recovery](../core-modules/orchestration.md#a-run-that-never-advances).
+
+---
+
+## A disabled plugin stops serving, and a faulty one no longer stops the boot
+
+What a running deployment can notice. Items 1 and 2 may ask something of you.
+
+1. **A plugin that does not support this core, or whose configuration breaks its own
+   schema, is now reported, and will be refused in a later release.** Look for
+   `gate_violations` in `GET /api/plugins/`, or for `will be refused in a later release`
+   in the log, and correct the manifest or the configuration.
+   `BASELITH_PLUGIN_LOAD_GATES=enforce` refuses such a plugin already.
+   `BASELITH_ENFORCE_PLUGIN_COMPAT=false` and `BASELITH_ENFORCE_PLUGIN_CONFIG=false` keep
+   the plugin running after the default changes.
+2. **A plugin's `initialize()` has 60 seconds.** A plugin that needs longer is marked
+   `failed` and the boot goes on without it. If one of yours does slow work there, such as
+   downloading a model, raise `BASELITH_PLUGIN_INIT_TIMEOUT` (`0` removes the limit).
+3. **After `disable`, the plugin's routes answer `503`**, with the code
+   `plugin_unavailable`. Before, they went on answering from the stopped plugin. Static
+   files, mounts and WebSockets stop too.
+4. **A request or an intent no longer brings a disabled plugin back.** Only `enable` or
+   `reload` does. The same holds for a plugin whose reload failed.
+5. **`enable` and `reload` without a `config` use the block in `configs/plugins.yaml`**, and
+   so does `reload-all`. Before, the plugin restarted with an empty configuration. The body
+   is now optional. To start a plugin with an empty configuration, send
+   `{"config": {}}`.
+6. **`reload` answers `restart_required: true` when the plugin has routes**, or a
+   `setup_app_middleware` hook: they run the old code until the process restarts. The state
+   is still `active` and `success` is still `true`. The message no longer says "reloaded
+   successfully" in that case.
+7. **A plugin that calls `sys.exit()` while it loads or starts is marked `failed`.** Before,
+   it ended the process.
+
+See [Plugins › Load-time Admission Gates](../core-modules/plugins.md#load-time-admission-gates)
+and [What a disabled plugin answers](../core-modules/plugins.md#what-a-disabled-plugin-answers).
+
+---
+
 ## Tool calls that change something run in order
 
 What a running deployment can notice. Item 1 may make some turns slower.

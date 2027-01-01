@@ -9,6 +9,7 @@ baselith/core/lifecycle/
 ├── protocols.py      # AgentLifecycle, AgentHooks, AgentState, HealthStatus
 ├── mixins.py         # LifecycleMixin — startup()/shutdown() template methods
 ├── deterministic.py  # apply_deterministic_mode() + get_llm_override_kwargs()
+├── role.py           # process_role(): API, queue worker or neither
 ├── drain.py          # drain signal: wait_for_drain() for long-lived streams at shutdown
 └── errors.py         # BaseFrameworkError + LifecycleError/AgentError/... and FrameworkErrorCode
 ```
@@ -67,6 +68,23 @@ context-manager support — call `startup()`/`shutdown()` explicitly.
     The public methods are `startup()` and `shutdown()`. There are no
     `start()`/`stop()` methods, and the override hooks are `_do_startup` /
     `_do_shutdown` (not `_on_start` / `_on_stop`).
+
+---
+
+## Process role
+
+Plugins are started in the API and, for an [agent run](task-queue.md#what-a-worker-sets-up),
+in the process of a queue job. `process_role()` tells the code which of the two it is in:
+
+```python
+from baselith.core.lifecycle import ProcessRole, process_role
+
+if process_role() is not ProcessRole.WORKER:
+    start_the_only_poller()
+```
+
+`ProcessRole.API` and `ProcessRole.WORKER` are declared by whatever starts the process;
+a script, the CLI or a test is `ProcessRole.OTHER`.
 
 ---
 

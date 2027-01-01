@@ -7,12 +7,14 @@ active context window (working memory) and historical logs (long-term).
 """
 
 import asyncio
+import warnings
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
 from baselith.core.memory.types import MemoryItem, MemoryType
 from baselith.core.observability.logging import get_logger
+from baselith.core.stability import _deprecation_message
 from baselith.core.utils.similarity import cosine_similarity_many
 
 logger = get_logger(__name__)
@@ -47,13 +49,19 @@ class RecallScope:
 
     def admits(self, item: MemoryItem) -> bool:
         """Whether ``item`` is shared or owned by this scope."""
-        metadata = item.metadata if isinstance(item.metadata, dict) else {}
-        owner = metadata.get(SCOPE_METADATA_KEY)
+        # getattr: a custom provider may return its own item type.
+        metadata = getattr(item, "metadata", None)
+        owner = metadata.get(SCOPE_METADATA_KEY) if isinstance(metadata, dict) else None
         return owner is None or owner == self.key
 
     def filter(self, items: Iterable[MemoryItem]) -> list[MemoryItem]:
         """The subset of ``items`` this scope admits, order preserved."""
         return [item for item in items if self.admits(item)]
+
+
+#: The explicit scope of a caller that wants the tenant's shared memories and
+#: nobody's own: an application without users, or knowledge written for everyone.
+SHARED_SCOPE = RecallScope(key=None)
 
 
 class SearchMixin:
@@ -172,14 +180,27 @@ class SearchMixin:
             min_score: Relevance gate applied to every hit. ``None`` (default)
                 uses ``similarity_threshold``; pass ``0.0`` for ungated recall.
             scope: Restrict the result to memories this scope admits (its own
-                plus shared ones) in both tiers. ``None`` (default) applies no
-                owner filter. The provider is asked for
+                plus shared ones) in both tiers; :data:`SHARED_SCOPE` for
+                the shared ones only. Omitting it is deprecated: no owner
+                filter is applied, so the result can hold the memories of every
+                user of the tenant. It becomes an error in 2.0. The provider is asked for
                 ``limit * _SCOPED_OVERFETCH`` candidates and filtered here,
                 since the provider protocol carries no metadata filter.
 
         Returns:
             A list of relevant MemoryItem entries, sorted by similarity.
         """
+        if scope is None:
+            warnings.warn(
+                _deprecation_message(
+                    "recall() without a scope",
+                    "1.10",
+                    "2.0",
+                    "scope=RecallScope(key=...) or scope=SHARED_SCOPE",
+                ),
+                DeprecationWarning,
+                stacklevel=2,
+            )
         if memory_type:
             memory_types = [memory_type]
         threshold = self.similarity_threshold if min_score is None else min_score

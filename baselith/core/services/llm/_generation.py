@@ -44,6 +44,7 @@ from baselith.core.services.llm.model_capabilities import configured_max_tokens
 from baselith.core.services.llm.rate_limit import acquire_llm_call_slot
 from baselith.core.services.llm.thinking import resolve_effort
 from baselith.core.services.llm.usage import Usage, billed_usage
+from baselith.core.services.llm.usage_sinks import finish_ledger_write
 
 if TYPE_CHECKING:
     from baselith.core.services.llm.service import LLMService
@@ -124,11 +125,11 @@ async def _account_refusal(
         input_tokens: The prompt estimate already booked pre-call.
         started: ``time.perf_counter()`` at the start of the call.
     """
-    from baselith.core.services.llm._accounting import account_turn
+    from baselith.core.services.llm._accounting import book_turn
     from baselith.core.services.llm.stop_reasons import STOP_REFUSAL
     from baselith.core.services.llm.tool_calling import LLMResult
 
-    billed = account_turn(
+    await book_turn(
         service,
         span,
         model=model,
@@ -136,7 +137,6 @@ async def _account_refusal(
         input_tokens=input_tokens,
         started=started,
     )
-    await record_usage_cost(model, billed)
 
 
 def _build_cache_key(
@@ -391,6 +391,13 @@ async def generate_response(
                 completion=content,
             ).items():
                 span.set_attribute(key, value)
+
+            # The tenant's cumulative ledger first (enforced by the pre-call
+            # gate above on the NEXT call; never raises): what follows raises
+            # when the request is over its budget, and this turn has been paid
+            # for either way. Priced independently of the LoopBudget charge,
+            # which returns 0 outside an orchestrated request.
+            await finish_ledger_write(record_usage_cost(billing_model, billed))
             report_tokens_to_middleware(output_tokens, model=billing_model)
             if service.cost_tracker:
                 service.cost_tracker.track_tokens(output_tokens, model=billing_model)
@@ -410,12 +417,6 @@ async def generate_response(
             # Every bucket is forwarded: a cache read bills at ~0.1x input,
             # so pricing it as fresh input aborted well-cached runs early.
             charge_usage_to_budget(billing_model, billed)
-
-            # Book the cost on the tenant's cumulative ledger (enforced by
-            # the pre-call gate above on the NEXT call; never raises).
-            # Priced independently of the LoopBudget charge, which returns 0
-            # outside an orchestrated request — background jobs meter too.
-            await record_usage_cost(billing_model, billed)
 
             # Cache response (exact match)
             if service.cache is not None:

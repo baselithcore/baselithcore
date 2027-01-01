@@ -32,6 +32,12 @@ from baselith.core.orchestration.handlers.rag_prompt import (
 from baselith.core.orchestration.handlers.rag_prompt import (
     render_rag_document as render_rag_document,
 )
+from baselith.core.orchestration.run_failure import (
+    ERROR_CODE_KEY,
+    PROVIDER_UNAVAILABLE,
+    failure_code,
+    steers_run,
+)
 from baselith.core.services.llm import get_llm_service
 from baselith.core.services.llm.prompt_parts import SegmentedPrompt
 from baselith.core.services.vectorstore import get_vectorstore_service
@@ -405,7 +411,11 @@ class StandardRagHandler(BaseFlowHandler):
         """
         try:
             if not self.embedder:
-                return {"answer": "Error: Embedder not initialized.", "error": True}
+                return {
+                    "response": "Error: Embedder not initialized.",
+                    "error": True,
+                    ERROR_CODE_KEY: PROVIDER_UNAVAILABLE,
+                }
 
             results, context_text, sources = await self.retrieve(query, context)
 
@@ -437,9 +447,12 @@ class StandardRagHandler(BaseFlowHandler):
             }
 
         except Exception as e:
+            if steers_run(e):
+                raise  # an exhausted budget is a refusal, not a failed search
             logger.error(f"Error in RAG Handler: {e}")
             return {
                 "response": "An error occurred while searching for information.",
                 "error": True,
+                ERROR_CODE_KEY: failure_code(e),
                 "metadata": {"error": str(e)},
             }

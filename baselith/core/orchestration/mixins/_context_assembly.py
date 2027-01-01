@@ -169,6 +169,20 @@ async def recall_user_memories(context: dict[str, Any]) -> None:
     await inject_user_memories(context)
 
 
+async def recall_for_caller(
+    memory_manager: Any, query: str, limit: int, scope: RecallScope
+) -> list[Any]:
+    """Recall what ``scope`` may read, whatever the manager supports.
+
+    A manager whose ``recall`` takes a ``scope`` (``AgentMemory``) filters while
+    it searches. The result is filtered again either way, so one that predates
+    the keyword still never hands a caller an item stamped with another owner.
+    """
+    recall = memory_manager.recall
+    kwargs = {"scope": scope} if _accepts_kwarg(recall, "scope") else {}
+    return scope.filter(await recall(query, limit=limit, **kwargs) or [])
+
+
 async def inject_memory_context(
     orchestrator: Any, query: str, context: dict[str, Any], budget: LoopBudget
 ) -> None:
@@ -178,10 +192,10 @@ async def inject_memory_context(
     rather than awaited serially. A memory failure is logged and skipped — it
     degrades the answer but must not fail the request.
 
-    Both reads are scoped to the caller (:func:`resolve_memory_scope`) when the
-    manager accepts a ``scope`` keyword, as ``AgentMemory`` does: another
-    user's memories of the same tenant never reach this request. A manager
-    without that keyword is called unscoped, as before.
+    Both reads are scoped to the caller (:func:`resolve_memory_scope`): another
+    user's memories of the same tenant never reach this request (see
+    :func:`recall_for_caller`). The history is scoped when the manager accepts
+    a ``scope`` keyword, as ``AgentMemory`` does.
     """
     memory_manager = orchestrator.memory_manager
     if not memory_manager:
@@ -193,21 +207,17 @@ async def inject_memory_context(
             context_tokens = _CONTEXT_TOKENS_UNDER_PRESSURE
 
         scope = resolve_memory_scope(context)
-        recall = memory_manager.recall
-        recall_kwargs: dict[str, Any] = (
-            {"scope": scope} if _accepts_kwarg(recall, "scope") else {}
-        )
         if hasattr(memory_manager, "get_context_async"):
             get_context_async = memory_manager.get_context_async
             history_kwargs: dict[str, Any] = (
                 {"scope": scope} if _accepts_kwarg(get_context_async, "scope") else {}
             )
             memories, recent_history = await asyncio.gather(
-                recall(query, limit=5, **recall_kwargs),
+                recall_for_caller(memory_manager, query, 5, scope),
                 get_context_async(max_tokens=context_tokens, **history_kwargs),
             )
         else:
-            memories = await recall(query, limit=5, **recall_kwargs)
+            memories = await recall_for_caller(memory_manager, query, 5, scope)
             get_context = memory_manager.get_context
             history_kwargs = {"max_tokens": context_tokens}
             # Hand the request to a query-aware manager so its Background and

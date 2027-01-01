@@ -277,11 +277,15 @@ async def _stream_turn(
 ) -> None:
     """Run one admitted turn: chunks, then ``final`` (or an ``error`` frame).
 
+    A run that failed ends on ``final`` like an answer, or on an ``error`` frame
+    with its ``code`` under ``CHAT_ERROR_STATUS_CODES``.
+
     Opens the turn's cost context first, so the budget ceilings apply. A breach
     ends the turn with a generic frame and keeps the quota unit (the budget was
     spent). A failure before the service produced a stream did no work: the unit
     is given back and the failure propagates as it always has.
     """
+    from baselith.plugins.api_routers.routes._outcome import stream_failure_code
     from baselith.plugins.api_routers.routes.chat import (
         STREAM_MAX_BYTES,
         STREAM_MAX_CHUNK_BYTES,
@@ -310,6 +314,9 @@ async def _stream_turn(
         # Closing the size-guard wrapper does not close the generator it
         # iterates, so the upstream is closed explicitly.
         await _aclose_quietly(stream)
+    if (code := stream_failure_code(stream)) is not None:
+        await websocket.send_json({**_error_frame("run failed"), "code": code})
+        return
     await websocket.send_json({"type": "final"})
 
 

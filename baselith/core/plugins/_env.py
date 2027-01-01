@@ -30,8 +30,10 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Iterable
 from enum import Enum
 from pathlib import Path
+from typing import Any
 
 from dotenv import dotenv_values
 
@@ -367,6 +369,34 @@ def apply_plugin_env(
             ),
         )
     logger.debug("Loaded plugin environment file: %s", plugin_env)
+
+
+def merge_plugin_dotenv(
+    plugin_dir: Path,
+    plugin_name: str,
+    config: dict[str, Any],
+    declared_env_keys: Iterable[str] = (),
+) -> None:
+    """Apply the plugin directory's ``.env``, if it has one, to ``config``.
+
+    What the file may set is decided by :func:`apply_plugin_env`. Call it only
+    for a plugin whose integrity has been verified.
+
+    Args:
+        plugin_dir: The plugin's directory.
+        plugin_name: Its manifest name.
+        config: The plugin's config dict, merged in place.
+        declared_env_keys: ``environment_variables`` from the manifest.
+    """
+    plugin_env = plugin_dir / ".env"
+    if plugin_env.exists() and not plugin_env.is_symlink():
+        apply_plugin_env(
+            plugin_env,
+            plugin_name,
+            config,
+            plugin_dir_name=plugin_dir.name,
+            declared_env_keys=tuple(declared_env_keys),
+        )
 
 
 def _merge_config(

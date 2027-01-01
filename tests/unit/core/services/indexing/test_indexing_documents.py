@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from baselith.core.services.indexing._sources import iter_source_items
 from baselith.core.services.indexing.service import (
     IndexedDocument,
     IndexingService,
@@ -62,7 +63,7 @@ async def test_index_documents_basic(indexing_service, mock_vectorstore):
 async def test_index_documents_incremental(indexing_service, mock_vectorstore):
     # Setup initial state
     indexing_service._indexed_items["doc1"] = IndexedDocument(
-        fingerprint="fp1", metadata={}
+        fingerprint="fp1", metadata={}, signature=indexing_service._signature()
     )
 
     mock_source = AsyncMock()
@@ -95,7 +96,7 @@ async def test_index_documents_delete_stale(indexing_service, mock_vectorstore):
         fingerprint="fp1", metadata={}
     )
     indexing_service._indexed_items["doc2"] = IndexedDocument(
-        fingerprint="fp2", metadata={}
+        fingerprint="fp2", metadata={}, source="test_source"
     )
 
     mock_source = AsyncMock()
@@ -117,7 +118,9 @@ async def test_index_documents_delete_stale(indexing_service, mock_vectorstore):
         stats = await indexing_service.index_documents(incremental=True)
 
         assert stats.deleted_documents == 1
-        mock_vectorstore.delete_documents.assert_called_once_with(["doc2"])
+        mock_vectorstore.delete_documents.assert_called_once_with(
+            ["doc2"], collection_name="test-collection"
+        )
         assert "doc2" not in indexing_service.indexed_documents
 
 
@@ -281,18 +284,18 @@ async def test_delete_stale_documents_error(indexing_service, mock_vectorstore):
 
 
 @pytest.mark.asyncio
-async def test_iter_source_items_sync(indexing_service):
+async def test_iter_source_items_sync():
     mock_source = MagicMock()
     mock_source.iter_items.return_value = ["item1", "item2"]
 
     items = []
-    async for item in indexing_service._iter_source_items(mock_source):
+    async for item in iter_source_items(mock_source):
         items.append(item)
     assert items == ["item1", "item2"]
 
 
 @pytest.mark.asyncio
-async def test_iter_source_items_async_awaitable(indexing_service):
+async def test_iter_source_items_async_awaitable():
     mock_source = MagicMock()
 
     async def async_iter():
@@ -301,13 +304,13 @@ async def test_iter_source_items_async_awaitable(indexing_service):
     mock_source.iter_items.return_value = async_iter()
 
     items = []
-    async for item in indexing_service._iter_source_items(mock_source):
+    async for item in iter_source_items(mock_source):
         items.append(item)
     assert items == ["item1", "item2"]
 
 
 @pytest.mark.asyncio
-async def test_iter_source_items_async_gen(indexing_service):
+async def test_iter_source_items_async_gen():
     mock_source = MagicMock()
 
     async def async_gen():
@@ -317,7 +320,7 @@ async def test_iter_source_items_async_gen(indexing_service):
     mock_source.iter_items.return_value = async_gen()
 
     items = []
-    async for item in indexing_service._iter_source_items(mock_source):
+    async for item in iter_source_items(mock_source):
         items.append(item)
     assert items == ["item1", "item2"]
 
@@ -420,11 +423,11 @@ async def test_index_version_bumps_on_registry_change(
         await indexing_service.index_documents(incremental=True)
         assert indexing_service.index_version == v1
 
-        # Source now empty: doc1 becomes stale and is deleted.
-        mock_source.iter_items = MagicMock(return_value=[])
+        # doc1 gives way to doc2: one written, one deleted.
+        mock_item.uid = "doc2"
         await indexing_service.index_documents(incremental=True)
         assert indexing_service.index_version != v1
-        assert indexing_service.indexed_count == 0
+        assert set(indexing_service.indexed_documents) == {"doc2"}
 
 
 @pytest.mark.asyncio
@@ -432,17 +435,17 @@ async def test_delete_stale_documents_batches_ids_and_keeps_failed_chunks(
     indexing_service, mock_vectorstore, monkeypatch
 ):
     """One filtered delete per chunk; a failed chunk stays registered."""
-    from baselith.core.services.indexing import service as service_module
+    from baselith.core.services.indexing import _reconcile
     from baselith.core.services.indexing.state import IndexedDocument
 
-    monkeypatch.setattr(service_module, "_STALE_DELETE_CHUNK", 2)
+    monkeypatch.setattr(_reconcile, "DELETE_CHUNK", 2)
     ids = [f"doc{i}" for i in range(5)]
     for doc_id in ids:
         indexing_service._indexed_items[doc_id] = IndexedDocument(
             fingerprint="f", metadata={}
         )
 
-    async def delete(chunk):
+    async def delete(chunk, collection_name):
         if "doc0" in chunk:
             raise RuntimeError("store down")
 

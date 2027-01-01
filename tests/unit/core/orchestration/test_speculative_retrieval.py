@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 
 from baselith.core.orchestration.handlers.rag_stream import StandardRagStreamHandler
+from baselith.core.orchestration.mixins._streaming import STREAM_ERROR_MESSAGE
 from baselith.core.orchestration.orchestrator import Orchestrator
 
 _SPECULATIVE = "baselith.core.orchestration.mixins._speculative.get_chat_config"
@@ -290,7 +291,7 @@ async def test_a_failed_prefetch_answers_like_a_failed_search(
 
     out = await _drain(orch)
 
-    assert out == ["An error occurred while searching for information."]
+    assert out == [STREAM_ERROR_MESSAGE]
 
 
 @pytest.mark.asyncio

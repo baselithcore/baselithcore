@@ -162,8 +162,8 @@ def resolve_plugin_llm_policy(
 # --------------------------------------------------------------------------- #
 #
 # The resolver is installed by an admin plugin at activation, which happens in
-# the API process. A queue worker loads no plugins, so `resolve_active_llm_policy`
-# there always answers "no policy" — a plugin's pinned provider applied to its
+# the API process. Most queue jobs start no plugin, so `resolve_active_llm_policy`
+# there answers "no policy" — a plugin's pinned provider applied to its
 # HTTP calls while its background work silently kept using the deployment
 # default. Same plugin, two different models, and nothing on screen to say so.
 #

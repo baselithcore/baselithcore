@@ -19,12 +19,12 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
 from redis import Redis
-from rq import Queue
+from rq import Queue, Retry
 from rq.job import Job, JobStatus
 from rq.registry import StartedJobRegistry
 
@@ -32,7 +32,7 @@ from baselith.core import task_queue
 from baselith.core.context import get_current_tenant_id
 from baselith.core.orchestration.checkpoint_sqlite import SQLiteCheckpointStore
 from baselith.core.orchestration.recovery import sweep_stale_runs
-from baselith.core.task_queue import status
+from baselith.core.task_queue import dead_letter, scheduler, status
 from baselith.core.task_queue.dead_letter import DeadLetterQueue, DeadLetterRecord
 from baselith.core.task_queue.status import TaskStatus, TaskTracker
 
@@ -72,7 +72,9 @@ def queue() -> Iterator[Queue]:
         connection.close()
 
 
-def _run_worker(queue: Queue, setup: str = "", **env: str) -> str:
+def _run_worker(
+    queue: Queue, setup: str = "", *, tail: int | None = 2000, **env: str
+) -> str:
     """Drain ``queue`` in a worker process and return what it logged."""
     worker = subprocess.run(
         [sys.executable, "-c", setup + _WORKER, REDIS_URL, queue.name],
@@ -88,7 +90,7 @@ def _run_worker(queue: Queue, setup: str = "", **env: str) -> str:
         timeout=90,
         check=False,
     )
-    return worker.stderr[-2000:]
+    return worker.stderr[-tail:] if tail else worker.stdout + worker.stderr
 
 
 def _take_dead_letter(queue: Queue, job: Job) -> DeadLetterRecord | None:
@@ -147,6 +149,66 @@ def test_a_job_whose_worker_is_killed_is_dead_lettered(queue: Queue) -> None:
     assert job.get_status() == JobStatus.FAILED, log
     assert record is not None, log
     assert record.error == "AbandonedJobError"
+
+
+PRIVATE = "parcel for Mario Rossi"
+
+
+def answer(question: str, note: str = "") -> str:
+    return "answered"
+
+
+def fail(question: str, note: str = "") -> str:
+    raise RuntimeError("the provider is down")
+
+
+# A sink that writes the extra fields of a record, as the OpenTelemetry one does.
+_LOG_EVERYTHING = """
+import logging, sys
+class Everything(logging.Handler):
+    def emit(self, record):
+        print(record.getMessage(), vars(record), file=sys.stderr)
+logging.getLogger().addHandler(Everything())
+"""
+
+
+@pytest.mark.parametrize("enqueued_by", ["scheduler", "rq"])
+@pytest.mark.parametrize("task", [answer, fail])
+def test_the_arguments_of_a_job_are_not_in_the_workers_log(
+    queue: Queue,
+    tracker: TaskTracker,
+    monkeypatch: pytest.MonkeyPatch,
+    task: Callable[..., str],
+    enqueued_by: str,
+) -> None:
+    """Success, failure, retry and replay; jobs queued before an upgrade included."""
+    monkeypatch.setattr(scheduler, "get_queue", lambda _name: queue)
+    monkeypatch.setattr(dead_letter, "get_queue", lambda _name: queue)
+    monkeypatch.setattr(
+        dead_letter, "_replay_allowed_modules", lambda: (fail.__module__,)
+    )
+    if enqueued_by == "rq":  # as a job already in Redis: RQ's own description
+        job = queue.enqueue(task, PRIVATE, note=PRIVATE, retry=Retry(max=1))
+    else:
+        job_id = scheduler.TaskScheduler().enqueue(
+            task, PRIVATE, note=PRIVATE, retry_count=1, retry_delay=0
+        )
+        job = Job.fetch(job_id, connection=queue.connection)
+        assert PRIVATE not in str(job.description)
+
+    log = _run_worker(queue, _LOG_EVERYTHING, tail=None)
+    assert job.id in log
+    if task is fail:
+        assert log.count("the provider is down") >= 2  # the attempt and its retry
+        dlq = DeadLetterQueue(queue.connection)
+        job.delete()  # gone from RQ: the replay rebuilds the call from the record
+        replayed = dlq.replay(job.id)
+        log += _run_worker(queue, _LOG_EVERYTHING, tail=None)
+        assert replayed in log
+        dlq.purge(replayed)
+    queue.connection.delete(f"{tracker.PREFIX}{job.id}")
+
+    assert "Mario" not in log
 
 
 # An agent run that saves its checkpoint, as the orchestrator does, then is killed.

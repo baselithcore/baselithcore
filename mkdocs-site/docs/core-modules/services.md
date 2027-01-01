@@ -120,8 +120,8 @@ their system prompt or sampling parameters no longer collide on a stale cached
 answer.
 
 On the OpenAI provider, reasoning families (o-series, gpt-5 and later) reject
-any `temperature` but the default 1, so a different value is dropped from the
-request rather than failing it; other models, including unknown ones behind a
+any `temperature` but the default 1, so a different value is left out of the
+request, and logged, rather than failing it; other models, including unknown ones behind a
 compatible endpoint, keep theirs. This holds on every OpenAI path: text,
 streaming, message and structured output (`generate_structured`, the path any call
 with a `response_format` takes). The `LLM_OPENAI_REASONING_EFFORT` default is
@@ -437,7 +437,7 @@ error code, or from the wording of a 400 or 422, for every provider that goes th
 catch it and send a shorter conversation
 ([Agent](agent.md#a-conversation-too-long-for-the-model)). Wordings differ between
 providers and change: one that is not recognised stays a plain `LLMClientError`, as
-before. Ollama is not covered, because it shortens the input itself without an error.
+before. Ollama shortens the input itself without an error, so there is nothing to recognise.
 
 **A fallback that serves is an alertable event.** The request returns 200
 either way, so a log line is not enough: each fallback answer increments
@@ -501,25 +501,30 @@ leaves enabled. The same checks back `baselith doctor` (`LLM Fallback` and
 `LLM Local Models`).
 
 **Bound the stages (`LLM_FALLBACK_STAGE_TIMEOUT`).** Unset — the default —
-each stage may spend the full `LLM_REQUEST_TIMEOUT`, so a chain ending at a
-slow local model can hold one HTTP request open for minutes, long past the
-point a reverse proxy (60s by default in nginx) gave up and the caller decided
-the service was dead. Set it below that proxy's read timeout and an overrunning
-stage becomes a failed attempt the chain moves past.
+the stages share the time of the whole chain, so a provider that hangs leaves time
+for the one behind it: with the default 120 seconds, a primary followed by one
+fallback has 60 seconds to answer, and one followed by two has 40. The rule and a
+table are in [Stage and chain timeouts](models.md#stage-and-chain-timeouts). Set the
+variable and that value applies to every stage instead; set it below the read timeout
+of your reverse proxy (60s by default in nginx). An overrunning stage becomes a failed
+attempt the chain moves past, and a failure for its provider's circuit breaker.
+
+!!! tip "A slow model as the primary"
+    A local model that needs more than its share before the first event it sends is
+    cut off in favour of the next stage. Raise `LLM_FALLBACK_TOTAL_TIMEOUT`, or set
+    `LLM_FALLBACK_STAGE_TIMEOUT` to what the model needs. Without a chain nothing
+    changes: `LLM_REQUEST_TIMEOUT` is the only limit.
 
 **Bound the whole chain (`LLM_FALLBACK_TOTAL_TIMEOUT`).** A per-stage bound
-does not bound the chain, and with no stage timeout at all nothing did: every
-stage could spend `LLM_REQUEST_TIMEOUT` across the three rate-limit attempts of
-`_generate_with_retry` plus backoff, so a three-stage chain ran for many
-minutes on a single request. This is the wall-clock budget for `run()` end to
-end. Unset it and
+does not bound the chain. This is the wall-clock budget for `run()` end to
+end, retries and backoff included. Unset it and
 `baselith.core.services.llm.fallback_runtime._chain_timeout` **falls back to
 `LLM_REQUEST_TIMEOUT` (default `120.0`)** — the safe reading of "unset" here is
 *one request's worth of time*, not *forever*.
 
 | Setting | Default | Bounds |
 | ------- | ------- | ------ |
-| `LLM_FALLBACK_STAGE_TIMEOUT` | unset ⇒ each stage may use `LLM_REQUEST_TIMEOUT` | One stage |
+| `LLM_FALLBACK_STAGE_TIMEOUT` | unset ⇒ a share of the chain's time | One stage |
 | `LLM_FALLBACK_TOTAL_TIMEOUT` | unset ⇒ `LLM_REQUEST_TIMEOUT` (`120.0`) | The whole chain |
 
 Each stage runs under `min(stage timeout, chain time remaining)`, and a stage
@@ -527,7 +532,9 @@ reached after the budget is spent is skipped rather than started — it lands in
 `FallbackOutcome.attempts` as `skipped=True` with
 `error="chain_deadline_exceeded"`, which is what distinguishes "everything
 failed" from "we ran out of time" in a postmortem. Both bounds apply to the
-buffered, streaming and native-structured paths alike. See
+buffered, message, streaming and native-structured paths alike. On a text stream
+they bound the wait for the first chunk only: an answer the caller is reading is
+never cut. The same holds for an agent turn from the first text it delivers. See
 [Fallback chain](models.md#fallback-chain) for the primitive.
 
 The **streaming path** (`generate_response_stream()`) falls through the same
@@ -538,7 +545,15 @@ consumer and switches provider, while a failure afterwards propagates, because
 a partially rendered answer cannot be un-sent. Without this, an unreachable
 primary produced a split reality: buffered calls kept working off the chain
 while every streaming surface (chat, interviews, any token-by-token UI) failed
-with the primary's connection error. The typed event stream
+with the primary's connection error.
+
+Opening a stream is retried like a buffered call when the provider answers 429 or
+5xx: three attempts with backoff, `Retry-After` honoured, nothing shown to the caller
+in the meantime. A timeout or a refused connection is not retried there, it goes to
+the next stage. A stage served by a smaller model of the *same* provider counts as a
+fallback too, and is booked at its own model's price.
+
+The typed event stream
 (`generate_stream_events()`) deliberately does **not** fail over: a fallback
 provider may not support native tool-call streaming, which would change the
 contract mid-consumption.
@@ -1311,7 +1326,7 @@ never break LLM availability):
   misbehaving governance source shows up as soon as an operator raises the log
   level (see the [exception policy](../advanced/best-practices.md#exception-policy-and-the-silent-handler-ratchet)).
 
-**Background jobs carry the pin with them.** A queue worker hosts no plugins,
+**Background jobs carry the pin with them.** Most jobs run with no plugin started,
 so the resolver an admin plugin installs at activation does not exist there —
 resolution in a worker would always answer "no policy", and a plugin pinned to
 one provider would have its HTTP calls served by that provider and its queued
@@ -1542,6 +1557,37 @@ Token estimation uses `tiktoken` when available (exact count per model encoding)
     models never abort a request on an unknown price. See
     [Orchestration › LoopBudget](orchestration.md#loopbudget-iteration-cost-token-cap).
 
+#### Interrupted streams
+
+A stream costs what the provider generated, whether or not anyone read it to the
+end. `generate_response_stream()` and `generate_stream_events()` therefore book their
+usage when the stream ends, **however it ends**: read to the last chunk, closed by the
+caller, cancelled because the client disconnected, or broken by an error. Every ledger
+gets the same figures once: the request budget, the tenant's spend, the token sinks
+and the GenAI metrics.
+
+| The stream ended | What is booked |
+| ---------------- | -------------- |
+| After the provider reported its usage | The reported figures |
+| While text was arriving | An estimate of the prompt and of the text received |
+| Before the first chunk, by the caller | An estimate of the prompt |
+| Because the provider refused the request | Nothing |
+
+Close a stream you stop reading, so that it is booked and its connection released at
+once and not when Python collects it:
+
+```python
+from contextlib import aclosing
+
+async with aclosing(service.generate_response_stream(prompt)) as stream:
+    async for chunk in stream:
+        if enough(chunk):
+            break
+```
+
+A turn that takes the run over its budget is also written to the tenant's spend before
+`BudgetExceededError` is raised: the provider has answered and will bill it.
+
 #### Tenant cost budgets (cumulative spend)
 
 The per-request `LoopBudget` caps one run; the **tenant cost budget** caps the
@@ -1561,8 +1607,8 @@ streaming (`_streaming.py`), stream events (`stream_events.py`), the
   the provider has answered, raising `UnknownModelCostRejected` — see
   [Usage Quotas › Unknown-model pricing](quotas.md#unknown-model-pricing).
 - **Post-call booking** — the turn's USD cost is booked on the tenant's
-  cumulative ledger by `record_usage_cost(model, usage)` (at stream end for
-  streaming), which prices the **whole four-bucket record**, so a cache read is
+  cumulative ledger by `record_usage_cost(model, usage)` (for streaming, when
+  the stream ends, also when it is [interrupted](#interrupted-streams)), which prices the **whole four-bucket record**, so a cache read is
   billed at its own tier rather than at the full input rate. Booking never
   raises: the money is already spent, and enforcement happens on the *next*
   call (post-paid metering). That is also why an unpriced model under the
@@ -1686,7 +1732,7 @@ unless the spawn carries the caller's context across (`contextvars.copy_context`
 
 #### Usage billed in a queue worker
 
-A queue worker hosts no plugins, so a sink a plugin registers never runs in it:
+Most queue jobs run with no plugin started, so a sink a plugin registers does not run with them:
 whatever a job bills (a plugin calling the funnel from its job, or a model
 measured outside it and reported with `report_external_usage`) was invisible to
 every per-plugin ledger, and a plugin whose AI work runs in jobs read as having
@@ -1700,7 +1746,10 @@ process that does run sinks, in two halves:
   failure, before the work horse exits (it leaves by `os._exit`, so anything
   held only in memory would be lost). The list keeps at most 100,000 records and
   expires after 14 days, so a deployment with no consumer cannot grow Redis.
-  `BASELITH_WORKER_USAGE_OUTBOX=false` turns the hand-off off.
+  In an [agent run](task-queue.md#what-a-worker-sets-up) the plugins are started, and a
+  turn still takes this one way, so no sink counts it twice.
+  `BASELITH_WORKER_USAGE_OUTBOX=false` turns the hand-off off; the sinks of an agent run
+  are then called directly.
 - **Consumer side.** A process that runs sinks calls
   `deliver_worker_usage()` on a timer. It drains the list (one transaction, so
   several processes share it and each turn is delivered once) and re-emits each
@@ -1714,8 +1763,9 @@ swallowed; usage is an observation and must never fail a job or a request.
 ### Retry & Circuit-Breaker Layering
 
 `LLMService._generate_with_retry` is the **single retry layer** of the LLM
-stack: it retries rate-limit errors only (3 attempts, exponential backoff)
-and lets everything else fail fast. Providers carry **no retry of their
+stack: it retries transient failures (429, 5xx, timeouts, connection errors; 3
+attempts, exponential backoff) and lets everything else fail fast. Opening a text
+stream has the same three attempts for a 429 or a 5xx. Providers carry **no retry of their
 own** — a provider-level blanket retry on `Exception` multiplied attempts
 (up to 3×3 upstream calls per request) and pointlessly re-tried
 non-transient failures such as a bad API key. Providers keep a per-provider
@@ -1747,6 +1797,51 @@ does is no longer cut off, billed and sent again. What the stream adds:
 - An error that arrives inside the open stream is classified by its type
   (`overloaded_error`, `rate_limit_error`, …) and retried like the same error
   sent as an HTTP status.
+
+#### One contract for every provider
+
+Anthropic, OpenAI (both APIs), Gemini, Ollama, vLLM and HuggingFace (hosted and local)
+receive and report the same things:
+
+- **The system prompt arrives**, and with it the tool descriptions and the JSON schema
+  that the prompt-coerced path writes into it.
+- **Sampling parameters arrive**: `temperature`, `max_tokens`, `top_p` and `seed`, under
+  the provider's own names, in plain, streamed and native structured calls.
+- **Failures have one class each**: `LLMRateLimitError` for a 429, `LLMServerError` for
+  a 5xx, `LLMClientError` for another 4xx, `LLMConnectionError`, `LLMTimeoutError`. What
+  is retried, what moves on to the next stage of a chain and what opens the breaker
+  follow from the class.
+- **Usage is the provider's own count** where it reports one; the last item of a stream
+  carries it.
+- **A stream closed early** releases its connection.
+
+A provider whose API has no field for a parameter is not sent one, because an unknown
+field fails the whole request. That is never silent: `llm_parameter_not_supported` is
+logged as a warning, once for each provider, model and parameter.
+A tool or schema request to a provider without a native API raises
+`NotImplementedError` when the provider is called directly; `LLMService` uses prompt
+coercion instead.
+
+| Provider | Not supported |
+| -------- | ------------- |
+| Anthropic | `seed`; on the families without sampling parameters also `temperature`, `top_p` and `top_k` |
+| OpenAI, reasoning families | `temperature` other than 1 |
+| OpenAI, `LLM_OPENAI_API=responses` | `seed` |
+| Ollama | `Retry-After` on a 429 (the SDK does not pass the response headers on) |
+| HuggingFace | Native tool calls |
+| HuggingFace, local | Native tool calls; usage is estimated; a generation runs to its end when the caller leaves; `seed` is set for the whole process, so it repeats an answer only when one generation runs at a time |
+
+`tests/unit/core/services/llm/test_provider_conformance.py` runs one set of checks over
+all of them. Its exceptions are in `provider_conformance_exceptions.py`, next to it: an
+entry for something that works fails the suite. A new provider is added to
+`provider_conformance_harness.py`.
+
+**HuggingFace models and chat messages.** Both modes send messages and let the model's
+chat template render them. The hosted mode uses the chat-completion route, so the model
+must be one the router, or your endpoint, serves for chat; its answer to one that is not
+is a client error. In local mode a model without a chat template gets the same content
+as plain text, and one whose template has no system role gets the instructions at the
+start of the user message.
 
 #### Honouring the provider's `Retry-After`
 
@@ -3573,7 +3668,9 @@ fewer written documents than were handed to it; the vector store turns
 embedding/upsert errors into a reduced count rather than an exception, so the
 count is what decides. A document is fingerprinted into the registry only after
 the store confirms it was written — recording a document that never landed
-would make every later incremental run skip it, losing it permanently.
+would make every later incremental run skip it, losing it permanently. Documents
+that could not be written are counted in `stats.failed_documents`, show up as the
+run's `error` in `GET /index/status`, and are tried again by the next run.
 
 That isolation is only as strong as the store's error reporting, which is why
 the indexing path upserts durably (`wait=True`, see *Write Durability* above).
@@ -3639,19 +3736,80 @@ The source is built to keep the token where it belongs:
   after `Retry-After` (capped at 30 s) and `5xx` with backoff, each three times.
   A client error is not retried.
 - **Errors carry the status code only**, never the response body.
-- A page that is not shared with the integration is skipped with a warning; a
-  rejected token stops the run, because no page can be read.
+- A page that cannot be read (not shared with the integration, or the API keeps
+  failing) is skipped with a warning, and the run then removes nothing from this
+  source (see [Stale Document Cleanup](#stale-document-cleanup)); a rejected token
+  stops the run, because no page can be read.
 
 Share the pages with the integration in Notion (**Connections**) before indexing:
 an integration sees nothing it was not explicitly given.
 
 ### Persistence
 
-The indexing state (document fingerprints) is persisted to Redis under `baselith:indexing:state`. This means incremental indexing survives application restarts — only genuinely changed documents are re-indexed.
+The index registry, which says what is indexed and from which version of each
+document, is kept in Redis, so an incremental run after a restart only touches what
+changed. There is one registry **per tenant, provider and collection**, under
+`<CACHE_REDIS_PREFIX>:<tenant>:indexing-state:v2:<provider>:<collection>`: what one
+tenant has indexed says nothing about another's copy, and erasing a tenant erases its
+registry too. A run indexes for the tenant bound when it starts.
+
+A document is skipped only when its content is unchanged **and** it was written with
+the current settings. Changing any of these makes the next incremental run embed the
+affected documents again, and a warning says how many:
+
+- the embedding model, its dimension or the document prefix;
+- the chunk sizes, or hierarchical chunking on or off;
+- the collection, the provider or the tenant, because each has its own registry.
+
+The registry is checked against the store at the start of a run. If Redis lost it, or
+the store no longer holds anything for the tenant, every document is written again. A
+missing collection is created.
+
+Documents sent through the [knowledge API](knowledge-api.md) have no source to read
+them from again: after a change of model or collection, send them again.
+
+### Document ids
+
+A file's id is its name plus a digest of its path under the documents root
+(`readme-3f9c…`), so two files with the same name in different folders are two
+documents. Moving or renaming a file makes it a new document, and the old one is
+removed by the same run.
 
 ### Stale Document Cleanup
 
-Documents that are no longer present in any active source are automatically deleted from the vector store at the end of each indexing run.
+At the end of a run a document is deleted from the vector store only when **the
+source it came from was read to the end and did not list it**. In every other case it
+stays, and a warning says why:
+
+| What happened | Effect |
+| ------------- | ------ |
+| One file deleted, the rest readable | Its document is removed |
+| The root folder is missing, or a folder cannot be listed | Nothing from that source is removed |
+| The source lists nothing at all, even if it can be read | Nothing from that source is removed: an unmounted volume looks the same as an empty folder |
+| A file or page is there but gives no text | Its indexed version stays |
+| A web page or the Notion API fails (timeout, 5xx, …) | Nothing from that source is removed |
+| A linked web page answers 404 or 410 | Its document is removed |
+| The source is switched off | Its documents stay |
+
+There is no limit on how many documents one run may remove: a source that is read to
+the end and lists only a few documents removes all the others.
+
+**To empty the index on purpose**, empty or switch off the source, drop the collection
+(through Qdrant's own API, or `DROP TABLE vs_<name>` with pgvector) and
+restart or call `POST /reindex`: the collection is created again with what the sources
+hold at that moment. This also drops what was sent through the knowledge API, for every
+tenant. To empty one source while keeping the collection, leave one readable document
+in it and reindex.
+
+A custom source gets this protection by exposing two optional members. Without them,
+a source that lists something is taken at its word.
+
+- `listing`: an object with `incomplete` (why the last pass could not see everything,
+  or `None`) and `unread` (ids of documents that are there but gave no text). The
+  `document_sources` plugin ships `SourceListing` for it.
+- `current_uid(document_id, metadata)`: the id the source gives today to a stored
+  document that is its own, or `None`. It is what lets a run without a registry find
+  the source's old documents.
 
 ---
 
@@ -3667,6 +3825,12 @@ answer `409`) while one runs. Both start the run as a background task and
 return at once; `status()` reports `running`, `mode`, `error`,
 `last_completed` and `last_new_documents` (files indexed by the last finished
 run), which is what `GET /index/status` — the routes' `status_url` — serves.
+
+The start-up run has no request and so no tenant: it indexes for the platform tenant
+(`PLATFORM_TENANT_ID`), the one whose credentials reach those routes. `error` is also
+set when a run finished but was partial (a source not read to the end, documents that
+could not be written); the next run is incremental and picks up what is missing.
+`GET /health/ready` shows the same thing as `services.index`, without the reason.
 
 ## Human-in-the-Loop
 

@@ -1,6 +1,7 @@
 """Tests for synchronous plugin app-middleware discovery (app_setup.py)."""
 
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -12,6 +13,7 @@ class _FakeApp:
 
     def __init__(self) -> None:
         self.middleware: list = []
+        self.router = SimpleNamespace(routes=[])
 
     def add_middleware(self, cls, **kwargs) -> None:
         self.middleware.append((cls, kwargs))

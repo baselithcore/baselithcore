@@ -7,7 +7,7 @@ Official BaselithCore plugin for document ingestion sources.
 - filesystem source
 - dynamic web source
 - Notion source (pages shared with an integration, as markdown)
-- OCR backends (MinerU primary, Tesseract fallback)
+- OCR backends (Tesseract; MinerU 3.x when the operator installed it)
 - file readers for PDF, Office files and images
 
 ## Compatibility
