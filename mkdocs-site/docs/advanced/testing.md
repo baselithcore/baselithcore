@@ -357,6 +357,11 @@ Postgres, Redis and Qdrant services the `integration_test` CI job provides — s
 | `dummy_service` | function | A minimal chat-service stand-in (`DummyService`) for handler tests |
 | `make_state` | function | Factory: `make_state(query)` returns an `AgentState` wrapping a `ChatRequest` |
 
+It also pins the environment before any settings are read: a model endpoint that does not
+answer, and `INDEX_BOOTSTRAP_ENABLED=false`, so an app started by a test does not write to the
+vector store named in your `.env`. A test of the start-up indexing builds its own
+`IndexBootstrapper`.
+
 **`tests/unit/conftest.py`** (unit tests only):
 
 | Fixture | Scope | What it does |
