@@ -3700,6 +3700,12 @@ structure. The selection is controlled by `DOCUMENTS_PDF_READER`:
 - `pypdf`: force the previous reader path.
 - `docling`: require Docling for PDFs and skip files that cannot be parsed by it.
 
+The container image carries Docling's layout, table and OCR models, so it reads
+PDFs and scans without network access. An image built with `ML_RUNTIME=remote`
+has no Docling models and uses the fallback. Reading a PDF takes up to 2.4GB of
+memory, or 2.8GB with the local embedder in the same process: see
+[Deployment](../advanced/deployment.md).
+
 On macOS the reader runs Docling's models on the CPU: its layout model does not
 work on Apple's GPU, which Docling would pick on its own. Set `DOCLING_DEVICE`
 (`auto`, `cpu`, `mps`, `cuda`, `cuda:N`) to choose the device yourself. On other

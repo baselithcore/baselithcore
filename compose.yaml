@@ -84,7 +84,9 @@ services:
       resources:
         limits:
           cpus: '1.0'
-          memory: 1G
+          # Reading a PDF loads Docling's models: 2.4G at its peak, 2.8G with the
+          # local embedder beside it. At 1G the kernel killed the container.
+          memory: 4G
 
   # === Background Worker ===
   worker:
@@ -128,7 +130,8 @@ services:
       resources:
         limits:
           cpus: '0.8'
-          memory: 1G
+          # Same peak as `api`: a queued ingestion job reads PDFs too.
+          memory: 4G
 
   # === PostgreSQL ===
   postgres:

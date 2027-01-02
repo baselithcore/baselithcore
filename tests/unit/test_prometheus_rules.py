@@ -93,8 +93,8 @@ def test_the_chart_http_alerts_outlast_their_window() -> None:
 
 def test_the_memory_alert_measures_against_the_compose_limit() -> None:
     api = load_yaml(REPO_ROOT / "compose.prod.yaml")["services"]["api"]
-    assert api["deploy"]["resources"]["limits"]["memory"] == "1G"
-    assert "/ (1024 * 1024 * 1024)" in _plain()["HighMemoryUsage"]["expr"]
+    assert api["deploy"]["resources"]["limits"]["memory"] == "4G"
+    assert "/ (4 * 1024 * 1024 * 1024)" in _plain()["HighMemoryUsage"]["expr"]
 
 
 def test_the_rules_on_traffic(tmp_path: Path) -> None:

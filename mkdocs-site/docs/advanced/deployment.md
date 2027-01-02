@@ -191,7 +191,7 @@ services:
         limits:
           pids: 1024     # processes AND threads; Chromium forks liberally
           cpus: '1.0'
-          memory: 1G
+          memory: 4G     # a PDF read with Docling peaks at 2.4-2.8G
     healthcheck:
       # No curl in the runtime stage (and pulling one in only for the probe
       # would widen the image): probe with the interpreter already there.
@@ -356,7 +356,7 @@ services:
         limits:
           pids: 1024
           cpus: '0.8'
-          memory: 1G
+          memory: 4G     # a PDF read with Docling peaks at 2.4-2.8G
 
   # Reverse Proxy
   gateway:
@@ -610,6 +610,23 @@ if any weight blob over 50MB is not reachable from the `main` snapshot, the
 only one read offline: a lost race, or a half-finished `.incomplete` download,
 now stops the build instead of adding 2.3GB to every pull.
 
+**Docling's models are in the image as well**, under `/app/models/docling`, and
+`DOCLING_ARTIFACTS_PATH` points at them. The `document_sources` plugin reads PDFs
+with Docling, which otherwise fetches its layout and table models from the Hub and
+its OCR weights from another host: an offline image on a read-only root can do
+neither. Earlier images lacked the models, and `libgl1` with them, which Docling's
+OpenCV wheel links; every PDF fell back to the plain-text reader, without tables or
+headings, and a scan gave no text. The build ends the step with a scanned page
+read under `--network=none`, so a model that is not there stops the build. The
+ONNX copy of the layout model and the `fast` table model are left out, because
+nothing loads them: the models take 427MB instead of 730MB. An image of your own that turns on
+another Docling feature (formulas, picture classes, `fast` tables) has to add its
+model to that directory.
+
+Reading a PDF takes memory: 2.4GB at the peak, 2.8GB with the local embedder in
+the same process. The compose files and the chart allow the API and the worker
+4GB. If you cannot give them that, set `DOCUMENTS_PDF_READER=pypdf`.
+
 `.dockerignore` now excludes `**/.env` and `**/.env.*`, not
 only the root copies: `COPY plugins/`, `configs/` and `templates/` take whole
 trees, so a filled-in `plugins/<name>/.env` would otherwise ride into a pushed
@@ -628,8 +645,8 @@ neither.
 
 | Argument | Values | What `remote` / `none` leaves out |
 |---|---|---|
-| `ML_RUNTIME` | `local` (default), `remote` | torch, torchvision, sentence-transformers, accelerate, docling's layout models and the pre-cached `BAAI/bge-m3` + reranker weights — about 3GB. The in-process embedder and reranker are then unavailable: point `BASELITH_EMBEDDING_URL` / `BASELITH_RERANK_URL` at TEI, see [Inference Services](inference-services.md#an-image-without-torch) |
-| `BROWSER_RUNTIME` | `bundled` (default), `none` | The Chromium headless shell, its shared libraries and the font set — 615MB measured on a built image. The playwright Python package stays (the `web` extra needs it), so a `chromium.launch()` on such an image fails with Playwright's own "Executable doesn't exist" at call time: set `browser_agent: enabled: false` in `configs/plugins.yaml` alongside |
+| `ML_RUNTIME` | `local` (default), `remote` | torch, torchvision, sentence-transformers, accelerate, docling's models with `libgl1`, and the pre-cached `BAAI/bge-m3` + reranker weights — about 3GB. The in-process embedder and reranker are then unavailable: point `BASELITH_EMBEDDING_URL` / `BASELITH_RERANK_URL` at TEI, see [Inference Services](inference-services.md#an-image-without-torch) |
+| `BROWSER_RUNTIME` | `bundled` (default), `none` | The Chromium headless shell, its shared libraries and the font set — 615MB measured on a built image. With `ML_RUNTIME=local`, `libgl1` and the Mesa libraries it pulls in (204MB) stay, because Docling needs them without a browser. The playwright Python package stays (the `web` extra needs it), so a `chromium.launch()` on such an image fails with Playwright's own "Executable doesn't exist" at call time: set `browser_agent: enabled: false` in `configs/plugins.yaml` alongside |
 
 ```bash
 # Smallest image the file produces: no local ML runtime, no browser.

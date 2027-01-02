@@ -174,6 +174,41 @@ def test_image_lists_the_browser_apt_packages_itself() -> None:
         )
 
 
+def test_image_can_read_pdfs_with_docling() -> None:
+    """Without models or libGL every PDF silently goes to the plain-text reader."""
+    text = _without_comments(DOCKERFILE.read_text(encoding="utf-8"))
+    runtime_at = text.rfind("FROM ")
+    build, runtime = text[:runtime_at], text[runtime_at:]
+    artifacts = re.search(r"DOCLING_ARTIFACTS_PATH=(\S+)", runtime)
+    assert artifacts is not None, (
+        "HF_HUB_OFFLINE=1 forbids Docling to fetch its models: the runtime "
+        "stage has to point it at the baked ones."
+    )
+    assert artifacts.group(1) == "/app/models/docling"
+    assert 'out = Path("/build/models/docling")' in build, (
+        "The deps stage no longer bakes Docling's models into the tree that "
+        "is copied to /app/models."
+    )
+    assert "RUN --network=none" in build, (
+        "The build no longer reads a page offline with the baked models, so a "
+        "missing one would surface only as worse text in production."
+    )
+    # Before the browser step: BROWSER_RUNTIME=none leaves that one early.
+    libraries = runtime[: runtime.find("BROWSER_RUNTIME")]
+    assert "libgl1" in libraries, "OpenCV, under Docling, does not load without libGL."
+
+
+@pytest.mark.parametrize("name", ["compose.yaml", "compose.prod.yaml"])
+@pytest.mark.parametrize("service", ["api", "worker"])
+def test_compose_leaves_room_to_read_a_pdf(name: str, service: str) -> None:
+    """Docling peaks at 2.8G beside the local embedder; 1G had the container killed."""
+    stack = yaml.safe_load((REPO_ROOT / name).read_text(encoding="utf-8"))
+    limit = stack["services"][service]["deploy"]["resources"]["limits"]["memory"]
+    assert float(limit.removesuffix("G")) >= 4, (
+        f"{name}: {service} is limited to {limit}"
+    )
+
+
 def test_runtime_pip_is_above_its_advisories() -> None:
     """The base image's pip is the runtime pip, and the deps stage's upgrade never reaches it."""
     text = _without_comments(DOCKERFILE.read_text(encoding="utf-8"))

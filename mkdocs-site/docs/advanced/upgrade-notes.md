@@ -139,6 +139,22 @@ What a running deployment can notice. Items 1 and 5 may ask something of you.
 
 ---
 
+## The container image reads PDFs with Docling
+
+What a deployment of the published image can notice. Item 1 may ask something of you.
+
+1. **The API and the worker need more memory to read a PDF**: 2.4GB at the peak, 2.8GB with
+   the local embedder in the same process. The compose files and the chart now allow 4GB.
+   If you set your own limits, raise them, or set `DOCUMENTS_PDF_READER=pypdf` to keep the
+   plain-text reader: under a lower limit the kernel kills the container.
+2. **PDFs give tables, headings and the text of scans.** The image had Docling without its
+   models and without a library it needs, so every PDF silently went to the plain-text
+   reader. The next indexing run reads your PDFs again and replaces their chunks. It takes
+   longer: about two seconds a page on two cores.
+3. **The image is about 460MB larger**, 410MB of it to download. One built with `ML_RUNTIME=remote` is unchanged.
+
+---
+
 ## A release can be rolled back without touching the database
 
 What a running deployment can notice. Items 1 and 3 may ask something of you.
@@ -212,7 +228,7 @@ What a running deployment can notice. Items 1 and 2 may ask something of you.
    Alertmanager route that matches on it needs changing.
 2. **The `route` label of a mounted app is `/<mount>/{path}`.** A dashboard that filters on a
    longer path below a mount finds nothing.
-3. **`HighMemoryUsage` compares with 1 GiB**, the limit of the `api` service in
+3. **`HighMemoryUsage` compares with 4 GiB**, the limit of the `api` service in
    `compose.prod.yaml`. Change the two together.
 
 ---

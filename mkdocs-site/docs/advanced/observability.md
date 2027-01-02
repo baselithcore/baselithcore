@@ -909,7 +909,7 @@ The shipped rules (`deploy/prometheus/alert-rules.yml`, group
 | `HighErrorRate` | 5xx share of `http_requests_total` > 5%, and more than two 5xx in 5 minutes | 2m | critical |
 | `HighApiLatency` | p95 of `http_request_duration_seconds` > 2s | 2m | warning |
 | `HighCpuUsage` | `process_cpu_seconds_total` rate > 80% | 5m | warning |
-| `HighMemoryUsage` | resident memory > 85% of the `api` container limit in `compose.prod.yaml` (1 GiB) | 5m | warning |
+| `HighMemoryUsage` | resident memory > 85% of the `api` container limit in `compose.prod.yaml` (4 GiB) | 5m | warning |
 
 A second group, `baselith-core-quality`, pages on answer quality — see
 [Alerting on answer quality](#alerting-on-answer-quality).

@@ -35,11 +35,11 @@ groups:
           summary: "High CPU usage on {{ $labels.instance }}"
           description: "CPU usage is above 80% for the last 5 minutes."
 
-      # Against the memory limit of the `api` service in compose.prod.yaml (1G):
+      # Against the memory limit of the `api` service in compose.prod.yaml (4G):
       # change the two together. Virtual memory is no yardstick, a process reserves
       # several times what it uses and the kernel kills it long before.
       - alert: HighMemoryUsage
-        expr: process_resident_memory_bytes{job="baselith-core"} / (1024 * 1024 * 1024) * 100 > 85
+        expr: process_resident_memory_bytes{job="baselith-core"} / (4 * 1024 * 1024 * 1024) * 100 > 85
         for: 5m
         labels:
           severity: warning

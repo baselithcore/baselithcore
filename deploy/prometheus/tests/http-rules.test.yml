@@ -353,14 +353,15 @@ tests:
           - labels: '{alertname="LatencyBudgetBurnFast"}'
             value: 1
 
-  # A 900 MiB process with 4 GiB of address space, in a 1 GiB container.
+  # A 3600 MiB process with 16 GiB of address space, in a 4 GiB container. The
+  # 1600 MB before that is an ordinary reading, with the local embedder loaded.
   - name: a process close to its memory limit
     interval: 30s
     input_series:
       - series: 'process_resident_memory_bytes{job="baselith-core",instance="api:8000"}'
-        values: '400000000x59 943718400x60'
+        values: '1600000000x59 3774873600x60'
       - series: 'process_virtual_memory_bytes{job="baselith-core",instance="api:8000"}'
-        values: '4294967296x120'
+        values: '17179869184x120'
     promql_expr_test:
       - expr: count by (alertname) (ALERTS{alertstate="firing"})
         eval_time: 29m

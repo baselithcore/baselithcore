@@ -1467,6 +1467,29 @@ jobs:
               browser.close()
           print("playwright: headless launch ok")'
 
+          # PDFs must be read by Docling, not by the fallback that hides its
+          # absence: the image shipped without Docling's models and without
+          # libGL, and every PDF quietly lost its tables. Through the plugin's
+          # own source, on a scan, with what production has: no network, a
+          # read-only root and the compose limits.
+          docker run --rm --network none --read-only \
+            --tmpfs /tmp:size=64m,noexec,nosuid --memory 4g \
+            --entrypoint python baselithcore:ci -c '
+          import asyncio
+          from pathlib import Path
+          from PIL import Image, ImageDraw, ImageFont
+          from baselith.plugins.document_sources.sources.filesystem import FilesystemDocumentSource
+          page = Image.new("RGB", (1000, 260), "white")
+          ImageDraw.Draw(page).text((40, 90), "INVOICE 01234567897", fill="black", font=ImageFont.load_default(size=56))
+          root = Path("/tmp/docs")
+          root.mkdir()
+          page.save(root / "scan.pdf")
+          item = asyncio.run(FilesystemDocumentSource(root=root).read_item(root / "scan.pdf"))
+          assert item is not None, "the scan gave no text"
+          assert item.metadata.get("pdf_reader") == "docling", item.metadata
+          assert "01234567897" in item.content.replace(" ", ""), item.content
+          print("docling: scan read offline")'
+
       - name: Report image size
         if: steps.decide.outputs.build == 'true'
         run: |
