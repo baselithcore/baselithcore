@@ -792,6 +792,9 @@ pull-request-only, so the release job cannot commit here. Follows
   off.
 
 ### Security
+- **The models in the image are pinned.** The build reads each one at a fixed commit and compares it with a digest:
+  the embedder, the reranker, Docling's models and its OCR weights. Building with another `EMBEDDER_MODEL` or
+  `RERANKER_MODEL` needs the matching `_REVISION` and `_SHA256`, and a model that cannot be downloaded stops the build.
 - **The indirect-injection scanner reads agent-directed phrasing, not only
   the classic override.** `IndirectInjectionScanner` (and so
   `scan_external_content` on MCP results, tool output, chat context and
