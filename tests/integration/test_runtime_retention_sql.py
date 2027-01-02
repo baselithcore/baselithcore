@@ -380,6 +380,9 @@ def test_run_state_projection_agrees_with_load(db: Any) -> None:
         },
         "bare": {"run_id": "bare"},
         "odd": {"run_id": "odd", "updated_at": "not-a-number", "plugin_data": []},
+        "chat": {"run_id": "chat", "intent": "qa", "inputs": {}},
+        "early": {"run_id": "early", "intent": None, "inputs": {"_policy": {}}},
+        "empty": {"run_id": "empty", "intent": "", "inputs": None},
     }
     for run_id, doc in docs.items():
         db.execute(
@@ -416,6 +419,8 @@ def test_run_state_projection_agrees_with_load(db: Any) -> None:
         whole = state_from_checkpoint(Checkpoint.from_dict(docs[run_id]))
         assert states[run_id].last_progress_at == pytest.approx(whole.last_progress_at)
         assert states[run_id].yielded == whole.yielded
+    orchestrated = {run_id for run_id, state in states.items() if state.orchestrated}
+    assert orchestrated == {"chat", "early"}
 
 
 # --------------------------------------------------------------------------- #

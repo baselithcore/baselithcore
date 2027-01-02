@@ -38,7 +38,7 @@ async def _seed_running(store, run_id, *, age_seconds=0.0):
     ``save`` restamps ``updated_at``, so the age is written straight into the
     in-memory store's row (same technique as ``test_stale_sweep``).
     """
-    await store.save(Checkpoint(run_id=run_id, query="q", status="running"))
+    await store.save(Checkpoint(run_id=run_id, query="q", intent="i", status="running"))
     store._store[run_id]["updated_at"] = time.time() - age_seconds
 
 

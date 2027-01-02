@@ -13,7 +13,7 @@ from baselith.core.orchestration.recovery import resume_interrupted_runs
 
 
 async def _seed(store, run_id, status, query="continue the work"):
-    checkpoint = Checkpoint(run_id=run_id, query=query, status=status)
+    checkpoint = Checkpoint(run_id=run_id, query=query, intent="i", status=status)
     if status == STATUS_AWAITING_APPROVAL:
         checkpoint.pending_approval = {"tool": "wipe", "category": "destructive"}
     await store.save(checkpoint)
@@ -147,7 +147,7 @@ class TestTenancyOnResume:
         from baselith.core.context import get_current_tenant_id
 
         store = InMemoryCheckpointStore()
-        checkpoint = Checkpoint(run_id="t1", query="q", status="running")
+        checkpoint = Checkpoint(run_id="t1", query="q", intent="i", status="running")
         checkpoint.tenant_id = "acme"
         await store.save(checkpoint)
 
@@ -169,7 +169,7 @@ class TestTenancyOnResume:
         from baselith.core.context import get_current_tenant_id
 
         store = InMemoryCheckpointStore()
-        checkpoint = Checkpoint(run_id="t2", query="q", status="running")
+        checkpoint = Checkpoint(run_id="t2", query="q", intent="i", status="running")
         checkpoint.tenant_id = "acme"
         await store.save(checkpoint)
 
@@ -183,7 +183,7 @@ class TestTenancyOnResume:
         from baselith.core.context import get_current_tenant_id
 
         store = InMemoryCheckpointStore()
-        checkpoint = Checkpoint(run_id="t3", query="q", status="running")
+        checkpoint = Checkpoint(run_id="t3", query="q", intent="i", status="running")
         checkpoint.tenant_id = "acme"
         await store.save(checkpoint)
 

@@ -716,6 +716,9 @@ pull-request-only, so the release job cannot commit here. Follows
   ignored every queued run.
 - **An unreachable trace collector no longer delays every job by 3 seconds**, and a job can no longer
   hang because it was forked while a log line was being written.
+- **Crash recovery no longer answers another feature's run as a chat question.** A checkpoint that a
+  plugin keeps for its own pipeline was re-entered after a restart, answered from its label and closed
+  with that answer. `POST /approvals/{run_id}/resume` now answers 409 for it.
 - **Image generation works by default again.** OpenAI shut down `gpt-image-1`; the default is now
   `gpt-image-2.5-sunburst`.
 - **A failed chat is visible to the alerts.** It answers HTTP 200, so no HTTP alert saw it:

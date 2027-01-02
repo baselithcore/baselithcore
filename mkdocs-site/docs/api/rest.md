@@ -333,7 +333,9 @@ a fuller backlog logs `approvals_listing_window_full`.
 
 `POST /approvals/{run_id}/resume` answers `409` while another replica holds
 the run's lease (the run is still executing there); retry once the lease
-expires. A resumed run gets back its persisted inputs (strategy, tool names,
+expires. It also answers `409`, with code `run_not_orchestrated`, for a run that the
+orchestrator did not start: what started it goes on by itself once the decision is
+recorded. A resumed run gets back its persisted inputs (strategy, tool names,
 history) and budget counters.
 
 `POST /approvals/{run_id}/decision` takes `approved` (required) plus

@@ -2657,6 +2657,14 @@ carries no lease at all (written before the upgrade, or by a store without
 lease support) falls back to the old silence guard,
 `ORCHESTRATOR_RECOVERY_RESUME_AFTER_SECONDS`.
 
+**Only the orchestrator's own runs.** A feature can keep its work in the same store
+and go on by itself: a content pipeline, a request for a decision, an `Agent` you call
+with a `Checkpoint` you built. Such a checkpoint has neither an `intent` nor `inputs`
+(`started_by_orchestrator` in `checkpoint_projection.py`), and the sweep leaves it alone:
+its `query` is a label, and the chat would answer it and close the run with that answer.
+Whoever started it must take it up again. `POST /approvals/{run_id}/resume` answers
+`409` (`run_not_orchestrated`) for the same reason; the decision stays recorded.
+
 **Catalog workflow runs go to the workflow runtime.** A checkpoint whose intent
 is `workflow:<id>` (written by `WorkflowRuntime`, see
 [Workflow Catalog › Crash recovery](workflow-catalog.md#crash-recovery)) is

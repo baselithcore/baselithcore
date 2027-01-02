@@ -83,6 +83,7 @@ async def _seed(store, run_id: str, *, tenant_id: str | None, updated_at=None):
     checkpoint = Checkpoint(
         run_id=run_id,
         query="continue the work",
+        intent="i",
         status=STATUS_RUNNING,
         tenant_id=tenant_id,
     )

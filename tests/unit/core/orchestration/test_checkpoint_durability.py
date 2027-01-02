@@ -299,7 +299,7 @@ async def test_a_silent_run_with_a_live_lease_is_not_resumed():
 
 async def test_an_expired_lease_is_resumed_without_waiting_for_silence():
     store = InMemoryCheckpointStore()
-    await store.save(Checkpoint(run_id="dead", query="q"))
+    await store.save(Checkpoint(run_id="dead", query="q", intent="i"))
     await store.claim("dead", "worker-a", 30.0, now=time.time() - 60)
     orch = AsyncMock()
     orch.process = AsyncMock(return_value={"response": "ok"})

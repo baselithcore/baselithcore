@@ -280,10 +280,12 @@ SELECT c.run_id, c.tenant_id, c.status, c.owner, c.resume_attempts,
        c.lease_expires_at - EXTRACT(EPOCH FROM now())::float8 AS lease_remaining,
        d.updated_at AS doc_updated_at,
        d.plugin_data -> 'loop_last_progress_at' AS loop_progress,
-       d.plugin_data -> 'yielded_for_shutdown' AS yielded
+       d.plugin_data -> 'yielded_for_shutdown' AS yielded,
+       COALESCE(d.intent, '') <> ''
+           OR COALESCE(d.inputs, '{}') NOT IN ('{}', 'null') AS orchestrated
 FROM agent_checkpoints AS c
 CROSS JOIN LATERAL jsonb_to_record(c.data)
-    AS d(updated_at jsonb, plugin_data jsonb)
+    AS d(updated_at jsonb, plugin_data jsonb, intent text, inputs jsonb)
 WHERE c.run_id = ANY(%s)
 """
 

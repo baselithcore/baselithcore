@@ -60,6 +60,9 @@ Items 1 to 5 may ask something of you.
     `serviceMonitor` and `worker` are enabled, and in Compose without publishing it. It
     takes only `METRICS_USERNAME` and `METRICS_PASSWORD`: a monitor that signs in as the
     administrator gets 401. `worker.metrics.enabled: false` turns it off.
+12. **Crash recovery leaves alone the runs the orchestrator did not start.** If you keep
+    your own `Checkpoint` in the store, resume it yourself, or give it the `intent` of a
+    registered handler to have the sweep re-enter it.
 
 See [Orchestration](../core-modules/orchestration.md) and
 [Observability](../core-modules/observability-module.md).

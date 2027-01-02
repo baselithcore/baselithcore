@@ -79,12 +79,13 @@ def _fields(state: RunState) -> dict[str, Any]:
             "updated_at",
             "loop_progress_at",
             "yielded",
+            "orchestrated",
         )
     }
 
 
 async def _seed(store, run_id, *, age=0.0, lease_in: float | None = None):
-    checkpoint = Checkpoint(run_id=run_id, query="q", status="running")
+    checkpoint = Checkpoint(run_id=run_id, query="q", intent="i", status="running")
     await store.save(checkpoint)
     row = store._store[run_id]
     row["updated_at"] = time.time() - age

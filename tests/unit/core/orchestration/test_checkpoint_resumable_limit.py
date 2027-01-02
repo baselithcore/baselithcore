@@ -108,7 +108,9 @@ async def test_recovery_sweep_stays_bounded_by_the_page():
 
     store = InMemoryCheckpointStore()
     for i in range(30):
-        await store.save(Checkpoint(run_id=f"r{i}", query="q", status=STATUS_RUNNING))
+        await store.save(
+            Checkpoint(run_id=f"r{i}", query="q", intent="i", status=STATUS_RUNNING)
+        )
 
     orchestrator = AsyncMock()
     orchestrator.process = AsyncMock(return_value={})
