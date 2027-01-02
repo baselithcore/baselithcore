@@ -222,8 +222,8 @@ class TestFailures:
         assert not getattr(failure_for_code("server_error"), "breaker_neutral", False)
 
     def test_the_provider_message_stays_out_of_the_error(self):
-        secret = "Bearer abcdefghijklmnopqrstuvwxyz0123456789"  # gitleaks:allow (fake fixture)
-        error = failure_for_code("server_error", secret + " " + "x" * 5000)
+        provider_text = "Bearer abcdefghijklmnopqrstuvwxyz0123456789"  # gitleaks:allow (fake fixture)
+        error = failure_for_code("server_error", provider_text + " " + "x" * 5000)
 
         assert str(error) == "OpenAI response failed (server_error)"
 
