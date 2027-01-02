@@ -29,6 +29,44 @@ _append_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
 )
 
 
+#: Characters per token assumed when a token cap bounds text. Low on purpose:
+#: prose in most languages runs to four or more.
+_CHARS_PER_TOKEN = 3
+_OMITTED = "\n[... {count} characters left out ...]\n"
+
+
+def _shorten(text: str, limit: int) -> str:
+    """``text`` within ``limit`` characters: its start and its end, not the middle."""
+    if limit <= 0 or len(text) <= limit:
+        return text
+    tail = limit // 4
+    head = limit - tail
+    return text[:head] + _OMITTED.format(count=len(text) - limit) + text[-tail:]
+
+
+def configured_history_limits() -> dict[str, int]:
+    """The size bounds a deployment's settings put on replayed history.
+
+    ``max_message_chars`` is ``CHAT_HISTORY_MAX_MESSAGE_CHARS``. ``max_chars``
+    keeps the history within half of the request's token cap: a conversation
+    whose history alone exhausts the cap fails on every new turn, and since a
+    failed turn is not recorded its window never moves on.
+    """
+    from baselith.core.config import get_app_config
+    from baselith.core.config.chat import get_chat_config
+    from baselith.core.config.orchestration import get_orchestration_config
+
+    caps = (
+        get_app_config().agent_max_tokens,
+        get_orchestration_config().loop_max_tokens,
+    )
+    cap = min((value for value in caps if value), default=0)
+    return {
+        "max_message_chars": get_chat_config().history_max_message_chars,
+        "max_chars": cap * _CHARS_PER_TOKEN // 2,
+    }
+
+
 def _append_lock(conversation_id: str) -> asyncio.Lock:
     lock = _append_locks.get(conversation_id)
     if lock is None:
@@ -54,6 +92,8 @@ class ChatHistoryManager:
         summary_max_turns: int = 8,
         summary_max_chars: int = 800,
         trim_step: int = 1,
+        max_message_chars: int = 0,
+        max_chars: int = 0,
     ) -> None:
         """
         Initialize history manager.
@@ -72,6 +112,10 @@ class ChatHistoryManager:
                 oscillates between ``max_turns - trim_step + 1`` and
                 ``max_turns`` turns instead of staying full. Clamped to
                 ``1..max_turns - 1``.
+            max_message_chars: Longest question or answer replayed; the middle
+                of a longer one is left out. ``0`` replays them whole.
+            max_chars: Longest history replayed: the oldest turns beyond it are
+                left out. ``0`` sets no bound.
         """
         self._cache = cache
         self._max_turns = max_turns
@@ -80,6 +124,10 @@ class ChatHistoryManager:
         self._summary_enabled = summary_enabled
         self._summary_max_turns = max(0, summary_max_turns)
         self._summary_max_chars = max(120, summary_max_chars)
+        self._max_chars = max(0, max_chars)
+        # Half of the whole for one message, so the newest turn always fits.
+        limits = [v for v in (max_message_chars, self._max_chars // 2) if v > 0]
+        self._max_message_chars = min(limits, default=0)
 
     async def load(self, conversation_id: str | None) -> tuple[HistoryTurns, str]:
         """
@@ -98,7 +146,7 @@ class ChatHistoryManager:
         if not existing_turns and not summary:
             return [], ""
 
-        trimmed = existing_turns[-self._max_turns :]
+        trimmed = self._fitting(existing_turns[-self._max_turns :])
         sections: list[str] = []
         summary_clean = summary.strip()
         if summary_clean:
@@ -112,6 +160,21 @@ class ChatHistoryManager:
 
         history_text = SUMMARY_DIVIDER.join(part for part in sections if part).strip()
         return trimmed, history_text
+
+    def _fitting(self, turns: HistoryTurns) -> HistoryTurns:
+        """The newest ``turns`` that fit the size bounds, shortened if needed."""
+        kept: HistoryTurns = []
+        used = 0
+        for turn in reversed(turns):
+            short = {
+                key: _shorten(turn[key], self._max_message_chars)
+                for key in ("query", "answer")
+            }
+            used += len(short["query"]) + len(short["answer"])
+            if kept and self._max_chars and used > self._max_chars:
+                break
+            kept.append(short)
+        return kept[::-1]
 
     async def append_turn(
         self,
@@ -301,4 +364,5 @@ __all__ = [
     "ChatHistoryManager",
     "HistorySummary",
     "HistoryTurns",
+    "configured_history_limits",
 ]

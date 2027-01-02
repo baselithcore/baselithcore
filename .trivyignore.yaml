@@ -18,205 +18,6 @@
 
 vulnerabilities:
   # ----------------------------------------------------------------
-  # transformers 4.57.6 — present only with the `mineru` extra installed
-  # ----------------------------------------------------------------
-  # `mineru[pipeline]` (the DEFAULT OCR backend — `PDF_OCR_BACKEND` defaults to
-  # `mineru`) pins `transformers<5.0.0`. That cap is unchanged in mineru 3.4.5
-  # (the newest stable) and still present in the 4.0.0a6 pre-release, so no
-  # published mineru version lifts it. Within `<5.0.0` the newest release is
-  # 4.57.6 — already what the lock resolves to — and none of the fixes below
-  # was backported to the 4.x line, so there is no reachable fixed version.
-  #
-  # Honest scoping (default backend, NOT per-request opt-in): 4.57.6 is pulled
-  # in only when an operator installs the heavy `mineru` extra (`pip install
-  # baselith-core[mineru]` or `baselith plugin deps install document-sources`).
-  # A base install has no transformers 4.x at all and OCR falls back to
-  # tesseract. But once the extra is present, MinerU is the default document
-  # OCR path, so treat the CVEs below as accepted risk on that path, bounded by:
-  #   * Reachability: transformers here is exercised solely by mineru's own
-  #     pipeline over documents already fetched to local disk; there is no
-  #     network-facing transformers endpoint.
-  #   * Untrusted-input hardening: the document_sources OCR path enforces
-  #     byte/page/time caps and a bounded dedicated executor
-  #     (MINERU_MAX_BYTES / MINERU_MAX_PAGES / MINERU_TIMEOUT_SECONDS), and the
-  #     remote *-http-client server URL is scheme/host-validated, limiting the
-  #     blast radius of a hostile document.
-  #   * Blast radius on core: uv.lock records two transformers resolutions
-  #     because `huggingface` and `mineru` are declared conflicting extras in
-  #     [tool.uv].conflicts. The `huggingface` branch — the one core imports
-  #     from (baselith/core/nlp/__init__.py,
-  #     baselith/core/services/llm/providers/huggingface_provider.py) — resolves
-  #     transformers 5.14.1 and is unaffected by any of them — it is already
-  #     above every fixed version named below.
-  #
-  # Re-argued 2026-11-05: mineru HAS now shipped releases accepting
-  # transformers >=5 — 4.0.9 through 4.1.7 declare `transformers<6,>=5.10.1`
-  # (under their `torch` extra) — but 4.x is a different package, not a bump:
-  # it has no `pipeline` extra and no `mineru.cli.common` module, so the
-  # `do_parse`/`read_fn` pair that baselith/plugins/document_sources/readers/
-  # ocr_mineru.py imports does not exist there (checked against the 4.1.7
-  # wheel). The 3.x line is still capped at <5.0.0. Lifting the block therefore
-  # means porting that reader to the 4.x API, tracked as its own change; until
-  # then the reachability and blast-radius argument below stands unchanged.
-  #
-  # Re-evaluate at expiry: if the reader has been ported to mineru 4.x, drop
-  # these entries and re-lock.
-  - id: CVE-2026-4372
-    paths:
-      - uv.lock
-    statement: >-
-      Remote code execution in transformers, fixed in 5.3.0. Unreachable fix:
-      mineru[pipeline] caps transformers<5.0.0 in every 3.x release
-      (3.4.5 is the newest), and 4.57.6 is the newest 4.x with no backport.
-      Present only when the heavy `mineru` extra is installed (MinerU is the
-      default OCR backend then); exercised solely by mineru's own pipeline over
-      local documents, under byte/page/time caps. The `huggingface` extra that
-      core actually imports resolves transformers 5.14.1 (unaffected).
-      Re-argued 2026-11-13: mineru 4.2.1 (latest) lifts the transformers cap
-      (`torch` extra, transformers>=5.10.1) but still has no `pipeline` extra
-      and no `mineru.cli.common`/`do_parse`, so baselith/plugins/document_sources/
-      readers/ocr_mineru.py cannot move to it without a port; the 3.x line stays
-      capped at <5.0.0 and the argument above is unchanged.
-      Re-argued 2026-12-08: unchanged. mineru 3.4.5 (the newest 3.x,
-      2026-08-14) still caps transformers<5.0.0. mineru 4.4.0 (latest) lifts
-      the cap under its `torch` extra but still ships no `mineru.cli.common`,
-      no `do_parse`/`read_fn` and no `pipeline` extra (checked by unpacking the
-      4.4.0 wheel), so baselith/plugins/document_sources/readers/ocr_mineru.py
-      cannot move to it without a port. OSV still lists no 4.x release as
-      fixed (fixes are 5.x only); the locked 5.14.1 and the current 5.27.0 are
-      not reported.
-    expired_at: 2027-01-08
-  - id: CVE-2026-5241
-    paths:
-      - uv.lock
-    statement: >-
-      Arbitrary code execution via an overridden trust_remote_code setting in
-      transformers, fixed in 5.5.0. Same unreachable-fix situation as
-      CVE-2026-4372: mineru[pipeline] caps transformers<5.0.0. Mitigating
-      control on the core path — huggingface_trust_remote_code defaults to
-      False and emits a security warning when enabled
-      (baselith/core/config/services.py) — and the core huggingface branch resolves
-      transformers 5.14.1, which carries the fix.
-      Re-argued 2026-11-13: mineru 4.2.1 (latest) lifts the transformers cap
-      (`torch` extra, transformers>=5.10.1) but still has no `pipeline` extra
-      and no `mineru.cli.common`/`do_parse`, so baselith/plugins/document_sources/
-      readers/ocr_mineru.py cannot move to it without a port; the 3.x line stays
-      capped at <5.0.0 and the argument above is unchanged.
-      Re-argued 2026-12-08: unchanged. mineru 3.4.5 (the newest 3.x,
-      2026-08-14) still caps transformers<5.0.0. mineru 4.4.0 (latest) lifts
-      the cap under its `torch` extra but still ships no `mineru.cli.common`,
-      no `do_parse`/`read_fn` and no `pipeline` extra (checked by unpacking the
-      4.4.0 wheel), so baselith/plugins/document_sources/readers/ocr_mineru.py
-      cannot move to it without a port. OSV still lists no 4.x release as
-      fixed (fixes are 5.x only); the locked 5.14.1 and the current 5.27.0 are
-      not reported.
-    expired_at: 2027-01-08
-  - id: CVE-2026-9856
-    paths:
-      - uv.lock
-    statement: >-
-      Path traversal in transformers' save_pretrained: a crafted chat-template
-      name escapes the target directory and writes arbitrary files. Fixed in
-      5.10.0, which the mineru cap (<5.0.0) puts out of reach — same structural
-      block as CVE-2026-4372 and CVE-2026-5241 above. Two things bound it
-      further. Reachability: nothing in baselith/core/, baselith/plugins/, sdk/ or scripts/ calls
-      save_pretrained at all, so the vulnerable entry point is not exercised by
-      this project — only by mineru's own pipeline, over documents already on
-      local disk. Blast radius: in uv.lock every dependency edge of the 4.57.6
-      resolution is gated on `extra == 'extra-13-baselith-core-mineru'`, and
-      the other branch resolves transformers 5.14.1, which is above the 5.10.0
-      fix. Re-argued together with the two entries above at the shared expiry.
-      Re-argued 2026-11-13: mineru 4.2.1 (latest) lifts the transformers cap
-      (`torch` extra, transformers>=5.10.1) but still has no `pipeline` extra
-      and no `mineru.cli.common`/`do_parse`, so baselith/plugins/document_sources/
-      readers/ocr_mineru.py cannot move to it without a port; the 3.x line stays
-      capped at <5.0.0 and the argument above is unchanged.
-      Re-argued 2026-12-08: unchanged. mineru 3.4.5 (the newest 3.x,
-      2026-08-14) still caps transformers<5.0.0. mineru 4.4.0 (latest) lifts
-      the cap under its `torch` extra but still ships no `mineru.cli.common`,
-      no `do_parse`/`read_fn` and no `pipeline` extra (checked by unpacking the
-      4.4.0 wheel), so baselith/plugins/document_sources/readers/ocr_mineru.py
-      cannot move to it without a port. OSV still lists no 4.x release as
-      fixed (fixes are 5.x only); the locked 5.14.1 and the current 5.27.0 are
-      not reported.
-    expired_at: 2027-01-08
-  - id: CVE-2026-80047
-    paths:
-      - uv.lock
-    statement: >-
-      transformers downloads custom generation code before trust consent.
-      Trivy reports it as "affected" with no fixed version listed for 4.57.6,
-      the newest 4.x, which the mineru cap (<5.0.0) pins — same structural
-      block as the three entries above. The scanner names no fix, so there is
-      nothing to re-lock to. Reachability: the code is fetched only when a
-      model repository ships custom generation code; mineru's pipeline loads
-      the fixed model set it documents, and the model id is deployment
-      configuration, not request input. The `huggingface` branch core imports
-      from resolves transformers 5.14.1, a separate resolution that this scan
-      did not flag. Re-argued with the entries above at the shared expiry:
-      check the advisory for a first patched version and re-lock to it the day
-      one exists.
-      Re-argued 2026-11-13: mineru 4.2.1 (latest) lifts the transformers cap
-      (`torch` extra, transformers>=5.10.1) but still has no `pipeline` extra
-      and no `mineru.cli.common`/`do_parse`, so baselith/plugins/document_sources/
-      readers/ocr_mineru.py cannot move to it without a port; the 3.x line stays
-      capped at <5.0.0 and the argument above is unchanged.
-      Re-argued 2026-12-08: unchanged. mineru 3.4.5 (the newest 3.x,
-      2026-08-14) still caps transformers<5.0.0. mineru 4.4.0 (latest) lifts
-      the cap under its `torch` extra but still ships no `mineru.cli.common`,
-      no `do_parse`/`read_fn` and no `pipeline` extra (checked by unpacking the
-      4.4.0 wheel), so baselith/plugins/document_sources/readers/ocr_mineru.py
-      cannot move to it without a port. OSV still lists no 4.x release as
-      fixed (fixes are 5.x only); the locked 5.14.1 and the current 5.27.0 are
-      not reported.
-    expired_at: 2027-01-08
-
-  # ----------------------------------------------------------------
-  # transformers' own model server — never started by this project
-  # ----------------------------------------------------------------
-  - id: CVE-2026-145808
-    paths:
-      - uv.lock
-      - "**/site-packages/transformers-*.dist-info/METADATA"
-    statement: >-
-      The `transformers serve` command does not enforce its force_model pin, so
-      an unauthenticated client of that server can load any model. Fixed in
-      5.25.0; the lock holds 4.57.6 (mineru) and 5.14.1 (huggingface).
-      For 4.57.6 the block is the mineru cap (<5.0.0) argued above. For 5.14.1
-      it is a cap in deepeval (the `evaluation` extra): transformers 5.25.0
-      requires huggingface-hub>=2.4, every 2.x of which requires click>=8.4.2,
-      while deepeval 4.3.7, the newest, still requires click<8.4.0. Forcing the
-      fix makes the lock resolve deepeval 2.9.3 and anthropic 0.49.0 whenever
-      the two extras are installed together (tried 2026-12-27).
-      Reachability: the weakness is only in the server that command starts.
-      Nothing in baselith/, scripts/, sdk/, deploy/, the Dockerfile or the
-      compose files starts it or imports transformers.cli; the project uses
-      transformers as a library, with model ids from deployment configuration.
-      At expiry: if a deepeval release accepts click 8.4.2, move the
-      `huggingface` extra to transformers>=5.25.0 with huggingface-hub 2.x, and
-      keep this entry only for the mineru branch.
-    expired_at: 2027-01-22
-
-  # ----------------------------------------------------------------
-  # pillow 13.0.0 — the latest release, no patched version
-  # ----------------------------------------------------------------
-  - id: CVE-2026-137940
-    paths:
-      - uv.lock
-      - "**/site-packages/pillow-*.dist-info/METADATA"
-    statement: >-
-      Pillow's ImageMath divides INT32_MIN by -1 without a guard, which kills
-      the process. The structural block: 13.0.0 is the newest release and
-      GHSA-rr9w-vmjp-9cg9 names no patched version, so there is nothing to
-      re-lock to. Reachability: it takes a program that evaluates an ImageMath
-      division or modulo by -1 on a 32-bit integer image. Nothing in this
-      repository imports ImageMath, and no other package installed with the
-      extras does either (searched in site-packages); opening, converting and
-      resizing an image, which is what the OCR readers do, does not go through
-      it. At expiry: re-lock to the first patched release.
-    expired_at: 2027-01-22
-
-  # ----------------------------------------------------------------
   # accelerate 1.14.0 — present only with the `huggingface` extra installed
   # ----------------------------------------------------------------
   - id: CVE-2026-69112
@@ -231,159 +32,68 @@ vulnerabilities:
       Path traversal in accelerate's load_checkpoint_in_model /
       load_checkpoint_and_dispatch: unsanitised `weight_map` entries in a
       sharded-checkpoint index let a crafted model repository read arbitrary
-      files, or block indefinitely on a named pipe. The structural block is
-      harder than the caps above — there is nothing to upgrade to. The
-      advisory (GHSA-4j2p-28q2-5m79) names no patched version: the two
-      upstream fix PRs (#4070, #4138) were closed unmerged, and 1.15.0
-      (2026-09-09) shipped without them. It only falls outside the advisory's
-      "<= 1.14.0" range, so bumping to it would silence the scanner without
-      fixing anything — the lock stays at 1.14.0 and the risk stays declared.
-      Reachability: nothing in baselith/core/, baselith/plugins/, sdk/ or scripts/ imports
-      accelerate. It is reached only indirectly, by transformers'
-      from_pretrained(..., device_map=...) in the local HuggingFace provider,
-      which needs BOTH the `huggingface` extra installed AND
-      LLM_HUGGINGFACE_LOCAL=true (default false); a base install has no
-      accelerate at all and the Inference-API path never loads a checkpoint.
-      Blast radius: exploitation requires the deployment to be pointed at a
-      hostile model repository, and the model id is deployment configuration
-      (LLM_MODEL, or a per-plugin LLM policy) — ChatRequest declares no model
-      field and forbids extras, so no request can choose one. That is the same
-      trust boundary the codebase already draws around model loading with
-      LLM_HUGGINGFACE_TRUST_REMOTE_CODE (default false), which grants a
-      strictly stronger capability (RCE) than this arbitrary-file-read.
-      Re-argued 2026-10-11: still no patched version. The advisory range is
-      still "<= 1.14.0" with no fix, both upstream PRs remain closed unmerged,
-      and 1.15.0 is still the latest release, without them. Reachability and
-      blast radius are unchanged.
-      Re-argued 2026-11-13: unchanged. GHSA-4j2p-28q2-5m79 still lists
-      "<= 1.14.0" with no first patched version, PRs #4070 and #4138 are still
-      closed unmerged, and 1.15.0 is still the latest release.
-      Re-argue at expiry: check the advisory for a first patched version and
-      re-lock to it the day one exists.
-      Re-argued 2026-12-08: still no fix in the code. accelerate 1.16.0
-      (2026-11-16) is out and OSV no longer reports it, but only because the
-      advisory's range ends at 1.14.0: load_checkpoint_in_model in 1.16.0
-      still reads the index `weight_map` without sanitising its entries (the
-      function was diffed against 1.14.0; nothing changed on that path).
-      Bumping the lock would silence the scanner without removing the
-      weakness, so it stays at 1.14.0 and the risk stays declared.
-      Reachability and blast radius are unchanged.
-    expired_at: 2027-01-15
+      files, or block indefinitely on a named pipe (GHSA-4j2p-28q2-5m79).
+      There is nothing to upgrade to. 1.16.0, the newest release, and the main
+      branch still join those entries to the checkpoint folder unsanitised
+      (read on 2027-01-02). They fall outside the advisory's "<= 1.14.0" range,
+      so moving the lock would silence the scanner without fixing anything.
+      No fix is coming either: the maintainers closed four pull requests for
+      it, the last (#4214) as "not a real threat".
+      Reachability, corrected 2027-01-02: none found. Earlier versions of this
+      entry said transformers' from_pretrained(..., device_map=...) reaches
+      these functions. It does not: transformers loads checkpoints with its own
+      code and takes only device placement from accelerate. The two functions
+      are called nowhere in this repository and nowhere in the packages of the
+      lock that depend on accelerate (docling-slim, and transformers through its integration),
+      searched in the locked versions.
+      What would change this: code that calls either function, or a
+      dependency that starts to. At expiry, repeat that search and check the
+      advisory for a first patched version.
+    expired_at: 2027-03-31
 
   # ----------------------------------------------------------------
-  # pip's own vendored tree — visible only since pip 26 ships an SBOM
+  # setuptools 70.3.0: a record in pip's SBOM, not an installed setuptools
   # ----------------------------------------------------------------
-  # The entry below comes from ONE file: `pip/_vendor/bom.cdx.json`, the
-  # CycloneDX SBOM that pip started shipping with 26.0. Trivy reads it and
-  # reports every vendored component as an installed package. pip 25.0.1 (what
-  # `python:3.12-slim` ships) has no such file, so the same tree scanned clean.
-  # The upgrade did not add the weakness; it made pip's supply chain legible to
-  # the scanner, which is the point of an SBOM.
+  # pip ships `pip/_vendor/bom.cdx.json`, a CycloneDX list of what it vendors.
+  # Trivy reads it and reports every component as an installed package. From
+  # setuptools 70.3.0 pip carries one file, pkg_resources/__init__.py; the
+  # setuptools that is really installed is the one the Dockerfile puts in
+  # /install, at >=84.1.0.
   #
-  # Re-checked 2026-11-05 against the PR #127 image scan, with every entry of
-  # this section already expired: the vendored msgpack (GHSA-6v7p-g79w-8964) and
-  # the three vendored urllib3 advisories (CVE-2026-97687/-97688/-97689) no
-  # longer reproduce, so their entries were dropped rather than renewed.
-  # CVE-2025-47273 still does, and so does the second phantom-setuptools
-  # advisory, CVE-2026-59890: its entry was dropped too, wrongly. The PR image
-  # scan gates on HIGH,CRITICAL only and CVE-2026-59890 is MEDIUM, so that scan
-  # could never show it; the MEDIUM report pass of the release image on main
-  # (release-image.yml) reported it again on 2026-11-05 as code-scanning alert
-  # #384. Check a MEDIUM entry against that pass, not against the PR gate.
+  # pip itself must stay: `baselith plugin deps install` runs
+  # `sys.executable -m pip` (baselith/core/marketplace/installer.py), and the
+  # older pip without the SBOM has five advisories on that very path.
   #
-  # Why pip is in the image at all, and cannot simply be dropped: the runtime
-  # pip is what `baselith plugin deps install` runs, via `sys.executable -m
-  # pip` (baselith/core/marketplace/installer.py). The Dockerfile upgrades it to
-  # >=26.2.0 because 25.0.1 carries five advisories on exactly that code path
-  # (CVE-2025-8869, CVE-2026-3219, CVE-2026-6357, CVE-2026-8643,
-  # CVE-2026-13346 — symlink and archive handling during wheel installation,
-  # and an index-driven arbitrary file write). Staying on 25.0.1 to avoid the
-  # entry below would trade five reachable install-path weaknesses for one
-  # package that is not installed.
+  # Both entries are bound to that one purl, so any other setuptools below the
+  # fixed versions still fails the scan (checked with 75.0.0 installed). Use `purls`, not `paths`: Trivy
+  # reports SBOM components with no path, and a path filter matches nothing.
+  # pip-audit ignores by id only; there the Dockerfile floor is the guard.
   #
-  # The entry carries no `paths`. Trivy reports SBOM-derived components under
-  # the aggregate "Python" target with PkgPath unset, so a path filter matches
-  # nothing and silently stops suppressing. Do not "tighten" these by adding
-  # one.
+  # CVE-2026-59890 is MEDIUM: only the report pass of release-image.yml shows
+  # it, not the pull-request gate. A third advisory on the same record,
+  # GHSA-xmj3-9gf7-h52w, is LOW; no pass reports LOW, so it needs no entry.
+  #
+  # Re-argued 2027-01-02: pip 26.3.1, the newest release, and pip's main branch
+  # both still vendor setuptools==70.3.0. In the 26.3.1 wheel there is no
+  # setuptools/ package, no package_index and no FileList. Trivy 0.71.0 on an
+  # environment with pip 26.3.1 reports both without this file, neither with it.
   - id: CVE-2025-47273
+    purls:
+      - pkg:pypi/setuptools@70.3.0
     statement: >-
-      Path traversal in setuptools' PackageIndex, reported against 70.3.0 and
-      fixed in 78.1.1. There is nothing to upgrade, because setuptools 70.3.0
-      is NOT INSTALLED: it appears only as a component of pip's vendored SBOM.
-      pip lists it in _vendor/vendor.txt and bom.cdx.json as a build-time
-      requirement, but ships only one file of it, pip/_vendor/pkg_resources/
-      __init__.py (the resource and entry-point helper). pip/_vendor/setuptools
-      does not exist, and the code this advisory concerns (PackageIndex) is
-      not in pip's tree; the base image has no setuptools module at all. The
-      only real setuptools in this image is the one the Dockerfile installs
-      into /install (>=84.1.0, well above the 78.1.1 fix), which Trivy reports
-      separately from its own dist-info and
-      which is clean. So this is a scanner artifact of pip's SBOM, not an
-      accepted risk — but it is kept on the same expiry as the entry above so
-      both get re-checked together rather than decaying into a permanent mute.
-      Re-argued 2026-11-05: still reported by the image scan, still a phantom
-      (the finding carries no "(METADATA)" dist-info target, only pip's SBOM).
-      Re-evaluate at expiry by confirming pip still ships neither a
-      setuptools/ package nor any of the code the advisories concern.
-      Re-argued 2026-11-13: unchanged. pip 26.3 is the latest release and
-      still vendors setuptools only as an SBOM component; the image installs
-      its own setuptools >=84.1.0.
-      Re-argued 2026-11-14: unchanged, and the earlier "ships no code" wording
-      was too strong — pip 26.3 does ship pkg_resources/__init__.py from
-      setuptools 70.3.0, but it holds none of the code either advisory is
-      about (no PackageIndex, no FileList, no MANIFEST.in handling). Checked
-      by unpacking the pip 26.3 wheel, and reproduced with the pinned Trivy
-      0.71.0 on a venv holding pip 26.3: both advisories are reported against
-      "Python" with no entry, and none with this register.
-      Re-argued 2026-12-08: unchanged. pip 26.3 is still the latest release;
-      its wheel has no pip/_vendor/setuptools, ships only
-      pkg_resources/__init__.py, and its bom.cdx.json still lists setuptools
-      70.3.0. A class named PackageIndex does exist in the wheel
-      (pip/_internal/models/index.py) but it is pip's own URL holder, unrelated
-      to setuptools.package_index. Not re-run with Trivy in this check (no
-      scanner on the machine): the CI image scan is the confirmation.
-    expired_at: 2027-01-22
+      Path traversal in setuptools.package_index, fixed in 78.1.1. That module
+      is not in pip's tree, and no pip release vendors a newer copy. Re-check
+      at expiry whether pip has moved it.
+    expired_at: 2027-03-31
   - id: CVE-2026-59890
+    purls:
+      - pkg:pypi/setuptools@70.3.0
     statement: >-
-      The SECOND advisory against the same phantom setuptools 70.3.0, and the
-      reason this shape of entry will keep recurring: a MANIFEST.in exclusion
-      bypass in sdist via an NFC/NFD Unicode normalization collision on macOS
-      APFS/HFS+ (GHSA-h35f-9h28-mq5c), fixed in 83.0.0. Everything said for
-      CVE-2025-47273 above applies unchanged — the version comes from pip's
-      vendored SBOM, pip/_vendor/setuptools does not exist, and the only real
-      setuptools in the image is the one the Dockerfile installs into /install
-      at >=84.1.0, above this advisory's fixed version (83.0.0). The advisory
-      is also about building an sdist on macOS, which this Linux image does
-      not do.
-      Kept per-CVE rather than muting the package, deliberately: a
-      setuptools-wide mute would also hide findings against that real 83.0.0
-      copy, which is the one that could actually hurt. If a third phantom CVE
-      shows up, revisit the SHAPE of the exception rather than adding a fourth
-      — the honest fix would be Trivy learning that a vendored SBOM entry with
-      no code on disk is not an installed package.
-      Restored 2026-11-07 after a wrong removal: it is MEDIUM, so only the
-      report pass of the release image sees it, and that pass reported it again
-      on the v1.3.0 image. Same expiry as CVE-2025-47273, re-argued with it.
-      Re-argued 2026-11-13: unchanged. pip 26.3 is the latest release and
-      still vendors setuptools only as an SBOM component; the image installs
-      its own setuptools >=84.1.0.
-      Re-argued 2026-11-14, with code-scanning alert #384 still open on main:
-      that alert is the last release-image scan (2026-11-06), taken before this
-      entry was restored, and main does not carry the entry yet. Reproduced
-      with the pinned Trivy 0.71.0 on a venv holding pip 26.3 (the same
-      "Python" target, setuptools 70.3.0, MEDIUM): reported with the register
-      from main, not reported with this one. The alert closes by itself at the
-      first release-image scan from main after this entry lands there; it is
-      left open rather than dismissed by hand, because a dismissal is not tied
-      to the expiry below and could keep the finding hidden after it lapses.
-      Re-argued 2026-12-08: unchanged. pip 26.3 is still the latest release;
-      its wheel has no pip/_vendor/setuptools, ships only
-      pkg_resources/__init__.py, and its bom.cdx.json still lists setuptools
-      70.3.0. A class named PackageIndex does exist in the wheel
-      (pip/_internal/models/index.py) but it is pip's own URL holder, unrelated
-      to setuptools.package_index. Not re-run with Trivy in this check (no
-      scanner on the machine): the CI image scan is the confirmation.
-    expired_at: 2027-01-22
+      MANIFEST.in exclusion bypass when an sdist is built on macOS
+      (GHSA-h35f-9h28-mq5c), fixed in 83.0.0. The code that builds an sdist is
+      not in pip's tree, and the image is Linux. Same re-check as the entry
+      above.
+    expired_at: 2027-03-31
 # ==================================================================
 # Secret-scanner exceptions
 # ==================================================================

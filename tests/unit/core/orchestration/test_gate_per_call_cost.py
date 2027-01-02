@@ -19,7 +19,7 @@ from typing import Any
 
 import pytest
 
-from baselith.core.orchestration import enforcement
+from baselith.core.orchestration import enforcement, tool_audit
 from baselith.core.orchestration.autonomy import (
     ApprovalPendingError,
     AutonomyLevel,
@@ -182,7 +182,7 @@ class TestTheArgumentsAreHashedOncePerGate:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         spy = _Counter(args_digest)
-        monkeypatch.setattr(enforcement, "args_digest", spy)
+        monkeypatch.setattr(tool_audit, "args_digest", spy)
         context = {"autonomy_policy": AutonomyPolicy(level=AutonomyLevel.SUPERVISED)}
 
         await enforce_tool_invocation(context, "search", "read_only", args=ARGS)
@@ -193,7 +193,7 @@ class TestTheArgumentsAreHashedOncePerGate:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         spy = _Counter(args_digest)
-        monkeypatch.setattr(enforcement, "args_digest", spy)
+        monkeypatch.setattr(tool_audit, "args_digest", spy)
         context = {
             "autonomy_policy": AutonomyPolicy(level=AutonomyLevel.SUPERVISED),
             "checkpoint": _manager(),
@@ -208,7 +208,7 @@ class TestTheArgumentsAreHashedOncePerGate:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         spy = _Counter(args_digest)
-        monkeypatch.setattr(enforcement, "args_digest", spy)
+        monkeypatch.setattr(tool_audit, "args_digest", spy)
         hooks = ToolHookRegistry()
 
         async def mask(_event: Any) -> RedactArgs:

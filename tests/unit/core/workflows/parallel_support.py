@@ -17,7 +17,8 @@ from baselith.core.workflows.builder import (
 )
 from baselith.core.workflows.executor import WorkflowExecutor
 
-PARALLEL_ON = OrchestrationConfig(durable_parallel=True)
+#: The in-process ledger: this is built before the suite pins it in the environment.
+PARALLEL_ON = OrchestrationConfig(durable_parallel=True, tool_ledger="memory")
 
 
 def build_workflow(

@@ -9,8 +9,9 @@ A host that drives its own tool loop (a chat assistant built on the core
 ``Agent``) has no checkpoint and passing a ``run_id`` would turn on the
 idempotency ledger, so it can name its calls for the hooks with
 :func:`hook_run_scope` instead. The ambient values are read only when an event
-is built (:func:`resolve_hook_identity`): they never reach a ledger key, a
-checkpoint, an approval request or any other durable state.
+is built (:func:`resolve_hook_identity`) and, for the run id, when the audit
+record of a call is: they never reach a ledger key, a checkpoint or an approval
+request, which decide whether a call may run.
 
 A run nobody named (no checkpoint, no explicit run id, no host scope) is named
 by its entry point: :func:`run_identity_scope` binds a generated run id, and
@@ -99,8 +100,9 @@ def hook_run_scope(
     inherits the outer one. An explicit id on the gate context or the agent
     always wins over the scope.
 
-    The values reach the tool-hook events and nothing else: never an
-    idempotency ledger, a checkpoint or an approval request.
+    The values reach the tool-hook events, and the run id the audit record of a
+    call that names no run of its own. Never an idempotency ledger, a checkpoint
+    or an approval request.
 
     Args:
         run_id: The run the calls belong to. Control and format characters
@@ -285,10 +287,10 @@ def _bound(scope: HookScope | None) -> Iterator[None]:
 def run_identity_scope(agent: Any, *, run_id: str | None) -> Iterator[None]:
     """Bind :func:`generated_run_scope` around a run (a coroutine's body).
 
-    Nothing is bound when the run already has an id. For hook events only:
-    the generated id never reaches a ledger key, a checkpoint, an audit
-    record or an approval request (they read their ids explicitly, never
-    from the ambient scope). Use :func:`identified_stream` for a run that
+    Nothing is bound when the run already has an id. The generated id names
+    the run in hook events and audit records; it never reaches a ledger key,
+    a checkpoint or an approval request (they read their ids explicitly,
+    never from the ambient scope). Use :func:`identified_stream` for a run that
     yields.
 
     Args:

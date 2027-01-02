@@ -193,7 +193,7 @@ class TestLifecycleEvents:
         orch = _orchestrator(store=InMemoryCheckpointStore(), handler=_BoomHandler())
         events = [e async for e in stream_run_events(orch, "hello", run_id="r-err")]
         assert events[-1].type == EventType.ERROR
-        assert "boom" in events[-1].data["error"]
+        assert events[-1].data["error"] == "run_failed: RuntimeError"
 
     async def test_no_run_id_no_store_publishes_nothing_ambient(self):
         """Direct process() without run_id/store must not touch the stream."""

@@ -17,6 +17,15 @@ class LLMProviderError(Exception):
     pass
 
 
+class PinnedProviderUnavailableError(LLMProviderError):
+    """A strict per-plugin pin names a provider this deployment cannot serve.
+
+    Raised instead of routing the call to another provider: a strict pin says
+    where a plugin's data may go (see
+    :class:`baselith.core.services.llm.policy.PluginLLMPolicy`).
+    """
+
+
 class StreamInterruptedError(LLMProviderError):
     """A provider stream failed *after* text had already reached the caller.
 

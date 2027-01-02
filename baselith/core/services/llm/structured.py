@@ -29,7 +29,7 @@ from baselith.core.observability import get_tracer
 from baselith.core.observability.genai_semconv import provider_attributes
 from baselith.core.observability.logging import get_logger
 from baselith.core.resilience import retry
-from baselith.core.services.llm._accounting import account_turn, record_usage_cost
+from baselith.core.services.llm._accounting import book_turn
 
 # The coercion path lives in ``_coercion`` (module size cap); its historical
 # private names stay importable from here.
@@ -53,8 +53,13 @@ from baselith.core.services.llm.errors import (
     LLMRefusalError,
     is_retryable,
     retry_after_from_exception,
+    safe_error_text,
 )
-from baselith.core.services.llm.exceptions import LLMProviderError, RateLimitError
+from baselith.core.services.llm.exceptions import (
+    LLMProviderError,
+    RateLimitError,
+    describe_exception,
+)
 from baselith.core.services.llm.model_capabilities import configured_max_tokens
 from baselith.core.services.llm.rate_limit import acquire_llm_call_slot
 from baselith.core.services.llm.stop_reasons import STOP_REFUSAL, apply_stop_reason
@@ -137,7 +142,9 @@ async def _native_with_retry(
         if not is_retryable(e):
             raise
         logger.warning(f"Rate limit hit (structured), will retry: {e}")
-        raise RateLimitError(str(e), retry_after=retry_after_from_exception(e)) from e
+        raise RateLimitError(
+            safe_error_text(e), retry_after=retry_after_from_exception(e)
+        ) from e
 
 
 async def generate_structured(
@@ -314,7 +321,7 @@ async def generate_structured(
             # and the request budget. (The native path never lands here — its
             # refusal is raised by ``apply_stop_reason`` *after* accounting.)
             billing_model = qualified_model_id(serving_provider, serving_model)
-            billed = account_turn(
+            await book_turn(
                 service,
                 span,
                 model=billing_model,
@@ -327,7 +334,6 @@ async def generate_structured(
                 started=started,
                 provider=serving_provider,
             )
-            await record_usage_cost(billing_model, billed)
             raise
         except (LoopBudgetExceededError, RateLimitError):
             span.set_attribute("gen_ai.baselith.error", "budget_or_rate_limit")
@@ -335,14 +341,17 @@ async def generate_structured(
         except LLMProviderError:
             raise
         except Exception as e:
-            span.set_attribute("gen_ai.baselith.error", str(e))
-            logger.error(f"Structured generation failed: {e}")
-            raise LLMProviderError(f"Structured generation failed: {e}") from e
+            detail = safe_error_text(e)
+            span.set_attribute("gen_ai.baselith.error", detail)
+            logger.error(f"Structured generation failed: {describe_exception(e)}")
+            raise LLMProviderError(f"Structured generation failed: {detail}") from e
 
         # The model that answered, provider-namespaced when local: see
         # ``baselith.core.models.pricing.qualified_model_id``.
         billing_model = qualified_model_id(serving_provider, serving_model)
-        billed = account_turn(
+        # Every ledger, the tenant's cumulative one included: a deployment whose
+        # agents use tool calling spends here, and its cost cap reads it.
+        await book_turn(
             service,
             span,
             model=billing_model,
@@ -351,16 +360,6 @@ async def generate_structured(
             started=started,
             provider=serving_provider,
         )
-        # Book the cost on the tenant's cumulative ledger, exactly as the text
-        # and streaming paths do. ``account_turn`` deliberately stops at the
-        # per-request ledgers (middleware, metrics, LoopBudget) and hands back
-        # the billed split for this; structured generation never took it, so a
-        # deployment whose agents use tool calling metered a fraction of its
-        # real spend and the tenant cost cap never tripped. Priced
-        # independently of the LoopBudget charge, which returns 0 outside an
-        # orchestrated request — background jobs meter too. Never raises.
-        await record_usage_cost(billing_model, billed)
-
         # Stop-reason policy last: the call is accounted for either way (it was
         # billed), and only then does a refusal abort the caller.
         return apply_stop_reason(result, model=model, allow_refusal=allow_refusal)

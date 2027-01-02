@@ -84,6 +84,14 @@ and two files both claiming in their own headers to be the production stack.
 | `compose.dev.yaml` | Live-reload overlay: mounts the working tree over the image. `-f compose.yaml -f compose.dev.yaml` |
 | `compose.sandbox.yaml` | Opt-in Docker-in-Docker overlay for sandboxed agent code. `-f compose.yaml -f compose.sandbox.yaml` |
 
+Both stacks set `BASELITH_RUN_EVENTS_BRIDGE=redis` on the API and on the worker, so a
+run executing in the worker can be followed,
+[cancelled](../core-modules/orchestration.md#cancelling-a-live-run) and
+[stopped](../core-modules/orchestration.md#stopping-everything-a-tenant-or-an-agent)
+through the API. Run events then cross the Redis of the stack. To turn it off, set the
+variable to an empty value in the shell or in `.env`; the service's `env_file` does not
+override it.
+
 The names are the Compose Specification's canonical ones: Compose looks for
 `compose.yaml` ahead of the legacy docker-compose spelling, so a bare
 `docker compose up` finds this stack with no `-f`. No file carries the obsolete
@@ -144,6 +152,8 @@ services:
       - LOG_JSON=true
       - HOST=0.0.0.0
       - PORT=8000
+      # Same value on the worker; "" in the shell or .env turns it off.
+      - BASELITH_RUN_EVENTS_BRIDGE=${BASELITH_RUN_EVENTS_BRIDGE-redis}
       - DOCKER_HOST=tcp://${SANDBOX_DOCKER_HOST:?SANDBOX_DOCKER_HOST must be set}
       - DOCKER_TLS_VERIFY=1
       - DOCKER_CERT_PATH=/certs/client
@@ -181,7 +191,7 @@ services:
         limits:
           pids: 1024     # processes AND threads; Chromium forks liberally
           cpus: '1.0'
-          memory: 1G
+          memory: 4G     # a PDF read with Docling peaks at 2.4-2.8G
     healthcheck:
       # No curl in the runtime stage (and pulling one in only for the probe
       # would widen the image): probe with the interpreter already there.
@@ -346,7 +356,7 @@ services:
         limits:
           pids: 1024
           cpus: '0.8'
-          memory: 1G
+          memory: 4G     # a PDF read with Docling peaks at 2.4-2.8G
 
   # Reverse Proxy
   gateway:
@@ -471,7 +481,7 @@ networks:
     The production compose does not start a privileged sandbox daemon locally. API and worker connect to an external sandbox host via `SANDBOX_DOCKER_HOST` and a client cert bundle mounted from `SANDBOX_CERTS_DIR`. The default single-host `compose.yaml` follows the same rule — its Docker-in-Docker daemon moved to the opt-in `compose.sandbox.yaml` overlay (see [Opt-in sandbox overlay](#opt-in-sandbox-overlay-single-host)).
     Runtime-critical images are **pinned**, not `latest`: `falkordb/falkordb:v4.20.4` in both compose files, `ollama/ollama:0.33.2` in the default stack and `nginx:1.31.5-alpine` for the production gateway — a `latest`/`alpine` re-pull must not silently change the data plane, the local LLM runtime or the edge. Both stacks carry healthchecks for Qdrant (TCP connect probe — the image ships no curl), and `api`/`worker` gate on `condition: service_healthy` rather than `service_started`. In the production stack the `api` service used the bare list form of `depends_on`, which waits only for the container to be *created*, so it could take its first requests against a Postgres still running `initdb`; it now gates on health like the worker always did.
 
-    **Data-tier authentication is mandatory in `compose.prod.yaml`.** `REDIS_PASSWORD` and `QDRANT_API_KEY` are required like `DB_PASSWORD`: `docker compose config` refuses to interpolate the stack without them. `REDIS_PASSWORD` arms `--requirepass` on FalkorDB and is embedded in `CACHE_REDIS_URL` / `QUEUE_REDIS_URL` / `GRAPH_DB_URL` by `configs/.env.production` (so use a URL-safe value — `openssl rand -hex 32` — or percent-encode it); `QDRANT_API_KEY` becomes the server's `QDRANT__SERVICE__API_KEY` and the key the app sends. Without them any container on `app_net` — and any host process through the loopback publish — had full read/write access to the cache, the RQ queue (pickled jobs the worker executes), the graph, the rate-limit counters and every vector collection. The FalkorDB healthcheck authenticates through `REDISCLI_AUTH` rather than a `-a` flag. In the single-host `compose.yaml` stack both stay optional: unset, the URLs read `redis://:@…` and the key is empty, which the clients treat as "no credentials". Both compose files pass the Redis password through the FalkorDB image's `REDIS_ARGS` environment variable — the image entrypoint ignores a `command:` override, so `REDIS_ARGS` is the only way to add flags while the graph module keeps loading (the default stack also sets `--appendonly yes --maxmemory 512mb --maxmemory-policy allkeys-lru` there). When set, point `CACHE_REDIS_URL` / `QUEUE_REDIS_URL` / `GRAPH_DB_URL` at `redis://:<password>@falkordb:6379` — in the default stack the service is named `redis` but carries a `falkordb` network alias, so the same URL works.
+    **Data-tier authentication is mandatory in `compose.prod.yaml`.** `REDIS_PASSWORD` and `QDRANT_API_KEY` are required like `DB_PASSWORD`: `docker compose config` refuses to interpolate the stack without them. `REDIS_PASSWORD` arms `--requirepass` on FalkorDB and is embedded in `CACHE_REDIS_URL` / `QUEUE_REDIS_URL` / `GRAPH_DB_URL` by `configs/.env.production` (so use a URL-safe value — `openssl rand -hex 32` — or percent-encode it); `QDRANT_API_KEY` becomes the server's `QDRANT__SERVICE__API_KEY` and the key the app sends. Without them any container on `app_net` — and any host process through the loopback publish — had full read/write access to the cache, the RQ queue (pickled jobs the worker executes), the graph, the rate-limit counters and every vector collection. The FalkorDB healthcheck authenticates through `REDISCLI_AUTH` rather than a `-a` flag. In the single-host `compose.yaml` stack both stay optional: unset, the URLs read `redis://:@…` and the key is empty, which the clients treat as "no credentials". Both compose files pass the Redis password through the FalkorDB image's `REDIS_ARGS` environment variable — the image entrypoint ignores a `command:` override, so `REDIS_ARGS` is the only way to add flags while the graph module keeps loading (the default stack also sets `--appendonly yes --maxmemory 512mb --maxmemory-policy allkeys-lru` there, in a container limited to 1 GB: Redis counts only its data against `maxmemory`, and the graph module, client buffers and the append-only-file rewrite need room on top, so raise the two together and keep the limit at twice `maxmemory`). When set, point `CACHE_REDIS_URL` / `QUEUE_REDIS_URL` / `GRAPH_DB_URL` at `redis://:<password>@falkordb:6379` — in the default stack the service is named `redis` but carries a `falkordb` network alias, so the same URL works.
 
 ### Inference model servers
 
@@ -600,6 +610,23 @@ if any weight blob over 50MB is not reachable from the `main` snapshot, the
 only one read offline: a lost race, or a half-finished `.incomplete` download,
 now stops the build instead of adding 2.3GB to every pull.
 
+**Docling's models are in the image as well**, under `/app/models/docling`, and
+`DOCLING_ARTIFACTS_PATH` points at them. The `document_sources` plugin reads PDFs
+with Docling, which otherwise fetches its layout and table models from the Hub and
+its OCR weights from another host: an offline image on a read-only root can do
+neither. Earlier images lacked the models, and `libgl1` with them, which Docling's
+OpenCV wheel links; every PDF fell back to the plain-text reader, without tables or
+headings, and a scan gave no text. The build ends the step with a scanned page
+read under `--network=none`, so a model that is not there stops the build. The
+ONNX copy of the layout model and the `fast` table model are left out, because
+nothing loads them: the models take 427MB instead of 730MB. An image of your own that turns on
+another Docling feature (formulas, picture classes, `fast` tables) has to add its
+model to that directory.
+
+Reading a PDF takes memory: 2.4GB at the peak, 2.8GB with the local embedder in
+the same process. The compose files and the chart allow the API and the worker
+4GB. If you cannot give them that, set `DOCUMENTS_PDF_READER=pypdf`.
+
 `.dockerignore` now excludes `**/.env` and `**/.env.*`, not
 only the root copies: `COPY plugins/`, `configs/` and `templates/` take whole
 trees, so a filled-in `plugins/<name>/.env` would otherwise ride into a pushed
@@ -618,8 +645,8 @@ neither.
 
 | Argument | Values | What `remote` / `none` leaves out |
 |---|---|---|
-| `ML_RUNTIME` | `local` (default), `remote` | torch, torchvision, sentence-transformers, accelerate, docling's layout models and the pre-cached `BAAI/bge-m3` + reranker weights — about 3GB. The in-process embedder and reranker are then unavailable: point `BASELITH_EMBEDDING_URL` / `BASELITH_RERANK_URL` at TEI, see [Inference Services](inference-services.md#an-image-without-torch) |
-| `BROWSER_RUNTIME` | `bundled` (default), `none` | The Chromium headless shell, its shared libraries and the font set — 615MB measured on a built image. The playwright Python package stays (the `web` extra needs it), so a `chromium.launch()` on such an image fails with Playwright's own "Executable doesn't exist" at call time: set `browser_agent: enabled: false` in `configs/plugins.yaml` alongside |
+| `ML_RUNTIME` | `local` (default), `remote` | torch, torchvision, sentence-transformers, accelerate, docling's models with `libgl1`, and the pre-cached `BAAI/bge-m3` + reranker weights — about 3GB. The in-process embedder and reranker are then unavailable: point `BASELITH_EMBEDDING_URL` / `BASELITH_RERANK_URL` at TEI, see [Inference Services](inference-services.md#an-image-without-torch) |
+| `BROWSER_RUNTIME` | `bundled` (default), `none` | The Chromium headless shell, its shared libraries and the font set — 615MB measured on a built image. With `ML_RUNTIME=local`, `libgl1` and the Mesa libraries it pulls in (204MB) stay, because Docling needs them without a browser. The playwright Python package stays (the `web` extra needs it), so a `chromium.launch()` on such an image fails with Playwright's own "Executable doesn't exist" at call time: set `browser_agent: enabled: false` in `configs/plugins.yaml` alongside |
 
 ```bash
 # Smallest image the file produces: no local ML runtime, no browser.
@@ -678,8 +705,7 @@ Two further changes to the same effect:
 - **`torchvision` is no longer installed.** Nothing in `baselith/core/` or `plugins/`
   imports it (the tree's only `torch` import is the Hugging Face provider, and
   `sentence-transformers` needs torchvision only for image models, which no
-  plugin loads). The only thing in `uv.lock` that wanted it was mineru's
-  *optional* `pipeline` extra, which `requirements.txt` does not install.
+  plugin loads).
   *Superseded:* `docling`, now in the `documents` extra, depends on it, so the
   image installs `torchvision==0.28.0` from the same CPU index as torch. The
   PyPI wheel the lock would otherwise pull is built against the CUDA torch, and
@@ -920,9 +946,9 @@ compose file, does not carry the opt-in recycling and access-log switches.)
 
     Startup migrations are multi-worker safe: `ensure_schema` takes a Postgres
     session **advisory lock** before running `alembic upgrade head`, so with
-    `WEB_CONCURRENCY>1` exactly one worker migrates while the others block, then
-    run `upgrade head` as a no-op — they no longer race the same DDL (which could
-    crash-loop a losing worker on `lock_timeout`).
+    `WEB_CONCURRENCY>1` exactly one worker migrates while the others ask for the
+    lock every half second, then run `upgrade head` as a no-op. A process that
+    waits for 30 minutes gives up with an error instead of migrating unlocked.
 
 ### Load shedding and in-flight autoscaling
 
@@ -1694,11 +1720,10 @@ LLM_PROVIDER=openai
 LLM_MODEL=gpt-6-luna
 LLM_OPENAI_REASONING_EFFORT=none
 LLM_OPENAI_API_KEY=${OPENAI_API_KEY:-}
-# Per-run token cap that stops runaway agent loops. Aliases: COST_CONTROL_ENABLED /
-# LLM_BUDGET_ENABLED and AGENT_MAX_TOKENS / LLM_BUDGET_MAX_TOKENS. The default is
-# 10000 — raise it deliberately per workload; a huge value disables the guard.
+# The one token cap of a request, which stops a runaway agent loop. Every model
+# call of the run counts, history and tool output included. 0 disables it.
 COST_CONTROL_ENABLED=true
-AGENT_MAX_TOKENS=10000
+ORCHESTRATOR_LOOP_MAX_TOKENS=400000
 
 # Rate Limiting
 API_KEY_ENABLED=true
@@ -1867,40 +1892,55 @@ docker compose exec postgres psql -U baselithcore -d baselithcore -c \
 
 ### Database Backups
 
-**Automated daily backups:**
-
-```bash title="scripts/backup-db.sh"
-#!/bin/bash
-# pipefail, or `set -e` only sees gzip: a pg_dump that dies mid-pipe exits 0.
-set -euo pipefail
-DATE=$(date +%Y%m%d_%H%M%S)
-BACKUP_DIR="/backups/postgres"
-OUT="${BACKUP_DIR}/backup_${DATE}.sql.gz"
-TMP="${BACKUP_DIR}/.backup_${DATE}.sql.gz.partial"
-trap 'rm -f "${TMP}"' EXIT
-
-# Create backup under a temporary name, publish it only on success
-docker compose -f compose.prod.yaml exec -T postgres pg_dump -U baselithcore baselithcore \
-  | gzip > "${TMP}"
-mv "${TMP}" "${OUT}"
-
-# Retain last 30 days
-find "${BACKUP_DIR}" -name "backup_*.sql.gz" -mtime +30 -delete
-```
-
-!!! warning "A failed backup must look like a missing one"
-    Dumping straight to the final name creates the file before `pg_dump` can
-    fail, so a failed run leaves a 20-byte gzip of nothing — newer than every
-    real backup, kept for the whole retention window, and the first thing
-    picked by anyone restoring "the latest". Dump to a temporary name and
-    rename only after the dump exits 0. The chart's backup CronJob does the
-    same.
-
-**Cron configuration:**
+**Automated daily backups** of the `compose.prod.yaml` stack, in root's crontab:
 
 ```cron
 0 2 * * * /opt/baselith/scripts/backup-db.sh >> /var/log/backup.log 2>&1
 ```
+
+Replace `/opt/baselith` with the path of the checkout. The line needs nothing
+else: cron starts in another directory with almost no environment, so the script
+finds `compose.prod.yaml` from its own path, reads its variables from
+`configs/.env.production`, and takes the database name and user from the running
+postgres container.
+
+| Variable | Default | |
+| --- | --- | --- |
+| `ENV_FILE` | `configs/.env.production` in the checkout | the file passed to `docker compose --env-file` |
+| `BACKUP_DIR` | `/backups/postgres` | where the dumps go; the user running cron must be able to write there |
+
+!!! warning "cron does not see what you exported in a shell"
+    A line such as `DB_PASSWORD=${DB_PASSWORD}` in the env file is empty for cron.
+    Compose then refuses to run (`DB_PASSWORD must be set`) and no backup is
+    written. Put the values themselves in the file, readable only by its owner.
+
+The script exits non-zero on any failure. It dumps to a hidden `.partial` file and
+gives it the name `backup_<date>.sql.gz` only when `pg_dump` has succeeded and the
+dump ends with pg_dump's closing line, so a failed run leaves no file that looks
+like a backup. Dumps older than 30 days are deleted after a successful run. Watch
+the age of the newest file, not only the log: a cron job that does not start
+writes nothing.
+
+To check a dump and to restore it, see the
+[runbook](runbooks.md#disaster-recovery).
+
+### Graph Backups
+
+The graph is part of the Redis snapshot below. To export it alone, as JSON, run the
+script from a checkout with the package installed. The port is published on the
+host's loopback address:
+
+```bash
+export GRAPH_DB_URL="redis://:<REDIS_PASSWORD>@127.0.0.1:6379/0" GRAPH_DB_NAME=<graph>
+
+python scripts/backup_graph.py -o backups/graph.json
+python scripts/restore_graph_backup.py backups/graph.json
+```
+
+The restore refuses a graph that already holds nodes, unless you pass `--clear` to
+delete them. It stops with a non-zero exit at the first node or relationship it
+cannot write. Indexes are not in the export, and a vector comes back as a plain
+list of numbers.
 
 ### Redis Backups
 
@@ -1908,10 +1948,10 @@ The data directory of the FalkorDB image is `/var/lib/falkordb/data`, not `/data
 
 ```bash
 # Write a snapshot and wait for it (redis-cli authenticates through REDISCLI_AUTH)
-docker compose exec falkordb redis-cli SAVE
+docker compose --env-file configs/.env.production exec falkordb redis-cli SAVE
 
 # Copy it out
-docker compose cp falkordb:/var/lib/falkordb/data/dump.rdb ./backups/redis/
+docker compose --env-file configs/.env.production cp falkordb:/var/lib/falkordb/data/dump.rdb ./backups/redis/
 ```
 
 `SAVE` blocks Redis while it writes. On a large graph use `BGSAVE` and wait until

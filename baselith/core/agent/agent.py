@@ -105,6 +105,8 @@ class AgentResult[OutputT]:
             user turns, assistant turns verbatim, and the ``tool_result``
             blocks that answered them. Useful for tracing, replay and
             evaluation; empty only for a run that never reached the model.
+        history_shortened: Times what was sent had to be shortened to fit the model.
+        user_text_cut: Whether that left out part of what the user wrote earlier.
     """
 
     output: OutputT
@@ -112,6 +114,8 @@ class AgentResult[OutputT]:
     tool_calls_made: list[str] = field(default_factory=list)
     iterations: int = 0
     messages: list[Message] = field(default_factory=list)
+    history_shortened: int = 0
+    user_text_cut: bool = False
 
 
 class Agent[OutputT]:
@@ -337,8 +341,8 @@ class Agent[OutputT]:
                 never recorded (see :mod:`baselith.core.agent._durable_turns`).
                 A replayed turn charges no cost or tokens; it still counts as
                 an iteration. A turn's calls run in sequence unless
-                ``ORCHESTRATOR_DURABLE_PARALLEL`` is on.
-                ``None`` changes nothing.
+                ``ORCHESTRATOR_DURABLE_PARALLEL`` is on. ``None`` takes the
+                one of the durable request the agent runs in, if any.
 
         Raises:
             ValueError: ``history`` ends on an unanswered ``tool_use``.
@@ -425,12 +429,16 @@ class Agent[OutputT]:
         if self._tools:
             raise ValueError("run_stream does not support tools")
         service = self._service()
-        async for chunk in service.generate_response_stream(
+        from baselith.core.services.llm._closing import closing_stream
+
+        answer = service.generate_response_stream(
             prompt,
             model=self.model,
             system_prompt=self.system_prompt,
-        ):
-            yield chunk
+        )
+        async with closing_stream(answer):
+            async for chunk in answer:
+                yield chunk
 
     async def run_events(
         self,

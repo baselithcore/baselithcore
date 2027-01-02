@@ -167,13 +167,8 @@ ocr = [
   # CVE-2026-59205 (ImageCms heap corruption)
   # 13.0.0: the fix line for the 2026-10 batch (37 advisories, incl. CVE-2026-96636..96644
   # and GHSA-78g4-xqwv-q3g8, the bundled libopenjp2 heap overflow); 12.x has no fix.
-  "Pillow==13.0.0",
+  "Pillow==13.1.0",
   "pytesseract>=0.3.13",
-]
-mineru = [
-  # Primary OCR backend (heavy: pulls torch/transformers/onnxruntime).
-  # Pinned <4: we depend on the mineru.cli.common.do_parse API surface.
-  "mineru[pipeline]>=3.4.4,<4",
 ]
 web = [
   "beautifulsoup4>=4.14.2",
@@ -249,7 +244,7 @@ vertex = [
 computer_use = [
   "mss>=9.0.0",
   # 12.3.0: see the `ocr` extra above for the CVE list fixed in this release
-  "Pillow==13.0.0",
+  "Pillow==13.1.0",
   "pyautogui>=0.9.54",
 ]
 
@@ -357,23 +352,26 @@ required-version = ">=0.12.0"
 # command is a working development environment, not a runtime-only one; CI
 # asks for what it wants explicitly (`--no-default-groups --group test`).
 default-groups = ["dev"]
+# deepeval (the `evaluation` extra) caps click below 8.4.0, and every
+# huggingface-hub 2.x, which transformers 5.25 and later need, asks for 8.4.2.
+# Without this the lock holds a transformers with CVE-2026-145808. deepeval
+# uses click only for its command line, and both run together (tried with
+# click 8.5.1). Drop it when a deepeval release accepts click 8.4.2.
+# It applies to this lock only: an export that holds `evaluation` must be
+# installed with --no-deps, and `pip install` with both extras still resolves
+# an older transformers.
+override-dependencies = ["click>=8.4.2"]
 constraint-dependencies = [
+  # CVE-2026-145808: `transformers serve` ignores its model pin, fixed in
+  # 5.25.0. Held here and not in the `huggingface` extra, where the same floor
+  # would make pip pick a deepeval from two major versions ago.
+  "transformers>=5.25.0",
   # PYSEC-2026-3628: duplicate Host headers forwarded on HTTP/2 -> HTTP/1.1
   # downgrade (request smuggling, CWE-444). Transitive via httpx[http2].
   "h2>=4.4.1",
   # CVE-2026-102991: TemplateLookup path traversal via a drive-letter URI
   # (Windows). Transitive via alembic, which renders migration templates.
   "mako>=1.4.2",
-]
-# `mineru[pipeline]` caps transformers at <5.0.0, while `huggingface` requires
-# >=5.3.0 (CVE-2026-4372 RCE). The two extras are genuinely incompatible — they
-# are separate opt-in capability groups, never installed together — so declare
-# the conflict instead of relaxing the security pin.
-conflicts = [
-  [
-    { extra = "huggingface" },
-    { extra = "mineru" },
-  ],
 ]
 
 # The `baselith init` starters live in `templates/`, outside every package, so
@@ -644,9 +642,10 @@ exclude_lines = [
 
 [tool.mutmut]
 # Mutation testing of the security-critical code, run by the nightly
-# `mutation_testing` job (.github/workflows/nightly.yml) and reported, never
-# gated. Line coverage says a test executed the redaction regex; only a
-# surviving mutant says no test would notice if the regex stopped matching.
+# `mutation_testing` job (.github/workflows/nightly.yml) and gated by
+# scripts/check_mutation_survivors.py: survivors may only go down. Line coverage
+# says a test executed the redaction regex; only a surviving mutant says no test
+# would notice if the regex stopped matching.
 # Deliberately narrow: three modules and the unit tests that own them, so the
 # run fits its nightly budget. mutmut copies `source_paths` into ./mutants and
 # mutates only the files `only_mutate` names; the rest of baselith/ is copied as is

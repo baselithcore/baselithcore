@@ -201,6 +201,22 @@ class TestMcpTools:
         service.catalog.remove("late")
         assert "workflow.late" not in server._tools
 
+    async def test_a_workflow_neither_replaces_nor_withdraws_another_tool(self):
+        """A plugin may already hold ``workflow.taken``; its tool stays."""
+
+        async def plugin_tool() -> str:
+            return "plugin"
+
+        server = MCPServer()
+        server.register_tool("workflow.taken", "d", {"type": "object"}, plugin_tool)
+        service = WorkflowService(_config())
+        await service.start(_app(server))
+
+        service.catalog.register(_wf("taken", metadata=MCP_ON))  # logged, not raised
+        assert server._tools["workflow.taken"].handler is plugin_tool
+        service.catalog.remove("taken")
+        assert server._tools["workflow.taken"].handler is plugin_tool
+
     async def test_no_server_means_no_mcp_work(self):
         service = WorkflowService(_config())
         await service.start(_app(None))

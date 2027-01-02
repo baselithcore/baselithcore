@@ -82,6 +82,14 @@ class ApiRoutersPlugin(Plugin):
 
         routers.append(prompts_router)
 
+        # The administrator's stop: always there, and it refuses by itself when
+        # the deployment has no run-control channel.
+        from baselith.plugins.api_routers.routes.run_stops import (
+            router as run_stops_router,
+        )
+
+        routers.append(run_stops_router)
+
         from baselith.core.config.webhooks import get_webhook_config
 
         if get_webhook_config().enabled:

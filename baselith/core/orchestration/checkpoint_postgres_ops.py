@@ -110,7 +110,9 @@ class CheckpointBulkOps:
         states = [state_from_row(row) for row in rows if isinstance(row, dict)]
         return {state.run_id: state for state in states}
 
-    async def purge_terminal(self, older_than_seconds: float) -> int:
+    async def purge_terminal(
+        self, older_than_seconds: float, *, held: Sequence[str] = ()
+    ) -> int:
         """Delete finished runs, with their history, not updated for the window.
 
         Only ``completed`` and ``failed`` runs whose lease (if any) has run out
@@ -122,6 +124,9 @@ class CheckpointBulkOps:
         Args:
             older_than_seconds: Age of the last update beyond which a finished
                 run is removed.
+            held: The keys under a destruction hold
+                (:func:`~baselith.core.privacy.holds.held_keys`): the runs they
+                name are kept.
 
         Returns:
             The number of runs deleted (their history snapshots go with them).
@@ -129,6 +134,6 @@ class CheckpointBulkOps:
         with system_tenant_scope():
             return await delete_in_batches(
                 _PURGE_TERMINAL,
-                (older_than_seconds,),
+                (older_than_seconds, list(held), list(held)),
                 cursor_factory=_cursor,
             )

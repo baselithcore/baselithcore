@@ -38,23 +38,39 @@ class _LazyFlowHandlerProxy:
     async def handle(self, query: str, context: dict[str, Any]) -> Any:
         activated = await self._registry.ensure_plugin_active(self._plugin_name)
         if not activated:
-            raise RuntimeError(f"Plugin '{self._plugin_name}' could not be activated")
-
-        target_handler = self._handler
-        if target_handler is None:
-            target_handler = self._registry.get_registered_flow_handler(
-                self._intent_name
+            reason = (
+                "is not in service: an operator disabled it, or its last reload failed"
+                if self._registry.is_suppressed(self._plugin_name)
+                else "could not be activated"
             )
-            if target_handler is None or target_handler is self:
-                raise RuntimeError(
-                    f"Flow handler '{self._intent_name}' is not available after activating plugin '{self._plugin_name}'."
-                )
+            raise RuntimeError(f"Plugin '{self._plugin_name}' {reason}")
+
+        target_handler = self._current_handler()
+        if target_handler is None:
+            raise RuntimeError(
+                f"Flow handler '{self._intent_name}' is not available after activating plugin '{self._plugin_name}'."
+            )
 
         target = getattr(target_handler, "handle", target_handler)
         result = target(query, context)
         if inspect.isawaitable(result):
             return await result
         return result
+
+    def _current_handler(self) -> Any | None:
+        """The handler of the plugin's running instance.
+
+        A caller may hold this proxy across a reload, so the registry is asked
+        first: ``self._handler`` can belong to an instance that was shut down.
+        """
+        current = self._registry.get_registered_flow_handler(self._intent_name)
+        if (
+            isinstance(current, _LazyFlowHandlerProxy)
+            and current._plugin_name == self._plugin_name
+        ):
+            return current._handler
+        # Another plugin registered the same intent later; this one still runs.
+        return self._handler if current is not None else None
 
     def __getattr__(self, name: str) -> Any:
         if self._handler is None:
@@ -255,7 +271,7 @@ class RegistrationMixin:
         if connectors is not None:
             connectors.get_connector_registry().remove_owned_by(plugin_name)
 
-        # Note: Routers cannot be easily removed from FastAPI after registration
-        # This would require application restart for full cleanup
+        # The plugin's routes stay in the application's table; _route_guard
+        # refuses their requests until the plugin is active again.
 
         logger.debug(f"Cleaned up components for plugin: {plugin_name}")

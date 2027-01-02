@@ -41,6 +41,11 @@ INTERRUPTED_ERROR = (
 _task_scope: ContextVar[Any | None] = ContextVar("browser_task_scope", default=None)
 
 
+def task_scope() -> Any | None:
+    """The checkpoint scope of the task in progress, ``None`` without one."""
+    return _task_scope.get()
+
+
 def _digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
@@ -144,4 +149,5 @@ __all__ = [
     "mark_effect",
     "result_from_dict",
     "result_to_dict",
+    "task_scope",
 ]

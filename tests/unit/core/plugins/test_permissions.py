@@ -12,6 +12,8 @@ as ``BASELITH_REQUIRE_SIGNED_PLUGINS``.
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import pytest
 
 from baselith.core.plugins.permissions import (
@@ -121,11 +123,19 @@ class TestMode:
             ("enforce", PermissionMode.ENFORCE),
             ("ENFORCE", PermissionMode.ENFORCE),
             ("true", PermissionMode.ENFORCE),
-            ("nonsense", PermissionMode.WARN),
+            (" Warn ", PermissionMode.WARN),
+            ("nonsense", PermissionMode.ENFORCE),
+            ("enfroce", PermissionMode.ENFORCE),
         ],
     )
     def test_resolution(self, value: str | None, expected: PermissionMode) -> None:
         assert resolve_permission_mode(value) is expected
+
+    def test_a_mode_nobody_defined_is_reported_once(self) -> None:
+        with patch("baselith.core.observability.logging.get_logger") as get_logger:
+            resolve_permission_mode("enforced-please")
+            resolve_permission_mode("enforced-please")
+        get_logger.return_value.error.assert_called_once()
 
     def test_warn_is_the_default_so_nothing_breaks_on_upgrade(self) -> None:
         """The whole point of the staged rollout."""

@@ -63,7 +63,10 @@ async def test_a_completed_stream_ends_on_the_answer_it_delivered(monkeypatch) -
 
 async def test_a_failed_stream_ends_on_an_error(monkeypatch) -> None:
     _, _, error = await _run(monkeypatch, ValueError("boom"))
-    assert (error.type.value, error.data["error"]) == ("error", "boom")
+    assert (error.type.value, error.data["error"]) == (
+        "error",
+        "run_failed: ValueError",
+    )
 
 
 async def test_a_paused_stream_ends_on_the_request(monkeypatch) -> None:

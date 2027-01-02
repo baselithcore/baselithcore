@@ -36,6 +36,7 @@ front in emission order, and the store already serialises step saves.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -52,6 +53,7 @@ from baselith.core.orchestration.durable_fanout import (
     concurrent_steps_allowed,
     run_durable_fanout,
 )
+from baselith.core.orchestration.governed_call import NOT_MADE, ToolCallRecord
 from baselith.core.reasoning.react_tools import MAX_PARALLEL_TOOL_CALLS
 from baselith.core.reasoning.tool_ordering import overlap_groups
 from baselith.core.utils.concurrency import run_tool_call
@@ -176,6 +178,36 @@ async def execute_tool_calls(
     if not calls:
         return []
 
+    # One audit record per call, written when it ends (see ``governed_call``).
+    records = [ToolCallRecord() for _ in calls]
+    try:
+        return await _run_turn(
+            agent,
+            calls,
+            records,
+            context=context,
+            run_id=run_id,
+            step_offset=step_offset,
+            occurrences=occurrences,
+            checkpoint=checkpoint,
+        )
+    finally:
+        for record in records:
+            record.abandon(NOT_MADE)
+
+
+async def _run_turn(
+    agent: Agent[Any],
+    calls: list[ToolCall],
+    records: list[ToolCallRecord],
+    *,
+    context: dict[str, Any],
+    run_id: str | None,
+    step_offset: int,
+    occurrences: CallOccurrences | None,
+    checkpoint: Any | None,
+) -> list[tuple[str, bool]]:
+    """Gate the turn's calls in order, then run the approved ones."""
     outcomes: list[tuple[str, bool] | None] = [None] * len(calls)
     # (position, tool, the call as asked, the arguments to run with or None):
     # the call as asked keys the ledger and the checkpoint step, so a resumed
@@ -185,7 +217,9 @@ async def execute_tool_calls(
 
     # Gate phase: strictly in order, nothing running yet.
     for position, call in enumerate(calls):
-        definition, early, run_call = await gate_tool_call(agent, call, context)
+        definition, early, run_call = await gate_tool_call(
+            agent, call, context, records[position]
+        )
         if definition is None:
             assert early is not None
             outcomes[position] = early
@@ -221,6 +255,7 @@ async def execute_tool_calls(
                             hook_context=context,
                             occurrence=occurrence,
                             gate=gate,
+                            record=records[position],
                         )
                         for (
                             position,
@@ -244,6 +279,7 @@ async def execute_tool_calls(
                     tenant_id=tenant_id,
                     run_arguments=run_arguments,
                     hook_context=context,
+                    record=records[position],
                 )
     elif runnable:
         counter = occurrences if occurrences is not None else CallOccurrences()
@@ -253,20 +289,24 @@ async def execute_tool_calls(
             definition: ToolDefinition,
             call: ToolCall,
             run_arguments: dict[str, Any] | None,
-            step: int,
+            position: int,
             occurrence: int,
             _halt: Halt | None = None,
         ) -> tuple[str, bool]:
             async with gate:
-                return await run_prepared_call(
-                    agent,
-                    definition,
-                    call,
-                    run_id=run_id,
-                    step=step,
-                    occurrence=occurrence,
-                    run_arguments=run_arguments,
-                    hook_context=context,
+                return await records[position].run(
+                    partial(
+                        run_prepared_call,
+                        agent,
+                        definition,
+                        call,
+                        run_id=run_id,
+                        step=step_offset + position,
+                        occurrence=occurrence,
+                        run_arguments=run_arguments,
+                        hook_context=context,
+                    ),
+                    idempotent=definition.idempotent,
                 )
 
         # Occurrences are drawn here, in emission order, before any call runs.
@@ -283,7 +323,7 @@ async def execute_tool_calls(
                         definition,
                         call,
                         run_arguments,
-                        step_offset + position,
+                        position,
                         occurrence,
                     )
                     for (position, definition, call, run_arguments), occurrence in group
@@ -331,6 +371,7 @@ async def _run_checkpointed(
     hook_context: dict[str, Any] | None = None,
     occurrence: int | None = None,
     gate: asyncio.Semaphore | None = None,
+    record: ToolCallRecord | None = None,
 ) -> tuple[str, bool]:
     """Run one approved call as a checkpoint step, or replay its record.
 
@@ -342,6 +383,7 @@ async def _run_checkpointed(
     how many calls *execute* at once (a replayed call holds no slot, and every
     step takes its replay cursor in emission order whatever it has to wait for).
     """
+    audit = record or ToolCallRecord()
     arguments = dict(call.arguments or {})
     if occurrence is None:
         occurrence = checkpoint.next_occurrence(call.name, arguments)
@@ -350,10 +392,8 @@ async def _run_checkpointed(
     call_scope = draw_call_scope(definition, checkpoint, call.name, arguments)
 
     async def _execute() -> dict[str, Any]:
-        if gate is None:
-            return await _prepared()
-        async with gate:
-            return await _prepared()
+        async with gate or contextlib.nullcontext():
+            return await audit.run(_prepared, idempotent=definition.idempotent)
 
     async def _prepared() -> dict[str, Any]:
         with capture_reveals(agent) as revealed, bind_call_scope(call_scope):
@@ -368,12 +408,12 @@ async def _run_checkpointed(
                 run_arguments=run_arguments,
                 hook_context=hook_context,
             )
-        record: dict[str, Any] = {"observation": observation, "is_error": is_error}
+        outcome: dict[str, Any] = {"observation": observation, "is_error": is_error}
         if revealed:
             # Kept with the call that revealed them, so a replay of this step
             # (which does not run the body) reveals them again.
-            record["revealed"] = list(dict.fromkeys(revealed))
-        return record
+            outcome["revealed"] = list(dict.fromkeys(revealed))
+        return outcome
 
     # The key stays the model's arguments (a resumed run asks for the same
     # call again); what is stored is what the tool received, so a value a
@@ -387,10 +427,13 @@ async def _run_checkpointed(
         occurrence=drawn,
         **stored,
     )
+    failed = isinstance(recorded, dict) and bool(recorded.get("is_error"))
+    # Still open when the step replayed: the tool did not run again.
+    await audit.settle("failure" if failed else "success", replayed=True)
     if isinstance(recorded, dict):
         if recorded.get("revealed"):
             # A no-op for a live call (its body already did), a reveal for a
             # replayed one: the next turn is offered what the recorded run saw.
             agent.reveal_tools(recorded["revealed"])
-        return str(recorded.get("observation", "")), bool(recorded.get("is_error"))
+        return str(recorded.get("observation", "")), failed
     return str(recorded), False

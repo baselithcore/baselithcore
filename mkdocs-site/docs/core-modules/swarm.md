@@ -110,6 +110,9 @@ colony = Colony(memory_manager=memory)
 # - CVE-2024-1234 severity Critical
 ```
 
+Memories and relations were extracted from stored text, so both reach the sub-task's
+prompt sealed as data.
+
 ### Dynamic Persona Generation
 
 Instead of static roles, the `SwarmHandler` use the LLM to **generate specialized personas** on-the-fly based on the query. For a security task, it might spawn a "Penetration Tester" and a "Compliance Officer" dynamically.
@@ -198,6 +201,12 @@ three kinds of steps under a `swarm` child scope
   sub-task that raised is not recorded and runs again.
 - **the synthesis** call.
 
+When the synthesis call fails, the contributions are returned as they are. When **no**
+sub-task produced a result, or the request could not be decomposed, the run ends as
+failed (`error`, `error_code`) instead of answering with the failure text. A spent budget,
+a pause for approval or a lost lease inside a sub-task ends or parks the whole run.
+`metadata` counts the `failed_subtasks`.
+
 A crash during the synthesis therefore resumes into a single LLM call. The
 colony's in-memory state (pheromones, auction history, stats) is rebuilt per
 request and is not part of the record. The `SimulationHandler` records the
@@ -231,9 +240,14 @@ registered in the resumed colony can still replay a recorded result; if its
 execution was never recorded, the task fails naming the agent rather than
 being silently re-auctioned. Without a checkpoint nothing changes.
 
+A task that fails is listed in `BatchResult.failed` and the others go on. What is about
+the whole run is raised instead. A task that waits for an approval pauses the batch once
+the other tasks have finished. A spent budget, a lost lease or an administrator's stop
+cancels the others.
+
 ### Scenario Simulation Mode
 
-The `SimulationHandler` enables **multi-turn social or technical evolution**. Outcomes from Round N are saved to episodic memory (when the colony has a memory manager) and used to update the "World State" for Round N+1.
+The `SimulationHandler` enables **multi-turn social or technical evolution**. Outcomes from Round N are saved to episodic memory (when the colony has a memory manager and the caller is known; they belong to that caller, and nobody else recalls them) and used to update the "World State" for Round N+1.
 
 On the orchestrator path the handler is reached through `handle(query, context)`,
 which delegates to `handle_simulation()`. The round count comes from

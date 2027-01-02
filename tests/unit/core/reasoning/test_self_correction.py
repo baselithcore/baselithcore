@@ -175,3 +175,18 @@ class TestSelfCorrectorCorrect:
         assert result.original == "Test response"
         assert result.corrected == "Test response"
         assert result.corrections_made == 0
+
+    @pytest.mark.asyncio
+    async def test_a_review_that_failed_does_not_vouch_for_the_answer(self):
+        """Nobody checked the text, so it is not reported as valid."""
+        from unittest.mock import AsyncMock
+
+        service = Mock()
+        service.generate_response = AsyncMock(
+            side_effect=["better", ConnectionError("down")]
+        )
+
+        result = await SelfCorrector(llm_service=service).correct("draft")
+
+        assert (result.corrected, result.corrections_made) == ("better", 1)
+        assert result.is_valid is False

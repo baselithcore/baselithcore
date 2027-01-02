@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 import pytest
 
-from baselith.core.task_queue import worker
+from baselith.core.task_queue import supervisor, worker
 from baselith.core.task_queue.worker import WorkerSupervisor
 
 pytest.importorskip("rq")
@@ -129,7 +129,7 @@ def test_a_child_that_ran_long_restarts_at_once() -> None:
     clock = _Clock()
     sup, spawned = _supervisor(1, clock)
     sup.supervise_once()
-    clock.now = worker._STABLE_RUN_S + 1
+    clock.now = supervisor._STABLE_RUN_S + 1
     spawned[0].die(0)
     sup.supervise_once()
     assert len(spawned) == 2

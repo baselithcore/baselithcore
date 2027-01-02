@@ -19,10 +19,15 @@ Runs come from two places, and the difference is what the gate can catch:
 
 A case may be served by one or the other, never both.
 
+It also measures the **tool search** (``evals/tool_search/``): for how many requests,
+per language, a right tool is among those a search returns. The number may only rise
+(``scripts/tool_search_eval_support.py``).
+
 Usage:
     python scripts/run_regression_evals.py \
         [--cases evals/cases] [--runs evals/runs/recorded_runs.json] \
-        [--scenarios evals/scenarios] [--threshold 1.0] [--report report.json]
+        [--scenarios evals/scenarios] [--tool-search evals/tool_search] \
+        [--threshold 1.0] [--report report.json]
 
 The LLM-as-judge extension (``run_regression_async``) is intentionally not
 wired here: judge scoring needs provider credentials and is non-deterministic,
@@ -33,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import sys
 from pathlib import Path
 from typing import Any
@@ -52,6 +58,12 @@ from baselith.core.evaluation.replay import (  # noqa: E402
     load_scenarios,
     replay_scenario,
 )
+from scripts.tool_search_eval_support import (  # noqa: E402
+    ToolSearchEvalError,
+    check_recall,
+    load_floors,
+    measure,
+)
 
 
 def _replayed(directory: str) -> dict[str, RecordedRun]:
@@ -64,6 +76,19 @@ def _replayed(directory: str) -> dict[str, RecordedRun]:
 async def _replay_all(scenarios: list[Any]) -> list[RecordedRun]:
     """Replay sequentially: a shared failure reads better one case at a time."""
     return [await replay_scenario(scenario) for scenario in scenarios]
+
+
+def _tool_search(directory: Path) -> tuple[dict[str, Any], list[str]]:
+    """The recall of the tool search by language, and what is wrong with it."""
+    measured = measure(directory)
+    for recall in measured:
+        print(
+            f"tool search, {recall.language}: recall@8 {recall.recall:.3f} "
+            f"({recall.found}/{recall.total}), nothing returned for {recall.empty}",
+            file=sys.stderr,
+        )
+    figures = {recall.language: recall.to_dict() for recall in measured}
+    return figures, check_recall(measured, load_floors(directory))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -84,6 +109,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Directory of YAML scenarios replayed through the real agent",
     )
     parser.add_argument(
+        "--tool-search",
+        default=str(REPO_ROOT / "evals" / "tool_search"),
+        help="Directory of the labelled tool-search requests",
+    )
+    parser.add_argument(
         "--threshold",
         type=float,
         default=1.0,
@@ -100,7 +130,8 @@ def main(argv: list[str] | None = None) -> int:
         cases = load_cases(args.cases)
         recorded = load_recorded_runs(args.runs)
         replayed = _replayed(args.scenarios) if args.scenarios else {}
-    except RegressionLoadError as exc:
+        found, problems = _tool_search(Path(args.tool_search))
+    except (RegressionLoadError, ToolSearchEvalError) as exc:
         print(f"eval regression gate: load error: {exc}", file=sys.stderr)
         return 2
     except ReplayError as exc:
@@ -129,7 +160,9 @@ def main(argv: list[str] | None = None) -> int:
 
     report = run_regression(cases, {**recorded, **replayed}, threshold=args.threshold)
 
-    payload = report.to_json()
+    payload = json.dumps(
+        {**json.loads(report.to_json()), "tool_search": found}, indent=2
+    )
     if args.report:
         Path(args.report).write_text(payload + "\n", encoding="utf-8")
     print(payload)
@@ -141,6 +174,9 @@ def main(argv: list[str] | None = None) -> int:
             f"< threshold={report.threshold:.2f}; failing cases: {failed}",
             file=sys.stderr,
         )
+    for problem in problems:
+        print(f"eval regression gate FAILED: tool search, {problem}", file=sys.stderr)
+    if problems or not report.meets_threshold:
         return 1
     print(
         f"eval regression gate OK: {report.passed}/{report.total} cases passed "

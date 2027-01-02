@@ -19,6 +19,7 @@ from fastapi.testclient import TestClient
 import baselith.plugins.api_routers.routes.index as index_module
 from baselith.core.middleware import require_admin_or_job
 from baselith.core.services.bootstrap import IndexBootstrapper
+from baselith.core.services.indexing.state import IndexingStats
 
 
 @pytest.fixture
@@ -108,7 +109,7 @@ class TestScheduleManual:
         class _Indexing:
             async def index_documents(self, incremental: bool = True) -> Any:
                 await release.wait()
-                return SimpleNamespace(new_documents=7)
+                return IndexingStats(new_documents=7)
 
         monkeypatch.setattr(bootstrap_module, "get_indexing_service", _Indexing)
         # Disabled bootstrap must not block an operator-requested run.

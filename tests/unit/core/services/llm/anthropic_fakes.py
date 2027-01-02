@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from types import SimpleNamespace
 from typing import Any
 
 
@@ -19,11 +18,20 @@ def stream_of(
 
     @asynccontextmanager
     async def stream(**request: Any) -> AsyncIterator[Any]:
-        message = await create(**request)
-
-        async def get_final_message() -> Any:
-            return message
-
-        yield SimpleNamespace(get_final_message=get_final_message)
+        yield _Stream(await create(**request))
 
     return stream
+
+
+class _Stream:
+    """A stream already read by the SDK helper: no events, one message."""
+
+    def __init__(self, message: Any) -> None:
+        self._message = message
+
+    async def __aiter__(self) -> AsyncIterator[Any]:
+        for event in ():
+            yield event
+
+    async def get_final_message(self) -> Any:
+        return self._message

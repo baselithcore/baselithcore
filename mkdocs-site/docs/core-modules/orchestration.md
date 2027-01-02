@@ -29,6 +29,8 @@ baselith/core/orchestration/
 ├── protocols.py             # FlowHandler / StreamHandler / *Protocol
 ├── limits.py                # LoopBudget / LoopLimits guardrails
 ├── enforcement.py           # enforce_iteration / enforce_tool_invocation chokepoint
+├── governed_call.py         # governed_call: the chokepoint, the call, its outcome and its audit record
+├── tool_audit.py            # What the audit record of a tool call says
 ├── durable_fanout.py        # ORCHESTRATOR_DURABLE_PARALLEL: when a durable run's independent steps may overlap, and the pause-draining fan-out
 ├── hooks.py                 # ToolHookRegistry — deterministic pre/post tool hooks
 ├── hook_decisions.py        # ToolHookDenied, RequireApproval, RedactArgs (require_match), PreHookOutcome
@@ -40,11 +42,15 @@ baselith/core/orchestration/
 ├── rate_limit.py            # ToolRateLimiter — sliding-window burst limit
 ├── contract.py              # AgentContract / ContractValidator
 ├── autonomy.py              # AutonomyPolicy / AutonomyUpgradeGate
+├── run_policy.py            # RunPolicy — the ceilings of a run, which can only be narrowed
+├── run_policy_scope.py      # Where a run's policy comes from (profile, tenant, plugin, job) and how long it holds
+├── run_policy_gate.py       # The policy and a tool's required scope at the chokepoint
 ├── approval_preview.py      # What a reviewer reads of a call's arguments: masked per leaf, every cut announced
 ├── approval_preview_names.py # Which argument names blank their value; only a bare `code` is judged by what it holds
 ├── task_classifier.py       # TaskClassifier (agentic vs deterministic)
 ├── adaptive.py              # AdaptiveController — fast/slow (SwiftSage) path routing
 ├── parallel.py              # ParallelToolExecutor — LLMCompiler-style concurrent tool calls
+├── effect_once.py           # effect_once — one outside call through the tool ledger, for a runtime without a dispatch of its own
 ├── budget_context.py        # ContextVar-based ambient LoopBudget + the request's approval controls (RequestGate)
 ├── checkpoint.py            # Durable checkpoint model + CheckpointStore contract + manager
 ├── checkpoint_memory.py     # InMemoryCheckpointStore (re-exported by checkpoint.py)
@@ -60,11 +66,14 @@ baselith/core/orchestration/
 ├── idempotency_postgres.py  # Postgres-backed ToolLedger (tool_invocations)
 ├── ledger_factory.py        # Ledger resolution (ORCHESTRATOR_TOOL_LEDGER)
 ├── recovery.py              # Crash recovery: re-enter interrupted runs via process(resume=True)
+├── recovery_attempts.py     # How often a run is re-entered without progress, and how it is closed
 ├── run_events.py            # Structured per-run_id AgentEvent stream (stream_run_events)
 ├── run_events_bridge.py     # Redis bridge fanning run events (and cancels, user messages) out across replicas
 ├── run_event_log.py         # Expiring Redis log of a run's progress + the catch-up of a reconnecting feed
 ├── run_control.py           # Registry of the runs executing in this process + the operator cancel signal
 ├── run_cancel.py            # POST /runs/{run_id}/cancel: the decision over checkpoint and registry
+├── run_control_channel.py   # The bridge's control side: a request to another process, and its answer
+├── run_stops.py             # POST /run-stops: what must not run, for everybody, a tenant or an agent
 ├── run_messages.py          # POST /agent/runs/{run_id}/messages: who may write to a run, and through whom
 ├── run_inbox.py             # The messages stored on a run, and how an agent loop reads them
 ├── guard_pipeline.py        # Guardrails pipeline: input validation in, output filtering out
@@ -160,7 +169,8 @@ chokepoint helpers in `baselith/core/orchestration/enforcement.py`:
        `LoopBudget.charge()`.
     7. **Rate limit** — the
        [tool burst rate limit](#tool-burst-rate-limit-rate_limitpy).
-    8. **Audit** — the `tool.invoke` or `tool.blocked` record.
+    8. **Audit** — the `tool.invoke` or `tool.blocked` record, after a
+       `tool.start` for a call that can have an effect.
 
 Pre-hooks sit ahead of the approval gate for two reasons: a policy has to
 decide before a person is asked, and the reviewer has to approve the
@@ -185,23 +195,59 @@ call. See
 [Redaction is an obligation](#redaction-is-an-obligation-the-core-applies).
 
 Each helper is a no-op when its primitive is absent, so they are safe to call
-from any handler. `ParallelToolExecutor` calls `enforce_tool_invocation`
-itself for every call, so the contract, plugin capability, pre-hooks,
+from any handler. `ParallelToolExecutor` gates every call itself, so the contract, plugin capability, pre-hooks,
 redaction, approval, budget, rate limit and audit trail apply to parallel
-tool calls too; a denied call is skipped with a failed `ToolResult`, never
-raised into the gather. Workflow `TOOL` nodes take the same path when the
-workflow runs under an orchestration context (see
-[Workflows](workflows.md#node-types)).
+tool calls too; a denied call is skipped with a failed `ToolResult`. What pauses or ends
+the whole run is raised: a pending approval, a spent budget, a lost lease, an
+administrator's stop. The calls already running finish first, and no other starts.
+In a durable run each call with an effect goes through the
+[tool ledger](#choosing-the-ledger-orchestrator_tool_ledger), so a resumed batch does
+not repeat what it did. A tool that returns a failed `SkillResult` gives a failed
+`ToolResult` that keeps the value. `ToolResult.result` is what the tool said, for code;
+`ToolResult.for_prompt()` is the same text sealed for a model.
 
-The executors that call `enforce_tool_invocation` are the typed `Agent` loop,
-the ReAct loop, `ParallelToolExecutor`, the swarm handler's sub-tasks, the
-sandboxed code a Tree-of-Thoughts thought runs, and workflow `TOOL` nodes. A
-test pins that set by call site. Other executors do not pass it: some are not
-driven by a model, some run their own loop. They are listed under
+**Running a tool and recording how it went.** `enforce_tool_invocation` decides
+and stops there. `governed_call` is the whole path: the chokepoint, the call, one
+audit record with the outcome, the duration and the run, and the `post` hooks.
+
+```python
+from baselith.core.orchestration.governed_call import governed_call
+
+receipt = await governed_call(
+    context,                       # the same context the chokepoint reads
+    "send_invoice",
+    "external_side_effect",
+    lambda args: billing.send(**args),   # runs with what the hooks left
+    args={"customer": "c-42"},
+)
+```
+
+It returns what the call returned and raises what it raised, or the refusal. A
+loop that gates a whole turn before running any of it uses the two halves:
+`gate_call(..., record=record)` with a `ToolCallRecord`, then `record.run(...)`;
+`record.abandon(reason)` closes the record of a call that was allowed and never
+made. Code inside a tool can say what its return value does not:
+`note_outcome(False, "failed")`.
+
+Every executor the framework ships runs its tools this way: the typed `Agent`
+loop, the ReAct loop, `ParallelToolExecutor`, the swarm handler's sub-tasks, the
+sandboxed code a Tree-of-Thoughts thought runs, workflow `TOOL`, `HTTP` and
+`CODE` nodes, inbound MCP `tools/call` and each action of a browser task. A test
+pins that set by call site, and another runs each of them against a veto, a
+failure and a lost answer. What is left out is under
 [What is not gated](../architecture/agentic-patterns.md#what-is-not-gated).
 
-Every gated invocation is also recorded on the audit trail — `tool.invoke` on
-success, `tool.blocked` (with the refusal reason) when any gate raises. The
+**A runtime nested in a request answers to the request.** An agent, a
+`ParallelToolExecutor`, a workflow, a browser task or a coding task started by a handler takes
+the request's tool contract and hook registry when it has none of its own
+(`budget_context.with_request_controls`), and its calls count against the
+request's tool-call budget. The approval policy is taken only where that is
+documented ([typed `Agent`](agent.md)).
+
+Every call is also recorded on the audit trail — `tool.invoke` with its outcome,
+`tool.blocked` (with the refusal reason) when any gate raises. A call that can
+have an effect is recorded before it is made too (`tool.start`, same `call_id`), so
+a process killed in the middle of it leaves evidence. The
 record carries the tool name as `resource`, the autonomy category as
 `action`, `agent_id`/`tenant_id` from the context, and the arguments only as
 a SHA-256 digest of their canonical JSON (pass the optional `args` parameter
@@ -444,6 +490,24 @@ put them all in the prompt, about four times the retrieved context (roughly
 4,000 more input tokens per turn) for no change in the answer: nothing else
 consumed the wider pool. With re-ranking on, the vector store widens its own
 candidate pool before narrowing back to the requested count.
+
+#### A request too long for the model
+
+When the model refuses the prompt as too long, both handlers send a smaller one, at most
+three times, by the rule the [agent loops](agent.md#a-conversation-too-long-for-the-model)
+follow (`baselith/core/orchestration/handlers/rag_fitting.py`). Nothing is retrieved again.
+What goes, in order: the documents that ranked lowest (the best one stays), the assistant's
+own earlier answers, the middle of that document, and last the middle of what the user wrote
+earlier, marked where it was cut. The question and the user memories are never cut.
+
+- A line after the documents tells the model how many documents, or that parts of the
+  conversation, were left out.
+- `sources` and the text the groundedness check reads are those of the documents the model
+  was given.
+- `metadata["shortened_to_fit"]` holds `documents_left_out`, `document_cut` and
+  `conversation_cut`. It is there only when something was left out. A stream has no
+  metadata: there the log line `rag_request_shortened` says it.
+- A stream is asked again only while no text was sent.
 
 **Cache-friendly prompt layout.** `build_rag_user_prompt` returns a
 `SegmentedPrompt` (`baselith/core/services/llm/prompt_parts.py`): the same string,
@@ -783,6 +847,39 @@ the graph inherits the request's durable checkpoint (replayable nodes, HUMAN
 gates through the same `/approvals` API) like any other handler — see
 [Workflow Engine › Orchestrator Bridge](workflows.md#orchestrator-bridge-workflowflowhandler).
 
+### What a failed run tells its caller
+
+An exception that ends a run can carry what an upstream wrote: a piece of the prompt, or
+the credential the call was made with. So the response, the checkpoint, the run feed, the
+queued job with its webhook, and an MCP client get three things:
+
+- `error_code`, one of `budget_exceeded`, `provider_unavailable`, `input_blocked`,
+  `invalid_request` and `run_failed`;
+- `run_id`, to find the run in the log (`ChatResponse.run_id` on `POST /chat`);
+- the kind of error and its HTTP status, such as `LLMClientError (HTTP 400)`.
+
+The full message is in the log, next to the run id. A refusal by the framework's own gates
+(an approval that is missing, a contract violation, a tool rate limit) keeps its wording,
+because it says what to change and no upstream wrote it.
+
+A handler that catches an error and returns it should do the same with
+`baselith.core.orchestration.run_failure.failure_text(exc)` instead of `str(exc)`.
+
+The same holds for what is not a chat run. Here the code that failed also writes messages of
+its own, which the caller needs, so each path keeps those:
+
+| Path | Kept in full | Kind and status only |
+| ---- | ------------ | -------------------- |
+| Document and indexing jobs | what the indexing service refuses | vector store, embedder, file system |
+| Vision and voice tools | an unsupported provider, a size limit, a provider that is not configured | the provider's answer |
+| `scrape_url`, `web_scraper` | a refused address, a timeout, a response too large | the HTTP client or browser |
+| `execute_code`, the sandbox | the program's stdout and stderr; an image that is missing, a full pool | the container runtime |
+| Workflow runs | what a built-in node says about its configuration or its data, and a CODE node's stderr | a tool, an agent, a retriever or a node handler you registered |
+| Swarm batches | | the executor you passed |
+
+`failure_text(exc, within="my_package")` is how a path keeps its own: the text stays when
+`my_package` defines the exception class, or raised a built-in one that no other error caused.
+
 ---
 
 ## Configuration
@@ -809,6 +906,10 @@ ORCHESTRATOR_CHECKPOINT_ENABLED=true
 ORCHESTRATOR_CHECKPOINT_BACKEND=auto        # auto | postgres | sqlite | memory
 ORCHESTRATOR_CHECKPOINT_SQLITE_PATH=data/checkpoints.db
 ORCHESTRATOR_CHECKPOINT_MEMORY_MAX_ENTRIES=1000
+
+# What a run may do at most (see Run policy below)
+ORCHESTRATOR_RUN_PROFILE=default            # default | enterprise-secure | long-running
+ORCHESTRATOR_RUN_POLICY_STRICT=false        # true: a wider value below is an error
 
 # Burst limit on side-effecting tools — opt-in (see Runtime guardrails below)
 ORCHESTRATOR_TOOL_RATE_LIMIT_ENABLED=false
@@ -872,8 +973,10 @@ first, each layer running only on what the previous one passed:
    `mas_guardrail_blocks_total{layer="input_taxonomy"}`. See
    [Guardrails › Intent taxonomy](guardrails.md#intent-taxonomy-classify).
 
-Moderator and classifier failures are **fail-open** — an outage degrades to
-unguarded service, never a chat outage.
+Moderator and classifier failures are **fail-open** by default — an outage degrades to
+unguarded service, never a chat outage. With `ORCHESTRATOR_MODERATION_ON_ERROR=closed`
+the request is refused instead: see
+[When a control cannot answer](#run-policy-fail-closed).
 
 The outbound gate is `guard_output_async`, awaited by `process()` on the final
 result. `FLOW_COMPLETED` is emitted only **after** it
@@ -965,8 +1068,154 @@ everything after it are never delivered, but text already emitted **cannot be
 recalled**; that is inherent to streaming, and the reason output moderation
 is a deliberate opt-in rather than a default. The interval bounds
 moderation-API spend on long answers, and a short answer that never crosses
-it spends **zero** mid-stream calls. Moderator failures are fail-open, same
-as everywhere else in the pipeline.
+it spends **zero** mid-stream calls: neither it nor the last characters of a long
+one are checked. Moderator failures are fail-open, same as everywhere else in the
+pipeline. Where the [run policy](#run-policy-fail-closed) closes moderation, both
+change: text is held until a check has covered it, so it arrives 512 characters at
+a time, and the end of every answer is checked.
+
+### Run policy: choosing what a run may do at most {#run-policy}
+
+A run is bounded in several places: the caps of its loop, its autonomy level, the
+tools it may call, what happens when a control cannot answer. `RunPolicy`
+(`baselith/core/orchestration/run_policy.py`, stability: beta) holds those bounds
+together, and `ORCHESTRATOR_RUN_PROFILE` sets them for the whole deployment.
+
+| Profile | For |
+|---|---|
+| `default` | What the framework does when nothing is set. The caps are defaults: code that builds its own `LoopLimits` may exceed them. |
+| `enterprise-secure` | A deployment where an agent must not act alone, and where a control that is down must stop the work. |
+| `long-running` | Jobs that work for hours. Higher caps, which are ceilings. It changes no protection. |
+
+There are these three and no others. An unknown name stops the start.
+
+**What each one sets:**
+
+| Value | `default` | `enterprise-secure` | `long-running` | Setting (`ORCHESTRATOR_...`) |
+|---|---|---|---|---|
+| Iterations | 25 | 25, ceiling | 200, ceiling | `LOOP_MAX_ITERATIONS` |
+| Tool calls | 50 | 50, ceiling | 500, ceiling | `LOOP_MAX_TOOL_CALLS` |
+| Dollars of model calls | 0.50 | 0.50, ceiling | 10, ceiling | `LOOP_BUDGET_USD` |
+| Tokens | 400,000 | 400,000, ceiling | 4,000,000, ceiling | `LOOP_MAX_TOKENS` |
+| Seconds | 600 | 600, ceiling | 14,400, ceiling | `LOOP_MAX_SECONDS` |
+| Autonomy | `supervised`, unless an agent has its own | `supervised`, ceiling | as `default` | `AUTONOMY_LEVEL` |
+| A tool with no category | runs; named once in a `tool_without_category` warning | refused | as `default` | the profile only |
+| Plugin `permissions:` | `BASELITH_PLUGIN_PERMISSIONS` | enforced | as `default` | the profile only |
+| Tool ledger cannot be reached | call made, unrecorded | call not made | as `default` | `TOOL_LEDGER_ON_ERROR` |
+| Moderation cannot answer | served unchecked | refused | as `default` | `MODERATION_ON_ERROR` |
+| Tenant's spend cannot be read | model call made | refused | as `default` | `TENANT_BUDGET_ON_ERROR` |
+
+A number you set beside a profile wins over the profile's, up or down. A protection
+does not: `ORCHESTRATOR_AUTONOMY_LEVEL=fully_autonomous` under `enterprise-secure` is
+ignored with a warning. The three `..._ON_ERROR` settings take `open` or `closed`, and
+each can be closed on its own, with no profile.
+
+To print what a deployment would run under, with its environment:
+
+```bash
+python -c "import json; \
+from baselith.core.orchestration.run_policy_scope import deployment_policy; \
+print(json.dumps(deployment_policy().to_dict(), indent=2))"
+```
+
+A limit shown as `null` is no ceiling: the value of the table is then the default of
+a run that sets none.
+
+Before turning `enterprise-secure` on:
+
+- give every tool its real category. Under `default`, look for `tool_without_category`
+  in the log: each line is a tool the profile will refuse;
+- make sure somebody can answer approvals. A tool that is not `read_only` waits for a
+  person. Where there is nobody to ask, which includes every inbound MCP call, it is
+  refused;
+- an agent or a workflow given `fully_autonomous` in code runs supervised.
+
+#### Levels below the deployment
+
+Each level can lower what the one above allows. None can raise it.
+
+1. **Deployment**: the profile and the settings beside it.
+2. **Tenant**: what the function you install returns for it.
+3. **Plugin**: the [`runtime:` block](../plugins/packaging.md#runtime) of its manifest,
+   while the plugin is at work.
+4. **Code**: an `Agent`, a `LoopLimits`, an `AutonomyPolicy` built by hand.
+
+```python
+from baselith.core.orchestration.autonomy import AutonomyLevel, AutonomyPolicy
+from baselith.core.orchestration.run_policy import RunPolicy
+from baselith.core.orchestration.run_policy_scope import set_run_policy_resolver
+
+NO_EMAIL = RunPolicy(
+    autonomy=AutonomyPolicy(level=AutonomyLevel.SUPERVISED),
+    denied_tools=frozenset({"send_email"}),
+)
+
+set_run_policy_resolver({"acme": NO_EMAIL}.get)   # None adds nothing
+```
+
+Install the function in **every** process that runs work, the worker included. It is
+called when a run starts, so read a cache, not a database. If it raises, or returns
+something else than a policy, the run is locked: no tool runs.
+
+A wider value from a lower level is ignored, and logged once as
+`run_policy_wider_value_ignored`. With `ORCHESTRATOR_RUN_POLICY_STRICT=true` it is a
+`RunPolicyError`: a tenant's stops the run before it starts (a queued job runs locked
+instead), a plugin's or an agent's stops its calls. Loop caps built in code are the
+exception: they are lowered, never refused.
+
+`narrow()` is the only operation: it returns what both policies allow.
+
+#### Where it holds
+
+The policy is fixed when a run starts: in `Orchestrator.process` and
+`process_stream`, in a queued job, in a workflow run and in an inbound MCP
+`tools/call`. It holds for everything the run calls, a nested `Agent` or a nested run
+included. An `Agent` in a script, with no run around it, answers to the deployment's
+policy. The check is in `enforce_tool_invocation`, which every tool call passes.
+
+- **A queued job** carries the policy it was enqueued under, in
+  `meta["run_policy"]`. The worker narrows its own policy by it. A record that is
+  missing leaves the worker's own policy; one that cannot be read, or was changed by
+  hand, locks the job. The record has a checksum, not a signature: what protects you
+  from someone who can write to Redis is that the worker never goes above its own
+  policy. A dead-lettered job is replayed under the same policy.
+- **A resumed run** keeps the protections it started under, also if the deployment was
+  loosened since. Its caps are today's, so a run that spent them can go on once you
+  raise them.
+- **The audit trail** records the policy's name and fingerprint on every tool call
+  (`run_policy`, `run_policy_fingerprint`), and the checkpoint stores the policy. Two
+  calls with the same fingerprint were held to the same bounds.
+
+Inside a handler, `get_request_gate().run_policy` is the policy in force.
+
+#### When a control cannot answer {#run-policy-fail-closed}
+
+| Control | `closed` means |
+|---|---|
+| Tool ledger | A call with effects that cannot be recorded is not made, and the model is told. A tool declared `idempotent` still runs. `ORCHESTRATOR_TOOL_LEDGER=off` is not an outage: there is no ledger to ask. |
+| Moderation | The question is refused, the answer is withheld, a stream ends with an error. This covers the moderator and the LLM input taxonomy, and a provider that is configured and cannot be built (no key, unknown name). With no moderation configured there is nothing to wait for. |
+| Tenant budget | The model call is refused. |
+
+The caller gets the code `provider_unavailable`, and may try again later.
+
+#### Tools that need a scope {#tool-required-scope}
+
+A tool may name the scope a caller that acts by delegation must hold:
+
+```python
+ToolDefinition(
+    name="update_deal", fn=update_deal, description="...",
+    category="mutating", required_scope="crm:write",
+)
+```
+
+An agent that works on a token without `crm:write` gets the call refused. Wildcards
+work as on routes (`crm:*`). A person acting for themselves has roles, not scopes, and
+is not asked. The same field exists on a connector's `ActionSpec`, on
+`MCPServer.register_tool`, in the dictionaries of a plugin's `get_mcp_tools()` and on
+`ParallelToolExecutor.register_tool`; the `parallel_tools` strategy reads
+`context["tool_scopes"]`. A tool that names no scope is not limited by the
+delegation's scopes.
 
 ### `LoopBudget` — iteration, cost + token cap
 
@@ -983,9 +1232,9 @@ stream handler (see [Streaming pipeline](#streaming-pipeline)) — and exposed a
 | `LoopBudgetSnapshot` | Immutable snapshot returned by `snapshot()` (includes `tokens`, `context_tokens` and `elapsed_seconds`) |
 | `BudgetExceededError` | Raised when any cap is breached (`reason` ∈ `max_iterations` / `max_tool_calls` / `budget_usd` / `max_tokens` / `max_seconds`) |
 
-Defaults: 25 iterations, 50 tool calls, USD 0.50, **no token cap**
-(`max_tokens=None` — a token budget is model/context-window specific, so opt in
-explicitly), **no wall-clock deadline** (`max_seconds=None`). When a deadline is
+Defaults: 25 iterations, 50 tool calls, USD 0.50, 400,000 tokens, 600 seconds, each
+with its own `ORCHESTRATOR_LOOP_...` setting. A [run policy](#run-policy) may make them
+ceilings: a budget built with more is then lowered to them. When a deadline is
 set, `tick()` re-checks it each iteration and `remaining_seconds()` (clamped at
 0) can be passed directly as the timeout for the next tool or LLM call so a
 single slow call cannot outlive the request. `ParallelToolExecutor` applies
@@ -1295,7 +1544,17 @@ the run's manager as the ambient checkpoint (`current_checkpoint()` /
 `bind_checkpoint()`), and a runner re-binds its own scope while a unit runs.
 A crew, group chat or Tree-of-Thoughts search started anywhere inside a
 handler therefore records itself without the call site passing anything; each
-also takes an explicit `checkpoint=` that wins over the ambient one.
+also takes an explicit `checkpoint=` that wins over the ambient one. A typed `Agent` that
+a handler builds for itself does the same: it records its turns and calls under a scope of
+the request's checkpoint. Before, such an agent paused for approval durably but recorded
+nothing, so a run with two approvals made the first payment again after the second.
+On a resume the agent is recognised by what it is (name, tools, model, output type), then
+by its prompt: a prompt that carries the time or a recalled memory still finds its records
+(`CheckpointScope.adoptable_scope`).
+
+A unit started from inside a *step* (an agent called by a tool) belongs to that step
+(`enclosing_unit()`), because the step replays whole and its inner units are not counted
+again.
 `durable_step(checkpoint, name, args, fn)` is the helper for code that is
 durable only when a checkpoint exists: it runs `fn` directly otherwise.
 
@@ -1520,8 +1779,16 @@ sweep](#stale-run-sweep-sweep_stale_runs) still sees a wedged loop as silent.
 
 A store without the three optional lease methods (`claim` / `renew_lease` / `release_lease`) keeps
 working without leases. On Postgres the lease lives in the `owner` /
-`lease_expires_at` columns that [migration 013](db.md) adds; an SQLite file
+`lease_expires_at` columns that [migration 014](db.md) adds; an SQLite file
 created by an older release gains its columns on open.
+
+**The recovery sweep claims with `claim_resume`.** It is `claim` plus one: the same
+conditional update also adds 1 to `resume_attempts`, so a refused claim counts
+nothing, and the count is stored before anything of the run executes. The sweep then
+leaves its lease to the attempt, which takes it over under the same owner id.
+`cancel_resume(run_id, owner)` undoes it, for a run that was not re-entered after
+all. Both methods are optional. What the count is for:
+[a run that never advances is given up](#a-run-that-never-advances).
 
 !!! info "Who creates the table"
     `initialize()` skips its DDL when `DB_RUNTIME_DDL` is off — the
@@ -1547,8 +1814,8 @@ async def handle(self, query, context):
 
 | Component | Role |
 |-----------|------|
-| `Checkpoint` | JSON-serializable run snapshot (`to_dict`/`from_dict`); `inputs`, `owner`, `lease_expires_at` carry the request inputs and the lease |
-| `CheckpointStore` | Protocol: `save` / `load` / `delete` / `list_resumable`; `save` is compare-and-swap on `version`. Optional: `save_step`, and the lease trio `claim` / `renew_lease` / `release_lease` |
+| `Checkpoint` | JSON-serializable run snapshot (`to_dict`/`from_dict`); `inputs`, `owner`, `lease_expires_at` carry the request inputs and the lease; `resume_attempts` counts the recovery sweep's resumptions since the last completed step |
+| `CheckpointStore` | Protocol: `save` / `load` / `delete` / `list_resumable`; `save` is compare-and-swap on `version`. Optional: `save_step`, the lease trio `claim` / `renew_lease` / `release_lease`, and the counted claim `claim_resume` / `cancel_resume` |
 | `CheckpointConflictError` / `CheckpointLeaseHeldError` | A stale write was refused / a run is owned by another live executor (`checkpoint_errors`) |
 | `InMemoryCheckpointStore` | In-process store for single-process use and tests (`checkpoint_memory`); copies state in and out; optional `max_entries` retained-run bound (`None` = unbounded, the constructor default) |
 | `PostgresCheckpointStore` | Durable `agent_checkpoints` (JSONB) backend |
@@ -1698,7 +1965,8 @@ await ledger.complete(key, result)
 | `CallOccurrences` | Per-pass counter of identical `(tool, args)` requests; a resumed pass starts at zero again |
 | `claim_call` | `begin` plus the compatibility read of a row written under the legacy key |
 | `derive_idempotency_key` | **Legacy** positional key over `(run_id, step, tool, canonical args)`; read-only, kept so pre-upgrade rows stay derivable |
-| `ToolLedger` | Protocol: `lookup` / `begin` / `complete` / `fail` |
+| `ToolLedger` | Protocol: `lookup` / `begin` / `complete` / `fail`, plus the optional `mark_unknown(key, reason)` for a call whose answer was lost. `fail` is not called for one, since it frees the key |
+| `tool_effects` | The rule every loop applies: `claim_effect` before the call, `settle_effect` after it, `effect_of_failure` to read what an exception says about the effect ([below](#when-the-answer-is-lost)) |
 | `InMemoryToolLedger` | Bounded in-process ledger; dedupes a retry inside one worker only |
 | `PostgresToolLedger` | Durable `tool_invocations` table shared by every replica (`idempotency_postgres.py`) |
 | `requires_idempotency` | `False` only for `read_only`; an unknown category is effectful |
@@ -1713,6 +1981,50 @@ effect did not land, so the retry must be allowed. `in_flight` is **not**
 `completed` — a crash between the two leaves a row saying "this may have
 happened", and re-running an effectful call on a maybe is the defect the ledger
 exists to prevent.
+
+#### When the answer is lost
+
+A call that failed is not always a call that did nothing. A payment whose response never
+arrived was perhaps taken. `baselith/core/orchestration/tool_effects.py` tells three
+cases apart, for the typed `Agent`, both ReAct loops, the workflow nodes, a parallel batch,
+the scripts of a Tree-of-Thoughts search and the clicks of a browser task (the last four
+through `effect_once`, in `baselith/core/orchestration/effect_once.py`):
+
+| What happened | Recorded as | What a later attempt does |
+|---|---|---|
+| The call returned, even partially (`partial(...)`) | `completed` | Gets the recorded result |
+| The call reported an error: an HTTP error status, `fail(...)`, an exception of its own, a connection that was never made | `failed` | May make the call |
+| The answer was lost: the time limit passed, the connection broke once open, the task was cancelled or the process stopped half-way | `unknown` | Does **not** make the call |
+
+An `unknown` call is never repeated by the runtime. The model reads that the outcome is
+unknown and that it must not repeat the call, and if it asks for the identical call
+again in the same run, the call is refused (`ToolOutcomeUnknown`). Somebody has to look
+at the other system and record what happened:
+
+```bash
+baselith ledger list
+baselith ledger resolve 3fa9c1d2 --happened --result '{"charge": "ch_123"}'
+baselith ledger resolve 3fa9c1d2 --did-not-happen
+```
+
+After `--happened` a later attempt gets the result you gave and does not repeat the call;
+after `--did-not-happen` it may make it. See [CLI › `ledger`](../api/cli.md#ledger-settle-calls-with-no-known-outcome).
+
+**A tool that may be repeated.** Declare `ToolDefinition(..., idempotent=True)` when the
+other side deduplicates the call (an idempotency key, for example) or when the call sets a
+value instead of adding one. Such a tool is retried after a transient failure, and runs
+again after a lost answer. A `read_only` tool always may. Every other tool is **not
+retried automatically** any more, because a connection that broke after the request went
+out looks the same as one that broke before.
+
+Two limits to know:
+
+- This is not exactly-once delivery, which cannot be had without the other system's help.
+  It is the promise that the runtime never repeats an effect on a guess. A tool that
+  catches its own timeout and returns an ordinary error still reports `failed`: raise
+  `EffectUnknownError` from `baselith.core.orchestration.tool_effects` in that case.
+- A model told that a call failed may ask for it again with *different* arguments. That is
+  a different call, and it runs.
 
 **Why content, and why an occurrence.** The legacy key embedded the call's
 ordinal in the run, so a retry whose model took a different path — the normal
@@ -1744,8 +2056,9 @@ window, not an audit log. The sweep bounds `created_at` as well as
 range-scans `ix_tool_invocations_created_at` rather than the whole ledger;
 `updated_at` itself stays unindexed to keep completions HOT updates.
 
-The typed `Agent` consumes it **by default** — it no longer has to be handed
-one:
+Workflow `TOOL` and `HTTP` nodes use it too, with the node visit as the key: see
+[Workflows](workflows.md#one-effect-per-node-visit). The typed `Agent` consumes it **by
+default** — it no longer has to be handed one:
 
 ```python
 agent = Agent(tools=[charge_card])
@@ -1833,7 +2146,7 @@ ledger = get_tool_ledger()   # None when the ledger is switched off
 `postgres` was demanded, and a ledger that cannot be **constructed** (a failing
 `psycopg` import). It is not a connectivity probe — constructing the ledger
 opens no connection, so a database that is merely unreachable surfaces on the
-first claim, where the loop fails open (below). Both the ReAct loop and the
+first claim, where the loop fails open unless told otherwise (below). Both the ReAct loop and the
 typed `Agent` let it propagate: answering an operator who asked for the durable
 ledger by name with *no ledger at all* would be worse than the in-process
 fallback `auto` would have given them. Any other resolution failure is still
@@ -1848,7 +2161,7 @@ derived key already carries the `run_id`. `reset_tool_ledger()` drops the
 cache for tests and for a process that reloads configuration; the ledger owns
 no connection, so dropping it cancels nothing in flight.
 
-!!! warning "A ledger error fails open — by design, and you should know it"
+!!! warning "A ledger error fails open by default"
     `claim_ledger_entry` logs a failed claim and lets the call proceed
     *unrecorded* rather than raising. A database outage therefore costs the
     exactly-once guarantee, not the ability to run effectful tools at all — a
@@ -1859,7 +2172,9 @@ no connection, so dropping it cancels nothing in flight.
     stalled fleet. A circuit breaker (`tool_ledger`, two failures to open,
     30 s to retry) then stops the fleet paying even that bound for the
     duration of an outage. The in-process ledger cannot block and is left
-    unwrapped.
+    unwrapped. `ORCHESTRATOR_TOOL_LEDGER_ON_ERROR=closed` chooses the opposite: the
+    call is [not made](#run-policy-fail-closed), and `auto` no longer falls back to
+    the in-process ledger when the durable one cannot be built.
 
 ### Durable human-in-the-loop approvals (pause → decide → resume)
 
@@ -2355,6 +2670,47 @@ later sweep. A queued job's completion notifier still runs, so its poller sees
 `failed`. A run that the resume finished, paused, handed back for shutdown or
 that another executor holds is left alone, judged on its fresh row.
 
+<a id="a-run-that-never-advances"></a>
+
+**A run that never advances is given up.** A run that takes its process down (out of
+memory, a crash in native code) leaves nothing to judge: its checkpoint stays
+`running`, its lease runs out, and the next sweep would resume it again and lose
+another replica. So the sweep counts each resumption before it makes it, and a run
+already resumed `ORCHESTRATOR_RECOVERY_MAX_RESUME_ATTEMPTS` times (default 3) without
+completing a step is failed instead of resumed once more. The other runs of the
+cycle go on as usual.
+
+| | |
+|---|---|
+| Error on the checkpoint, and in `RecoveryReport.failed` | `resume_attempts_exhausted: resumed 3 times without completing a step (limit 3)` |
+| Last event of the run | `error`, with `error: "resume_attempts_exhausted"` and `resume_attempts` |
+| Metric | `mas_recovery_resume_exhausted_total` |
+| Log line (warning) | `recovery_run_given_up run=… resume_attempts=… limit=…` |
+| A queued run | Its task becomes `failed` and `agent.failed` is sent, through the same notifier as a stale run |
+
+- **Progress starts the count again.** A step that completes for the first time puts it
+  back to 0. A step replayed from the checkpoint does not: every resume replays them.
+- **Only the sweep counts.** A decided approval, an explicit `process(resume=True)` or
+  `process_stream(resume=True)`, a request sent again under its `Idempotency-Key`, a
+  workflow run resumed through the API and the retry of a queued job (which has its
+  own limit) neither use up the allowance nor restore it.
+- **A suspect runs alone.** A run that was already resumed without completing a step may
+  be what brings the process down. It is resumed after the others, one at a time,
+  those with the lowest count first, so that it does not use up the allowance of a
+  healthy run beside it. This cannot help with a limit of 1: a healthy run that was
+  in the process when it crashed is failed too.
+- **A run handed back by a shutdown counts too** (next paragraph). A run that blocks its
+  process until it is told to stop looks the same. Raise the limit if deployments can
+  interrupt the same step of a run four times in a row.
+- **A workflow run that found no free slot** was not resumed, so it is not counted.
+- **`0` turns the limit off**, and nothing is counted. A store without `claim_resume` and
+  `cancel_resume` has no limit either. `resume_interrupted_runs` and
+  `run_recovery_cycle` take `max_resume_attempts=` in place of the setting.
+
+To run a closed run again once you know why it crashed, resume it explicitly with its
+`run_id`: its completed steps are still recorded. If it crashes again before it completes
+a new step, the sweep does not resume it.
+
 **A graceful shutdown hands runs back.** A rolling deploy sends SIGTERM, the
 server waits out its graceful-shutdown timeout and then cancels whatever is
 still running. That cancellation used to fail every in-flight run with
@@ -2407,7 +2763,7 @@ the optional `run_states(run_ids)` method (the Postgres store, one
 `run_id = ANY(...)` query that reads each document once on the server and ships
 none of it) feeds both sweeps from that projection
 (`checkpoint_projection.RunState`); any other store falls back to loading each
-run, as before, and the sweep then reuses that load instead of repeating it. Only
+run, as before, and the resume pass then reuses that load instead of repeating it. Only
 a run that is actually going to be resumed (the query is what is re-entered) or
 failed is loaded whole, and it is judged again on that fresh row, so a run that
 moved after the projection is neither re-entered nor failed. The stale sweep
@@ -2516,11 +2872,22 @@ history = await get_state_history(store, "run-42")
 past = await get_state(store, "run-42", version=3)   # full Checkpoint at v3
 
 # Rewind = fork at an earlier version: the fork keeps the steps recorded up
-# to v3, starts `running`, and resuming it replays those steps (no side
+# to v3 and is born `not_started`. Resuming it replays those steps (no side
 # effects re-executed) then diverges live after the fork point.
 fork = await fork_run(store, "run-42", version=3, new_run_id="run-42-alt")
 await orch.process(fork.query, run_id="run-42-alt", resume=True)
 ```
+
+**A fork starts only when someone resumes it.** Writing the fork executes nothing,
+and crash recovery leaves a `not_started` run alone: a fork made to look into a
+failure would otherwise repeat, unasked, the effects that follow the fork point.
+An explicit resume claims the run's lease, so of several callers one starts it and
+the others get `CheckpointLeaseHeldError` (HTTP `409`), and records it `running`
+before anything executes. From then on it is a run like any other, and is recovered
+if its process dies. A fork of a catalog workflow run is started by
+`POST /workflows/runs/{run_id}/resume`. `list_runs(store, status="not_started")`
+finds the forks still waiting; no retention sweep removes them, so cancel the ones
+you no longer need.
 
 Snapshot support is duck-typed like `save_step` (optional
 `list_snapshots` / `load_snapshot` store methods): the helpers degrade to
@@ -2543,8 +2910,8 @@ The `api_routers` plugin mounts the operator-facing **`/runs` API** alongside
 - `GET /runs/{run_id}/history` — version-ascending snapshot summaries.
 - `GET /runs/{run_id}/history/{version}` — full state at that version.
 - `POST /runs/{run_id}/fork` — `{"version": N, "new_run_id": ...?}` → fork
-  the run from that state; resume it via the orchestrator or
-  `POST /approvals/{run_id}/resume`.
+  the run from that state. The fork answers `status: not_started` and waits:
+  resume it via the orchestrator or `POST /approvals/{run_id}/resume`.
 - `GET /runs/{run_id}/events` — SSE stream of the run's structured events,
   attachable at any time (see below).
 - `POST /runs/{run_id}/cancel` — stop a run (see
@@ -2598,6 +2965,7 @@ before it streams anything:
 | `failed` | one `error` frame, then the stream ends; a cancelled run reads `error: cancelled` |
 | `awaiting_approval` | one `human` frame (`tool_name`, `category` only), then the stream ends |
 | `running` | tailed live, as before |
+| `not_started` (a fork) | open and quiet until the fork is resumed, then tailed live |
 
 The single frame is rebuilt from the checkpoint, so it is marked: its SSE `id`
 is `synthetic:<run_id>:<status>` and its data carries
@@ -2649,7 +3017,8 @@ Local fan-out is per-process (asyncio queues), which breaks down behind the
 default 2+-replica HPA: `GET /runs/{run_id}/events` only saw events when the
 SSE connection happened to land on the replica executing the run. Setting
 `BASELITH_RUN_EVENTS_BRIDGE=redis` (documented in `.env.example`; read by the
-app lifespan at startup) starts `RedisRunEventsBridge`
+app lifespan at startup and by a queue worker for each agent job; set by the Helm
+chart and the Compose stacks) starts `RedisRunEventsBridge`
 (`baselith/core/orchestration/run_events_bridge.py`), which closes the gap:
 
 - **Publish** — the bridge installs itself as the stream's broadcaster
@@ -2691,8 +3060,8 @@ app lifespan at startup) starts `RedisRunEventsBridge`
   per-process fan-out with a warning. The log is a convenience with an expiry;
   the checkpoint trajectory is the durable record.
 
-Without the flag (the default), fan-out stays per-process — correct for a
-single replica, and zero Redis traffic.
+Without the flag (the default outside those deployments), fan-out stays per-process —
+correct for a single replica without workers, and zero Redis traffic.
 
 ### Cancelling a live run
 
@@ -2706,11 +3075,13 @@ replica:
 | --- | --- | --- |
 | unknown | nothing | `404` |
 | `completed` / `failed` | nothing | `200` `already_finished` |
+| `failed`, and its queued job has an attempt to come | recorded as `error: cancelled`, which that attempt leaves alone: it runs nothing and fails the job for good | `200` `cancelled` |
 | `awaiting_approval` | stored as `failed` with `error: cancelled`, its pending request dropped, `error: cancelled` published | `200` `cancelled` |
-| `running`, no live lease (an orphan the recovery sweep has not met yet) | the same, so the sweep never resumes it | `200` `cancelled` |
+| `not_started` (a fork nobody resumed) | stored as `failed` with `error: cancelled` | `200` `cancelled` |
+| `running`, no live lease (an orphan the recovery sweep has not met yet) | the same as for a paused run, so the sweep never resumes it | `200` `cancelled` |
 | `running`, executing in this process | its task is cancelled | `202` `cancel_requested`, `delivered: local` |
-| `running`, executing on another replica, Redis bridge on | a control message is published for it | `202` `cancel_requested`, `delivered: broadcast` |
-| `running`, executing on another replica, no bridge | nothing safe to do | `409` `run_executing_elsewhere` |
+| `running`, executing in another process (a replica or a queue worker) that confirms the cancel | its task is cancelled there | `202` `cancel_requested`, `delivered: broadcast` |
+| `running`, executing in another process that does not confirm | nothing is known to have stopped | `409` `run_executing_elsewhere` |
 
 A `409` `run_changed` means the run kept changing under the write (a compare-
 and-set lost three times); read it again. The route answers `503` while the
@@ -2767,18 +3138,73 @@ delegated agent owns the runs started through its own client; the user it acts f
 owns those as well. A run that recorded no identity has no owner and only an
 operator can stop it.
 
-**Across replicas.** With `BASELITH_RUN_EVENTS_BRIDGE=redis` the bridge also
+**Across processes.** With `BASELITH_RUN_EVENTS_BRIDGE=redis` the bridge also
 subscribes to `control:run:*`. The route publishes
-`{"op": "cancel", "reason": …}` for a run it does not execute; every replica
-hears it, only the one that has the run registered acts, and it acts on no
-other run. The control channel trusts Redis exactly as the event channel does:
-anything that can publish to that Redis can cancel a run. The same channel carries
-[a message from the user](#a-message-from-the-user). Without the bridge a
-run is reachable only from the replica that executes it (hence the `409`).
+`{"op": "cancel", "reason": …, "ack": …}` for a run it does not execute; every
+process hears it, only the one that has the run registered acts, and it says so on
+`control:ack:<ack>`. The `202` is sent on that answer. Three seconds without it is a
+`409`: the run executes in a process with the bridge off, or in one that does not
+respond. A run that ended in the meantime reads `already_finished`. The control
+channel trusts Redis exactly as the event channel does: anything that can publish to
+that Redis can cancel a run. The same channel carries
+[a message from the user](#a-message-from-the-user).
 
-**Not covered.** A job queued for a worker process is not addressable here: the
-registry lives in the API process (and the worker has no bridge). Cancelling a
-queued or started job is a separate operation on the task queue.
+**Queue workers.** A worker joins the bridge for the duration of each agent job, so
+a run started by `POST /agent/async` is followed and cancelled like any other. Set
+the variable for the worker too: on the API alone, the answer is the `409` above. A
+cancelled job is failed for good; the attempts the queue had left for it are given
+up, because a retry would resume the run. The same holds for a cancel that arrives
+between two attempts; the job reads `retrying` until the next one is due, then
+`failed`. If the queue cannot be asked whether an attempt is left, one is assumed.
+A job no worker has started has no run
+yet, so its cancel answers `404`: a [stop](#stopping-everything-a-tenant-or-an-agent)
+covers it when it starts.
+
+### Stopping everything, a tenant or an agent
+
+A cancel needs a run id. A **stop** names what must not run, ends the runs that are
+executing and holds for the ones that start afterwards, until it is lifted.
+`POST /run-stops` sets one, `GET /run-stops` lists those in force and
+`DELETE /run-stops/{stop_id}` lifts one
+([REST › Stop runs without their ids](../api/rest.md#stop-runs-without-their-ids));
+in Python, `set_stop`, `list_stops` and `lift_stop`
+(`baselith/core/orchestration/run_stops.py`). It needs the bridge: without it the
+request is refused and nothing changes.
+
+**When it takes effect.** The stops live in one Redis hash (`control:run-stops`).
+Each process keeps a copy in memory, read again when a change is announced and every
+5 seconds, so a lost message costs seconds and a step costs no round trip. A process
+that reads a new stop cancels the runs it covers at once, exactly as an operator's
+cancel does. The copy is also read when a run starts, when its agent is known, at
+every `LoopBudget.tick()` and in `enforce_tool_invocation` before each tool: that
+covers work with no checkpoint, which ends with `RunStoppedError`. A loop of your own
+that does neither is stopped only if it is a registered run.
+
+**What is not undone.** A call to another system that was in flight is not reported
+as one that did not happen: its row in the
+[tool ledger](#cross-process-tool-idempotency-idempotencypy) stays `running`,
+then *unknown*, and is not repeated silently.
+
+**What a confirmation means.** `StopReport.confirmed`, a `200` from the route, says
+that every process on the channel answered that it holds the stop, and that no run
+in scope has a live lease in a process that did not answer. That second check finds a
+process with the bridge off, but only while it executes a run: an idle one leaves no
+trace, so turn the bridge on everywhere. Which agent works in a run elsewhere is not
+known either, so a stop for one agent counts every unanswered run of its tenant.
+
+**When Redis is down.** The stops a process already knows stay in force, and a Redis
+that comes back empty is given them again. Runs they do not cover go on, and
+`run_stops_unreadable` is logged as an error. Set
+`BASELITH_RUN_STOP_FAIL_CLOSED=true` to stop every run instead once the copy is 15
+seconds old: nothing then runs that could not be stopped, and an outage of Redis is
+an outage of the agents. A new stop cannot be set while Redis is down (`503`).
+
+**Who set it stays with it.** `set_stop(..., by_platform=False)` marks the stop of a
+tenant's own administrator. It has an id of its own, so it never replaces the
+platform's stop of the same scope. A stored stop that does not say counts as the
+platform's. `lift_stop` does not check the caller: the route does.
+
+Every change writes a `run.stop` audit event.
 
 ### A message from the user
 
@@ -2791,7 +3217,7 @@ user's [cancel](#cancelling-a-live-run):
 | The run is … | What happens |
 | --- | --- |
 | unknown, or started by someone else | `RunNotFoundError` |
-| `completed`, `failed` or being cancelled | `RunFinishedError` |
+| `completed`, `failed` or being cancelled, or a fork not started | `RunFinishedError` |
 | executing in this process | its own checkpoint manager stores the message, in line with its other writes |
 | executing on another replica | handed over on `control:run:<run_id>` as `{"op": "message", "id": …, "text": …}`; accepted once it is seen on the checkpoint, otherwise `RunExecutingElsewhereError` |
 | `awaiting_approval`, or `running` with no live lease | written to the checkpoint under its version, read when the run resumes |
@@ -2888,7 +3314,9 @@ validator construction.
 ### `AutonomyPolicy` — three-tier spectrum
 
 `baselith/core/orchestration/autonomy.py` provides a coarse-grained policy that
-governs which tool categories require human approval.
+governs which tool categories require human approval. `ORCHESTRATOR_AUTONOMY_LEVEL`
+sets the level of an orchestrator built without a policy, which is every chat request;
+a [run policy](#run-policy) may put a ceiling on all of them.
 
 | Level | Read-only | Mutating | Destructive | External side-effect | Self-modify |
 |-------|-----------|----------|-------------|----------------------|-------------|
@@ -2982,7 +3410,9 @@ Two core choke points apply the gate automatically:
   and declare categories at registration
   (`executor.register_tool("write_file", fn, category="mutating")`): gated
   calls go through the human channel, or fail closed without one, returning a
-  failed `ToolResult` (status `SKIPPED`) before any side effect.
+  failed `ToolResult` (status `SKIPPED`) before any side effect. An executor that runs
+  under the request's own policy, as the `parallel_tools` strategy does, takes the
+  request's channel and checkpoint with it: the run then pauses for the approval.
 
 !!! note "Gates run outside the concurrency semaphore"
     In `ParallelToolExecutor._execute_single` the four pre-checks — registration
@@ -3121,23 +3551,26 @@ Where the explicit identifier comes from, per call site:
   `context["run_id"]` (else the checkpoint's `run_id`).
 - **A custom caller of `enforce_tool_invocation`.** `context["tenant_id"]`,
   `context["agent_id"]` and `context["run_id"]`, the last falling back to
-  the `run_id` of `context["checkpoint"]`. Workflow `TOOL` nodes and the
-  Tree-of-Thoughts sandbox run are callers of this kind: they read whatever
-  the context they were given carries.
+  the `run_id` of `context["checkpoint"]`. The Tree-of-Thoughts sandbox run is
+  a caller of this kind: it reads whatever the context it was given carries.
+- **Workflow nodes.** What the gate context carries, else `workflow:<id>` and
+  the run's id.
+- **Inbound MCP calls.** `mcp:<server name>`, and an id per call.
+- **Browser actions.** `browser_agent`, and the run of the enclosing request.
 
 A run binds its generated values in the slot a host's `hook_run_scope` uses,
 and only when nothing earlier in the table names the run, so they never
 replace an id the call already carries.
 
 A call that no step names still gets `None`. That is a call made outside a
-typed `Agent` or ReAct run (a `ParallelToolExecutor` used on its own, a workflow
-`TOOL` node, a custom caller of the chokepoint) with no enclosing run, no host
+typed `Agent` or ReAct run (a `ParallelToolExecutor` or a `WorkflowExecutor`
+used on its own, a custom caller of the chokepoint) with no enclosing run, no host
 scope and no explicit id, and a typed `Agent` or ReAct run whose agent has no
 `name`, no `agent_id` and no contract: its `agent_id` stays `None`. A hook must
 handle both.
 
-Workflow `TOOL` nodes and the Tree-of-Thoughts sandbox run go through the
-`pre` phase only. They dispatch no `post` event.
+Both phases fire for every executor. The swarm handler's sub-tasks carry no
+arguments on either.
 
 #### Naming the calls of a host that owns its tool loop {#hook-run-scope}
 
@@ -3207,10 +3640,10 @@ the scope in force, an empty `HookScope` outside one. Both are importable from
   removed, the text is stripped of surrounding whitespace and cut at
   `MAX_HOOK_SCOPE_CHARS` (`256`, in `hook_identity.py`). A value that is empty
   after that counts as `None`, so it inherits the outer value.
-- **Hook events only.** The pair reaches the `ToolHookEvent` and nothing
-  else. It is never part of an idempotency-ledger key, a checkpoint, a durable
-  approval request or the `tool.invoke` / `tool.blocked` audit record, which
-  keep deriving their ids from the gate context and the checkpoint as before.
+- **Labels only.** The pair reaches the `ToolHookEvent`, and the `run_id` the
+  audit record of a call that names no run of its own. It is never part of an
+  idempotency-ledger key, a checkpoint or a durable approval request, which
+  derive their ids from the gate context and the checkpoint.
   A scope therefore never turns the ledger on, and the ledger key of a call
   is the same with or without one.
 - **A label, not an identity.** The host chooses the values. They say which
@@ -3279,11 +3712,11 @@ What the run binds, and when:
   `agent_id`. A crew that runs under a checkpoint hands each member an
   explicit `run_id` and checkpoint scope, so nothing is generated for those
   runs.
-- **Hook events only.** The generated values are read when a hook event is
-  built and nowhere else. They never reach an idempotency-ledger key (a
-  run with only a generated id has no ledger: a `run_id` passed to `agent.run`
-  is still what turns it on), a checkpoint, the `tool.invoke` / `tool.blocked`
-  audit record or an approval request, and neither `AgentResult` nor
+- **Labels only.** The generated values are read when a hook event is built
+  and, for the run id, when the audit record of a call is. They never reach an
+  idempotency-ledger key (a run with only a generated id has no ledger: a
+  `run_id` passed to `agent.run` is still what turns it on), a checkpoint or an
+  approval request, and neither `AgentResult` nor
   `ReActResult` carries them. A hook that needs the id after the run has to
   record it from the events.
 
@@ -3904,8 +4337,8 @@ rewritten = await enforce_tool_invocation(
 result = await send_email(**(rewritten if rewritten is not None else arguments))
 ```
 
-The typed `Agent` loop, the ReAct loop, `ParallelToolExecutor`, workflow
-`TOOL` nodes and the Tree-of-Thoughts sandbox run declare it. On a call path
+Every executor the framework ships declares it, except the swarm handler's
+sub-tasks, which carry no arguments. On a call path
 that did not, a `RedactArgs` **refuses the call** with `ToolHookDenied`,
 whether or not anything would have matched: running with the original
 arguments would ignore the policy. This covers a custom handler that calls

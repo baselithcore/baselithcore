@@ -9,17 +9,21 @@ The run is …                              What happens
 ========================================  ====================================
 unknown                                   :class:`RunNotFoundError`
 ``completed`` / ``failed``                nothing (``already_finished``)
+``failed``, its queued job has an         recorded ``cancelled``: that attempt
+attempt to come                           runs nothing (``cancelled``)
 ``awaiting_approval``                     failed as ``cancelled``, its pending
                                           request dropped (``cancelled``)
+``not_started`` (a fork)                  failed as ``cancelled``: it can no
+                                          longer be mistaken for one to resume
 ``running``, lease expired or unowned     failed as ``cancelled``, so the
 (an orphan the sweep has not met yet)     recovery sweep never resumes it
 ``running``, registered in this process   its task is cancelled
                                           (``cancel_requested``, ``local``)
-``running``, on another replica           a control message over the Redis
-                                          bridge (``cancel_requested``,
-                                          ``broadcast``), or
+``running``, in another process           a control message over the Redis
+(an API replica or a queue worker)        bridge; ``cancel_requested``,
+                                          ``broadcast`` once that process says
+                                          it cancelled the run, else
                                           :class:`RunExecutingElsewhereError`
-                                          when the bridge is off
 ========================================  ====================================
 
 A cancelled run is persisted ``failed`` with ``error="cancelled"`` — the
@@ -39,12 +43,15 @@ answer.
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.checkpoint_errors import CheckpointConflictError
 from baselith.core.orchestration.checkpoint_principal import run_started_by
+from baselith.core.orchestration.run_completion import COMPLETION_NOTIFY_KEY
 from baselith.core.orchestration.run_control import MAX_REASON_LENGTH, get_run_control
 
 if TYPE_CHECKING:
@@ -71,7 +78,7 @@ class RunNotOwnedError(RunNotFoundError):
 
 
 class RunExecutingElsewhereError(RuntimeError):
-    """The run is live on another replica and there is no way to reach it."""
+    """The run is live in another process, which did not confirm the cancel."""
 
 
 @dataclass(frozen=True)
@@ -84,7 +91,7 @@ class CancelResult:
             executing task was told to stop; the terminal event follows) or
             ``already_finished`` (nothing to do).
         delivered: For ``cancel_requested``, ``local`` (this process runs it)
-            or ``broadcast`` (published for the replica that does).
+            or ``broadcast`` (the process that does confirmed it).
     """
 
     run_id: str
@@ -117,8 +124,9 @@ async def cancel_run(
     Raises:
         RunNotFoundError: No checkpoint exists for ``run_id``, or ``owner`` did
             not start it (:class:`RunNotOwnedError`).
-        RunExecutingElsewhereError: The run is live on another replica and the
-            cross-replica control channel is off.
+        RunExecutingElsewhereError: The run is live in another process that did
+            not confirm the cancel: the cross-replica control channel is off on
+            one of the two sides, or that process is not answering.
         CheckpointConflictError: The checkpoint kept changing under the write.
     """
     reason = reason[:MAX_REASON_LENGTH] if reason else None
@@ -169,26 +177,75 @@ async def _decide(store: Any, checkpoint: Any, reason: str | None) -> CancelResu
     from baselith.core.orchestration.checkpoint_lease import lease_is_live
 
     run_id: str = checkpoint.run_id
-    if checkpoint.status in (STATUS_COMPLETED, STATUS_FAILED):
+    if checkpoint.status == STATUS_COMPLETED:
         return CancelResult(run_id, "already_finished")
     control = get_run_control()
     live_here = control.is_local(run_id)
-    if checkpoint.status == STATUS_RUNNING and (live_here or lease_is_live(checkpoint)):
+    # ``failed`` too: a retry owns the run before it first writes its status.
+    if checkpoint.status in (STATUS_RUNNING, STATUS_FAILED) and (
+        live_here or lease_is_live(checkpoint)
+    ):
         if live_here:
             if control.request_cancel(run_id, reason) == "finished":
                 return CancelResult(run_id, "already_finished")
             return CancelResult(run_id, "cancel_requested", "local")
         if await _broadcast(run_id, reason):
             return CancelResult(run_id, "cancel_requested", "broadcast")
+        # Nobody has it: it may have ended between our read and our question.
+        latest = await store.load(run_id)
+        if latest is None:
+            return CancelResult(run_id, "already_finished")
+        if latest.status != checkpoint.status or not lease_is_live(latest):
+            # Another state, another decision: the caller reads it again.
+            raise CheckpointConflictError(run_id, checkpoint.version)
         raise RunExecutingElsewhereError(run_id)
-    # Paused for approval, or ``running`` with nobody holding the lease: no
-    # executor will ever write this run again, so end it in the store.
+    if checkpoint.status == STATUS_FAILED and (
+        checkpoint.error == CANCELLED_ERROR or not await _queue_will_retry(checkpoint)
+    ):
+        return CancelResult(run_id, "already_finished")
+    # Paused for approval, a fork never started, ``running`` unleased, or failed
+    # with an attempt to come: nobody executes it now, so end it in the store.
+    # A retry that finds it cancelled leaves it so (``stays_cancelled``).
     await _fail_cancelled(store, checkpoint)
     return CancelResult(run_id, "cancelled")
 
 
+async def _queue_will_retry(checkpoint: Any) -> bool:
+    """Whether the run belongs to a queued job that has another attempt to come."""
+    spec = (checkpoint.inputs or {}).get(COMPLETION_NOTIFY_KEY)
+    if not isinstance(spec, dict) or spec.get("kind") != "task_queue.agent_run":
+        return False
+    from baselith.core.task_queue.jobs.agent_run import queue_holds
+
+    try:
+        return await asyncio.to_thread(queue_holds, str(spec.get("task_id", "")))
+    except Exception as exc:
+        # Cancelling a run that was over changes its label; not cancelling one
+        # that was not lets it go on.
+        logger.warning(
+            "run_cancel_queue_unreadable run=%s error=%s", checkpoint.run_id, exc
+        )
+        return True
+
+
+def stays_cancelled(checkpoint: Any, context: Mapping[str, Any]) -> bool:
+    """Whether an attempt at this run must leave it as it is.
+
+    Only an operator cancels the run of a queued job, and the queue's retry must not
+    undo that. A chat run records the same when its client disconnects, which is
+    what a retry is for.
+    """
+    from baselith.core.orchestration.checkpoint import STATUS_FAILED
+
+    return (
+        checkpoint.status == STATUS_FAILED
+        and checkpoint.error == CANCELLED_ERROR
+        and COMPLETION_NOTIFY_KEY in context
+    )
+
+
 async def _broadcast(run_id: str, reason: str | None) -> bool:
-    """Ask the replica that executes ``run_id`` to cancel it (bridge on only)."""
+    """Whether the process that executes ``run_id`` confirmed its cancel."""
     from baselith.core.orchestration.run_events_bridge import get_active_bridge
 
     bridge = get_active_bridge()
@@ -241,4 +298,5 @@ __all__ = [
     "RunNotFoundError",
     "RunNotOwnedError",
     "cancel_run",
+    "stays_cancelled",
 ]

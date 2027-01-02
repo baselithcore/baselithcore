@@ -184,6 +184,17 @@ class TestFork:
 
         forked = anyio.run(store.load, "fork-1")
         assert forked is not None and forked.query == "hello"
+        assert body["status"] == forked.status == "not_started"
+
+    def test_a_fork_nobody_started_can_be_dropped(self, client, store):
+        anyio.run(lambda: _seed_run(store))
+        client.post("/runs/run-1/fork", json={"version": 2, "new_run_id": "fork-1"})
+
+        resp = client.post("/runs/fork-1/cancel")
+
+        assert (resp.status_code, resp.json()["status"]) == (200, "cancelled")
+        dropped = anyio.run(store.load, "fork-1")
+        assert (dropped.status, dropped.error) == ("failed", "cancelled")
 
     def test_fork_404_for_unknown_version(self, client, store):
         anyio.run(lambda: _seed_run(store))

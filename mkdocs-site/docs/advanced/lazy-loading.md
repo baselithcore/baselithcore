@@ -172,6 +172,11 @@ plugins — even transitively as another plugin's dependency — logging
 in the config, or use the admin endpoint
 `POST /api/plugins/{plugin_name}/enable` (`baselith/core/plugins/api.py`).
 
+A plugin that was running and that an operator disabled through the same API stays
+off: neither a request to its routes, nor an intent it handles, nor a plugin that
+depends on it activates it again. Its routes answer `503` until it is enabled. See
+[What a disabled plugin answers](../core-modules/plugins.md#what-a-disabled-plugin-answers).
+
 A dependency the operator did not enable blocks its dependent the same way by
 default: `Refusing to auto-activate plugin <dependency>`, then `Failed to
 auto-activate dependency <dependency> for <plugin>`. With
@@ -194,7 +199,7 @@ the path:
   auto-activate dependency <key> for <plugin>`) and waived like one under
   `BASELITH_ENFORCE_PLUGIN_COMPAT=false`.
 - **Enabling the dependency by that key directly** through the hot-reload manager:
-  activation fails with `instance not found` (a `KeyError` on older cores). The flag does
+  activation fails with `Plugin directory not found for <key>`. The flag does
   not waive this; fix the key.
 
 ---

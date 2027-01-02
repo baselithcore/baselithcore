@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 from baselith.core.observability.logging import get_logger
 
-from .autonomy import AutonomyPolicy
+from .autonomy import AutonomyLevel, AutonomyPolicy
 from .contract import AgentContract, ContractValidator
 from .intent_classifier import IntentClassifier
 from .limits import LoopLimits
@@ -102,11 +102,12 @@ class Orchestrator(IntentMixin, HandlersMixin, ExecutionMixin):
             feedback_collector: Component for tracking performance metrics and reinforcement.
             llm_service: Explicit LLM provider used during classification.
             loop_limits: Per-request iteration/cost/tool-call caps. Defaults to
-                production-safe values when omitted.
+                the ``ORCHESTRATOR_LOOP_*`` settings. Brought under the run
+                policy's caps when it has any.
             agent_contract: Optional machine-readable contract that gates tool
                 calls and output shape.
             autonomy_policy: Optional autonomy spectrum policy. Defaults to
-                ``SUPERVISED`` when omitted.
+                ``ORCHESTRATOR_AUTONOMY_LEVEL`` (``supervised``) when omitted.
             skill_service: Catalog/activation facade over plugin-shipped
                 declarative skills. Defaults to a registry-backed
                 ``SkillService`` when a plugin registry is available.
@@ -126,7 +127,10 @@ class Orchestrator(IntentMixin, HandlersMixin, ExecutionMixin):
         self.contract_validator = (
             ContractValidator(agent_contract) if agent_contract else None
         )
-        self.autonomy_policy = autonomy_policy or AutonomyPolicy()
+        if autonomy_policy is None:
+            level = getattr(orchestration_config, "autonomy_level", "supervised")
+            autonomy_policy = AutonomyPolicy(level=AutonomyLevel[level.upper()])
+        self.autonomy_policy = autonomy_policy
         # Optional durable checkpoint store. When set, process(run_id=..., ...)
         # persists run state and supports resume; None keeps the loop in-memory.
         self.checkpoint_store = checkpoint_store

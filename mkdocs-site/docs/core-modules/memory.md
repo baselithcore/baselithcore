@@ -104,11 +104,12 @@ call for context that had not moved.
 Monitor memory system performance with `MemoryMetricsCollector`.
 
 ```python
+from baselith.core.memory import RecallScope
 from baselith.core.memory.metrics import MemoryMetricsCollector
 
 collector = MemoryMetricsCollector()
 with collector.track_operation("recall") as tracker:
-    results = await memory.recall("query")
+    results = await memory.recall("query", scope=RecallScope(key="user:42"))
     tracker.set_cache_hit(True)
 
 print(collector.get_metrics().to_dict())
@@ -235,7 +236,7 @@ storage, search, optimization, and context mixins. A process-wide singleton is
 available via `get_memory()`.
 
 ```python
-from baselith.core.memory import AgentMemory, MemoryType
+from baselith.core.memory import AgentMemory, MemoryType, RecallScope
 
 memory = AgentMemory()  # provider/embedder optional; defaults to working memory
 
@@ -250,8 +251,10 @@ await memory.remember(
     importance=0.8,
 )
 
-# Semantic recall across working + persisted memory
-results = await memory.recall("user preferences", limit=5)
+# Semantic recall across working + persisted memory, for one caller
+results = await memory.recall(
+    "user preferences", limit=5, scope=RecallScope(key="user:42")
+)
 
 # Prompt-ready context string (uses ContextFolder when configured)
 context = await memory.get_context_async(max_tokens=2000)
@@ -316,11 +319,29 @@ item whose metadata carries `memory_scope` (`SCOPE_METADATA_KEY`, in
 `baselith/core/memory/mixins/search.py`) belongs to that owner;
 `RecallScope(key=...)` admits the items whose `memory_scope` equals its key
 plus every item with no `memory_scope` (shared tenant knowledge).
-`RecallScope(key=None)` admits shared items only. Passing `scope=` to
-`recall`, `get_context` or `get_context_async` applies the filter to both
-tiers; omitting it keeps the whole-tenant view. The provider protocol has no
-metadata filter, so a scoped recall asks the provider for `4 × limit`
-candidates and filters them here.
+`SHARED_SCOPE` (the same as `RecallScope(key=None)`) admits shared items only. Passing
+`scope=` to `recall`, `get_context` or `get_context_async` applies the filter to both
+tiers. The provider protocol has no metadata filter, so a scoped recall asks the provider
+for `4 × limit` candidates and filters them here.
+
+Say whose memories you want every time you call `recall`:
+
+| You are | Pass |
+|---|---|
+| A handler or plugin answering a request | `resolve_memory_scope(context)` (`baselith/core/orchestration/mixins/_context_assembly.py`), or call `recall_for_caller(memory_manager, query, limit, scope)` beside it, which also filters a custom manager that has no `scope` argument |
+| An application with its own users | `RecallScope(key="user:<id>")` |
+| An application without users, or reading knowledge written for everyone | `SHARED_SCOPE` |
+
+!!! warning "`recall` without `scope=` is deprecated"
+    It returns the memories of **every user of the tenant**, which is how one person's
+    conversation could reach another's prompt. It still works and raises a
+    `DeprecationWarning` since 1.10; from 2.0 the argument is required.
+
+An item you write is shared unless you say otherwise. To give it to the request's
+caller, add `owner_metadata(context)`
+(`baselith/core/orchestration/mixins/_memory_write.py`) to its metadata. It returns
+`None` when neither a user nor a conversation is known: skip the write then, because
+without an owner the whole tenant would read it.
 
 The orchestrator stamps and filters by this scope for its own memory writes
 and recall (`user:<id>` for an authenticated caller, `conversation:<id>`
@@ -734,20 +755,21 @@ neighbors = await graph.get_neighbors(
 ## Integration with the agent loop
 
 ```python
-from baselith.core.memory import AgentMemory, MemoryType
+from baselith.core.memory import AgentMemory, MemoryType, RecallScope
 
 # llm_service is what lets step 4 run; without it compaction returns None
 memory = AgentMemory(provider=provider, embedder=embedder, llm_service=llm_service)
 
-# 1. Enrich the prompt with relevant past memories
-relevant = await memory.recall(query, limit=5)
+# 1. Enrich the prompt with what this caller may read
+relevant = await memory.recall(query, limit=5, scope=RecallScope(key="user:42"))
 
 # 2. Process the request with that context...
 #    (e.g. pass into your handler / LLM call)
 
 # 3. Persist the new turn
-await memory.add_memory(query, memory_type=MemoryType.EPISODIC)
-await memory.add_memory(answer, memory_type=MemoryType.EPISODIC)
+owner = {"memory_scope": "user:42"}
+await memory.add_memory(query, memory_type=MemoryType.EPISODIC, metadata=owner)
+await memory.add_memory(answer, memory_type=MemoryType.EPISODIC, metadata=owner)
 
 # 4. Periodically reclaim space (prune=True also deletes the aged-out items)
 await memory.compress_old_memories(days_threshold=7)

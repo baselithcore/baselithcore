@@ -26,6 +26,7 @@ from typing import Any
 from ._scope import TemplateError, build_scope, render_value, resolve_path
 from .builder import WorkflowNode
 from .conditions import _safe_condition
+from .errors import NodeDataError
 
 __all__ = ["LIST_OPERATIONS", "MAX_LIST_ITEMS", "handle_list"]
 
@@ -53,7 +54,7 @@ def _value(item: Any, key: str | None, node: WorkflowNode, op: str) -> Any:
     try:
         return resolve_path({"i": item}, path)
     except TemplateError as exc:
-        raise ValueError(
+        raise NodeDataError(
             f"LIST node {node.id!r} ({op}): no {key!r} in an item"
         ) from exc
 
@@ -78,7 +79,7 @@ def _apply(node: WorkflowNode, op: str, arg: Any, items: list[Any]) -> list[Any]
                 if _safe_condition(arg, {"item": item, "index": index}):
                     kept.append(item)
             except Exception as exc:
-                raise ValueError(
+                raise NodeDataError(
                     f"LIST node {node.id!r}: filter failed on item {index}: {exc}"
                 ) from exc
         return kept
@@ -92,7 +93,7 @@ def _apply(node: WorkflowNode, op: str, arg: Any, items: list[Any]) -> list[Any]
                 reverse=bool(spec.get("descending", False)),
             )
         except TypeError as exc:
-            raise ValueError(
+            raise NodeDataError(
                 f"LIST node {node.id!r}: sort values are not comparable"
             ) from exc
     if op == "reverse":

@@ -369,12 +369,15 @@ class TestReplay:
         class _Queue:
             def enqueue(self, func, *args, **kwargs):
                 enqueued["args"] = args
+                enqueued["description"] = kwargs["description"]
                 return types.SimpleNamespace(id="new-job")
 
         with patch(
             "baselith.core.task_queue.dead_letter.get_queue", return_value=_Queue()
         ):
             dlq._replay_from_record(_record(args_json="[]", kwargs_json="{}"))
+        # Not RQ's default, which quotes the arguments in the worker's log.
+        assert enqueued["description"] == _record().func_name
         assert enqueued["args"] == ()
 
 

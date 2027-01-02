@@ -221,12 +221,11 @@ class TestFailures:
         assert failure_for_code("invalid_prompt").breaker_neutral is True
         assert not getattr(failure_for_code("server_error"), "breaker_neutral", False)
 
-    def test_the_provider_message_is_bounded_and_credential_masked(self):
-        secret = "Bearer abcdefghijklmnopqrstuvwxyz0123456789"  # gitleaks:allow (fake fixture)
-        error = failure_for_code("server_error", secret + " " + "x" * 5000)
+    def test_the_provider_message_stays_out_of_the_error(self):
+        provider_text = "Bearer abcdefghijklmnopqrstuvwxyz0123456789"  # gitleaks:allow (fake fixture)
+        error = failure_for_code("server_error", provider_text + " " + "x" * 5000)
 
-        assert "abcdefghijklmnopqrstuvwxyz0123456789" not in str(error)
-        assert len(str(error)) < 500
+        assert str(error) == "OpenAI response failed (server_error)"
 
     @pytest.mark.parametrize("status", ["cancelled", "queued", "in_progress"])
     def test_a_response_that_never_finished_is_an_error(self, status):

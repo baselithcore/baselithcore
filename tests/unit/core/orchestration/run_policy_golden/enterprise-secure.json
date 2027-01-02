@@ -1,0 +1,26 @@
+{
+  "policy": {
+    "name": "enterprise-secure",
+    "limits": {
+      "max_iterations": 25,
+      "max_tool_calls": 50,
+      "budget_usd": 0.5,
+      "max_tokens": 400000,
+      "max_seconds": 600.0
+    },
+    "autonomy": "supervised",
+    "allowed_tools": null,
+    "denied_tools": [],
+    "declared_tools_only": true,
+    "plugin_permissions_enforced": true,
+    "fail_closed": ["moderation", "tenant_budget", "tool_ledger"],
+    "strict": false
+  },
+  "run_defaults": {
+    "max_iterations": 25,
+    "max_tool_calls": 50,
+    "budget_usd": 0.5,
+    "max_tokens": 400000,
+    "max_seconds": 600.0
+  }
+}

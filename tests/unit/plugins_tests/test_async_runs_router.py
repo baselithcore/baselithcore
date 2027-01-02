@@ -20,7 +20,7 @@ class _Tracker:
     def get_status(self, task_id):
         return self.statuses.get(task_id)
 
-    def get_status_for_tenant(self, task_id, tenant_id):
+    def get_status_for_caller(self, task_id, tenant_id, caller):
         status = self.get_status(task_id)
         if status is None or status.get("tenant_id") != tenant_id:
             return None

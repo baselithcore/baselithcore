@@ -63,6 +63,8 @@ service: `memory` (the default) keeps the in-memory store, `postgres` selects
   with `finished_only=True`, and `RETENTION_WEBHOOK_OUTBOX_DAYS` to have it drop
   `dead`-lettered outbox entries (`PostgresOutbox.purge_dead`); both default to `0`
   (keep forever), see [Runtime-state retention](privacy.md#runtime-state-retention-retention_days).
+  Deliveries and outbox entries of a tenant under a
+  [destruction hold](privacy.md#destruction-holds) are kept.
   Without them, call it from your own job. The delivery listing
   (`list_deliveries`) is served by the read replica when `DB_REPLICA_URL` is set.
   Migration

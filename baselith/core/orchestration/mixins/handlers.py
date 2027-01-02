@@ -22,7 +22,9 @@ class HandlersMixin:
 
     def _load_plugin_handlers(self) -> None:
         """Load flow handlers from plugin registry."""
-        if not self.plugin_registry:
+        # ``is None``: a registry holding only discovered plugins has a length of
+        # zero, and its handlers activate their plugin when they are called.
+        if self.plugin_registry is None:
             return
 
         try:

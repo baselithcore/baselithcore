@@ -16,28 +16,27 @@ Four properties of this module are load-bearing and easy to lose:
   was killed, lands in the dead-letter queue, not only in RQ's failed registry.
 * **A job keeps the identity it was enqueued with.** Tenant, user, owning
   plugin and the plugin's pinned LLM policy are restored from the job's
-  metadata before it runs. A worker hosts no plugins, so without this a
-  plugin pinned to one provider had its HTTP calls served by that provider
-  and its background work by the deployment default — the same plugin
-  answering from two different models, with nothing on screen to say so.
-* **What a job bills is handed off.** A worker hosts no plugins, so a plugin's
-  usage sink never runs in it: the usage a job billed (and so the per-plugin
-  cost a dashboard attributes) was lost. The work horse collects the turns the
-  job billed and pushes them to Redis before it exits; see
+  metadata before it runs. Without this a plugin pinned to one provider had its
+  HTTP calls served by that provider and its background work by the deployment
+  default — the same plugin answering from two different models, with nothing on
+  screen to say so.
+* **What a job bills is handed off.** Most jobs run with no plugin started, so a
+  plugin's usage sink does not run with them: the usage a job billed (and so the
+  per-plugin cost a dashboard attributes) was lost. The work horse collects the
+  turns the job billed and pushes them to Redis before it exits; see
   :mod:`baselith.core.services.llm.usage_outbox` for the other half.
+
+What a worker sets up before it takes a job, and what each job's process opens
+and writes out, is in :mod:`baselith.core.bootstrap.worker`.
 """
 
+import logging
 import os
 import signal
 import sys
-import time
-from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass
-from importlib import import_module
 from multiprocessing import Process
-from types import FrameType
-from typing import Any, Protocol
+from typing import Any
 
 from redis import Redis
 from rq import Queue, Worker
@@ -56,6 +55,10 @@ from baselith.core.context import (
 )
 from baselith.core.observability.logging import get_logger, redact_url_credentials
 from baselith.core.services.llm.usage_outbox import collect_job_usage
+from baselith.core.task_queue.supervisor import (
+    DEFAULT_STOP_TIMEOUT_S,
+    WorkerSupervisor,
+)
 from baselith.core.task_queue.trace_context import consumer_span
 
 logger = get_logger(__name__)
@@ -132,21 +135,33 @@ class TenantAwareWorker(Worker):
     def perform_job(self, job: Any, queue: Any, *execution: Any) -> bool:
         """Wraps job execution with the context it was enqueued under.
 
-        Four things happen around ``super().perform_job`` (rq 3 adds ``execution``):
+        Five things happen around ``super().perform_job`` (rq 3 adds ``execution``):
 
         1. **Identity** — tenant, user, plugin and the plugin's pinned LLM
            policy are restored from the job's metadata; see :func:`_tenant_for`
-           for what a job that names no tenant resolves to.
+           for what a job that names no tenant resolves to. So is the run
+           policy, which can only narrow this process's own.
         2. **Trace** — a ``CONSUMER`` span parented on the ``traceparent`` the
            enqueuer left in the metadata, so the job appears inside the trace
            that asked for it instead of starting an orphan.
         3. **Usage** — every turn the job bills is collected and handed off to
            the outbox when it ends, whether it succeeded or raised; see
            :mod:`baselith.core.services.llm.usage_outbox`.
-        4. **Teardown** — every context token is released in ``finally``, in
+        4. **Records** — the audit trail, the trace exporter and the log of this
+           process are opened before the job and written out after it: a work
+           horse leaves by ``os._exit``, which flushes nothing. See
+           :func:`baselith.core.bootstrap.worker.job_process`.
+        5. **Teardown** — every context token is released in ``finally``, in
            reverse order, even when the job raises.
         """
+        from baselith.core.bootstrap.worker import job_process
         from baselith.core.context import reset_plugin_context, set_plugin_context
+        from baselith.core.orchestration.run_policy_scope import (
+            RunPolicyScope,
+        )
+        from baselith.core.orchestration.run_policy_scope import (
+            policy_from_meta as run_policy_from_meta,
+        )
         from baselith.core.services.llm.policy import (
             bind_llm_policy,
             policy_from_meta,
@@ -170,7 +185,13 @@ class TenantAwareWorker(Worker):
         )
         try:
             with system_scope or nullcontext():
+                # After the tenant: this process's own policy for it, narrowed by
+                # the one the job was enqueued under.
                 with (
+                    RunPolicyScope(run_policy_from_meta(meta), lock=True),
+                    job_process()
+                    if getattr(self, "is_horse", False)
+                    else nullcontext(),
                     consumer_span(job, queue_name),
                     collect_job_usage(getattr(self, "connection", None)),
                 ):
@@ -188,6 +209,17 @@ class TenantAwareWorker(Worker):
                 reset_plugin_context(plugin_token)
             if policy_token is not None:
                 reset_llm_policy(policy_token)
+
+
+def _drop_job_arguments(record: logging.LogRecord) -> bool:
+    """Take a failed job's arguments off RQ's log record; the line itself stays.
+
+    RQ attaches them as extra fields, which a structured sink (the OpenTelemetry
+    log exporter) sends out with the line.
+    """
+    for name in ("arguments", "kwargs"):
+        record.__dict__.pop(name, None)
+    return True
 
 
 def build_worker(queue_names: list[str], connection: Redis) -> TenantAwareWorker:
@@ -208,6 +240,7 @@ def build_worker(queue_names: list[str], connection: Redis) -> TenantAwareWorker
     """
     from baselith.core.task_queue import dead_letter
 
+    logging.getLogger("rq.worker").addFilter(_drop_job_arguments)
     queues = [Queue(name, connection=connection) for name in queue_names]
     return TenantAwareWorker(
         queues,
@@ -215,190 +248,10 @@ def build_worker(queue_names: list[str], connection: Redis) -> TenantAwareWorker
         name=os.getenv("RQ_WORKER_NAME") or None,
         exception_handlers=[dead_letter.dead_letter_handler],
         work_horse_killed_handler=dead_letter.job_killed_handler,
+        # The description of a job enqueued through RQ itself, or before an
+        # upgrade, quotes its arguments: the log names the job by its id.
+        log_job_description=False,
     )
-
-
-#: Seconds the supervisor waits for children to finish the job in flight
-#: after a stop signal: inside the chart's 120s worker grace, with room left
-#: for the terminate/kill escalation.
-DEFAULT_STOP_TIMEOUT_S = 100.0
-_RESTART_BACKOFF_INITIAL_S = 1.0
-_RESTART_BACKOFF_MAX_S = 60.0
-#: A child that ran at least this long before dying is restarted at once.
-_STABLE_RUN_S = 60.0
-_TERMINATE_GRACE_S = 5.0
-
-
-class ChildProcess(Protocol):
-    """The slice of :class:`multiprocessing.Process` the supervisor uses."""
-
-    @property
-    def pid(self) -> int | None: ...
-
-    @property
-    def exitcode(self) -> int | None: ...
-
-    def start(self) -> None: ...
-
-    def is_alive(self) -> bool: ...
-
-    def join(self, timeout: float | None = None) -> None: ...
-
-    def terminate(self) -> None: ...
-
-    def kill(self) -> None: ...
-
-
-@dataclass
-class _Slot:
-    process: ChildProcess | None = None
-    started_at: float = 0.0
-    failures: int = 0
-    next_start_at: float = 0.0
-
-
-class WorkerSupervisor:
-    """Keep ``count`` worker processes alive and stop them on a signal.
-
-    The orchestrator signals PID 1 only, so the supervisor forwards SIGTERM
-    and SIGINT to every child (each runs RQ's own warm/cold shutdown). A
-    child that exits while the supervisor is not stopping is restarted, with
-    exponential backoff per slot so a crash loop cannot spin. On stop it
-    joins the children for at most ``stop_timeout`` seconds, then terminates
-    and finally kills what is left, so the process always exits.
-    """
-
-    def __init__(
-        self,
-        spawn: Callable[[], ChildProcess],
-        count: int,
-        *,
-        stop_timeout: float = DEFAULT_STOP_TIMEOUT_S,
-        poll_interval: float = 1.0,
-        clock: Callable[[], float] = time.monotonic,
-        sleep: Callable[[float], None] = time.sleep,
-    ) -> None:
-        self._spawn = spawn
-        self._slots = [_Slot() for _ in range(max(1, count))]
-        self._stop_timeout = stop_timeout
-        self._poll_interval = poll_interval
-        self._clock = clock
-        self._sleep = sleep
-        self._stopping = False
-        self._stop_signum: int = signal.SIGTERM
-        self._pid = os.getpid()
-
-    @property
-    def stopping(self) -> bool:
-        """Whether a stop has been requested."""
-        return self._stopping
-
-    def children(self) -> list[ChildProcess]:
-        """The child processes currently owned by a slot."""
-        return [slot.process for slot in self._slots if slot.process is not None]
-
-    def request_stop(self, signum: int = signal.SIGTERM) -> None:
-        """Stop supervising and forward ``signum`` to every live child.
-
-        Safe from a signal handler. A second call forwards again, which RQ
-        turns into a cold shutdown (the job in flight is killed).
-        """
-        if os.getpid() != self._pid:  # inherited copy in a forked child
-            return
-        self._stopping = True
-        self._stop_signum = signum
-        for child in self.children():
-            self._signal_child(child, signum)
-
-    @staticmethod
-    def _signal_child(child: ChildProcess, signum: int) -> None:
-        pid = child.pid
-        if pid is None or not child.is_alive():
-            return
-        try:
-            os.kill(pid, signum)
-        except ProcessLookupError:
-            return
-
-    def supervise_once(self) -> None:
-        """Reap dead children and start the ones whose backoff has elapsed."""
-        now = self._clock()
-        for index, slot in enumerate(self._slots):
-            child = slot.process
-            if child is not None and not child.is_alive():
-                child.join(0)
-                lived = now - slot.started_at
-                slot.failures = 0 if lived >= _STABLE_RUN_S else slot.failures + 1
-                delay = (
-                    0.0
-                    if slot.failures == 0
-                    else min(
-                        _RESTART_BACKOFF_INITIAL_S * 2 ** (slot.failures - 1),
-                        _RESTART_BACKOFF_MAX_S,
-                    )
-                )
-                slot.process = None
-                slot.next_start_at = now + delay
-                if not self._stopping:
-                    logger.warning(
-                        "rq_worker_child_exited slot=%d exitcode=%s restart_in_s=%.1f",
-                        index,
-                        child.exitcode,
-                        delay,
-                    )
-            if (
-                slot.process is None
-                and not self._stopping
-                and now >= slot.next_start_at
-            ):
-                process = self._spawn()
-                process.start()
-                slot.process = process
-                slot.started_at = now
-                if self._stopping:
-                    # A stop landed between start() and the slot assignment,
-                    # so request_stop() could not see this child; it is in
-                    # its own process group and would never hear of it.
-                    self._signal_child(process, self._stop_signum)
-
-    def shutdown(self) -> None:
-        """Join the children within ``stop_timeout``; terminate, then kill."""
-        deadline = self._clock() + self._stop_timeout
-        for child in self.children():
-            child.join(max(0.0, deadline - self._clock()))
-        for child in self.children():
-            if child.is_alive():
-                logger.warning("rq_worker_child_terminate pid=%s", child.pid)
-                child.terminate()
-                child.join(_TERMINATE_GRACE_S)
-            if child.is_alive():
-                logger.error("rq_worker_child_kill pid=%s", child.pid)
-                child.kill()
-                child.join(1.0)
-
-    def run(self) -> None:
-        """Supervise until a stop signal arrives, then shut the children down."""
-        previous: dict[int, Any] = {}
-
-        def _forward(signum: int, _frame: FrameType | None) -> None:
-            self.request_stop(signum)
-
-        try:
-            for sig in (signal.SIGTERM, signal.SIGINT):
-                previous[sig] = signal.signal(sig, _forward)
-        except ValueError:  # not the main thread: the caller owns signals
-            previous.clear()
-        try:
-            while not self._stopping:
-                self.supervise_once()
-                self._sleep(self._poll_interval)
-        finally:
-            if not self._stopping:  # leaving on an exception, not a signal
-                self.request_stop()
-            self._stopping = True
-            self.shutdown()
-            for signum, handler in previous.items():
-                signal.signal(signum, handler)
 
 
 def _connect(redis_url: str) -> Redis:
@@ -443,7 +296,9 @@ def run_worker(
     # (terminal + forward) and RQ would read the second as a cold shutdown.
     if hasattr(os, "setpgrp"):
         os.setpgrp()
-    import_module("baselith.core.task_queue.jobs").preload()
+    from baselith.core.bootstrap.worker import prepare_worker
+
+    prepare_worker()
     build_worker(queue_names, _connect(redis_url)).work(with_scheduler=with_scheduler)
 
 
@@ -463,6 +318,9 @@ def start_worker(
     worker runs the scheduler — RQ guards it with a Redis lock, so only one
     instance polls at a time.
 
+    Before it takes a job the worker sets up what the API sets up at boot; see
+    :mod:`baselith.core.bootstrap.worker`.
+
     Args:
         queue_names: Queues to listen on. Defaults to the configured set.
         concurrency: Number of worker processes (minimum 1).
@@ -470,6 +328,10 @@ def start_worker(
         stop_timeout: Seconds the supervisor waits for children to finish
             their job in flight after a stop signal. Keep it below the pod's
             ``terminationGracePeriodSeconds``.
+
+    Raises:
+        AuditChainKeyError: The audit trail must be keyed and there is no key.
+        ComplianceProfileError: The compliance profile is strict and not met.
     """
     config = get_task_queue_config()
     redis_url = config.get_redis_url()
@@ -479,10 +341,15 @@ def start_worker(
     logger.info(f"Starting {workers} RQ worker(s) listening on: {names}")
     logger.info(f"Redis URL: {redact_url_credentials(redis_url)}")
 
+    from baselith.core.bootstrap.worker import check_worker_start, prepare_worker
+
     if workers == 1:
-        import_module("baselith.core.task_queue.jobs").preload()
+        prepare_worker()
         build_worker(names, _connect(redis_url)).work(with_scheduler=with_scheduler)
         return
+
+    # Here as well as in each child: a refused child would only be restarted.
+    check_worker_start()
 
     def _spawn() -> Process:
         return Process(

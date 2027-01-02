@@ -25,8 +25,13 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 PRE_COMMIT = REPO_ROOT / ".pre-commit-config.yaml"
 CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 
-# These need what a hook does not have: a built wheel, and a perf run.
-CI_ONLY_SCRIPTS = {"check_distribution_artifacts.py", "check_perf_budget.py"}
+# These need what a hook does not have: a built wheel, a perf run, and the
+# results of a mutation run, which only the nightly has the time for.
+CI_ONLY_SCRIPTS = {
+    "check_distribution_artifacts.py",
+    "check_mutation_survivors.py",
+    "check_perf_budget.py",
+}
 
 
 def _config() -> dict[str, Any]:

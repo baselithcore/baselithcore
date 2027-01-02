@@ -76,6 +76,7 @@ from baselith.core.orchestration.mixins._context_assembly import (
     skip_memory_recall,
 )
 from baselith.core.orchestration.mixins._failure_paths import (
+    BUDGET_RESPONSE,
     CANCELLED_RESPONSE,
     handle_budget_exceeded,
     handle_cancellation,
@@ -89,6 +90,15 @@ from baselith.core.orchestration.mixins._speculative import (
     speculative_scope,
 )
 from baselith.core.orchestration.run_events import publish_run_event
+from baselith.core.orchestration.run_failure import (
+    BUDGET_EXCEEDED,
+    RUN_ERROR_CODE_KEY,
+    RUN_FAILED,
+    failure_code,
+    failure_text,
+    result_error_code,
+)
+from baselith.core.orchestration.run_policy_scope import resume_run_policy
 
 logger = get_logger(__name__)
 
@@ -113,12 +123,13 @@ async def run_stream(
 
     # Input guardrails (regex + optional content moderation) run before any
     # classification/LLM spend, same as the non-streaming path.
+    context = context if context is not None else {}
     blocked = await guard_input_async(query)
     if blocked is not None:
+        context[RUN_ERROR_CODE_KEY] = result_error_code(blocked)
         yield blocked["response"]
         return
 
-    context = context if context is not None else {}
     store = getattr(orchestrator, "checkpoint_store", None)
     if not intent and resume and run_id and store is not None:
         # A resumed run keeps the intent it was classified with.
@@ -171,6 +182,11 @@ async def _stream_resolved(
         if run_id:
             durable = {"run_id": run_id, "resume": resume}
         result = await orchestrator.process(query, context, intent, **durable)
+        if result.get("error"):
+            context[RUN_ERROR_CODE_KEY] = result_error_code(result)
+        elif result.get("awaiting_approval"):
+            context["awaiting_approval"] = True
+            context["run_id"] = result.get("run_id")
         response = result.get("response", "")
         if response:
             yield response
@@ -201,6 +217,7 @@ async def _stream_resolved(
         # The client gets a generic line: the exception text can carry
         # provider URLs, SQL or file paths, and the log already has it.
         logger.error(f"Stream handler error for intent {intent}: {e}", exc_info=True)
+        context.setdefault(RUN_ERROR_CODE_KEY, failure_code(e))
         yield STREAM_ERROR_MESSAGE
 
 
@@ -347,6 +364,7 @@ async def stream_with_loop_controls(
 
             get_run_control().attach(manager)
             if resume:
+                resume_run_policy(manager.checkpoint.inputs)
                 # Bound around each step, never across a ``yield``: the consumer
                 # is another context, and what it is handed must not carry it.
                 run_principal = resumed_principal(
@@ -371,6 +389,7 @@ async def stream_with_loop_controls(
         if manager is not None:
             await _record_completion(manager, chunks, budget)
     except BudgetExceededError as exc:
+        context[RUN_ERROR_CODE_KEY] = BUDGET_EXCEEDED
         refusal = await handle_budget_exceeded(exc, intent, manager, run_id)
         yield refusal["response"]
     except (asyncio.CancelledError, GeneratorExit) as stop:
@@ -380,6 +399,7 @@ async def stream_with_loop_controls(
         if await handle_cancellation(
             intent, manager, run_id, may_absorb=isinstance(stop, asyncio.CancelledError)
         ):
+            context[RUN_ERROR_CODE_KEY] = RUN_FAILED
             yield CANCELLED_RESPONSE
         else:
             raise
@@ -407,13 +427,21 @@ async def stream_with_loop_controls(
         )
         yield str(exc)
     except Exception as exc:
+        code = context[RUN_ERROR_CODE_KEY] = failure_code(exc)
+        reason = f"{code}: {failure_text(exc)}"
         if manager is not None:
             try:
-                await asyncio.shield(manager.fail(str(exc)))
+                await asyncio.shield(manager.fail(reason))
             except Exception as cp_err:
                 logger.warning("stream_failure_not_recorded error=%s", cp_err)
-        publish_run_event(run_id, EventType.ERROR, {"error": str(exc)})
-        raise
+        publish_run_event(run_id, EventType.ERROR, {"error": reason})
+        if code != BUDGET_EXCEEDED:
+            raise
+        # A cap of the deployment or the tenant, not of the loop: a refusal the
+        # client can act on. The exception names the thresholds, so only the
+        # log and the run get it.
+        logger.warning("stream_budget_exceeded", extra={"reason": str(exc)})
+        yield BUDGET_RESPONSE
     finally:
         for stage in reversed(pipeline):
             await _close_quietly(stage)

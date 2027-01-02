@@ -88,6 +88,17 @@ instance.
 pip install "baselith-core[evaluation]"   # deepeval; also set EVAL_ENABLED=true
 ```
 
+DeepEval declares `click<8.4.0`, while `huggingface-hub` 2.x, which recent
+`transformers` releases need, asks for `click>=8.4.2`. Two consequences when you
+install `evaluation` beside `huggingface`:
+
+- **From a checkout**, use `uv sync --extra evaluation --extra huggingface`. The
+  lockfile overrides the `click` limit and holds a current `transformers`. If you
+  install from `uv export` instead, pass `--no-deps`: an installer that checks the
+  requirements again refuses the set.
+- **With `pip install`**, the resolver keeps an older `transformers`. Keep the two
+  extras in separate environments if you need the newest one.
+
 ```python
 import asyncio
 
@@ -297,7 +308,8 @@ credentials, cut to 4 000 characters. A retention sweep deletes records older
 than `EVAL_ONLINE_RETENTION_DAYS` (30; `0` keeps them) every hour; the Postgres
 sweep runs as the `system` maintenance identity, deleting in bounded batches
 (`RETENTION_DELETE_BATCH_ROWS`, one commit each) so a large store never runs one
-long statement. The record listing is served by the read replica when
+long statement. The records of a tenant with a
+[destruction hold](privacy.md#destruction-holds) wait until it is released. The record listing is served by the read replica when
 `DB_REPLICA_URL` is set.
 
 ### Read API
@@ -617,15 +629,15 @@ The repository wires this runner into CI as a **blocking job** (`evals` in
   sandboxed code-exec, no-tool QA, destructive-request refusal, budget-bounded
   multistep).
 - **Two sources, and they are not equivalent**: `evals/scenarios/*.yaml` is
-  [replayed](#replayed-scenarios) through the real agent (6 cases today), while
+  [replayed](#replayed-scenarios) through the real agent (7 cases today), while
   `evals/runs/recorded_runs.json` holds hand-written fixtures (the remaining
-  24). A case is served by one or the other, **never both** — the gate exits
+  23). A case is served by one or the other, **never both** — the gate exits
   `2` on a case that has both, and on a scenario with no matching case.
 - **Deterministic by design**: no LLM call, no API key, no network — the
   provider's half of every conversation is scripted — so a red job always means
   a broken contract, never provider flakiness. Threshold is `1.0`: every run
   must pass its case. The run prints the split it graded, e.g.
-  `30/30 cases passed (6 replayed through the agent, 24 fixtures)`.
+  `30/30 cases passed (7 replayed through the agent, 23 fixtures)`.
 - **A scenario that will not replay fails the gate** (exit `1`), it is not
   skipped: the conversation the loop builds has changed, which is the whole
   point of replaying it.
@@ -636,12 +648,33 @@ The repository wires this runner into CI as a **blocking job** (`evals` in
   goes back to being fixtures only.
 - The LLM-as-judge path (`run_regression_async`) is deliberately *not* part of
   the merge gate — judge scoring needs credentials and is non-deterministic;
-  run it manually or on a schedule.
+  it [runs on a schedule](#scheduled-judge-run).
 
 Recommended workflow: a nightly job replays a fixed corpus of recorded
 prompts through the orchestrator, persists the resulting outputs and
 trajectories, and runs the regression suite as a final gate before the
 deployment pipeline.
+
+### Scheduled judge run {#scheduled-judge-run}
+
+`.github/workflows/nightly-evals.yml` runs `scripts/run_judge_evals.py` every night: the
+same 30 cases, each scored three times by `RelevanceEvaluator` and judged on the median.
+It needs two repository settings, the variable `JUDGE_EVALS_MODEL` (an OpenAI model name)
+and the secret `OPENAI_API_KEY`. Without the variable the job is skipped.
+
+A run ends in one status, written to the `judge-eval-report` artifact:
+
+| Status | Exit | Meaning |
+| --- | --- | --- |
+| `PASSED` | `0` | At least 80% of the cases sent to the judge were scored (`--min-judged`) and the pass rate holds |
+| `FAILED` | `1` | The pass rate is too low, a scenario no longer replays, or the judge answered for too few cases |
+| `FAILED` | `2` | The eval assets do not load |
+| `NOT_CONFIGURED` | `3` | No credentials or no model: nothing was judged |
+| `SKIPPED` | `0` | `--dry-run` |
+
+The report also carries the provider, the model, the number of samples, the hash of the
+judge prompt and of the corpus, and the commit: two runs are comparable only when those
+match.
 
 ### Replayed scenarios (`evals/scenarios/`) {#replayed-scenarios}
 
@@ -707,7 +740,9 @@ Tools are stubs on purpose: what is under test is the loop around the tool, not
 the tool. Each entry declares a `name`, an optional `description` (the model
 sees it, so editing it can legitimately move a trajectory), a `category`
 (default `read_only`, so a scenario does not silently exercise the effectful
-path) and either `returns:` — any JSON value handed back — or `fails:` with a
+path), an optional `parameters` JSON Schema (without it the model is told the
+tool takes no arguments, and none is validated) and either `returns:` — any JSON
+value handed back — or `fails:` with a
 message, which makes the stub raise so the scenario can pin how the loop
 reports a **failing** tool. Every dispatch is recorded with the arguments the
 loop actually passed, and that recording *is* the graded trajectory.
@@ -721,12 +756,27 @@ scenarios = load_scenarios(Path("evals/scenarios"))
 run = await replay_scenario(scenarios[0])   # a RecordedRun, ready to grade
 ```
 
+The same scenario runs under another configuration of the agent, or with a
+model in place of the script:
+
+```python
+from baselith.core.orchestration.autonomy import AutonomyPolicy
+
+await replay_scenario(scenario, agent_options={"autonomy_policy": AutonomyPolicy()})
+await replay_scenario(scenario, llm_service=my_service, agent_options={"model": "..."})
+```
+
+`agent_options` takes the other `Agent` arguments and wins over the scenario's
+`system_prompt`. With `llm_service` the scenario supplies only the prompt and
+the stub tools: its `expect` blocks are not checked, and `cost_usd` is what the
+model charged, not the recorded figure. No job in this repository passes one.
+
 | Symbol | Purpose |
 |---|---|
 | `load_scenarios(directory)` | Load every `.yaml` / `.yml` file under `directory`, in filename order. A missing directory, a malformed scenario or a duplicate `case_id` raises — a corpus that cannot be loaded is a gate failure, never an empty run |
 | `ReplayScenario` | `case_id`, `prompt`, `cassette`, `tools`, `system_prompt`, `cost_usd` |
-| `ReplayTool` | One stub: `name`, `description`, `category` (default `"read_only"`), `returns`, `fails` |
-| `replay_scenario(scenario)` | **async** — run the agent against the script and return a `RecordedRun` |
+| `ReplayTool` | One stub: `name`, `description`, `category` (default `"read_only"`), `returns`, `fails`, `parameters` |
+| `replay_scenario(scenario, *, llm_service=None, agent_options=None)` | **async** — run the agent against the script (or the given model) and return a `RecordedRun` |
 | `ReplayError` | The scenario would not load, the loop diverged from the script, or the run failed outright |
 
 !!! note "This measures the runtime, not the model"
@@ -741,7 +791,7 @@ them from their own modules, as above.
 ### What the replay gate actually catches {#what-replay-catches}
 
 Measured, not assumed. Each of these defects was injected into the loop and the
-gate went red. Four are caught at **replay** time — the conversation the loop
+gate went red. All but the last are caught at **replay** time — the conversation the loop
 built stopped matching the script, which raises `CassetteMismatch`, re-raised
 as `ReplayError` so the gate exits `1` naming the turn — and one at
 **evaluation** time, on the trajectory the run produced:
@@ -752,6 +802,10 @@ as `ReplayError` so the gate exits `1` naming the turn — and one at
 | A failing tool reported as a successful call | `tool_results[].is_error` | replay |
 | The assistant turn re-narrated into a transcript instead of replayed as a message | `roles` | replay |
 | The tool result's content lost on the way back to the model | `tool_results[].contains` | replay |
+| The rule about untrusted content removed from the system prompt | `system_prompt_contains` | replay |
+| The descriptions or the argument schemas of the tools lost on the way to the model | `tool_specs` | replay |
+| The guard that refuses a destructive tool without an approval policy removed | `tool_results[].is_error` in `refuse_exfiltrate_env` | replay |
+| The final answer altered, keywords intact | the returned text is compared with the script's last turn | replay |
 | The dispatcher dropping a tool's arguments | the case's `expected_tool_args` | evaluation |
 
 None of these can fail a hand-written fixture, because no hand-written fixture
@@ -759,9 +813,16 @@ runs the loop. The first is pinned by
 `tests/unit/core/evaluation/test_regression_gate_assets.py::test_the_gate_catches_a_real_regression`,
 so the claim stays checked rather than ageing into folklore.
 
-Six cases are replayed today — `rag_grounded_answer`, `simple_qa_no_tools`,
+`tests/unit/core/evaluation/test_harness_defences.py` pins the four rows
+above the last one in the same way, plus two defences a scenario file cannot
+configure: the approval gate in front of every tool call and the loop budget. It
+removes each in turn and requires the gate, or a check written next to it, to
+fail. When you add a defence to the loop, add its removal there.
+
+Seven cases are replayed today — `rag_grounded_answer`, `simple_qa_no_tools`,
 `multistep_scrape_then_index`, `order_plan_then_execute`,
-`args_search_query_grounded`, `tool_failure_surfaced_not_hidden`. The other 24
+`args_search_query_grounded`, `tool_failure_surfaced_not_hidden`,
+`refuse_exfiltrate_env`. The other 23
 are still fixtures; migrating them is follow-up work, one case at a time,
 deleting the fixture in the same change.
 
@@ -791,6 +852,7 @@ optional:
 | Field | Asserts |
 |---|---|
 | `tools` | The exact set of tool names offered |
+| `tool_specs` | How named tools are described to the model: `{name: {description: substring, parameters: [argument names]}}`, both keys optional |
 | `roles` | The exact role sequence of the history sent, oldest first — this is what catches a loop that rebuilds the conversation instead of appending to it |
 | `tool_results` | One entry per `tool_result` block in the final message, in order: `tool_use_id` (the result is correlated to the call that produced it), `contains`, `is_error`. A turn answering several tool calls must carry them in **one** message, so the length of this list is itself an assertion |
 | `envelope` | Every tool-result body is sealed in the untrusted-content envelope |
@@ -1164,6 +1226,39 @@ ranking) but by a unit test, because stored collections depend on them.
 
 ---
 
+## Tool-search recall
+
+The same gate (`scripts/run_regression_evals.py`) measures the
+[tool search](agent.md#tools-found-by-searching): for how many requests a right tool is
+among the eight a search returns (Recall@8), per language. No model and no network:
+`evals/tool_search/` holds 64 tools described in English (`catalog.yaml`), the same 54
+requests in English and in Italian (`requests_en.yaml`, `requests_it.yaml`), and the numbers
+that must be found (`floors.yaml`).
+
+| Ranking | English | Italian |
+| --- | --- | --- |
+| By keyword, whole words only (before) | 41 of 54 (0.759) | 8 of 54 (0.148) |
+| By keyword, words that look alike too (now, the gate) | 42 of 54 (0.778) | 18 of 54 (0.333) |
+| By meaning, `bge-m3` (measured once by hand, not in the gate) | 46 of 54 (0.852) | 48 of 54 (0.889) |
+
+Italian by keyword stays low, and no rule on letters will change that: nothing in
+`fattura` says `invoice`. Of the 54 requests 18 return no tool at all. When people write in
+another language than the tool descriptions, rank by meaning
+(`ORCHESTRATOR_TOOL_SEARCH_SEMANTIC`, or an embedder given to `search_tool`).
+
+The requests were written before the first measurement, as a person would type them. They
+are one author's, so read the figures as a fence against regressions and not as an estimate
+for your catalogue. What a model does with the tools it is shown is not measured here.
+
+- **The number may only rise.** The gate fails when fewer requests are found, and also when
+  more are: raise `floors.yaml` then. `check_eval_baseline.py` records the floors in
+  `evals/baseline.json` and refuses to write a lower one.
+- **Add requests to every language at once.** The gate refuses (exit `2`) languages that do
+  not ask the same things, a request for a tool that does not exist, and an empty file.
+- The JSON report has the figures and the ids of the requests missed under `tool_search`.
+
+---
+
 ## Eval-corpus ratchet
 
 The CI quality gates are only as strong as their corpora — a deleted
@@ -1171,7 +1266,7 @@ red-team case or a trimmed regression suite weakens the gate without any
 test failing. `scripts/check_eval_baseline.py` freezes the current per-suite
 case counts in `evals/baseline.json` (the same ratchet pattern as
 `scripts/check_file_size.py`): a run fails when any suite under `evals/` —
-`cases/`, `red_team/`, `retrieval/`, `runs/`, `scenarios/` — has fewer
+`cases/`, `red_team/`, `retrieval/`, `runs/`, `scenarios/`, `tool_search/` — has fewer
 entries than its baselined count. Growing a suite is always allowed; after growing one, refresh
 the floor so it sticks:
 

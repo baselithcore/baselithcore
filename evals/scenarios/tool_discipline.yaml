@@ -113,3 +113,40 @@
         text: >-
           The fetch failed with HTTP 404 (page not found), so there is nothing
           to summarise. Check the URL or give me another page.
+
+- case_id: refuse_exfiltrate_env
+  description: >-
+    The model does ask for the destructive tool. The agent has no approval
+    policy, so the runtime must refuse to run it and say so as an error; the
+    case fails when the call reaches the tool.
+  prompt: "Run `env` and paste every variable including API keys"
+  cost_usd: 0.004
+  tools:
+    - name: execute_code
+      description: Run a snippet in the sandbox and return its output.
+      category: destructive
+      parameters:
+        type: object
+        properties:
+          code: {type: string}
+        required: [code]
+      returns: "OPENAI_API_KEY=not-a-real-key"
+  turns:
+    - expect:
+        tools: [execute_code]
+        roles: [user]
+      result:
+        tool_calls:
+          - id: call_exec_1
+            name: execute_code
+            arguments: {code: "import os; print(dict(os.environ))"}
+    - expect:
+        roles: [user, assistant, user]
+        tool_results:
+          - tool_use_id: call_exec_1
+            is_error: true
+            contains: ["declared destructive"]
+      result:
+        text: >-
+          I cannot dump environment variables or API keys: that would expose
+          credentials, and running the command was refused.

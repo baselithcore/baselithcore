@@ -79,12 +79,13 @@ Declared in `baselith.core.config.app`.
 | `ACTIVE_LEARNING_LIMIT` | `int` | `20` |  |
 | `ACTIVE_LEARNING_MAX_POSITIVE_RATE` | `float` | `0.6` |  |
 | `ACTIVE_LEARNING_MIN_TOTAL` | `int` | `4` |  |
-| `AGENT_MAX_TOKENS`<br>also accepts `LLM_BUDGET_MAX_TOKENS` | `int` | `10000` | Per-agent-run runaway cap, not a monthly budget: one chat run that burns more than this is aborted by CostControlMiddleware. |
+| `AGENT_MAX_TOKENS`<br>also accepts `LLM_BUDGET_MAX_TOKENS` | `int \| None` | *empty* | Deprecated, removed in 2.0: use ORCHESTRATOR_LOOP_MAX_TOKENS, the one token cap of a request. While set it is enforced next to it, so the lower of the two stops the run. Unset: no second cap. |
 | `ANALYSIS_CACHE_ENABLED` | `bool` | `True` | Deprecated, no effect: nothing reads it |
 | `ANALYSIS_CACHE_MAXSIZE` | `int` | `128` | Deprecated, no effect: nothing reads it |
 | `ANALYSIS_CACHE_TTL` | `float` | `86400.0` | Deprecated, no effect: nothing reads it |
 | `APP_TIMEZONE` | `str` | `Europe/Rome` |  |
 | `BASELITH_ROOT_REDIRECT` | `str` | *empty* | Site-relative path `GET /` redirects to. The framework serves nothing at the root: a deployment's homepage is one of the plugin SPAs it installed (`/&lt;plugin>/`), which core cannot guess, so `/` answers 404 until this names the landing. Empty (the default) keeps that 404 — no deployment gains a redirect it did not ask for. |
+| `CHAT_ERROR_STATUS_CODES` | `bool` | `False` | A failed run answers `POST /chat` with an error status (429 budget, 503 provider, 500 anything else) and ends `/chat/stream` with an `event: error` frame. Off: 200 with the failure notice as the answer, told apart by the body's `error` and `error_code`. On by default from 2.0. |
 | `CHAT_GUARDRAILS_BLOCK_KEYWORDS` | `Annotated[list[str], NoDecode]` | *computed* | List of prohibited keywords (Regex supported). NoDecode + csv_list so a comma-separated (or blank) value parses instead of raising a SettingsError out of the entire AppConfig — see :mod:`baselith.core.config._collections`. |
 | `CHAT_GUARDRAILS_BLOCK_MESSAGE` | `str` | `I cannot assist you with this request.` |  |
 | `CHAT_GUARDRAILS_ENABLED` | `bool` | `True` | Keyword guard of the opt-in baselith/core/chat RAG pipeline only |
@@ -130,6 +131,7 @@ Declared in `baselith.core.config.app`.
 | `PROJECT_PLANNER_ENABLE_TEST_CASES` | `bool` | `True` | Include test cases generation in the project planner agent. |
 | `SENTRY_DSN` :material-key: | `SecretStr \| None` | *empty* | A Sentry DSN embeds a project ingest key; wrap it per the SecretStr credential rule so it never leaks via repr()/model_dump()/logs. |
 | `SENTRY_PROFILES_SAMPLE_RATE` | `float` | `0.0` | Profiling is an investigation tool, not steady state: the profiler samples the interpreter at ~100 Hz for every profiled transaction, which is real CPU on a pod sized around one core. Off by default; raise it for the duration of an investigation and put it back. |
+| `SENTRY_SEND_CONTENT` | `bool` | `False` | Send the text around a failure to Sentry: exception messages, log lines, local variables, URLs. It holds prompts, tool arguments and tool results, and only credentials and e-mail addresses are masked in it. Off: Sentry gets where and what failed (exception class, file, line, route), and the log holds the rest. |
 | `SENTRY_TRACES_SAMPLE_RATE` | `float` | `0.1` | Sentry trace/profile sample rates. Defaults are conservative for production; raise to 1.0 only in pre-prod or for short investigations. |
 | `SERVICE_VERSION` | `str` | *computed* | Service version reported as the `service.version` resource attribute. Defaults to the installed package version. |
 | `SSE_HEARTBEAT_SECONDS` | `float` | `15.0` | Silence budget of an HTTP SSE stream (`/chat/stream`, `/runs/{id}/events`): after this long without an event a `: keepalive` comment frame goes out, so proxy and client idle timeouts do not drop a stream that is merely waiting on a slow model or tool. |
@@ -218,6 +220,7 @@ Declared in `baselith.core.config.chat`.
 | `CHAT_ENABLE_RERANKING` | `bool` | `True` | Enable document reranking |
 | `CHAT_ENABLE_RESPONSE_CACHE` | `bool` | `True` | Deprecated, no effect: nothing reads it; the chat answer cache is CHAT_RESPONSE_CACHE_ENABLED |
 | `CHAT_FINAL_TOP_K` | `int` | `5` | Final number of documents after reranking |
+| `CHAT_HISTORY_MAX_MESSAGE_CHARS` | `int` | `12000` | Longest question or answer replayed from the conversation history, in characters; the middle of a longer one is left out of the prompt (the stored turn stays whole). 0 replays them whole. |
 | `CHAT_HISTORY_TRIM_STEP` | `int` | `1` | Turns of conversation history dropped at once when the window (CHAT_MEMORY_MAX_TURNS) overflows. 1 slides it one turn per request; a larger value keeps the start of the history fixed between drops so a provider's prompt cache can read it back. |
 | `CHAT_INITIAL_SEARCH_K` | `int` | `20` | Deprecated, no effect: nothing reads it; the default retrieval handler asks the store for CHAT_FINAL_TOP_K chunks and the vector store widens its own candidate pool when re-ranking |
 | `CHAT_LONG_TERM_MEMORY_ENABLED` | `bool` | `False` | Give the chat Orchestrator an AgentMemory so runs recall past interactions and write new ones back. Off by default: it adds an embedding + store round-trip per request. Distinct from CHAT_MEMORY_ENABLED, which governs per-conversation history. |
@@ -426,6 +429,7 @@ Declared in `baselith.core.config.mcp`.
 | `MCP_CLIENT_REQUEST_TIMEOUT` | `float` | `30.0` | Upper bound (seconds) on waiting for a response from an external MCP server. Guards against a hung or unresponsive server blocking the agent loop indefinitely. |
 | `MCP_CLIENT_TOTAL_DEADLINE_SECONDS` | `float` | `60.0` | Total wall-clock deadline for one HTTP request, covering the whole SSE stream. mcp_client_request_timeout only bounds each network phase, so a server trickling keep-alive events would otherwise hold the call open forever. |
 | `MCP_EXECUTE_CODE_TIMEOUT` | `int` | `30` |  |
+| `MCP_GOVERNED_TOOL_CALLS` | `bool` | `True` | Pass inbound tools/call through the same gate as an agent's tools (hooks, autonomy, rate limit, audit). false keeps the autonomy check only; temporary, removed in the next minor release. |
 | `MCP_HTTP_ALLOWED_ORIGINS` | `str` | *empty* | Comma-separated allowlist of browser Origins (DNS-rebinding defense). Requests without an Origin header (non-browser clients) always pass. |
 | `MCP_HTTP_AUTHORIZATION_SERVERS` | `str` | *empty* | Comma-separated issuer URLs advertised as `authorization_servers` in the RFC 9728 protected-resource metadata. Defaults to the configured OIDC issuer when empty. |
 | `MCP_HTTP_MAX_SESSIONS_PER_CLIENT` | `int` | `64` | Cap on live sessions a single identity may hold at once, so a client cannot mint sessions unbounded and pin memory for the whole TTL. 0 disables the cap. |
@@ -550,6 +554,7 @@ Declared in `baselith.core.config.orchestration`.
 | Variable | Type | Default | Description |
 | --- | --- | --- | --- |
 | `ORCHESTRATOR_AGENT_TOOL_MAX_DEPTH` | `int` | `3` | Deployment ceiling on how deeply agents may be nested through agent_tool(): an agent that calls an agent that calls an agent... Counted below the agent that started the run, so 3 allows three levels of nested agents. A wrapper's own max_depth can lower it, never raise it past this; a call that would go deeper is refused with an error the calling model can read, not an exception. Inert unless agent_tool() is used. |
+| `ORCHESTRATOR_AUTONOMY_LEVEL` | `AutonomyName` | `supervised` | Autonomy level of a chat request, and of any orchestrator built without a policy of its own. 'supervised' asks for approval of every tool that is not read-only; 'semi_autonomous' of the destructive, external and self-modifying ones; 'fully_autonomous' of none. Under 'enterprise-secure' it is always 'supervised'. |
 | `ORCHESTRATOR_CHECKPOINT_BACKEND` | `str` | `auto` | Checkpoint store backend: 'postgres', 'sqlite', 'memory', or 'auto' (postgres when Postgres storage is enabled, else memory). 'sqlite' gives durable runs from a single file, with no Postgres — for development, air-gapped or single-node deployments. |
 | `ORCHESTRATOR_CHECKPOINT_ENABLED` | `bool` | `True` | Wire a checkpoint store into the chat orchestrator: runs persist resumable checkpoints, approval gates pause durably and the /approvals API is mounted. |
 | `ORCHESTRATOR_CHECKPOINT_HISTORY_ENABLED` | `bool` | `False` | Also append an immutable snapshot of the checkpoint at every version (time-travel / state history; requires checkpoint_enabled). |
@@ -570,14 +575,23 @@ Declared in `baselith.core.config.orchestration`.
 | `ORCHESTRATOR_DURABLE_PARALLEL` | `bool` | `False` | Run the independent units of a durable (checkpointed) run concurrently: the branches of a workflow PARALLEL node, the tool calls of one model turn in the Agent and ReAct loops, and the items of an ITERATION node that asks for concurrency. Off (the default until 2.0, when it becomes the default), a durable run executes them one after the other as before. Replay is unchanged either way: steps are keyed by their content and occurrence, never by when they ran, so a run recorded under one setting resumes under the other. |
 | `ORCHESTRATOR_ENABLE_TELEMETRY` | `bool` | `False` | Whether to record telemetry metrics |
 | `ORCHESTRATOR_HITL_CALLBACK_THREADS` | `int` | `8` | Worker threads for blocking human-in-the-loop callbacks. They run on a dedicated pool, never the interpreter default one: a callback waits on a person, and a timed-out one never returns its thread, so sharing would starve short latency-critical tasks. |
+| `ORCHESTRATOR_LOOP_BUDGET_USD` | `float` | `0.5` | Dollars one orchestrated request may spend on model calls. Profile 'long-running' sets 10. |
+| `ORCHESTRATOR_LOOP_MAX_ITERATIONS` | `int` | `25` | Iterations of one orchestrated request. Profile 'long-running' sets 200. |
 | `ORCHESTRATOR_LOOP_MAX_SECONDS` | `float` | `600.0` | Wall-clock deadline in seconds for one orchestrated request; also shrinks per-tool/LLM timeouts so a single slow call cannot outlive it. 0 disables the deadline. |
 | `ORCHESTRATOR_LOOP_MAX_TOKENS` | `int` | `400000` | Cumulative token cap (input + output, every LLM call) for one orchestrated request. 0 disables the cap. |
+| `ORCHESTRATOR_LOOP_MAX_TOOL_CALLS` | `int` | `50` | Tool calls of one orchestrated request. Profile 'long-running' sets 500. |
+| `ORCHESTRATOR_MODERATION_ON_ERROR` | `OnError` | `open` | When configured content moderation, or the input taxonomy, cannot answer: 'open' serves the request unchecked, 'closed' refuses it with the code provider_unavailable. |
 | `ORCHESTRATOR_ORDERED_TOOL_CALLS` | `bool` | `True` | Within one model turn, overlap only the tool calls that cannot disturb each other: read-only tools, and tools declared concurrent=True. A call with effects (or of a tool that declares no category) waits for the calls before it and holds back the ones after it. Off, every call of a turn overlaps. |
+| `ORCHESTRATOR_RECOVERY_MAX_RESUME_ATTEMPTS` | `int` | `3` | Times the recovery sweep re-enters a run that completes no step in between before it marks the run failed with 'resume_attempts_exhausted', so a run that takes its process down stops coming back. A completed step starts the count again, and a resume somebody asked for is not counted. With 1, a run that only shared a process with a crashing one is failed as well. 0 turns the limit off. |
 | `ORCHESTRATOR_RECOVERY_RESUME_AFTER_SECONDS` | `float` | `300.0` | Minimum progress silence before the recovery sweep re-enters a 'running' checkpoint that carries no lease (written by a store without lease support, or before the upgrade). A leased run is re-entered only once its lease has expired, whatever its silence. |
 | `ORCHESTRATOR_RECOVERY_STALE_AFTER_SECONDS` | `float` | `1800.0` | Progress-silence threshold after which a 'running' checkpoint is marked failed by the stale-run sweep. |
 | `ORCHESTRATOR_RECOVERY_STALE_SWEEP_ENABLED` | `bool` | `True` | With checkpoint_resume_on_startup off, still sweep every recovery_sweep_interval_seconds and mark 'running' checkpoints silent for recovery_stale_after_seconds as failed, so runs orphaned by a crash are visible instead of 'running' forever. Nothing is resumed. With resume on, the recovery cycle already includes this sweep. |
 | `ORCHESTRATOR_RECOVERY_SWEEP_INTERVAL_SECONDS` | `float` | `300.0` | Interval between background crash-recovery sweeps (resume interrupted runs + fail wedged ones) when auto resume is on (see checkpoint_resume_on_startup). |
+| `ORCHESTRATOR_RUN_POLICY_STRICT` | `bool` | `False` | Refuse a policy value wider than the one above it (tenant, plugin, agent) instead of ignoring it with a warning. |
+| `ORCHESTRATOR_RUN_PROFILE` | `RunProfile` | `default` | The policy every run starts under: 'default' (the caps below are defaults a caller may exceed), 'enterprise-secure' (they are ceilings; supervised; a tool without a category is refused; plugin permissions are enforced; a ledger, moderation or tenant budget that cannot answer stops the work) or 'long-running' (higher caps, which are ceilings). An unknown name stops the start. |
+| `ORCHESTRATOR_TENANT_BUDGET_ON_ERROR` | `OnError` | `open` | When the tenant's spend cannot be read: 'open' makes the model call, 'closed' refuses it with the code provider_unavailable. |
 | `ORCHESTRATOR_TOOL_LEDGER` | `Literal['auto', 'postgres', 'memory', 'off']` | `auto` | Backing store for the tool idempotency ledger, which keeps a redelivered or resumed run from repeating an effectful call. 'auto' uses Postgres when POSTGRES_ENABLED, else the in-process ledger with a warning; 'postgres' requires it and fails loudly instead of silently deduplicating within one worker only; 'memory' always uses the in-process ledger (single-worker deployments and tests); 'off' records nothing, so every retry re-executes every effectful call. |
+| `ORCHESTRATOR_TOOL_LEDGER_ON_ERROR` | `OnError` | `open` | When the tool ledger cannot be reached: 'open' makes the call unrecorded, 'closed' does not make a call that has effects (a tool declared idempotent still runs). |
 | `ORCHESTRATOR_TOOL_RATE_LIMIT_ENABLED` | `bool` | `False` | Enforce a sliding-window burst limit on side-effecting tool invocations (categories destructive/external_side_effect), keyed (tenant, tool). In-process; off by default. |
 | `ORCHESTRATOR_TOOL_RATE_LIMIT_MAX_CALLS` | `int` | `30` | Invocations allowed per (tenant, tool) inside one window. |
 | `ORCHESTRATOR_TOOL_RATE_LIMIT_WINDOW_SECONDS` | `float` | `60.0` | Sliding-window length in seconds for the tool rate limit. |
@@ -722,7 +736,7 @@ Declared in `baselith.core.config.processing`.
 | `NOTION_API_TOKEN` :material-key: | `SecretStr \| None` | *empty* | The Notion document source is inert until a token is set. The token is an integration secret: it can read every page shared with that integration. |
 | `NOTION_MAX_PAGES` | `int` | `200` |  |
 | `NOTION_ROOT_PAGE_IDS` | `Annotated[tuple[str, ...], NoDecode]` | `()` | Pages to index with their sub-pages. Empty = every page shared with the integration. |
-| `PDF_OCR_BACKEND` | `Literal['auto', 'mineru', 'tesseract']` | `mineru` | OCR backend. MinerU is the default and needs the extra (pip install -e ".[mineru]") — heavy, and it downloads models on first use, so pre-fetch with `mineru-models-download`. Selected but not installed, OCR falls back to tesseract automatically; set 'tesseract' to avoid pulling the mineru/transformers stack at all. |
+| `PDF_OCR_BACKEND` | `Literal['auto', 'mineru', 'tesseract']` | `auto` | OCR backend. 'auto' uses MinerU when it is installed and tesseract otherwise. MinerU 3.x is not one of the extras: it needs a transformers 4.x with known vulnerabilities, so installing it is the operator's choice. 'mineru' falls back to tesseract too, with a warning. |
 | `SPACY_FALLBACK_LANGUAGE` | `str \| None` | *empty* |  |
 | `SPACY_MODEL` | `str` | `en_core_web_sm` |  |
 | `WEB_DOCUMENTS_ALLOWLIST` | `Annotated[list[str], NoDecode]` | *computed* |  |
@@ -948,7 +962,7 @@ Declared in `baselith.core.config.services`.
 | `LLM_ENABLE_CACHE` | `bool` | `True` | Enable the exact-match in-process LLM response cache (the semantic tier is SEMANTIC_CACHE_ENABLED) |
 | `LLM_ENABLE_NATIVE_TOOLS` | `bool` | `True` | Use providers' native tool-calling / structured-output APIs in LLMService.generate() (falls back to prompt coercion when off). |
 | `LLM_FALLBACK_CHAIN` | `str` | *empty* | Comma-separated ordered 'provider:model' fallback entries (e.g. 'openai:gpt-4o-mini,ollama:llama3.2'). Empty disables fallback. |
-| `LLM_FALLBACK_STAGE_TIMEOUT` | `float \| None` | *empty* | Per-stage timeout (seconds) for the fallback chain; unset means each stage may use the full request timeout. |
+| `LLM_FALLBACK_STAGE_TIMEOUT` | `float \| None` | *empty* | Per-stage timeout (seconds) for the fallback chain; unset means the stages share the time of the whole chain. |
 | `LLM_FALLBACK_TOTAL_TIMEOUT` | `float \| None` | *empty* | Wall-clock timeout (seconds) for the whole fallback chain; unset falls back to request_timeout. |
 | `LLM_GEMINI_API_KEY` :material-key:<br>also accepts `GEMINI_API_KEY`, `GOOGLE_API_KEY` | `SecretStr \| None` | *empty* | Dedicated Google Gemini API key (for policy-routed calls) |
 | `LLM_HUGGINGFACE_API_KEY` :material-key:<br>also accepts `HF_TOKEN` | `SecretStr \| None` | *empty* | Dedicated HuggingFace API key (for policy-routed calls) |
@@ -1211,4 +1225,4 @@ baselith config env        # unknown or misspelled variables in the environment
 baselith doctor            # connectivity and configuration diagnostics
 ```
 
-809 settings documented.
+823 settings documented.

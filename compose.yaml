@@ -38,6 +38,9 @@ services:
     environment:
       - HOST=0.0.0.0
       - PORT=8000
+      # Run events, cancels and emergency stops cross between api and worker over
+      # the cache Redis. Same value on both; "" in the shell or .env turns it off.
+      - BASELITH_RUN_EVENTS_BRIDGE=${BASELITH_RUN_EVENTS_BRIDGE-redis}
     volumes:
       - ./documents:/app/documents:ro
       - ./data:/app/data
@@ -81,7 +84,9 @@ services:
       resources:
         limits:
           cpus: '1.0'
-          memory: 1G
+          # Reading a PDF loads Docling's models: 2.4G at its peak, 2.8G with the
+          # local embedder beside it. At 1G the kernel killed the container.
+          memory: 4G
 
   # === Background Worker ===
   worker:
@@ -92,6 +97,9 @@ services:
     stop_grace_period: 120s
     command: python -m baselith.core.task_queue.worker
     env_file: configs/.env.production
+    environment:
+      # As on `api`: without it a run in this process cannot be cancelled.
+      - BASELITH_RUN_EVENTS_BRIDGE=${BASELITH_RUN_EVENTS_BRIDGE-redis}
     volumes:
       - ./documents:/app/documents:ro
       - ./data:/app/data
@@ -122,7 +130,8 @@ services:
       resources:
         limits:
           cpus: '0.8'
-          memory: 1G
+          # Same peak as `api`: a queued ingestion job reads PDFs too.
+          memory: 4G
 
   # === PostgreSQL ===
   postgres:
@@ -209,7 +218,11 @@ services:
       resources:
         limits:
           cpus: '0.5'
-          memory: 512M
+          # Twice maxmemory. Redis counts only its data against maxmemory; the
+          # graph module, client buffers and the pages copied while the AOF is
+          # rewritten come on top. With the two equal, a full Redis was killed
+          # by the kernel instead of evicting.
+          memory: 1G
 
   # === Qdrant (Vector Store) ===
   qdrant:

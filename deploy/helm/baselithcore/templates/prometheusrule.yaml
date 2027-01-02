@@ -100,14 +100,17 @@ spec:
         # 5xx at all the selector matches no series, and in PromQL an empty
         # vector divided by anything is still empty — the rule would evaluate to
         # nothing rather than to zero, which is indistinguishable from "not
-        # firing" and hides a broken rule. `clamp_min(..., 1)` keeps an idle
-        # deployment from dividing by zero into NaN, which compares false and
-        # would silently switch the alert off exactly while traffic is low.
+        # firing" and hides a broken rule. `clamp_min(..., 1e-9)` only turns an
+        # idle deployment's 0/0 into 0; a floor of 1 is one request per second,
+        # and below that traffic it would shrink every ratio under the threshold.
+        #
+        # One 5xx does not fire this however quiet the deployment is: it leaves
+        # the 5m window before the 10m of `for` are over. Keep `for` the longer.
         - alert: BaselithcoreHttpErrorRatio
           expr: |-
             (
               (sum(rate(http_requests_total{namespace="{{ $ns }}",status=~"5.."}[5m])) or vector(0))
-              / clamp_min(sum(rate(http_requests_total{namespace="{{ $ns }}"}[5m])), 1)
+              / clamp_min(sum(rate(http_requests_total{namespace="{{ $ns }}"}[5m])), 1e-9)
             ) > {{ $t.httpErrorRatio }}
           for: 10m
           labels:
@@ -142,13 +145,18 @@ spec:
         # probes pull the other way — fast, frequent, and they would mask a real
         # regression by dilution — but excluding them too would leave some
         # deployments with almost no denominator, so they stay in.
+        #
+        # Slow over all, not `1 - fast / all`, which reads 1 when there is no
+        # traffic. As above, `for` outlasts the window, so one slow request on a
+        # quiet deployment does not fire it.
         - alert: BaselithcoreHttpLatencyHigh
           expr: |-
             (
-              1 - (
-                (sum(rate(http_request_duration_seconds_bucket{namespace="{{ $ns }}",le="1.0",route!~"/chat/stream|/v1/chat/stream|(/v1)?(/agent)?/runs/.*/events|/mcp"}[10m])) or vector(0))
-                / clamp_min(sum(rate(http_request_duration_seconds_count{namespace="{{ $ns }}",route!~"/chat/stream|/v1/chat/stream|(/v1)?(/agent)?/runs/.*/events|/mcp"}[10m])), 1)
+              (
+                sum(rate(http_request_duration_seconds_count{namespace="{{ $ns }}",route!~"/chat/stream|/v1/chat/stream|(/v1)?(/agent)?/runs/.*/events|/mcp"}[10m]))
+                - (sum(rate(http_request_duration_seconds_bucket{namespace="{{ $ns }}",le="1.0",route!~"/chat/stream|/v1/chat/stream|(/v1)?(/agent)?/runs/.*/events|/mcp"}[10m])) or vector(0))
               )
+              / clamp_min(sum(rate(http_request_duration_seconds_count{namespace="{{ $ns }}",route!~"/chat/stream|/v1/chat/stream|(/v1)?(/agent)?/runs/.*/events|/mcp"}[10m])), 1e-9)
             ) > {{ $t.httpSlowRatio }}
           for: 15m
           labels:
@@ -175,9 +183,7 @@ spec:
         #
         # The denominator contains the numerator, so the ratio stays within
         # [0, 1]; `clamp_min(..., 1e-9)` only turns an idle deployment's 0/0
-        # into 0. A floor of 1 (the HTTP alerts' idiom) would be wrong here:
-        # it is 1 call per second, and on a deployment making fewer LLM calls
-        # than that it would shrink every ratio below the threshold.
+        # into 0, as in the HTTP alerts.
         - alert: BaselithcoreLlmErrorRatio
           expr: |-
             (

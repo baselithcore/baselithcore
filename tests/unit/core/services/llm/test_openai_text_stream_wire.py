@@ -381,12 +381,13 @@ class TestFailures:
         provider = server.provider(kind)
         seen: list[str] = []
 
-        with pytest.raises(LLMProviderError, match="engine overloaded") as caught:
+        with pytest.raises(LLMProviderError) as caught:
             async for text, _ in provider.generate_stream("hi", "m", **_live(kind)):
                 seen.append(text)
 
         assert seen == ["a", "b"]  # delivered before the failure, never after
         assert f"{provider.provider_label} streaming error" in str(caught.value)
+        assert "engine overloaded" not in str(caught.value)
         assert server.body.closed
         breaker = "vllm_provider" if kind == "vllm" else "openai_provider"
         assert get_circuit_breaker(breaker)._stats.failures == 1

@@ -128,7 +128,13 @@ class PluginTaskNursery:
                 f"plugin '{plugin_name}' is shutting down; refusing new background task"
             )
         task_name = name or f"plugin:{plugin_name}:{next(self._counter)}"
-        task = asyncio.create_task(coro, name=task_name)
+        # A task copies the context it is created in. The registry may be asked
+        # to spawn from anywhere, so the owner is bound here: its background work
+        # is held to the permissions it declared, like its routes are.
+        from baselith.core.context import plugin_scope
+
+        with plugin_scope(plugin_name):
+            task = asyncio.create_task(coro, name=task_name)
         owned = self._tasks.setdefault(plugin_name, set())
         owned.add(task)
         task.add_done_callback(lambda done: self._reap(plugin_name, done))

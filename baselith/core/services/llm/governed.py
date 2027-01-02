@@ -25,6 +25,12 @@ availability. The consuming plugin is responsible for one more check: if
 :attr:`GovernedClientConfig.provider` is one its bundled SDK cannot reach
 (e.g. an OpenAI/Ollama-only sub-app pinned to ``anthropic``), it should ignore
 the governed config and fall back to its own default rather than fail.
+
+A pin marked ``strict`` is the exception to both: it says where the plugin's data
+may go. An unusable one raises
+:class:`~baselith.core.services.llm.exceptions.PinnedProviderUnavailableError`, and
+a plugin whose SDK cannot reach :attr:`GovernedClientConfig.provider` must refuse
+the call when :attr:`GovernedClientConfig.strict` is set.
 """
 
 from __future__ import annotations
@@ -35,8 +41,14 @@ from pydantic import SecretStr
 
 from baselith.core.config import get_llm_config
 from baselith.core.observability.logging import get_logger
+from baselith.core.services.llm.exceptions import PinnedProviderUnavailableError
 from baselith.core.services.llm.policy import resolve_plugin_llm_policy
-from baselith.core.services.llm.runtime import api_base_for, api_key_for
+from baselith.core.services.llm.runtime import (
+    api_base_for,
+    api_key_for,
+    refused,
+    require_servable,
+)
 
 logger = get_logger(__name__)
 
@@ -68,12 +80,15 @@ class GovernedClientConfig:
             (e.g. an OpenAI-compatible client talking to Ollama appends
             ``/v1``). It is never the default provider's URL carried across a
             provider switch — that would aim the client at the wrong server.
+        strict: The pin may not be ignored: a plugin that cannot reach
+            ``provider`` refuses the call instead of using its own default.
     """
 
     provider: str
     model: str | None
     api_key: SecretStr | None
     api_base: str | None
+    strict: bool = False
 
     def key(self) -> str | None:
         """The raw API key string for handing to an SDK, or ``None``."""
@@ -137,7 +152,7 @@ def resolve_governed_client_config(
 
     ``None`` means the plugin is unpinned (or the pin is unusable) and should
     keep its own configured defaults — behaviour identical to a deployment with
-    no LLM policies. Never raises: any failure degrades to ``None``.
+    no LLM policies. A failure degrades to ``None`` too, unless the pin is strict.
 
     Args:
         plugin_name: The plugin's registry name (its ``manifest.yaml`` ``name``),
@@ -151,11 +166,17 @@ def resolve_governed_client_config(
     Returns:
         The governed routing to point the plugin's own SDK client at, or
         ``None`` to keep the plugin's defaults.
+
+    Raises:
+        PinnedProviderUnavailableError: The pin is strict and unusable.
     """
+    policy = None
     try:
         policy = resolve_plugin_llm_policy(plugin_name, scope)
         if policy is None:
             return None
+        if policy.strict:
+            require_servable(policy)
         config = get_llm_config()
         provider = policy.provider or config.provider
         # Cross-provider pin without a model: the default model belongs to the
@@ -182,8 +203,13 @@ def resolve_governed_client_config(
             # Per-provider, never the default provider's URL — see
             # ``baselith.core.services.llm.runtime.api_base_for``.
             api_base=api_base,
+            strict=policy.strict,
         )
-    except Exception:
+    except PinnedProviderUnavailableError:
+        raise
+    except Exception as exc:
+        if policy is not None and policy.strict:
+            raise refused(policy, type(exc).__name__) from exc
         logger.warning(
             "Governed LLM config resolution failed for plugin %r — falling back "
             "to the plugin's own defaults",

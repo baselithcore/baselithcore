@@ -17,7 +17,7 @@ import hmac
 import json
 import secrets
 import uuid
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from baselith.core.mcp.errors import InvalidParams
 from baselith.core.mcp.mrtr import (
@@ -29,14 +29,18 @@ from baselith.core.mcp.mrtr import (
 )
 from baselith.core.mcp.pagination import page_registry, with_cursor
 from baselith.core.mcp.task_handlers import TaskHandlerMixin
+from baselith.core.mcp.tool_governance import ToolGovernanceMixin
+from baselith.core.mcp.tool_results import ToolResultMixin
 from baselith.core.observability.logging import get_logger
+
+if TYPE_CHECKING:
+    from baselith.core.orchestration.governed_call import ToolCallRecord
 
 logger = get_logger(__name__)
 
 # Applied when the config object does not declare the setting (partial test
-# doubles): the production defaults, never "no limit".
+# doubles): the production default, never "no limit".
 DEFAULT_TOOL_CALL_TIMEOUT_SECONDS = 60.0
-DEFAULT_MAX_TOOL_RESULT_BYTES = 1024 * 1024
 
 
 class _DeadlineExceeded(Exception):
@@ -118,13 +122,14 @@ def _tool_annotations(category: str) -> dict[str, Any]:
     }
 
 
-class ToolHandlerMixin(RoundTripMixin, TaskHandlerMixin):
+class ToolHandlerMixin(
+    ToolGovernanceMixin, ToolResultMixin, RoundTripMixin, TaskHandlerMixin
+):
     """Mixin serving the tools primitive."""
 
     info: Any
     config: Any
     _tools: dict[str, Any]
-    _autonomy_policy: Any
     _state_sealer: Any
 
     async def _handle_list_tools(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -155,6 +160,11 @@ class ToolHandlerMixin(RoundTripMixin, TaskHandlerMixin):
 
     async def _handle_call_tool(self, params: dict[str, Any]) -> dict[str, Any]:
         """Handle tools/call request."""
+        with self._inbound_run():
+            return await self._call_requested_tool(params)
+
+    async def _call_requested_tool(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Validate, gate and run what a tools/call names."""
         tool_name = params.get("name", "")
         arguments = params.get("arguments", {})
 
@@ -196,24 +206,10 @@ class ToolHandlerMixin(RoundTripMixin, TaskHandlerMixin):
                     f"Invalid arguments for tool {tool_name}: {exc.message}"
                 )
 
-        # Autonomy gate — fail-closed: MCP transports carry no human-approval
-        # channel, so categories requiring approval at the active level are
-        # rejected outright instead of executing unsupervised.
-        policy = getattr(self, "_autonomy_policy", None)
-        if policy is not None:
-            category = getattr(tool, "category", "read_only")
-            if policy.requires_approval(category):
-                logger.warning(
-                    "mcp_tool_blocked_by_autonomy_policy",
-                    tool_name=tool_name,
-                    category=category,
-                    level=policy.level.name,
-                )
-                raise PermissionError(
-                    f"Tool '{tool_name}' (category={category}) requires human "
-                    f"approval at autonomy level {policy.level.name}; MCP "
-                    "transport has no approval channel."
-                )
+        # Before a task is created: a refused call has no handle to poll. MCP
+        # transports carry no human-approval channel, so a category that needs
+        # approval is refused outright instead of executing unsupervised.
+        record, run_arguments = await self._gate_tool_call(tool, arguments)
 
         # Names and counts, never values: the arguments are caller data, and
         # this line leaves the process (see ``arguments_digest``).
@@ -227,35 +223,63 @@ class ToolHandlerMixin(RoundTripMixin, TaskHandlerMixin):
         if tool.long_running and self.client_wants_tasks():
             # The client asked to be handed a durable handle rather than have
             # its connection held open for the duration.
-            return await self._run_as_task(
-                self._task_runner(tool, arguments),
-                ttl_ms=getattr(self.config, "mcp_task_ttl_ms", 3_600_000),
-                poll_interval_ms=getattr(
-                    self.config, "mcp_task_poll_interval_ms", 1000
-                ),
-            )
+            try:
+                return await self._run_as_task(
+                    self._task_runner(tool, arguments, (record, run_arguments)),
+                    ttl_ms=getattr(self.config, "mcp_task_ttl_ms", 3_600_000),
+                    poll_interval_ms=getattr(
+                        self.config, "mcp_task_poll_interval_ms", 1000
+                    ),
+                )
+            except Exception as exc:
+                record.abandon(f"no task was started: {type(exc).__name__}")
+                raise
 
-        # Failures raised *by the tool* belong in the result, not in a JSON-RPC
-        # error: the model needs to see them to retry or route around them.
         tokens = self._enter_round_trip(params, "tools/call")
         try:
-            result = await self._run_handler(tool, arguments)
+            return await self._call_tool(tool, run_arguments, record)
         except InputRequired as exc:
             try:
                 return self._input_required(exc, "tools/call")
             except LegacyInputUnsupported as legacy:
                 # The revision the client speaks has no way to carry the ask.
                 return self._tool_execution_error(str(legacy))
-        except _DeadlineExceeded:
-            return self._timeout_error(tool_name)
-        except _ToolRaisedTimeout as exc:
-            return self._opaque_failure(tool_name, exc.original)
-        except Exception as exc:
-            return self._opaque_failure(tool_name, exc)
         finally:
             self._exit_round_trip(tokens)
 
-        return self._format_tool_result(tool, result)
+    async def _call_tool(
+        self, tool: Any, arguments: dict[str, Any], record: ToolCallRecord
+    ) -> dict[str, Any]:
+        """Run a gated call; its failures become an execution error result.
+
+        Failures raised *by the tool* belong in the result, not in a JSON-RPC
+        error: the model needs to see them to retry or route around them.
+
+        Raises:
+            InputRequired: The handler needs the client to supply something.
+        """
+        from baselith.core.orchestration.governed_call import note_outcome
+
+        response: dict[str, Any] = {}
+
+        async def call() -> Any:
+            result = await self._run_handler(tool, arguments)
+            response.update(self._format_tool_result(tool, result))
+            if response["isError"]:
+                note_outcome(False, "failed")
+            return result
+
+        try:
+            await record.run(call, post=True)
+        except InputRequired:
+            raise
+        except _DeadlineExceeded as exc:
+            return self._timeout_error(tool, exc)
+        except _ToolRaisedTimeout as exc:
+            return self._opaque_failure(tool, exc.original)
+        except Exception as exc:
+            return self._opaque_failure(tool, exc)
+        return response
 
     async def _run_handler(self, tool: Any, arguments: dict[str, Any]) -> Any:
         """Invoke a tool handler under the server-side deadline.
@@ -292,7 +316,7 @@ class ToolHandlerMixin(RoundTripMixin, TaskHandlerMixin):
         except TimeoutError as exc:
             raise _ToolRaisedTimeout(exc) from exc
 
-    def _timeout_error(self, tool_name: str) -> dict[str, Any]:
+    def _timeout_error(self, tool: Any, exc: _DeadlineExceeded) -> dict[str, Any]:
         """A deadline breach, reported as an execution error the model can act on."""
         timeout = getattr(
             self.config,
@@ -300,13 +324,14 @@ class ToolHandlerMixin(RoundTripMixin, TaskHandlerMixin):
             DEFAULT_TOOL_CALL_TIMEOUT_SECONDS,
         )
         logger.warning(
-            "mcp_tool_call_timed_out", tool_name=tool_name, timeout_seconds=timeout
+            "mcp_tool_call_timed_out", tool_name=tool.name, timeout_seconds=timeout
         )
         return self._tool_execution_error(
-            f"Tool '{tool_name}' timed out after {timeout}s and was cancelled."
+            f"Tool '{tool.name}' timed out after {timeout}s and was cancelled."
+            f"{self._unknown_note(tool, exc)}"
         )
 
-    def _opaque_failure(self, tool_name: str, exc: Exception) -> dict[str, Any]:
+    def _opaque_failure(self, tool: Any, exc: Exception) -> dict[str, Any]:
         """Report a handler exception without handing its text to the model.
 
         An exception message names DSNs, filesystem paths and driver
@@ -317,166 +342,40 @@ class ToolHandlerMixin(RoundTripMixin, TaskHandlerMixin):
         correlation_id = uuid.uuid4().hex[:12]
         logger.warning(
             "mcp_tool_execution_failed",
-            tool_name=tool_name,
+            tool_name=tool.name,
             correlation_id=correlation_id,
             error_type=type(exc).__name__,
             error=str(exc),
         )
         return self._tool_execution_error(
-            f"Tool '{tool_name}' failed. Error id: {correlation_id}"
+            f"Tool '{tool.name}' failed. Error id: {correlation_id}"
+            f"{self._unknown_note(tool, exc)}"
         )
 
-    def _task_runner(self, tool: Any, arguments: dict[str, Any]) -> Any:
+    def _task_runner(
+        self,
+        tool: Any,
+        arguments: dict[str, Any],
+        gated: tuple[ToolCallRecord, dict[str, Any]] | None = None,
+    ) -> Any:
         """Build the coroutine a task drives, answers injected on each round.
 
         The answers arrive through ``tasks/update`` rather than a retried
         request, so they are bound here instead of by ``_enter_round_trip``.
+        ``gated`` is what the request's own gate returned, for the first round; a
+        later one runs the handler again, so it passes the gate again, as a
+        retried request would.
         """
+        first = [gated] if gated is not None else []
 
         async def run(answers: dict[str, Any]) -> dict[str, Any]:
+            record, run_arguments = (
+                first.pop() if first else await self._gate_tool_call(tool, arguments)
+            )
             tokens = (input_responses.set(answers), request_state.set(None))
             try:
-                result = await self._run_handler(tool, arguments)
-            except InputRequired:
-                raise
-            except _DeadlineExceeded:
-                return self._timeout_error(tool.name)
-            except _ToolRaisedTimeout as exc:
-                return self._opaque_failure(tool.name, exc.original)
-            except Exception as exc:
-                return self._opaque_failure(tool.name, exc)
+                return await self._call_tool(tool, run_arguments, record)
             finally:
                 self._exit_round_trip(tokens)
-            return self._format_tool_result(tool, result)
 
         return run
-
-    def _format_tool_result(self, tool: Any, result: Any) -> dict[str, Any]:
-        """Shape a handler's return value into a ``tools/call`` result.
-
-        A tool declaring an ``outputSchema`` returns ``structuredContent``
-        validated against it, mirrored as serialized JSON in a text block for
-        clients that only read ``content`` (2025-06-18).
-        """
-        if getattr(tool, "output_schema", None):
-            error = self._validate_tool_output(tool, result)
-            if error is not None:
-                return error
-            return self._cap_result(
-                {
-                    "content": [{"type": "text", "text": json.dumps(result)}],
-                    "structuredContent": result,
-                    "isError": False,
-                }
-            )
-
-        if isinstance(result, str):
-            content = [{"type": "text", "text": result}]
-        elif isinstance(result, dict | list):
-            content = [{"type": "text", "text": json.dumps(result)}]
-        else:
-            content = [{"type": "text", "text": str(result)}]
-
-        return self._cap_result({"content": content, "isError": False})
-
-    def _cap_result(self, result: dict[str, Any]) -> dict[str, Any]:
-        """Bound the serialized size of a ``tools/call`` result.
-
-        A tool returning an unbounded blob used to be serialized verbatim,
-        which exhausts the calling model's context long before it exhausts the
-        transport. Over the cap the text blocks are collapsed into one
-        truncated block plus a notice, ``structuredContent`` is dropped — a cut
-        object would violate the schema the tool promised — and ``_meta``
-        records that it happened. ``isError`` stays false: the call succeeded,
-        the model simply is not seeing all of it.
-        """
-        limit = int(
-            getattr(
-                self.config, "mcp_max_tool_result_bytes", DEFAULT_MAX_TOOL_RESULT_BYTES
-            )
-            or 0
-        )
-        if limit <= 0:
-            return result
-        original = len(json.dumps(result).encode())
-        if original <= limit:
-            return result
-
-        text = "".join(
-            block.get("text", "")
-            for block in result.get("content", [])
-            if block.get("type") == "text"
-        )
-        notice = (
-            f"\n\n[truncated: the result was {original} bytes, over the "
-            f"{limit}-byte cap; the rest was dropped]"
-        )
-        capped: dict[str, Any] = {
-            "content": [{"type": "text", "text": notice}],
-            "isError": bool(result.get("isError", False)),
-            "_meta": {
-                "truncated": True,
-                "originalBytes": original,
-                "maxBytes": limit,
-            },
-        }
-        # Bisect on the *serialized* size rather than on raw UTF-8 bytes.
-        # `json.dumps` escapes a non-ASCII character to six bytes (\uXXXX) and
-        # a quote or backslash to two, so a raw-byte budget overshot the cap by
-        # up to ~6x. Measuring with the default (ensure_ascii) serializer is
-        # also the conservative direction: the compact, non-escaping form
-        # Starlette actually puts on the wire is never larger.
-        low, high, best = 0, len(text), 0
-        while low <= high:
-            mid = (low + high) // 2
-            capped["content"][0]["text"] = text[:mid] + notice
-            if len(json.dumps(capped).encode()) <= limit:
-                best = mid
-                low = mid + 1
-            else:
-                high = mid - 1
-        kept = text[:best]
-        capped["content"][0]["text"] = kept + notice
-        logger.warning(
-            "mcp_tool_result_truncated", original_bytes=original, max_bytes=limit
-        )
-        return capped
-
-    def _validate_tool_output(self, tool: Any, result: Any) -> dict[str, Any] | None:
-        """Check *result* against the tool's declared output schema.
-
-        Returns an error result when the contract is broken, else None. A
-        declared schema is a promise to the client, so shipping a payload that
-        violates it is worse than reporting the failure.
-        """
-        if not isinstance(result, dict):
-            return self._tool_execution_error(
-                f"Tool '{tool.name}' declares an output schema but returned "
-                f"{type(result).__name__}, not an object"
-            )
-        validator = getattr(tool, "output_validator", None)
-        if validator is None:
-            return None
-        from jsonschema import ValidationError
-
-        try:
-            validator.validate(result)
-        except ValidationError as exc:
-            # Which rule broke and where, not ``str(exc)``: that renders the
-            # offending instance, i.e. the tool's own output values.
-            logger.error(
-                "mcp_tool_output_schema_violation",
-                tool_name=tool.name,
-                keyword=exc.validator,
-                path="/".join(str(part) for part in exc.absolute_path),
-            )
-            return self._tool_execution_error(
-                f"Tool '{tool.name}' returned output violating its schema: "
-                f"{exc.message}"
-            )
-        return None
-
-    @staticmethod
-    def _tool_execution_error(message: str) -> dict[str, Any]:
-        """A tools/call *result* carrying an execution error (SEP-1303)."""
-        return {"content": [{"type": "text", "text": message}], "isError": True}

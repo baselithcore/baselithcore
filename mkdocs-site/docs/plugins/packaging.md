@@ -89,6 +89,9 @@ permissions:                      # Optional. What this plugin is allowed to do.
   tools: ["search_knowledge_base"]
   secrets: ["MY_PLUGIN_API_KEY"]
   filesystem: ["./data/plugins/my-plugin"]
+runtime:                          # Optional. Lower limits than the deployment's, for this plugin.
+  max_tool_calls: 10
+  autonomy: supervised
 entry_point: plugin:MyPlugin      # Optional. Which class to instantiate.
 integrity_sha256: 7c2a1b...e9f0   # Optional. SHA-256 of everything the plugin ships and runs, this manifest included.
 hash_surface_version: 5           # Written by `baselith plugin sign`. Advisory.
@@ -114,6 +117,7 @@ hash_surface_version: 5           # Written by `baselith plugin sign`. Advisory.
 | `environment_variables` | ❌        | Required environment variables: names, or mappings with `name`, `description`, `required` |
 | `entry_point`           | ❌        | Which class to instantiate, as `module:Class` (also `:Class` or a bare `Class`). The module half resolves inside the plugin's own package. Without it the loader falls back to finding the single concrete `Plugin` subclass in `plugin.py` — see [Entry points](#entry-point). |
 | `permissions`           | ❌        | What the plugin is allowed to do — see [Permissions](#permissions). `integrity_sha256` proves *which code* runs; this declares what that code may do. |
+| `runtime`               | ❌        | Lower runtime limits than the deployment's, while this plugin is at work — see [Runtime limits](#runtime). |
 | `system`                | ❌        | `true` marks the plugin as platform **infrastructure** rather than a user-facing app (default `false`). A system plugin is hidden from user-facing navigation and catalogs and its UI tabs default to admin-only; this governs visibility, not whether its routes can be reached. Its [tenancy mode cannot be overridden at runtime](../advanced/multi-tenancy.md#overriding-the-declared-mode-at-runtime), and it is one of the four conditions for [tool-hook views](#tool-hook-views). |
 | `integrity_sha256`      | ❌        | Hex SHA-256 over everything the plugin ships and runs, **this manifest included** — see [What is hashed](#integrity) for the exact surface. Verified before `exec_module`; mismatch refuses load. In production a plugin without this field is refused by default (fail-closed) unless `BASELITH_ALLOW_UNSIGNED_IN_PROD=true`; set `BASELITH_REQUIRE_SIGNED_PLUGINS=true` to reject unsigned plugins in every environment. Compute via `baselith plugin sign` or `baselith.core.plugins.integrity.compute_plugin_hash()`. |
 | `signature_ed25519`     | ❌        | Hex Ed25519 signature over `integrity_sha256`, written by the signing tools. Checked against the trust roots / trust store when `BASELITH_REQUIRE_PLUGIN_SIGNATURES=true` — see [Trusted publishers](../advanced/security.md#plugin-trust-store). |
@@ -275,11 +279,15 @@ Two different grammars apply:
 
 !!! warning "Fail-closed by default"
     Core-version bounds and `plugin_dependencies` are checked when the plugin loads
-    (`baselith/core/plugins/load_gates.py`), and an unsatisfied declaration **skips the plugin**.
+    (`baselith/core/plugins/load_gates.py`). An unsatisfied dependency **refuses the
+    plugin**. An unsatisfied core bound, or a configuration that breaks the plugin's
+    schema, refuses it in the bulk loader; on a running host it is a warning until a
+    later release, or until the operator sets `BASELITH_PLUGIN_LOAD_GATES=enforce`.
     `BASELITH_ENFORCE_PLUGIN_COMPAT=false` (or `0`/`no`/`off`) is the explicit downgrade
     back to warn-only, meant for booting a deployment while a manifest is corrected —
     setting it to `true` changes nothing, because that is already the default.
-    `BASELITH_ENFORCE_PLUGIN_CONFIG` reads the same way for the config-schema gate.
+    `BASELITH_ENFORCE_PLUGIN_CONFIG` reads the same way for the config-schema gate. See
+    [Load-time Admission Gates](../core-modules/plugins.md#load-time-admission-gates).
 
     `plugin_dependencies` are part of the gate, so **disabling a dependency disables its
     dependents**: turning `browser_agent` off in `configs/plugins.yaml` now skips
@@ -298,6 +306,34 @@ Two different grammars apply:
     `try`/`except ImportError` that degrades, is optional and need not be declared.
 
 ---
+
+## Runtime limits {#runtime}
+
+A plugin that knows it needs less than the deployment allows can say so. The
+`runtime:` block lowers the [run policy](../core-modules/orchestration.md#run-policy)
+while the plugin's code is at work, in the API and in the jobs it queues:
+
+```yaml
+runtime:
+  max_iterations: 10
+  max_tool_calls: 20
+  budget_usd: 0.20
+  max_tokens: 100000
+  max_seconds: 120
+  autonomy: supervised            # supervised | semi_autonomous | fully_autonomous
+  allowed_tools: [search, summarise]
+  denied_tools: [send_email]
+```
+
+Every key is optional, and these are all of them: a misspelled one refuses the
+manifest. None can raise a limit. A value above the deployment's is ignored with one
+`run_policy_wider_value_ignored` warning, or is an error under
+`ORCHESTRATOR_RUN_POLICY_STRICT=true`. The caps apply from the moment one of the
+plugin's handlers is chosen, to the rest of that request.
+
+Use `permissions.tools` for what the plugin is *allowed* to reach, which an operator
+reviews; use `allowed_tools` here to keep an agent of yours to the tools it needs. Sign
+the plugin again after editing the block.
 
 ## Permissions {#permissions}
 
@@ -331,6 +367,9 @@ differently, which is what makes the rollout safe.
 
 ### Rollout: declare, observe, enforce
 
+The `enterprise-secure` [run profile](../core-modules/orchestration.md#run-policy) is
+`enforce`, whatever the setting below says.
+
 `BASELITH_PLUGIN_PERMISSIONS` selects the stage:
 
 | Value | Behaviour |
@@ -338,11 +377,32 @@ differently, which is what makes the rollout safe.
 | `off` | Declarations are parsed and exposed, never consulted. |
 | `warn` *(default)* | A call outside the declared set is logged once per plugin and host, and proceeds. The observation window. |
 | `enforce` | A plugin that **declared** a block is held to it. A plugin that declared **nothing** is untouched. |
+| anything else | `enforce`, with one `plugin_permission_mode_unknown` error in the log. A misspelled `enforce` used to mean `warn`. |
 
-That last row is the property that makes the flag safe to turn on: undeclared
+The `enforce` row is the property that makes the flag safe to turn on: undeclared
 means "not migrated yet", not "denied everything", so enabling enforcement
 cannot brick plugins written before the block existed. Same shape as
 `BASELITH_REQUIRE_SIGNED_PLUGINS`.
+
+A declaration that **cannot be read** is not a missing one. If looking it up fails,
+`enforce` refuses the call and the log says `plugin_permissions_lookup_failed`; `warn`
+lets it through.
+
+It holds in every process that runs the plugin's code, started there or not. A queued job
+runs as the plugin that queued it and usually starts none, and `worker: false` keeps a
+plugin from starting in the worker at all: the declaration is then read from the manifest.
+Before, such a job was taken for one of a plugin that declared nothing. If there is no
+manifest to read, because the plugin is not installed there or the worker could not load
+its plugins (`worker_plugins_not_loaded`), `enforce` refuses, and a plugin that declared
+nothing is refused with the others.
+
+A declaration is checked against the plugin **whose code is running**. The
+framework binds it wherever it enters plugin code: routes, intents and jobs,
+`initialize`, what `initialize` starts, background tasks (`spawn_task`), event
+handlers, and the plugin's tools when an MCP client or a workflow calls them.
+Before, the last five ran bound to nobody, and under `enforce` an undeclared
+secret or host was allowed there. Not bound: `shutdown`, and a plugin's function
+that another plugin imports and calls directly, which runs as the caller.
 
 ### What is enforced today
 
@@ -364,8 +424,9 @@ callers that already handle a blocked outbound target handle this too.
 passes; the permission check sits beside the contract check, because both
 answer "may this tool run at all?" before the approval and budget questions of
 whether it should. A refusal raises `baselith.core.plugins.access.ToolNotPermittedError`.
-An executor that does not call `enforce_tool_invocation` does not apply the
-declaration either; the kinds of executor that do not are listed under
+It says which tools the plugin may **call**, not which it offers: an MCP client
+calling the plugin's own tool is not checked against it. An executor that does not
+pass the gate does not apply the declaration either; the kinds of executor that do not are listed under
 [What is not gated](../architecture/agentic-patterns.md#what-is-not-gated).
 
 **Secrets.** `get_secret` consults the declaration before resolving the value,

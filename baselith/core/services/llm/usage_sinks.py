@@ -31,8 +31,11 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine, Iterator
+from contextlib import contextmanager
+from contextvars import Context, ContextVar
 from dataclasses import dataclass, replace
+from typing import Any
 
 from baselith.core.context import get_current_tenant_id, tenant_is_bound
 from baselith.core.observability.logging import get_logger
@@ -45,6 +48,8 @@ __all__ = [
     "UsageSink",
     "drain_usage_sinks",
     "emit_usage_report",
+    "finish_ledger_write",
+    "hand_off_usage",
     "register_usage_sink",
     "unregister_usage_sink",
 ]
@@ -75,7 +80,7 @@ class UsageReport:
 
 UsageSink = Callable[[UsageReport], "Awaitable[None] | None"]
 _usage_sinks: list[UsageSink] = []
-#: Strong references to the async sinks still running. The event loop holds
+#: Strong references to the async sinks and ledger writes still running. The event loop holds
 #: tasks only weakly, so without this a ledger write can be collected
 #: mid-flight; it is also what :func:`drain_usage_sinks` awaits at shutdown.
 _pending_sink_tasks: set[asyncio.Future[None]] = set()
@@ -91,6 +96,25 @@ def unregister_usage_sink(sink: UsageSink) -> None:
     """Remove a previously registered sink (no-op when absent)."""
     if sink in _usage_sinks:
         _usage_sinks.remove(sink)
+
+
+_handoff: ContextVar[Callable[[UsageReport], None] | None] = ContextVar(
+    "baselith_usage_handoff", default=None
+)
+
+
+@contextmanager
+def hand_off_usage(take: Callable[[UsageReport], None]) -> Iterator[None]:
+    """Give every report of this context to ``take`` *instead of* the sinks.
+
+    For a turn another process will deliver to its own sinks: delivering it here
+    as well would bill it twice in a ledger both processes write to.
+    """
+    token = _handoff.set(take)
+    try:
+        yield
+    finally:
+        _handoff.reset(token)
 
 
 def _sink_name(sink: UsageSink) -> str:
@@ -140,6 +164,25 @@ def _schedule(sink: UsageSink, coro: Awaitable[None]) -> None:
     future.add_done_callback(_done)
 
 
+async def finish_ledger_write(
+    write: Coroutine[Any, Any, None], context: Context | None = None
+) -> None:
+    """Await *write*, and let it finish even if the caller is cancelled.
+
+    A server cancels every await of a request whose client has gone, the one
+    that books the request included. The write therefore runs in a task of its
+    own, which :func:`drain_usage_sinks` waits for at shutdown.
+
+    Args:
+        write: The booking coroutine.
+        context: The context to run it in; a copy of the current one by default.
+    """
+    task = asyncio.get_running_loop().create_task(write, context=context)
+    _pending_sink_tasks.add(task)
+    task.add_done_callback(_pending_sink_tasks.discard)
+    await asyncio.shield(task)
+
+
 async def drain_usage_sinks(timeout: float = 5.0) -> int:
     """Wait up to ``timeout`` seconds for the async sinks still running.
 
@@ -170,7 +213,7 @@ async def drain_usage_sinks(timeout: float = 5.0) -> int:
 def emit_usage_report(report: UsageReport) -> None:
     """Deliver *report* to every registered sink. Never raises.
 
-    An empty record is not delivered: a cache hit or a call the provider
+    Inside :func:`hand_off_usage` it goes to the hand-off alone. An empty record is not delivered: a cache hit or a call the provider
     never answered moved no billed tokens. The bound tenant, if any, is
     stamped on the report before delivery.
     """
@@ -178,6 +221,10 @@ def emit_usage_report(report: UsageReport) -> None:
         return
     if report.tenant_id is None and tenant_is_bound():
         report = replace(report, tenant_id=get_current_tenant_id())
+    take = _handoff.get()
+    if take is not None:
+        take(report)
+        return
     for sink in list(_usage_sinks):
         try:
             result = sink(report)

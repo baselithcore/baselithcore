@@ -63,6 +63,13 @@ class _NotExposedError(LookupError):
     """The client named a collection the operator did not expose."""
 
 
+def _unavailable(what: str, exc: Exception) -> str:
+    """What the client reads when a backend failed: its kind, never its text."""
+    from baselith.core.services.llm.errors import safe_error_text
+
+    return f"{what} unavailable: {safe_error_text(exc)}"
+
+
 def _collection_override(collection: str) -> str | None:
     """Translate the schema's sentinel into "use the configured collection".
 
@@ -152,7 +159,7 @@ async def search_knowledge_base(
         return [{"error": str(exc)}]
     except Exception as exc:
         logger.error("mcp_search_knowledge_base_failed", error=str(exc))
-        return [{"error": f"Knowledge base search unavailable: {exc}"}]
+        return [{"error": _unavailable("Knowledge base search", exc)}]
 
     return [
         {
@@ -210,7 +217,7 @@ async def index_document(
         }
     except Exception as exc:
         logger.error("mcp_index_document_failed", error=str(exc))
-        return {"status": "error", "error": f"Indexing unavailable: {exc}"}
+        return {"status": "error", "error": _unavailable("Indexing", exc)}
 
     return {
         "status": "indexed",
@@ -256,7 +263,7 @@ async def plan_task(task_description: str, context: str = "") -> dict[str, Any]:
         return {
             "task": task_description,
             "status": "error",
-            "error": f"Planner unavailable: {exc}",
+            "error": _unavailable("Planner", exc),
         }
 
     steps = [

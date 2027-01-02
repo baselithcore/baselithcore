@@ -24,6 +24,7 @@ The `baselith/core/resilience` module provides resilience patterns to manage fai
 baselith/core/resilience/
 ├── __init__.py           # Public exports
 ├── circuit_breaker.py    # Circuit breaker
+├── dependency_timeout.py # Time limit that counts against the dependency
 ├── rate_limiter.py       # Rate limiting (In-memory & Redis)
 ├── retry.py              # Retry logic
 ├── bulkhead.py           # Bulkhead isolation
@@ -76,7 +77,8 @@ The decorator also wraps **async-generator** functions. It records a failure whe
 the generator raises **during** iteration — previously a streaming call recorded
 success at generator construction and any mid-stream error was a silent no-op, so
 a failing streaming LLM call never tripped the breaker. A fully consumed stream
-records a success; a stream abandoned before completion records nothing.
+records a success. A stream closed or abandoned before completion counts neither
+way, and in a half-open circuit it gives its probe slot back.
 
 Closing the wrapped stream closes the generator behind it before the close
 returns (`contextlib.aclosing`). The wrapper used to drop it instead, which left
@@ -101,6 +103,37 @@ tripped the Anthropic breaker, and the next user's chat turn failed with
 `circuit_open` on a healthy provider. Outages (5xx, timeouts, connection errors,
 rate limits) still count as before.
 
+### A caller that leaves, a dependency that hangs
+
+Both reach the guarded code as the same `CancelledError`, and they mean opposite
+things. The breaker tells them apart by who set the time limit:
+
+| What ended the call | Counted | Half-open slot |
+| ------------------- | ------- | -------------- |
+| An exception from the dependency | Failure | Circuit reopens |
+| A `breaker_neutral` exception | No | Given back |
+| The limit of `dependency_timeout(...)` | Failure | Circuit reopens |
+| The caller: a disconnected client, `asyncio.wait_for`, a cancelled task | No | Given back |
+| A stream closed or dropped before its end | No | Given back |
+| `KeyboardInterrupt`, `SystemExit` | No | Given back |
+
+Use `dependency_timeout` around a guarded call when running over is the
+dependency's fault, and plain `asyncio.timeout` for a deadline of your own:
+
+```python
+from baselith.core.resilience.dependency_timeout import dependency_timeout
+
+async with dependency_timeout(30):       # raises TimeoutError, counts as a failure
+    answer = await provider.generate(prompt, model)
+```
+
+It limits silence, not length. A provider that reads a streamed answer calls
+`restart_dependency_timeout()` for every event it receives, so a model that
+reasons for a minute before its first word is not taken for one that hangs.
+`at_most` bounds the block whatever arrives, and `counts=False` cuts the call
+without blaming the dependency. The LLM fallback chain runs its stages under
+this limit: see [Fallback chain](models.md#fallback-chain).
+
 ### Circuit States
 
 ```mermaid
@@ -110,7 +143,13 @@ stateDiagram-v2
     Open --> HalfOpen: timeout elapsed
     HalfOpen --> Closed: success
     HalfOpen --> Open: failure
+    HalfOpen --> HalfOpen: probe ended without a verdict
 ```
+
+A half-open circuit admits `half_open_max` probes and waits for their verdict.
+If none comes within another `reset_timeout` (a probe stream that is held open and
+never read, for example), a new round of probes is admitted. A half-open circuit
+therefore always reaches closed or open again without a restart.
 
 ### Thread Safety
 

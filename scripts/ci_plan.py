@@ -75,7 +75,7 @@ DOCS_ONLY = re.compile(
 #: Per-job inputs for the jobs whose scope is a single tree.
 SCOPES: dict[str, re.Pattern[str]] = {
     "workflows": re.compile(r"^\.github/"),
-    "helm": re.compile(r"^deploy/helm/"),
+    "helm": re.compile(r"^deploy/(helm|prometheus)/"),
     "frontend": re.compile(r"^baselith/core/static/frontend/"),
     "sdk": re.compile(r"^sdk/"),
     # What the dependency scanners read: manifests, locks, the image recipe

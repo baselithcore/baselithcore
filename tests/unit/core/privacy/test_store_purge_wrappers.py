@@ -53,7 +53,7 @@ async def test_a2a_purge_terminal_uses_the_system_identity_and_a_cutoff() -> Non
     assert [tenant for _, _, tenant in seen] == ["system", "system"]
     sql, params, _ = seen[0]
     assert "DELETE FROM a2a_tasks" in sql and "'completed', 'canceled', 'failed'" in sql
-    assert params == (1_000_000.0 - 86_400.0, 5000)
+    assert params == (1_000_000.0 - 86_400.0, [], 5000)
 
 
 async def test_outbox_purge_dead_deletes_only_dead_entries_as_the_system_tenant() -> (
@@ -68,7 +68,7 @@ async def test_outbox_purge_dead_deletes_only_dead_entries_as_the_system_tenant(
     assert removed == 2
     sql, params, tenant = seen[0]
     assert "status = 'dead'" in sql and tenant == "system"
-    assert params == (7 * 86_400.0, 5000)
+    assert params == (7 * 86_400.0, [], 5000)
 
 
 async def test_delivery_purge_keeps_unfinished_deliveries_only_when_asked() -> None:
@@ -83,4 +83,4 @@ async def test_delivery_purge_keeps_unfinished_deliveries_only_when_asked() -> N
     everything, finished = seen[0][0], seen[1][0]
     assert "status IN" not in everything
     assert "status IN ('success', 'failed')" in finished
-    assert seen[0][1] == seen[1][1] == (10.0, 5000)
+    assert seen[0][1] == seen[1][1] == (10.0, [], 5000)

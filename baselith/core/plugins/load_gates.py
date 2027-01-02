@@ -1,34 +1,100 @@
 """Load-time admission gates for plugins.
 
-These helpers decide whether a plugin may proceed to initialize based on its
-declared version compatibility and config schema. **Both gates fail closed**: a
-plugin whose declared core-version bounds, plugin dependencies or config schema
-are not satisfied is skipped. The manifest's declarations are the author's
-statement of what is safe to run; ignoring them and loading anyway was never a
-defensible default.
+Two checks decide whether a plugin may proceed to initialize: its declared
+version compatibility and its declared config schema. Where they run decides
+what a violation does:
 
-The matching environment variables survive as explicit *downgrade* flags for an
-operator who needs to boot a deployment while a manifest is corrected:
+* The bulk loader (``PluginLoader.load_all_plugins``) **fails closed**: the
+  plugin is skipped.
+* The hot-reload controller, which every boot, lazy activation, ``enable`` and
+  ``reload`` goes through, follows ``BASELITH_PLUGIN_LOAD_GATES``: ``warn``
+  (default) logs the violation and loads the plugin, ``enforce`` refuses it. The
+  default becomes ``enforce`` in a later release.
+
 ``BASELITH_ENFORCE_PLUGIN_COMPAT=false`` / ``BASELITH_ENFORCE_PLUGIN_CONFIG=false``
-restore the old warn-only behaviour.
+downgrade one gate to a warning on every path, for an operator who needs to run
+a deployment while a manifest is corrected.
 
 Kept out of ``loader.py`` to respect the 500-line module cap.
 """
 
 from __future__ import annotations
 
-from typing import Any
+import os
+from collections.abc import Collection
+from dataclasses import asdict, dataclass
+from enum import StrEnum
+from typing import TYPE_CHECKING, Any, Protocol
 
 # Plugins declare min/max_core_version against the PUBLIC core release, which
 # a downstream distribution (whose own _version differs) still ships verbatim.
 from baselith.core._core_version import CORE_VERSION
 from baselith.core.observability.logging import get_logger
 
+from .config_file import HOST_KEYS
 from .config_validation import is_config_enforcement_enabled, validate_plugin_config
 from .interface import Plugin
 from .version import check_plugin_compatibility, is_compat_enforcement_enabled
 
+if TYPE_CHECKING:
+    from .interface import PluginMetadata
+
 logger = get_logger(__name__)
+
+_STAGE_ENV = "BASELITH_PLUGIN_LOAD_GATES"
+
+
+class GateStage(StrEnum):
+    """What a violation does on the path a running host uses."""
+
+    WARN = "warn"
+    ENFORCE = "enforce"
+
+
+def resolve_gate_stage(value: str | None = None) -> GateStage:
+    """Map a configured value to a stage, defaulting to :attr:`GateStage.WARN`.
+
+    Args:
+        value: Raw setting; ``None`` reads ``BASELITH_PLUGIN_LOAD_GATES``.
+
+    Returns:
+        The selected stage. Anything unrecognised is ``warn``: a typo must not
+        start refusing plugins that ran until now.
+    """
+    raw = os.environ.get(_STAGE_ENV, "") if value is None else value
+    if raw.strip().lower() in {"enforce", "true", "1", "yes", "on", "strict"}:
+        return GateStage.ENFORCE
+    return GateStage.WARN
+
+
+@dataclass(frozen=True, slots=True)
+class GateViolation:
+    """One gate a plugin did not satisfy.
+
+    Attributes:
+        gate: ``"compat"`` or ``"config"``.
+        problems: The violated bounds or config fields, one sentence each.
+        refused: Whether the plugin was refused because of it.
+    """
+
+    gate: str
+    problems: list[str]
+    refused: bool
+
+    def as_dict(self) -> dict[str, Any]:
+        """The form stored in the plugin's lifecycle metadata."""
+        return asdict(self)
+
+
+class PluginGateError(RuntimeError):
+    """A plugin was refused by a load gate."""
+
+
+class _Described(Protocol):
+    """Anything carrying plugin metadata: an instance or a discovery record."""
+
+    @property
+    def metadata(self) -> PluginMetadata: ...
 
 
 def is_config_gate_enforced() -> bool:
@@ -46,12 +112,59 @@ def is_config_gate_enforced() -> bool:
     return is_config_enforcement_enabled()
 
 
-def config_gate(plugin: Plugin, config: dict[str, Any]) -> bool:
+def _report(
+    name: str,
+    gate: str,
+    problems: list[str],
+    *,
+    downgrade: str,
+    downgraded: bool,
+    stage: GateStage,
+    violations: list[GateViolation] | None,
+) -> bool:
+    """Log a violation, record it, and say whether the plugin may still load."""
+    detail = "; ".join(problems)
+    refused = not downgraded and stage is GateStage.ENFORCE
+    if violations is not None:
+        violations.append(GateViolation(gate, problems, refused))
+    subject = f"Plugin {name} failed the {gate} gate: {detail}."
+    if refused:
+        logger.error(
+            f"{subject} It is not loaded. Set {downgrade}=false to downgrade "
+            "this to a warning."
+        )
+    elif downgraded:
+        logger.warning(f"{subject} It loads because {downgrade}=false.")
+    else:
+        logger.warning(
+            f"{subject} It loads for now and will be refused in a later release. "
+            f"Correct it, set {_STAGE_ENV}=enforce to refuse it already, or set "
+            f"{downgrade}=false to keep loading it."
+        )
+    return not refused
+
+
+def config_gate(
+    plugin: Plugin,
+    config: dict[str, Any],
+    *,
+    host_keys: Collection[str] = HOST_KEYS,
+    stage: GateStage = GateStage.ENFORCE,
+    violations: list[GateViolation] | None = None,
+) -> bool:
     """Validate a plugin's config against its declared JSON Schema.
 
-    Returns True when the plugin may proceed to initialize. When validation
-    fails, the plugin is skipped only if config enforcement is enabled;
-    otherwise problems are logged as warnings and loading continues.
+    Args:
+        plugin: The plugin whose ``get_config_schema()`` applies.
+        config: The configuration it is about to be initialized with.
+        host_keys: Keys the host put in ``config``: its own (``HOST_KEYS``), and
+            what it merged from the plugin's ``.env``. They are not held against a
+            schema that does not declare them.
+        stage: Whether a violation refuses the plugin or is only reported.
+        violations: Collects the violation, when there is one.
+
+    Returns:
+        True when the plugin may proceed to initialize.
     """
     try:
         schema = plugin.get_config_schema()
@@ -59,49 +172,65 @@ def config_gate(plugin: Plugin, config: dict[str, Any]) -> bool:
         logger.warning(f"Could not read config schema for {plugin.metadata.name}: {e}")
         return True
 
+    if isinstance(schema, dict):
+        undeclared = set(host_keys) - set(schema.get("properties") or {})
+        config = {k: v for k, v in config.items() if k not in undeclared}
     problems = validate_plugin_config(schema, config)
     if not problems:
         return True
+    return _report(
+        plugin.metadata.name,
+        "config",
+        problems,
+        downgrade="BASELITH_ENFORCE_PLUGIN_CONFIG",
+        downgraded=not is_config_gate_enforced(),
+        stage=stage,
+        violations=violations,
+    )
 
-    detail = "; ".join(problems)
-    if is_config_gate_enforced():
-        logger.error(
-            f"Skipping plugin {plugin.metadata.name}: invalid config ({detail}). "
-            "Set BASELITH_ENFORCE_PLUGIN_CONFIG=false to downgrade this to a warning."
-        )
-        return False
-    logger.warning(f"Plugin {plugin.metadata.name} config validation warning: {detail}")
-    return True
 
-
-def compat_gate(plugin: Plugin, available_versions: dict[str, str]) -> bool:
+def compat_gate(
+    plugin: _Described,
+    available_versions: dict[str, str] | None,
+    *,
+    stage: GateStage = GateStage.ENFORCE,
+    violations: list[GateViolation] | None = None,
+) -> bool:
     """Check a plugin's core/plugin-dependency version compatibility.
 
-    Returns True when the plugin may load. An incompatibility skips the plugin
-    unless enforcement has been explicitly disabled with
-    ``BASELITH_ENFORCE_PLUGIN_COMPAT=false``, in which case it is logged as a
-    warning and loading continues.
+    Args:
+        plugin: The plugin, or its discovery record: the bounds can be read
+            before any of its code is imported.
+        available_versions: Version of every plugin that can satisfy a
+            dependency; ``None`` checks the core bounds only, for a caller that
+            judges dependencies itself.
+        stage: Whether a violation refuses the plugin or is only reported.
+        violations: Collects the violation, when there is one.
+
+    Returns:
+        True when the plugin may load.
     """
     md = plugin.metadata
     problems = check_plugin_compatibility(
         core_version=CORE_VERSION,
         min_core_version=md.min_core_version,
         max_core_version=md.max_core_version,
-        plugin_dependencies=md.plugin_dependencies,
+        plugin_dependencies=(
+            None if available_versions is None else md.plugin_dependencies
+        ),
         available_versions=available_versions,
     )
     if not problems:
         return True
-
-    detail = "; ".join(problems)
-    if is_compat_enforcement_enabled():
-        logger.error(
-            f"Skipping incompatible plugin {md.name}: {detail}. "
-            "Set BASELITH_ENFORCE_PLUGIN_COMPAT=false to downgrade this to a warning."
-        )
-        return False
-    logger.warning(f"Plugin {md.name} compatibility warning: {detail}")
-    return True
+    return _report(
+        md.name,
+        "compat",
+        problems,
+        downgrade="BASELITH_ENFORCE_PLUGIN_COMPAT",
+        downgraded=not is_compat_enforcement_enabled(),
+        stage=stage,
+        violations=violations,
+    )
 
 
 # Five libraries were core dependencies "for plugins" although nothing in the

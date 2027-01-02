@@ -28,6 +28,7 @@ from baselith.core.orchestration.checkpoint import (
     InMemoryCheckpointStore,
 )
 from baselith.core.orchestration.checkpoint_errors import CheckpointConflictError
+from baselith.core.orchestration.run_completion import COMPLETION_NOTIFY_KEY
 from baselith.core.orchestration.run_control import get_run_control, reset_run_control
 from baselith.core.orchestration.run_events import (
     get_run_event_stream,
@@ -243,6 +244,78 @@ async def test_run_on_another_replica_without_a_bridge_is_409(
     assert response.json()["code"] == "run_executing_elsewhere"
     checkpoint = await store.load("remote")
     assert checkpoint is not None and checkpoint.status == STATUS_RUNNING
+
+
+async def test_a_run_that_ended_while_it_was_asked_about_is_no_error(
+    monkeypatch, store, audit
+) -> None:
+    """Nobody confirms, because the run is over: that is an answer, not a 409."""
+    await _seed(store, "remote", STATUS_RUNNING, **_live_lease())
+
+    class _TooLate(_FakeBridge):
+        async def publish_cancel(self, run_id: str, reason: str | None = None) -> bool:
+            checkpoint = await store.load(run_id)
+            checkpoint.status = STATUS_COMPLETED
+            await store.save(checkpoint)
+            return False
+
+    monkeypatch.setattr(run_events_bridge, "_active_bridge", _TooLate())
+    async with _client(_app(monkeypatch, store)) as client:
+        response = await client.post("/runs/remote/cancel")
+    assert response.status_code == 200
+    assert response.json()["status"] == "already_finished"
+
+
+_JOB = {COMPLETION_NOTIFY_KEY: {"kind": "task_queue.agent_run", "task_id": "job-1"}}
+
+
+def _queue_holds(monkeypatch, answer: Any) -> None:
+    def holds(task_id: str) -> bool:
+        assert task_id == "job-1"
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr("baselith.core.task_queue.jobs.agent_run.queue_holds", holds)
+
+
+@pytest.mark.parametrize(
+    ("queue", "status", "error"),
+    [
+        (True, "cancelled", "cancelled"),
+        (ConnectionError("redis down"), "cancelled", "cancelled"),
+        (False, "already_finished", "provider 503"),
+    ],
+    ids=["attempt-to-come", "queue-unreadable", "no-attempt-left"],
+)
+async def test_a_failed_run_its_queue_will_retry_is_not_finished(
+    monkeypatch, store, audit, queue, status, error
+) -> None:
+    await _seed(store, "job-run", STATUS_FAILED, error="provider 503", inputs=_JOB)
+    _queue_holds(monkeypatch, queue)
+    async with _client(_app(monkeypatch, store)) as client:
+        response = await client.post("/runs/job-run/cancel")
+        again = await client.post("/runs/job-run/cancel")
+    assert response.status_code == 200
+    assert response.json()["status"] == status
+    assert again.json()["status"] == "already_finished"
+    checkpoint = await store.load("job-run")
+    assert checkpoint is not None and checkpoint.error == error
+
+
+async def test_a_retry_that_owns_the_run_is_asked_though_it_still_reads_failed(
+    monkeypatch, store, audit
+) -> None:
+    await _seed(store, "job-run", STATUS_FAILED, error="503", inputs=_JOB)
+    await store.claim("job-run", "host:2:b", 60)
+    async with _client(_app(monkeypatch, store)) as client:
+        monkeypatch.setattr(run_events_bridge, "_active_bridge", None)
+        refused = await client.post("/runs/job-run/cancel")
+        monkeypatch.setattr(run_events_bridge, "_active_bridge", _FakeBridge())
+        reached = await client.post("/runs/job-run/cancel")
+    assert refused.status_code == 409
+    assert refused.json()["code"] == "run_executing_elsewhere"
+    assert reached.status_code == 202
 
 
 async def test_a_run_that_keeps_changing_is_409(monkeypatch, store, audit) -> None:

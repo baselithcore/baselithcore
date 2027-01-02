@@ -21,6 +21,10 @@ A lease makes ownership explicit. Every attempt at a run gets a unique
 * **release** — the attempt hands the run back when it ends (completed,
   failed, paused or cancelled).
 
+The recovery sweep claims a run before it re-enters it and leaves the lease to the
+attempt (:func:`hand_over_lease`), which adopts it instead of claiming again under
+another name.
+
 The manager-side half lives here as :class:`LeaseHolder`, mixed into
 :class:`~baselith.core.orchestration.checkpoint.CheckpointManager`; the store
 half is three optional methods (``claim`` / ``renew_lease`` /
@@ -44,6 +48,9 @@ import os
 import socket
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 from baselith.core.observability.logging import get_logger
@@ -66,13 +73,44 @@ YIELDED_KEY = "yielded_for_shutdown"
 _LEASE_METHODS = ("claim", "renew_lease", "release_lease")
 
 
+def process_id() -> str:
+    """``host:pid`` of this process, the part every owner id of it starts with."""
+    return f"{socket.gethostname()}:{os.getpid()}"
+
+
 def new_owner_id() -> str:
     """A fresh owner id for one attempt at a run: ``host:pid:random``.
 
     Per attempt, not per process: two resumes of the same run racing inside
     one worker must exclude each other exactly like two replicas do.
     """
-    return f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:12]}"
+    return f"{process_id()}:{uuid.uuid4().hex[:12]}"
+
+
+#: ``{run_id: owner}`` of a lease taken for the attempt about to start.
+_handed_over: ContextVar[dict[str, str] | None] = ContextVar(
+    "baselith_handed_over_lease", default=None
+)
+
+
+@contextmanager
+def hand_over_lease(run_id: str, owner: str) -> Iterator[None]:
+    """Leave ``owner``'s lease on ``run_id`` to the resume started in this block.
+
+    The first ``init_checkpoint(resume=True)`` for that run takes it, once: a
+    second one inside the block is a second executor and gets its own owner id.
+    """
+    token = _handed_over.set({run_id: owner})
+    try:
+        yield
+    finally:
+        _handed_over.reset(token)
+
+
+def take_handed_over_lease(run_id: str) -> str | None:
+    """The owner id left for ``run_id``, if any; the next caller gets ``None``."""
+    left = _handed_over.get()
+    return left.pop(run_id, None) if left else None
 
 
 def supports_leases(store: Any) -> bool:
@@ -249,8 +287,11 @@ __all__ = [
     "LeaseHolder",
     "configured_lease_seconds",
     "end_checkpoint_attempt",
+    "hand_over_lease",
     "lease_is_live",
     "new_owner_id",
+    "process_id",
     "supports_leases",
+    "take_handed_over_lease",
     "was_yielded",
 ]

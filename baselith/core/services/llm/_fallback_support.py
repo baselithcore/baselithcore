@@ -18,13 +18,19 @@ from __future__ import annotations
 import threading
 from typing import TYPE_CHECKING, Any
 
-from baselith.core.models.fallback import FallbackOutcome, ProviderAttempt
+from baselith.core.models.fallback import (
+    FallbackChain,
+    FallbackOutcome,
+    Provider,
+    ProviderAttempt,
+)
 from baselith.core.observability.logging import get_logger
 from baselith.core.resilience.circuit_breaker import CircuitState, get_circuit_breaker
 from baselith.core.services.llm.policy import SUPPORTED_PROVIDERS
 
 if TYPE_CHECKING:
     from baselith.core.config.services import LLMConfig
+    from baselith.core.models.stage_time import StageClock
     from baselith.core.services.llm.service import LLMService
 
 logger = get_logger(__name__)
@@ -284,7 +290,7 @@ def _settle(
 
 
 def _stage_timeout(service: LLMService) -> float | None:
-    """The per-stage bound for this service's chain, or ``None`` for unbounded.
+    """The configured per-stage bound, or ``None`` to divide the chain's time.
 
     Read defensively: the ``isinstance`` guard mirrors the one in
     :func:`maybe_run_with_fallback` — a Mock/SimpleNamespace test config
@@ -310,6 +316,48 @@ def _chain_timeout(service: LLMService) -> float | None:
     if isinstance(request_timeout, (int, float)) and request_timeout > 0:
         return float(request_timeout)
     return None
+
+
+def _time_to_share(total: float | None) -> float | None:
+    """The time the stages divide among them: the chain's, or the request's.
+
+    A request with less of its own deadline left than the chain has leaves only
+    that much to divide. Under one stage's minimum there is nothing worth
+    dividing: the running stage keeps the time and the deadline ends the turn.
+    """
+    from baselith.core.models.stage_time import MIN_STAGE_SECONDS
+    from baselith.core.orchestration.budget_context import get_active_budget
+
+    budget = get_active_budget()
+    left = budget.remaining_seconds() if budget is not None else None
+    if total is None or left is None or not MIN_STAGE_SECONDS <= left < total:
+        return total
+    return left
+
+
+def build_chain[T](service: LLMService, stages: list[Provider[T]]) -> FallbackChain[T]:
+    """The chain over *stages*, under this service's time limits."""
+    total = _chain_timeout(service)
+    return FallbackChain(
+        stages,
+        stage_timeout_seconds=_stage_timeout(service),
+        total_timeout_seconds=total,
+        share_timeout_seconds=_time_to_share(total),
+        fatal_exceptions=fatal_exception_types(),
+    )
+
+
+def stage_clock(service: LLMService, stages: int) -> StageClock:
+    """The same limits for the text stream, which runs its stages itself."""
+    from baselith.core.models.stage_time import StageClock
+
+    total = _chain_timeout(service)
+    return StageClock(
+        stages,
+        stage_seconds=_stage_timeout(service),
+        total_seconds=total,
+        share_seconds=_time_to_share(total),
+    )
 
 
 def reset_fallback_services() -> None:

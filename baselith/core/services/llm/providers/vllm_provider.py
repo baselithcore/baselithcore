@@ -47,6 +47,7 @@ from baselith.core.services.llm.exceptions import LLMProviderError, describe_exc
 from baselith.core.services.llm.images import GeneratedImage
 from baselith.core.services.llm.messages import Message
 from baselith.core.services.llm.providers._openai_request import (
+    extract_usage,
     first_delta,
     prompt_messages,
     request_kwargs,
@@ -415,10 +416,10 @@ class VLLMProvider(VLLMRoutingMixin, OpenAIProvider):
                         if text:
                             tokens += estimate_tokens(text)
                             yield text, tokens
-                    usage = chunk.get("usage")
-                    total = usage.get("total_tokens") if isinstance(usage, dict) else 0
-                    if isinstance(total, int) and total > 0:
+                    metered, total = extract_usage(chunk)
+                    if total > 0:  # only the terminal chunk carries a count
                         billed = total
+                        self._record_usage(kwargs, metered)
             tail = guard.finish()
             if tail:
                 tokens += estimate_tokens(tail)

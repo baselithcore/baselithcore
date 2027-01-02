@@ -41,4 +41,23 @@ def category_declared(category: str) -> bool:
     return not isinstance(category, UndeclaredCategory)
 
 
-__all__ = ["UNDECLARED_DESTRUCTIVE", "UndeclaredCategory", "category_declared"]
+#: Tools already named in a warning about this (once per process).
+_MENTIONED: set[str] = set()
+_MAX_MENTIONED: Final[int] = 1000
+
+
+def first_undeclared(tool_name: str) -> bool:
+    """Whether ``tool_name`` has not been warned about yet; it has been now."""
+    if tool_name in _MENTIONED:
+        return False
+    if len(_MENTIONED) < _MAX_MENTIONED:
+        _MENTIONED.add(tool_name)
+    return True
+
+
+__all__ = [
+    "UNDECLARED_DESTRUCTIVE",
+    "UndeclaredCategory",
+    "category_declared",
+    "first_undeclared",
+]

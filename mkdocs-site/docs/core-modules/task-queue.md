@@ -60,7 +60,8 @@ baselith/core/task_queue/
 ├── job_loop.py     # run_in_job_loop, job_loop: the event loop a job runs its async code on
 ├── trace_context.py # W3C traceparent propagation across the queue boundary
 ├── cron.py         # CronExpression — pure-stdlib 5-field cron parser
-├── worker.py       # Worker process entry point
+├── worker.py       # TenantAwareWorker, start_worker: the worker process
+├── supervisor.py   # WorkerSupervisor: several workers under one process
 └── jobs/           # Job definitions (incl. agent_run.py — async agent runs)
 ```
 
@@ -310,16 +311,34 @@ tracker.mark_failed(job_id, error="boom")
     raises `TypeError: got multiple values for argument 'result'` after the job
     has already succeeded. Write `mark_completed(job_id, result=data, message="done")`.
 
-### Tenant ownership
+### Who may read a record
 
 The record is keyed by job id alone, so it also stores its owner:
 `TaskScheduler.enqueue`/`enqueue_at` (and therefore `enqueue_task` /
 `schedule_task`) pass the job's `tenant_id` from its metadata to
 `set_status(..., tenant_id=...)`. Later updates omit it and the hash keeps the
-original value. Anything that serves a record to a caller should read it with
-`get_status_for_tenant(job_id, tenant_id)`, which returns `None` both for an
-unknown id and for another tenant's record — including a record with no owner
-at all (fail closed). `get_status()` stays unscoped for trusted internal use.
+original value. The user who queued the job is stored the same way, from the
+`principal` of its metadata.
+
+Anything that serves a record to a person should read it with
+`get_status_for_caller(job_id, tenant_id, caller)`. It returns `None` for an unknown
+id, for another tenant's record and for a job another user queued: a result holds
+what that user asked and was told. A job that recorded nobody (queued from code, or
+before the user was stored) is nobody's to read, the rule
+[runs](orchestration.md) already follow. `caller=None` is for a deployment that
+authenticates no one, and reads only the jobs that recorded nobody.
+
+`get_status_for_tenant(job_id, tenant_id)` checks the tenant alone, for code that
+acts for the whole tenant. `get_status()` stays unscoped for trusted internal use.
+
+### What the worker logs about a job
+
+RQ describes a job by the call that started it, arguments included, and its worker
+logs that line: for an agent run, the question a user asked. `TaskScheduler`
+describes a job by the name of its function instead, and the worker does not print
+descriptions, so a job queued directly through RQ is covered too. The arguments are
+also removed from the record of a failed job, which a log exporter would have sent.
+Look a job up by its id. The text of an exception is still logged.
 
 ### Reporting progress from inside a job
 
@@ -394,12 +413,11 @@ With [user memories](user-memories.md) on, the user's message is read for them b
 job's event loop closes: after the result is published, for at most
 `USER_MEMORY_TIMEOUT_SECONDS`. A failure there is logged and does not fail the job.
 
-A queued run is **not** under the per-request cost ceilings
-(`AGENT_MAX_TOKENS`, the graph query and hop limits): `CostControlMiddleware`
-opens that context for HTTP requests (and the chat WebSocket does so per turn),
-and a worker opens none, so the `cost_controller.track_*` calls are no-ops
-there. What bounds a queued run is the job timeout and the orchestrator's own
-loop budget.
+A queued run has the same token cap as a request (`ORCHESTRATOR_LOOP_MAX_TOKENS`), because
+the orchestrator's loop budget enforces it. It is **not** under the graph query and hop
+limits: `CostControlMiddleware` opens that context for HTTP requests (and the chat
+WebSocket does so per turn), and a worker opens none, so the `cost_controller.track_*`
+calls are no-ops there. The job timeout bounds it too.
 
 The `api-routers` plugin exposes it over HTTP (authenticated via
 `require_user`):
@@ -407,7 +425,7 @@ The `api-routers` plugin exposes it over HTTP (authenticated via
 | Method & path | Response |
 | ------------- | -------- |
 | `POST /agent/async` — body `{"query": "...", "conversation_id": null}` | `202` with `{"task_id": ..., "status_url": "/v1/agent/status/{task_id}"}` and the same URL in `Location` (unprefixed when `API_V1_ENABLED=false`); `503` when the queue is unavailable or full, `429` when the tenant is over its in-flight cap (both with `Retry-After`, only when [admission control](#admission-control-task_queue_max_queue_depth-task_queue_max_tenant_inflight) is configured) |
-| `GET /agent/status/{task_id}` | The TaskTracker record (`status`, `progress`, `result`, `tenant_id`, ...); `404` for an unknown task id **or one enqueued by another tenant** (indistinguishable by design), `503` when the tracker is unreachable |
+| `GET /agent/status/{task_id}` | The TaskTracker record (`status`, `progress`, `result`, `tenant_id`, ...); `404` for an unknown task id **or one queued by another user or tenant** (indistinguishable by design), `503` when the tracker is unreachable |
 
 ```bash
 curl -X POST http://localhost:8000/agent/async \
@@ -438,6 +456,11 @@ Lifecycle on the worker:
    `running`. Only the attempt that exhausts the budget — or a job enqueued
    without retries — marks `failed` and emits `agent.failed`. Pollers should
    stop on `completed`, `failed` or `cancelled` only.
+   A run that *returns* a failure, because the model was down or a cap was hit, fails
+   the job like one that raises (`AgentRunFailedError`, with the run's `error_code`):
+   before, the task was `completed` with the error text as its answer. A refused
+   request and a spent budget fail at once, whatever retries are left, because the next
+   attempt would end the same way.
 5. **A run that pauses for human approval is not completed.** When the
    checkpointed run stops at an approval gate, the job records the status
    `awaiting_approval` (message `Agent run <run_id> is awaiting approval`)
@@ -475,6 +498,7 @@ Lifecycle on the worker:
    | Situation | Who marks the task `failed` |
    |---|---|
    | The recovery sweep gave the run up: silent for `ORCHESTRATOR_RECOVERY_STALE_AFTER_SECONDS` (30 minutes) | The sweep, also with `ORCHESTRATOR_CHECKPOINT_RESUME_ON_STARTUP=false` |
+   | The recovery sweep gave the run up: resumed `ORCHESTRATOR_RECOVERY_MAX_RESUME_ATTEMPTS` times (3) without completing a step | The sweep |
    | No sweep can see the run: checkpoints off or in memory, killed before the first checkpoint, or both sweeps off | A small follow-up job (`settle_dead_agent_run`) that the worker queues when it finds the job dead |
 
    A task that already ended (completed, cancelled) is never changed. The
@@ -524,18 +548,68 @@ calling process becomes a `WorkerSupervisor` over `N` child workers:
   the worker still starts, and the job that needs the module imports it on
   demand.
 
+### What a worker sets up
+
+A worker used to start with none of what the API sets up at boot: an agent run queued with
+`POST /agent/async` found no plugin, so no intent, tool or policy of theirs, and its logs,
+traces and audit records were lost. The worker now does that setup, split across the fork
+(`baselith/core/bootstrap/worker.py`):
+
+| When | What |
+|---|---|
+| Once, before the first job | Logging at the configured level and format, with secrets masked. The configuration checks. Error tracking. The code of the enabled plugins and of the jobs is imported, so every job inherits it |
+| Around every job, in its process | The durable audit trail and the trace exporter are opened, and written out when the job ends (at most 3 s; a job's process leaves without the usual exit hooks). Spans carry the worker as the instance, not the short-lived process |
+| In an agent run, before the run | The plugins are started, as the API starts them (`PLUGIN_AUTO_LOAD` applies). One that fails to start is logged, and the run goes on without it |
+| In an agent run, after the run | Pending memory writes, the plugins' background tasks and the plugins are stopped, in at most 15 s |
+
+**A worker may now refuse to start.** It does so where the API does: when the audit trail
+must be keyed and there is no key, and when `BASELITH_COMPLIANCE_PROFILE_STRICT` is on and the
+configuration has a gap. With several workers the supervisor checks first, so it does not
+restart children that would be refused.
+
+**A plugin's `initialize()` runs once per agent job**, in the job's process, and several may
+run at once. Keep what there must be only one of in the API:
+
+```python
+from baselith.core.lifecycle import ProcessRole, process_role
+
+if process_role() is not ProcessRole.WORKER:
+    registry.spawn_task(self.metadata.name, self._poll_forever())
+```
+
+To keep a plugin out of the workers without touching its code, for example one that holds a
+port or a single connection to an outside service, say so in its block of
+`configs/plugins.yaml`. In the API nothing changes:
+
+```yaml
+my-poller:
+  enabled: true
+  worker: false
+```
+
+An agent run in the worker then finds none of its intents, tools or policies.
+
+Other jobs start no plugin. These stay in the API process: the external MCP servers of
+`MCP_SERVERS`, the prompt sync, the run-events bridge, online evaluation, and every periodic
+sweep (retention, erasure requests, crash recovery).
+
+The cost, measured locally with the nine bundled plugins: about 0.75 s more once at worker
+start, and no import left for the jobs.
+
 ### Usage a job bills
 
-A worker hosts no plugins, so a plugin's usage sink (the observer a per-plugin
-cost ledger subscribes with) never runs in it. `TenantAwareWorker.perform_job`
+Most jobs run with no plugin started, so a plugin's usage sink (the observer a per-plugin
+cost ledger subscribes with) does not run with them. `TenantAwareWorker.perform_job`
 therefore collects every LLM turn the job bills, with the tenant, user and plugin
 the job was enqueued under (`meta["plugin"]`), and pushes them to a capped Redis
 list (`baselith:llm:usage_outbox`: at most 100,000 records, expiring after 14
 days) when the job ends, success or failure, before the work horse exits. A
 process that runs sinks calls `deliver_worker_usage()` on a timer to replay them
 under that identity. Enqueue a plugin's job with `meta["plugin"]` set, or its
-usage arrives unattributed. `BASELITH_WORKER_USAGE_OUTBOX=false` turns the
-hand-off off at the workers; see
+usage arrives unattributed. In an agent run the plugins are started, and the
+turn still goes through the outbox only, so it is never counted twice.
+`BASELITH_WORKER_USAGE_OUTBOX=false` turns the hand-off off at the workers, and the sinks
+of an agent run are then called directly; see
 [Services › Usage billed in a queue worker](services.md#usage-billed-in-a-queue-worker).
 
 ## Worker Monitoring
@@ -731,6 +805,12 @@ the job was enqueued or stored in the dead-letter record. A job that exhausts it
 [dead-letter queue](#dead-letter-queue-dlq) with its principal (`principal` on the
 record, empty when it had none), and a replay enqueues it under that principal
 again; a record stored before this field replays as it did.
+
+The [run policy](orchestration.md#run-policy) travels beside it, as `meta["run_policy"]`, with the same
+protections: a caller's `meta` never replaces it, a replay keeps it, and a record that
+cannot be read or was changed locks the job, so that no tool runs. The worker holds the
+job to its own policy narrowed by the one the job carries, so a missing record gives
+the worker's own.
 
 ---
 

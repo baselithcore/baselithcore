@@ -35,7 +35,7 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from baselith.core.mcp.errors import InvalidParams
+from baselith.core.mcp.errors import InvalidParams, internal_error_text
 from baselith.core.mcp.task_persistence import (
     LIVE_STATUSES,
     ORPHAN_MESSAGE,
@@ -323,8 +323,9 @@ def _reconcile(task: Task, finished: asyncio.Task[Any]) -> None:
         return
     exc = finished.exception()
     if exc is not None:
+        logger.warning("mcp_task_failed", task_id=task.task_id, error=str(exc))
         task.status = FAILED
-        task.error = {"code": -32603, "message": str(exc)}
+        task.error = {"code": -32603, "message": internal_error_text(exc)}
 
 
 def _mark_cancelled(task: Task) -> None:

@@ -105,6 +105,7 @@ class TestTaskScheduler:
             TaskStatus.QUEUED,
             message="Queued in default",
             tenant_id="default",
+            principal=None,
         )
 
     def test_enqueue_custom_params(

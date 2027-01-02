@@ -39,7 +39,11 @@ class ToolCall:
 
 @dataclass
 class ToolResult:
-    """Result of a tool execution."""
+    """Result of a tool execution.
+
+    ``result`` and ``error`` are what the tool said, as it said it, for the code
+    that asked. For a prompt, use :meth:`for_prompt`.
+    """
 
     call_id: str
     tool_name: str
@@ -47,6 +51,21 @@ class ToolResult:
     result: Any = None
     error: str | None = None
     execution_time_ms: float = 0.0
+
+    def for_prompt(self) -> str:
+        """This result as text a model may read: a failure named, all sealed."""
+        from baselith.core.orchestration.tool_output import (
+            sanitize_tool_output,
+            truncate_tool_output,
+            wrap_untrusted,
+        )
+
+        said = self.result if self.success else self.error
+        text = sanitize_tool_output(
+            truncate_tool_output(str(said)), source=self.tool_name
+        )
+        sealed = wrap_untrusted(text, source=self.tool_name)
+        return sealed if self.success else f"Error:\n{sealed}"
 
 
 @dataclass

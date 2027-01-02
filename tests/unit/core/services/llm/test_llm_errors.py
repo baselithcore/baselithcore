@@ -155,7 +155,17 @@ class TestExceptionMapping:
     def test_unknown_exception_becomes_a_plain_provider_error(self):
         mapped = map_provider_exception(ValueError("weird"), provider="Test")
         assert type(mapped) is LLMProviderError
-        assert "Test error: weird" in str(mapped)
+        assert str(mapped) == "Test error: ValueError"
+
+    @pytest.mark.parametrize(
+        "exc", [ValueError("slow down: rate limit"), RuntimeError("got a 429")]
+    )
+    def test_a_throttle_only_its_text_names_stays_retryable(self, exc):
+        """The text is dropped from the message, so the class has to carry it."""
+        mapped = map_provider_exception(exc, provider="Test")
+        assert isinstance(mapped, LLMRateLimitError)
+        assert is_retryable(mapped)
+        assert str(exc) not in str(mapped)
 
     def test_message_falls_back_to_the_type_name(self):
         mapped = map_provider_exception(APITimeoutError(), provider="Test")
@@ -169,7 +179,7 @@ class TestExceptionMapping:
         mapped = map_provider_exception(
             APIConnectionError("down"), provider="Test", action="streaming"
         )
-        assert "Test streaming error: down" in str(mapped)
+        assert str(mapped) == "Test streaming error: APIConnectionError"
 
 
 class TestRetryAfterParsing:

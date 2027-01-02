@@ -51,9 +51,16 @@ def build_document(item: Any, config: Any = None) -> Document | None:
 _REGISTRY_EXCLUDED_METADATA = frozenset({"ingestion_chunks"})
 
 
-def _record_indexed(item: Any, indexed_items: dict[str, IndexedDocument]) -> None:
+def _record_indexed(
+    item: Any,
+    indexed_items: dict[str, IndexedDocument],
+    source: str = "",
+    signature: str = "",
+) -> None:
     indexed_items[item.uid] = IndexedDocument(
         fingerprint=item.fingerprint,
+        source=source,
+        signature=signature,
         metadata={
             key: value
             for key, value in (item.metadata or {}).items()
@@ -87,6 +94,8 @@ async def flush_index_batch(
     batch: list[tuple[Any, Document]],
     indexed_items: dict[str, IndexedDocument],
     stats: IndexingStats,
+    source: str = "",
+    signature: str = "",
 ) -> None:
     """Index a batch and drop what longer, older versions of it left behind.
 
@@ -109,6 +118,8 @@ async def flush_index_batch(
         batch=batch,
         indexed_items=indexed_items,
         stats=stats,
+        source=source,
+        signature=signature,
     )
     if not before:
         return
@@ -128,6 +139,8 @@ async def _write_batch(
     batch: list[tuple[Any, Document]],
     indexed_items: dict[str, IndexedDocument],
     stats: IndexingStats,
+    source: str = "",
+    signature: str = "",
 ) -> None:
     """Index a batch of ``(item, Document)`` pairs in one call.
 
@@ -164,7 +177,7 @@ async def _write_batch(
 
     if reason is None:
         for item, _ in batch:
-            _record_indexed(item, indexed_items)
+            _record_indexed(item, indexed_items, source, signature)
             stats.new_documents += 1
         return
 
@@ -180,13 +193,15 @@ async def _write_batch(
             )
         except Exception as inner:
             logger.error(f"[indexing] Failed to index {item.uid}: {inner}")
+            stats.failed_documents += 1
             continue
         if _short_of(written_one, 1):
             logger.error(
                 f"[indexing] Failed to index {item.uid}: vector store wrote nothing"
             )
+            stats.failed_documents += 1
             continue
-        _record_indexed(item, indexed_items)
+        _record_indexed(item, indexed_items, source, signature)
         stats.new_documents += 1
 
 

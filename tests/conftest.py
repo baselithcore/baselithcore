@@ -38,10 +38,10 @@ os.environ["LLM_PREFLIGHT"] = "off"
 os.environ["LLM_OLLAMA_API_BASE"] = "http://127.0.0.1:9"
 os.environ["VISION_PROVIDER"] = "openai"
 os.environ["VISION_OLLAMA_HOST"] = "http://127.0.0.1:9"
-
-
-# Fallback body
-
+# An app a test starts would index the configured sources in the background: into
+# the vector store of the developer's ``.env``, through its embedding provider.
+# A test of the indexing switches it on for itself.
+os.environ["INDEX_BOOTSTRAP_ENABLED"] = "false"
 
 sys.modules["selenium"] = MagicMock()
 sys.modules["selenium.webdriver"] = MagicMock()

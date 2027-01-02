@@ -710,8 +710,9 @@ default to a non-breaking posture; enable the stricter ones in production.
 | `BASELITH_PLUGIN_TRUST_ROOTS` | unset | Legacy form: comma-separated hex-encoded Ed25519 public keys trusted to sign plugins (generate with `scripts/sign_plugin_ed25519.py keygen`). No key identity, no expiry, no revocation — prefer the trust store below. |
 | `BASELITH_PLUGIN_TRUST_STORE` | unset | Path to a JSON trust store carrying key identity, expiry and revocation — see [Plugin trust store](#plugin-trust-store). Merged with the roots above; a store entry for the same key **wins**, so revoking works even while the key is still listed there. |
 | `BASELITH_DISABLE_PLUGIN_ENTRY_POINTS` | off | Consider only the `plugins/` directory and ignore every installed distribution advertising the `baselith.plugins` entry-point group. For a deployment that wants exactly the trees it shipped and nothing a transitive dependency might advertise. |
-| `BASELITH_ENFORCE_PLUGIN_COMPAT` / `BASELITH_ENFORCE_PLUGIN_CONFIG` | **on** | Admission gates, both fail-closed: a plugin whose declared version bounds / `plugin_dependencies` (COMPAT) or whose config against its own JSON Schema (CONFIG) do not check out is skipped. `false`/`0`/`no`/`off` downgrades to warn-only while a manifest is corrected. |
-| `BASELITH_PLUGIN_PERMISSIONS` | `warn` | How strictly a plugin's declared `permissions:` block is applied: `off` (parsed, never consulted), `warn` (a call outside the declared set is logged once and proceeds), `enforce` (refused). Integrity proves *which code* runs; this decides what it may do. Egress, `tools` and `secrets` are enforced at their chokepoints; `filesystem` is documentation only. A plugin that declared **nothing** is never refused, even under `enforce` — see [Packaging › Permissions](../plugins/packaging.md#permissions). |
+| `BASELITH_PLUGIN_LOAD_GATES` | `warn` | What happens on a running host to a plugin whose declared core bounds exclude this core, or whose config breaks its own JSON Schema: `warn` loads it, logs a warning and lists the violation in its state; `enforce` refuses it. `enforce` becomes the default in a later release. See [Load-time Admission Gates](../core-modules/plugins.md#load-time-admission-gates). |
+| `BASELITH_ENFORCE_PLUGIN_COMPAT` / `BASELITH_ENFORCE_PLUGIN_CONFIG` | **on** | One gate each: `false`/`0`/`no`/`off` makes it a warning whatever the stage above, and in the bulk loader, which otherwise skips the plugin. For the time a manifest is being corrected. |
+| `BASELITH_PLUGIN_PERMISSIONS` | `warn` | How strictly a plugin's declared `permissions:` block is applied: `off` (parsed, never consulted), `warn` (a call outside the declared set is logged once and proceeds), `enforce` (refused, also when the declaration cannot be read). Any other value means `enforce` and is logged as an error. Integrity proves *which code* runs; this decides what it may do. Egress, `tools` and `secrets` are enforced at their chokepoints; `filesystem` is documentation only. A plugin that declared **nothing** is never refused, even under `enforce`. The `enterprise-secure` [run profile](../core-modules/orchestration.md#run-policy) enforces declarations whatever this says — see [Packaging › Permissions](../plugins/packaging.md#permissions). |
 | `BASELITH_WORKFLOW_VERSION_PINNING` | **`enforce`** | A durable workflow run is pinned to the definition it started on (declared version + structural fingerprint). `enforce` fails a resume whose definition changed mid-flight rather than replaying recorded outputs into an edited graph; `warn` logs and continues; `off` records the pin but ignores mismatches. Safe as a default because a run with no pin gets one on first sight and cannot mismatch retroactively. |
 | `WORKFLOWS_AUTONOMY_LEVEL` | empty (off) | Approval policy of catalog workflow runs: `supervised`, `semi_autonomous` or `fully_autonomous`. Empty keeps every workflow as it was (no node is held for approval). Set, a run carries a policy at that level with its durable checkpoint as the approval channel, and `HTTP` nodes that write (any method but `GET`/`HEAD`/`OPTIONS`) and `CODE` nodes ask for approval like `TOOL` nodes do (decide through `/approvals`, then resume). A value that is not one of the three is read as `supervised`, never as "off". |
 | `BASELITH_BROWSER_ALLOW_INTERNAL` | off | Allow the browser agent (navigation + sub-resource requests) to reach loopback/private hosts (trusted local dev only). |
@@ -1686,7 +1687,7 @@ audit_emit(AuditEventType.CONFIG_CHANGE, user_id=admin.user_id, action="rotate_k
 `log_api_request(method, path, ...)` and `log_chat(query, ...)` are the other
 convenience wrappers; the framework itself already emits `AUTH_FAILED` when a
 protected route is reached without a valid identity (`enforce_auth`),
-`TOOL_INVOKE`/`TOOL_BLOCKED` from the orchestration enforcement chokepoint,
+`TOOL_START`/`TOOL_INVOKE`/`TOOL_BLOCKED` from the orchestration enforcement chokepoint,
 `TOOL_HOOK_GRANT` (a system event, `user_id="system"` and no tenant) when a
 tool-hook registry resolves whether a plugin's hooks may read argument and
 result views and when that answer changes, and
@@ -1844,27 +1845,33 @@ operator should know about that view:
 See
 [Orchestration › Tool hooks](../core-modules/orchestration.md#tool-hooks-hookspy).
 
-`ParallelToolExecutor` calls `enforce_tool_invocation` for every call, so the
-whole order applies to parallel tool calls too. Each helper is a no-op when
+The whole order applies to parallel tool calls too. Each helper is a no-op when
 its primitive is absent, so custom handlers can call them unconditionally.
 Defaults: 25 iterations, 50 tool calls, $0.50 per request.
 
-**What the chokepoint covers.** The core's model-driven executors call it: the
-typed `Agent`, the ReAct loop, `ParallelToolExecutor`, the swarm handler's
-sub-tasks, the sandboxed code a Tree-of-Thoughts thought runs, workflow
-`TOOL` nodes and, when `WORKFLOWS_AUTONOMY_LEVEL` is set, workflow `HTTP` writes
-and `CODE` nodes. A test pins that set by call site. A typed `Agent` a plugin
+**What the chokepoint covers.** Every tool call the framework makes, whoever asked
+for it: the typed `Agent`, the ReAct loop, `ParallelToolExecutor`, the swarm
+handler's sub-tasks, the sandboxed code a Tree-of-Thoughts thought runs, workflow
+`TOOL`, `HTTP` and `CODE` nodes, inbound MCP `tools/call` and each action the
+model chooses in a browser task. So a hook that forbids a tool forbids it from
+each of them, and each call leaves one
+[audit record with its outcome](../core-modules/audit-trail.md#tool-invocations-toolinvoke-toolblocked).
+A test pins that set by call site and another runs each of them. Approval of a
+workflow's `HTTP` writes and `CODE` nodes stays opt-in
+(`WORKFLOWS_AUTONOMY_LEVEL`), and the single actions of a browser task are not
+held for approval: the task is, as a whole.
+
+A runtime started inside a request (an agent, a parallel executor, a workflow, a
+browser task) takes the request's tool contract and hooks unless it carries its
+own. A typed `Agent` a plugin
 handler builds inside a request is gated by that request's own policy, approval
 channel and checkpoint, for the tools whose category an author declared (a plain
 callable left at the default category keeps running, and is logged once; a
-plugin that passes its own `autonomy_policy`, or `None`, governs itself). Three kinds of executor do not pass the chokepoint, and
-none of the controls above apply to them: a vision or computer-use loop with
-its own tool filter, a copilot loop that calls the model with its own tool
-list, and the platform's own inbound MCP server (which refuses a tool whose
-category needs approval, since MCP has no human channel); workflow `HTTP` and
-`CODE` nodes are in the same position until `WORKFLOWS_AUTONOMY_LEVEL` is set.
-Treat a loop of those kinds as outside the controls described here;
-see [What is not gated](../architecture/agentic-patterns.md#what-is-not-gated).
+plugin that passes its own `autonomy_policy`, or `None`, governs itself).
+
+A plugin that runs a loop of its own, with its own tool list, is outside all of
+this until it sends its calls through `governed_call`. Treat such a loop as
+outside the controls described here; see [What is not gated](../architecture/agentic-patterns.md#what-is-not-gated).
 
 **What a failed tool says is data.** The text a tool raises or returns about its
 own failure (an HTTP tool may put the remote response body in its exception)
@@ -1876,9 +1883,9 @@ and the approval digest keep deriving from the real ones.
 
 **Naming the calls of a host's own loop.** A host that drives its own tool
 loop without a checkpoint can label its calls for the tool hooks with
-`hook_run_scope(run_id=..., agent_id=...)`. The values reach the hook events
-and nothing else: not an idempotency-ledger key, a checkpoint, an approval
-request or an audit record, and an id the call already carries wins over them.
+`hook_run_scope(run_id=..., agent_id=...)`. The values reach the hook events,
+and the run id the audit records, and nothing that decides: not an
+idempotency-ledger key, a checkpoint or an approval request, and an id the call already carries wins over them.
 They are labels the host chose, not an authenticated identity. A typed `Agent`
 or ReAct run that nothing names (no checkpoint, no `run_id`, no host scope)
 labels its own hook events with a generated run id, one per run, and the
@@ -2068,9 +2075,13 @@ Sensitive-data redaction is a **structlog processor** (`redact_sensitive`)
 installed in both the main pipeline and the foreign-log pre-chain, so it applies
 on the FastAPI/uvicorn path — not only the MCP server. It redacts secrets by key
 name (recursively) and masks emails, inline `key=secret` and JSON-shaped
-`"key": "secret"` patterns in message strings. Gated by `LOG_MASKING_ENABLED` (default on). Connection strings are
+`"key": "secret"` patterns in message strings, and the `user:password@` of any URL
+quoted in them (`redis://[REDACTED]@host`). A password with an unescaped `/`, `?` or
+`#` is not recognised inside running text: escape it in the URL. Gated by
+`LOG_MASKING_ENABLED` (default on). Connection strings the code logs on purpose are
 scrubbed with `redact_url_credentials()` before logging. It fails closed: a
-URL it cannot parse (a bad port, a broken IPv6 host) still has its userinfo
+URL it cannot parse (a bad port, a broken IPv6 host, a password with an
+unescaped `/`, `?` or `#`) still has its userinfo
 stripped, and if redaction itself fails the serialised config shows
 `[REDACTED]` instead of the connection string.
 

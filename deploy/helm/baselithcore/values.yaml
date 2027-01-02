@@ -119,6 +119,12 @@ ingress:
 # API pod is that same code plus the HTTP stack and every loaded plugin. The
 # previous 512Mi/1Gi pair was below what a single ingestion needs.
 #
+# That figure is for text documents. A PDF is read with Docling, whose layout,
+# table and OCR models peak at 2.4Gi in the process that reads it, and at 2.8Gi
+# with the local BGE-M3 embedder loaded beside them (measured on the image,
+# eight scanned pages): hence the 4Gi limit. DOCUMENTS_PDF_READER=pypdf loads
+# none of them.
+#
 # Re-measure for your own plugin set — that is what decides the number — and
 # measure under load, never at rest, over more than one pod lifetime: the
 # same deployment varies by a fifth run to run. For scale: an API pod with a
@@ -150,7 +156,7 @@ resources:
     # requests.cpu, which sets the cgroup weight. Add limits.cpu back only
     # when a hard ceiling is a billing or noisy-neighbour *requirement*, and
     # never below the cold-start burst, which measures above 1 core.
-    memory: 3Gi
+    memory: 4Gi
 
 autoscaling:
   enabled: true
@@ -476,6 +482,7 @@ worker:
   # install, one document-ingestion job takes the pod from 84Mi idle to
   # 1.1-1.45Gi — so size this for a worker doing its job, never for the
   # queue-empty reading.
+  # Reading a PDF with Docling takes it to 2.4-2.8Gi (see `resources` above).
   resources:
     requests:
       # Left at 250m against a measured 0.58-core peak during ingestion: a
@@ -487,7 +494,7 @@ worker:
     limits:
       # No CPU limit here either, and it matters more than on the API: an
       # embedding batch is exactly the compute burst a cap would throttle.
-      memory: 3Gi
+      memory: 4Gi
 
 # -------------------------------------------------------------------------
 # Telemetry (OpenTelemetry traces + metrics)
@@ -549,6 +556,13 @@ config:
   APP_ENV: production
   AUTH_REQUIRED: "true"
   SECURITY_HEADERS_ENABLED: "true"
+  # Run events, cancels and emergency stops cross from one pod to another over
+  # the cache Redis (CACHE_REDIS_URL). The chart starts two API replicas and may
+  # run workers: without this a run executing in another pod cannot be stopped
+  # (the request is refused with 409), and its live feed is empty. API and worker
+  # read the same ConfigMap, so it is on for both or for neither. Set it to ""
+  # for a deployment without Redis.
+  BASELITH_RUN_EVENTS_BRIDGE: redis
   # The update checker (baselith/core/plugin_updates) caches its last report, the
   # announced-versions set and verified release tarballs. Its default,
   # data/plugin_updates, sits in the read-only image tree, so every check would

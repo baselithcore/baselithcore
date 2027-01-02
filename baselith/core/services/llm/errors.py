@@ -34,7 +34,6 @@ from baselith.core.observability.logging import get_logger
 from baselith.core.services.llm.exceptions import (
     LLMProviderError,
     RateLimitError,
-    describe_exception,
 )
 
 logger = get_logger(__name__)
@@ -51,6 +50,7 @@ __all__ = [
     "is_context_overflow",
     "is_retryable",
     "map_provider_exception",
+    "neutral_error_text",
     "safe_error_text",
     "retry_after_from_exception",
 ]
@@ -290,11 +290,16 @@ def _class_names(exc: BaseException) -> frozenset[str]:
 
 
 def _status_code(exc: BaseException) -> int | None:
-    """The upstream HTTP status carried by *exc*, when it is a real int."""
-    status: Any = getattr(exc, "status_code", None)
-    if isinstance(status, bool) or not isinstance(status, int):
-        return None
-    return status
+    """The upstream HTTP status carried by *exc*, when it is a real int.
+
+    On the exception itself (the vendor SDKs), else on its ``response`` (httpx
+    and the clients built on its errors).
+    """
+    for carrier in (exc, getattr(exc, "response", None)):
+        status: Any = getattr(carrier, "status_code", None)
+        if isinstance(status, int) and not isinstance(status, bool):
+            return status
+    return None
 
 
 #: The status each Anthropic error type stands for. An error that ends a stream
@@ -342,18 +347,39 @@ def safe_error_text(exc: BaseException) -> str:
     return f"{name} (HTTP {status})" if status is not None else name
 
 
+def neutral_error_text(exc: BaseException) -> str:
+    """The message of an error of this package, else :func:`safe_error_text`.
+
+    This package's own errors say what an operator can act on (which stage has
+    no message API, which model no server answers for) and never quote an
+    upstream body.
+    """
+    return str(exc) if isinstance(exc, LLMProviderError) else safe_error_text(exc)
+
+
 def map_provider_exception(
-    exc: BaseException, *, provider: str, action: str = "", redact: bool = False
+    exc: BaseException,
+    *,
+    provider: str,
+    action: str = "",
+    redact: bool | None = None,
+    endpoint: str = "",
 ) -> LLMProviderError:
     """Translate an SDK exception into this package's neutral taxonomy.
+
+    The message names the failure by type and status only
+    (:func:`safe_error_text`): it travels to clients, job records, checkpoints
+    and spans, and an SDK's own text may quote a prompt or a credential. Each
+    provider logs that text, masked, before it maps the error.
 
     Args:
         exc: The exception raised by the provider SDK.
         provider: Human-readable provider label for the message
             (``"Anthropic"``, ``"OpenAI"``).
         action: Optional qualifier for the message (``"streaming"``).
-        redact: Describe the failure by type and status only
-            (:func:`safe_error_text`), never by the SDK's message.
+        redact: Deprecated and ignored: the message is always redacted.
+        endpoint: The server that was called, for the message. Worth naming
+            where a wrong address is a common cause (a self-hosted server).
 
     Returns:
         LLMProviderError: The most specific neutral class the exception maps
@@ -361,12 +387,25 @@ def map_provider_exception(
         Neutral errors are returned unchanged, so a mapping applied twice is a
         no-op.
     """
+    if redact is not None:
+        import warnings
+
+        from baselith.core.stability import _deprecation_message
+
+        warnings.warn(
+            _deprecation_message(
+                "map_provider_exception(redact=)", "1.11", "2.0", None
+            ),
+            DeprecationWarning,
+            stacklevel=2,
+        )
     if isinstance(exc, LLMProviderError):
         return exc
 
     label = f"{provider} {action}".strip()
-    detail = safe_error_text(exc) if redact else describe_exception(exc)
-    message = f"{label} error: {detail}"
+    detail = safe_error_text(exc)
+    where = f" against {endpoint}" if endpoint else ""
+    message = f"{label} error{where}: {detail}"
     names = _class_names(exc)
 
     # Timeout before connection: both SDKs nest APITimeoutError under
@@ -375,7 +414,9 @@ def map_provider_exception(
     # classes come through (``TimeoutException`` under ``TransportError``).
     if names & {"APITimeoutError", "TimeoutException"} or isinstance(exc, TimeoutError):
         return LLMTimeoutError(message)
-    if names & {"APIConnectionError", "TransportError"}:
+    if names & {"APIConnectionError", "TransportError"} or isinstance(
+        exc, ConnectionError
+    ):
         return LLMConnectionError(message)
 
     status = _status_code(exc)
@@ -394,4 +435,9 @@ def map_provider_exception(
             return LLMContextOverflowError(message, status_code=status)
         if status >= 400:
             return LLMClientError(message, status_code=status)
+    if is_retryable(exc):
+        # A throttle only its text gives away, and the text stops here.
+        return LLMRateLimitError(
+            message, retry_after=retry_after_from_exception(exc), status_code=None
+        )
     return LLMProviderError(message)

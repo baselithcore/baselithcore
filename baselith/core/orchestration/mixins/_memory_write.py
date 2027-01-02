@@ -86,6 +86,23 @@ def exchange_text(query: str, response_text: str) -> str:
     return f"User Query: {query}\nAgent Response: {response_text}"
 
 
+def owner_metadata(context: Mapping[str, Any] | None) -> dict[str, str] | None:
+    """The metadata that gives a new memory to the request's caller.
+
+    Returns:
+        ``{"memory_scope": ...}``, or ``None`` when neither a caller nor a
+        conversation is known: storing the item anyway would share it with the
+        whole tenant, so the caller skips the write.
+    """
+    from baselith.core.memory.mixins.search import SCOPE_METADATA_KEY
+    from baselith.core.orchestration.mixins._context_assembly import (
+        resolve_memory_scope,
+    )
+
+    key = resolve_memory_scope(context).key
+    return None if key is None else {SCOPE_METADATA_KEY: key}
+
+
 def schedule_memory_write(
     owner: Any,
     query: str,
@@ -115,15 +132,11 @@ def schedule_memory_write(
         # After aclose() nothing may start a write the drain will never see.
         logger.debug("memory_write_skipped_after_close")
         return
-    from baselith.core.orchestration.mixins._context_assembly import (
-        resolve_memory_scope,
-    )
-
     # Resolved now, in the request's context: the identity contextvars are
     # what decide the owner, and the write must not depend on what is bound
     # when the background task happens to run.
-    scope = resolve_memory_scope(context)
-    if scope.key is None:
+    ownership = owner_metadata(context)
+    if ownership is None:
         # No caller and no conversation: the only place left to put it is the
         # tenant-wide pool, which is exactly what scoping exists to prevent.
         logger.debug("memory_write_skipped_no_scope")
@@ -141,13 +154,12 @@ def schedule_memory_write(
         _record_dropped_write(owner)
         return
 
-    from baselith.core.memory.mixins.search import SCOPE_METADATA_KEY
     from baselith.core.memory.types import MemoryType
 
     metadata: dict[str, Any] = {
         "kind": "exchange",
         "intent": intent,
-        SCOPE_METADATA_KEY: scope.key,
+        **ownership,
     }
     conversation_id = context.get("conversation_id") if context else None
     if conversation_id:
@@ -204,4 +216,9 @@ async def drain_memory_writes(owner: Any, timeout: float) -> None:
     await asyncio.gather(*still_running, return_exceptions=True)
 
 
-__all__ = ["drain_memory_writes", "exchange_text", "schedule_memory_write"]
+__all__ = [
+    "drain_memory_writes",
+    "exchange_text",
+    "owner_metadata",
+    "schedule_memory_write",
+]

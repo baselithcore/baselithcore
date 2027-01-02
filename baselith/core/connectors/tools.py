@@ -11,7 +11,9 @@ may carry personal data). The two bridges only adapt that single path:
   returns, so a plugin exposes its connector on the core MCP server in one
   line.
 
-Both carry the action's autonomy category, so the approval gate applies.
+Both carry the action's autonomy category, so the approval gate applies. An
+action called as one of these tools leaves one audit record, the tool call's,
+with the connector's details on it; an action called directly leaves its own.
 """
 
 from __future__ import annotations
@@ -19,7 +21,7 @@ from __future__ import annotations
 import json
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import asdict
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from baselith.core.connectors.errors import ConnectorConfigError, ConnectorError, redact
 from baselith.core.connectors.protocols import Connector, SupportsAction
@@ -33,10 +35,27 @@ _EMPTY_SCHEMA: dict[str, Any] = {"type": "object", "properties": {}}
 
 
 async def _audit(
-    connector: Connector, action: str, *, success: bool, error: str | None
+    connector: Connector,
+    action: str,
+    *,
+    success: bool,
+    error: str | None,
+    reported: bool = False,
 ) -> None:
     from baselith.core.context import get_current_user_id, get_tenant_or_default
+    from baselith.core.orchestration.governed_call import current_tool_call
 
+    name = connector.spec.name
+    call = current_tool_call()
+    if call is not None and call.tool_name == f"{name}.{action}":
+        details = {"error": error} if error else {}
+        # How a raised error ended the call is the record's to say: an answer
+        # that was lost is not a failure.
+        outcome: Literal["failure"] | None = (
+            "failure" if reported and not success else None
+        )
+        call.note(outcome, connector=name, connector_action=action, **details)
+        return
     audit_logger = get_audit_logger()
     if not audit_logger.enabled:
         return
@@ -44,7 +63,7 @@ async def _audit(
         AuditEventType.TOOL_INVOKE,
         user_id=get_current_user_id(),
         tenant_id=get_tenant_or_default(),
-        resource=f"connector:{connector.spec.name}",
+        resource=f"connector:{name}",
         action=action,
         success=success,
         details={"error": error} if error else None,
@@ -92,7 +111,9 @@ async def invoke_action(
         result = ActionResult(
             ok=result.ok, data=result.data, error=_redacted(connector, result.error)
         )
-    await _audit(connector, action, success=result.ok, error=result.error)
+    await _audit(
+        connector, action, success=result.ok, error=result.error, reported=True
+    )
     return result
 
 
@@ -118,6 +139,7 @@ def connector_tool_definitions(connector: Connector) -> list[ToolDefinition]:
             description=action.description,
             parameters=action.input_schema or None,
             category=action.category,
+            required_scope=action.required_scope,
         )
         for action in connector.spec.actions
     ]
@@ -133,6 +155,7 @@ def connector_mcp_tools(connector: Connector) -> list[dict[str, Any]]:
             "input_schema": action.input_schema or dict(_EMPTY_SCHEMA),
             "handler": _handler(connector, action),
             "category": action.category,
+            "required_scope": action.required_scope,
         }
         for action in connector.spec.actions
     ]

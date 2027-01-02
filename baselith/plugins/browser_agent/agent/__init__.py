@@ -19,8 +19,8 @@ from typing import Any
 from urllib.parse import urlparse
 
 from baselith.core.observability.logging import get_logger
-from baselith.core.orchestration.checkpoint_errors import CheckpointConflictError
 from baselith.core.orchestration.checkpoint_scope import current_checkpoint
+from baselith.core.orchestration.run_failure import steers_run
 from baselith.core.orchestration.run_inbox import RunInbox
 from baselith.core.services.vision.models import (
     ImageContent,
@@ -34,7 +34,8 @@ from ..types import BrowserAction, BrowserActionType, BrowserAgentResult, PageSt
 from .actions import build_action as _build_action
 from .actions import clamp_wait_seconds as _clamp_wait_seconds
 from .actions import normalize_selector as _normalize_selector
-from .durable import durable_task, mark_effect
+from .durable import durable_task
+from .gate import note_action_failure, run_gated_action, sealed_page
 from .shortcuts import BrowserShortcutsMixin
 from .ssrf import (
     SsrfVerdictCache,
@@ -293,6 +294,7 @@ class BrowserAgent(BrowserShortcutsMixin):
                 action=action.action_type.value,
                 error=str(exc),
             )
+            note_action_failure(action, exc)
             return False
 
     async def decide_next_action(
@@ -307,8 +309,7 @@ class BrowserAgent(BrowserShortcutsMixin):
 
 Task: {task}
 
-Current URL: {page_state.url}
-Page Title: {page_state.title}
+{sealed_page(page_state.url, page_state.title)}
 
 Recent actions:
 {history_text}
@@ -377,6 +378,8 @@ Respond ONLY with valid JSON matching one of the schemas above."""
 
             return _build_action(action_type, result)
         except Exception as exc:
+            if steers_run(exc):
+                raise
             logger.error("browser_decide_error", error=str(exc))
             return BrowserAction(
                 action_type=BrowserActionType.FAIL,
@@ -458,9 +461,9 @@ Respond ONLY with valid JSON matching one of the schemas above."""
                         )
                     continue
 
-                await mark_effect(steps, action)
-                success = await self.execute_action(action)
-                if not success:
+                if not await run_gated_action(
+                    steps, action, self.execute_action, history
+                ):
                     await asyncio.sleep(1)
 
                 await asyncio.sleep(0.5)
@@ -472,9 +475,9 @@ Respond ONLY with valid JSON matching one of the schemas above."""
                 error=f"Max steps ({self.max_steps}) reached",
                 screenshots=screenshots[-3:],
             )
-        except CheckpointConflictError:
-            raise  # the run is owned elsewhere now: stop, record nothing
         except Exception as exc:
+            if steers_run(exc):
+                raise  # a spent budget, a stop or a lost lease is the run's to handle
             logger.exception("browser_task_error", error=str(exc))
             return BrowserAgentResult(
                 success=False,

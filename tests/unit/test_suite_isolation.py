@@ -42,3 +42,15 @@ def test_the_contract_suite_leaves_the_database_flag_alone() -> None:
         check=False,
     )
     assert "enabled True" in done.stdout, done.stderr[-2000:]
+
+
+def test_an_app_started_by_a_test_indexes_nothing() -> None:
+    """Start-up indexing would write to the vector store the machine runs.
+
+    The developer's ``.env`` names the store, the sources and the embedding
+    provider, so a lifespan test could fill a real collection and pay for the
+    embeddings.
+    """
+    from baselith.core.services.bootstrap import create_bootstrapper
+
+    assert create_bootstrapper().enabled is False

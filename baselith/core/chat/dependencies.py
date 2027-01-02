@@ -12,6 +12,7 @@ from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING, Any
 
 from baselith.core.observability.logging import get_logger
+from baselith.core.services.chat.utils.history import configured_history_limits
 
 if TYPE_CHECKING:
     from sentence_transformers import (  # type: ignore[import-untyped]
@@ -340,9 +341,6 @@ class ChatDependencyConfig:
     newline: str = "\n"
     double_newline: str | None = None
     section_separator: str | None = None
-    # Domain-specific configuration removed - plugins provide their own
-    # project_planner_factory: Optional[Callable[["ChatDependencyConfig"], Optional[ProjectPlanner]]] = None
-    # test_case_generator_factory: Optional[Callable[["ChatDependencyConfig"], Optional[TestCaseGenerator]]] = None
 
     embedder_factory: Callable[[str], Any] | None = None
     reranker_factory: Callable[[str], Any] | None = None
@@ -463,6 +461,7 @@ def create_default_dependencies(
             summary_enabled=cfg.summary_enabled,
             summary_max_turns=cfg.summary_max_turns,
             summary_max_chars=cfg.summary_max_chars,
+            **configured_history_limits(),
         )
 
     newline = cfg.newline

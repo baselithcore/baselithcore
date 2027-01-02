@@ -43,7 +43,7 @@ than shipping a Deployment that cannot pass a probe.
 
 ## Migrations
 
-`migrations.enabled` (default) runs `alembic upgrade head` in a `pre-install,
+`migrations.enabled` (default) runs `baselith db migrate` in a `pre-install,
 pre-upgrade` hook Job, and the api pods then boot with
 `DB_MIGRATIONS_ON_STARTUP=false`. The Job reads hook-scoped copies of the
 ConfigMap and the chart-managed Secret (`-migrate-config` / `-migrate-secrets`,
@@ -130,12 +130,13 @@ outage. Without the guard every suspension pages somebody at 3am for something
 that is off on purpose, which is how a team learns to close alerts without
 reading them.
 
-**The error rules are ratios, with a traffic guard.** An absolute threshold is
+**The error rules are ratios, and hold at low traffic.** An absolute threshold is
 either useless on a deployment serving ten requests a minute or deaf on one
-serving ten thousand. And a ratio over a zero denominator is `NaN`, which
-compares false — so the denominator is required to be above zero explicitly,
-or the rule would be silently off exactly when the deployment is quiet and
-silently on when a single request fails.
+serving ten thousand. The denominator has a floor of `1e-9`, which only turns an
+idle deployment's 0/0 into 0: a floor of one request per second would hide a real
+outage on a quiet deployment. What keeps a single failed request from paging
+there is time: `for` is longer than the rate window, so one error has left the
+window before the rule can fire.
 
 The rest is knobs. `prometheusRule.thresholds` holds every number, because each
 one is a judgement about a particular deployment's traffic and none of them

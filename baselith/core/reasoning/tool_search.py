@@ -14,9 +14,10 @@ The tools that fit the request best are found before the first model call, and
 shown from the start by a provider that has no search of its own.
 
 The ranking is by keyword over each tool's name, description and argument names,
-which only finds words the two have in common: a request in another language than
-the descriptions finds little. Give :func:`search_tool` an embedder and it ranks
-by meaning.
+which only finds words the two have in common, or nearly (``documento`` finds
+``document``): a request in another language than the descriptions still finds
+little. ``evals/tool_search/`` measures how little, per language. Give
+:func:`search_tool` an embedder and it ranks by meaning.
 
     hidden = searchable(everything_else)
     agent = Agent(tools=[answer_faq, *hidden, search_tool(hidden, embedder)])
@@ -30,6 +31,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
+from math import ceil
 from typing import TYPE_CHECKING, Any, Final
 
 from baselith.core.observability.logging import get_logger
@@ -60,6 +62,14 @@ _NAME_WEIGHT: Final = 2
 
 #: Characters of a query that are read.
 _MAX_QUERY_CHARS: Final = 1_000
+
+#: A word no tool has stands for those that share this much of the longer one from
+#: the start, or contain it. Shorter words than this many letters stand for none.
+_ALIKE_SHARE: Final = 0.6
+_ALIKE_LETTERS: Final = 4
+
+#: Words of a query compared that way: each is, with every word of the tools.
+_MAX_ALIKE: Final = 64
 
 _FOUND: Final = "Loaded, call them directly now: "
 _CAMEL_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
@@ -126,6 +136,7 @@ class ToolCatalog:
         self._tools = dict(tools)
         self._embedder = embedder
         self._index: BM25Index | None = None
+        self._vocabulary: frozenset[str] = frozenset()
         self._vectors: list[Any] | None = None
 
     async def search(self, query: str) -> tuple[str, ...]:
@@ -139,7 +150,12 @@ class ToolCatalog:
             return ()
         named = [word for word in re.split(r"[\s,]+", query) if word in self._tools]
         ranked = await self._by_meaning(query) or self._by_keyword(query)
-        return tuple(dict.fromkeys([*named, *ranked]))[:MAX_RESULTS]
+        found = tuple(dict.fromkeys([*named, *ranked]))[:MAX_RESULTS]
+        if not found:
+            # The model is about to say it cannot do it. Not the query: it is the
+            # user's text.
+            logger.info("tool_search_empty tools=%d", len(self._tools))
+        return found
 
     async def suggest(self, request: str) -> tuple[str, ...]:
         """Names worth showing from the start of a run that answers ``request``."""
@@ -206,11 +222,40 @@ class ToolCatalog:
         if self._index is None:
             from baselith.core.memory.hybrid_search import BM25Index
 
+            documents = {name: _document(tool) for name, tool in self._tools.items()}
             index = BM25Index()
-            index.index({name: _document(tool) for name, tool in self._tools.items()})
+            index.index(documents)
             self._index = index
-        text = " ".join(_words(query))
-        return [hit.doc_id for hit in self._index.search(text, MAX_RESULTS)]
+            self._vocabulary = frozenset(" ".join(documents.values()).split())
+        words = _words(query)
+        known = [word for word in words if word in self._vocabulary]
+        others = dict.fromkeys(word for word in words if word not in self._vocabulary)
+        alike = [w for other in list(others)[:_MAX_ALIKE] for w in self._alike(other)]
+        return [
+            hit.doc_id
+            for hit in self._index.search(" ".join([*known, *alike]), MAX_RESULTS)
+        ]
+
+    def _alike(self, word: str) -> list[str]:
+        """The words of the tools that look like ``word``, which none of them has.
+
+        Finds the same word in a related language and another form of it: what
+        keywords alone miss, at no cost when they match.
+        """
+        if len(word) < _ALIKE_LETTERS:
+            return []
+        start = word[:_ALIKE_LETTERS]
+
+        def _same_stem(known: str) -> bool:
+            stem = ceil(_ALIKE_SHARE * max(len(word), len(known)))
+            return known.startswith(start) and word[:stem] == known[:stem]
+
+        return sorted(
+            known
+            for known in self._vocabulary
+            if len(known) >= _ALIKE_LETTERS
+            and (word in known or known in word or _same_stem(known))
+        )
 
 
 def _document(tool: ToolDefinition) -> str:

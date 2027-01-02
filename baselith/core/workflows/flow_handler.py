@@ -69,6 +69,7 @@ class WorkflowFlowHandler:
                     f"Workflow '{self._workflow.name}' failed: {result.error}"
                 ),
                 "error": True,
+                "error_code": result.error_code or "run_failed",
                 "metadata": metadata,
             }
         return {"response": result.output, "metadata": metadata}

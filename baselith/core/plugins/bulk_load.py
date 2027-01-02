@@ -11,9 +11,9 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from baselith.core.observability.logging import get_logger
-from baselith.core.plugins.init_scope import plugin_init_scope
 from baselith.core.utils.logsafe import sanitize_log_value
 
+from ._initialize import initialize_plugin
 from .config_file import plugin_enabled
 from .discovery import is_bundled_install_dir
 from .integrity import enforce_signing_policy
@@ -54,7 +54,7 @@ async def _instantiate_all(
                 instantiated=instantiated,
                 configs_by_name=configs_by_name,
             )
-        except Exception as exc:
+        except (Exception, SystemExit) as exc:
             logger.error(
                 "Skipping plugin %s: %s",
                 sanitize_log_value(plugin_dir.name),
@@ -172,8 +172,7 @@ async def load_all_plugins(
                 continue
 
             if activate_on_load:
-                with plugin_init_scope():
-                    await plugin.initialize(config)
+                await initialize_plugin(plugin, config)
                 loader.registry.register(plugin)
                 logger.info(f"Initialized and registered plugin: {safe_name}")
             else:
@@ -181,8 +180,8 @@ async def load_all_plugins(
                 logger.info(f"Registered plugin for lazy activation: {safe_name}")
             loaded_count += 1
 
-        except Exception as e:
-            logger.error(f"Failed to initialize/register plugin {safe_name}: {e}")
+        except (Exception, SystemExit) as e:
+            logger.error(f"Failed to initialize/register plugin {safe_name}: {e!r}")
 
     logger.info(f"Loaded {loaded_count}/{len(plugin_dirs)} plugins")
     return loaded_count

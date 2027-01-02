@@ -180,6 +180,11 @@ async def test_a_failure_is_a_code_never_its_text(client, store) -> None:
         ("interrupted_by_shutdown", "interrupted_by_shutdown"),
         ("checkpoint_conflict", "checkpoint_conflict"),
         ("budget_exceeded: max_tokens", "budget_exceeded"),
+        (
+            "resume_attempts_exhausted: resumed 3 times without completing a step",
+            "resume_attempts_exhausted",
+        ),
+        ("connect to db-7 failed: resume_attempts_exhausted", "failed"),
         ("cancelled by postgres://db", "failed"),
         (None, "failed"),
     ],

@@ -8,7 +8,6 @@
     "baselith.core.api -> baselith.core.a2a": "eager",
     "baselith.core.api -> baselith.core.bootstrap": "lazy",
     "baselith.core.api -> baselith.core.chat": "lazy",
-    "baselith.core.api -> baselith.core.compliance": "lazy",
     "baselith.core.api -> baselith.core.di": "lazy",
     "baselith.core.api -> baselith.core.interfaces": "lazy",
     "baselith.core.api -> baselith.core.mcp": "lazy",

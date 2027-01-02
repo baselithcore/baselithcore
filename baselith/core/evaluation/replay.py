@@ -29,7 +29,10 @@ tool, not the tool.
 
 from __future__ import annotations
 
+import math
+import sys
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -69,6 +72,9 @@ class ReplayTool:
         returns: What the stub hands back. Any JSON value.
         fails: When set, the stub raises with this message instead, so a
             scenario can pin how the loop reports a failing tool.
+        parameters: JSON Schema of the arguments. Without it the model is told
+            the tool takes none (a stub has no signature to read), and no
+            argument is validated.
     """
 
     name: str
@@ -76,6 +82,7 @@ class ReplayTool:
     category: str = "read_only"
     returns: Any = ""
     fails: str | None = None
+    parameters: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -141,44 +148,87 @@ def _tool_definitions(
                 fn=_make(tool),
                 description=tool.description or tool.name,
                 category=tool.category,
+                parameters=tool.parameters,
             )
         )
     return definitions
 
 
-async def replay_scenario(scenario: ReplayScenario) -> RecordedRun:
+async def replay_scenario(
+    scenario: ReplayScenario,
+    *,
+    llm_service: Any | None = None,
+    agent_options: Mapping[str, Any] | None = None,
+) -> RecordedRun:
     """Run the agent against the scenario's script and record what it did.
 
     Args:
         scenario: The scenario to replay.
+        llm_service: A model to answer instead of the script. The scenario then
+            supplies only the prompt and the stub tools, its ``expect`` blocks
+            are not checked, and the run's cost is what the model charged.
+        agent_options: Further :class:`~baselith.core.agent.Agent` arguments
+            (``autonomy_policy``, ``loop_limits``, ``model``…), so one scenario
+            can run under several configurations. They win over the scenario's
+            own ``system_prompt`` and the default ``max_iterations``; the tools
+            and the model are not options.
 
     Returns:
         The run, in the shape the regression gate grades.
 
     Raises:
-        ReplayError: The loop diverged from the script, or failed outright.
-            Both are gate failures: a cassette mismatch means the conversation
-            the loop builds has changed, which is exactly what this is for.
+        ReplayError: The loop diverged from the script, returned an answer the
+            script did not give, or failed outright. All are gate failures: a
+            cassette mismatch means the conversation the loop builds has
+            changed, which is exactly what this is for.
     """
     from baselith.core.agent import Agent
+    from baselith.core.agent._safety import DEFAULT, resolve_loop_limits
     from baselith.core.evaluation.cassette import CassetteMismatch
+    from baselith.core.orchestration.budget_context import standalone_budget
+    from baselith.core.orchestration.limits import LoopLimits
 
     trajectory: list[dict[str, Any]] = []
-    agent: Agent[str] = Agent(
+    options: dict[str, Any] = {
+        "system_prompt": scenario.system_prompt,
+        "max_iterations": max(len(scenario.cassette.turns) + 1, 2),
+        **(agent_options or {}),
+    }
+    # The agent keeps its own caps; the budget around it only meters the cost.
+    options["loop_limits"] = resolve_loop_limits(
+        options.get("loop_limits", DEFAULT), options["max_iterations"]
+    )
+    uncapped = LoopLimits(
+        max_iterations=sys.maxsize,
+        max_tool_calls=sys.maxsize,
+        budget_usd=math.inf,
+        max_tokens=None,
+        max_seconds=None,
+    )
+    scripted = llm_service is None
+    agent: Agent[Any] = Agent(
         tools=_tool_definitions(scenario, trajectory),
-        system_prompt=scenario.system_prompt,
-        llm_service=RecordedLLMService(scenario.cassette),
-        max_iterations=max(len(scenario.cassette.turns) + 1, 2),
+        llm_service=RecordedLLMService(scenario.cassette) if scripted else llm_service,
+        **options,
     )
 
     started = time.perf_counter()
     try:
-        result = await agent.run(scenario.prompt)
+        with standalone_budget(uncapped, enforce_own=True) as meter:
+            result = await agent.run(scenario.prompt)
     except CassetteMismatch as exc:
         raise ReplayError(f"{scenario.case_id}: {exc}") from exc
     except Exception as exc:
         raise ReplayError(f"{scenario.case_id}: agent run failed: {exc}") from exc
     elapsed_ms = int((time.perf_counter() - started) * 1000)
+
+    scripted_answer = scenario.cassette.turns[-1].result.text if scripted else None
+    if scripted and result.text != (scripted_answer or ""):
+        # The keywords of a case may survive a mangled answer; this does not.
+        raise ReplayError(
+            f"{scenario.case_id}: the answer returned is not the one the provider "
+            f"gave\n--- returned ---\n{result.text}\n--- given ---\n{scripted_answer}"
+        )
 
     return RecordedRun(
         case_id=scenario.case_id,
@@ -188,7 +238,7 @@ async def replay_scenario(scenario: ReplayScenario) -> RecordedRun:
         # own wall clock below rather than against these.
         trajectory=[dict(entry) for entry in trajectory],  # type: ignore[misc]
         latency_ms=elapsed_ms,
-        cost_usd=scenario.cost_usd,
+        cost_usd=scenario.cost_usd if meter is None or scripted else meter.cost_usd,
     )
 
 
@@ -224,6 +274,7 @@ def _scenario_from(raw: dict[str, Any], path: Path) -> ReplayScenario:
                 category=str(spec.get("category", "read_only")),
                 returns=spec.get("returns", ""),
                 fails=spec.get("fails"),
+                parameters=spec.get("parameters"),
             )
         )
 

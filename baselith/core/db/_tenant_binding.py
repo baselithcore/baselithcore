@@ -91,16 +91,22 @@ def _sync_apply_tenant(connection: Connection[object]) -> None:
     for nothing. The last-applied tenant is memoized on the connection
     (``set_config(..., false)`` is session-scoped, so it survives checkouts on
     the same physical connection) and only a tenant change re-applies it.
+
+    The memo is dropped before the statement and written after it. A binding
+    that is interrupted half-way (a cancelled task, a timeout) may have reached
+    the server, so the connection goes back to the pool with no memo and the
+    next checkout binds it again, whatever its tenant is.
     """
     tenant = _tenant_for_session()
     if getattr(connection, "_app_tenant_id", None) == tenant:
         return
+    # Dynamic marker attribute — psycopg's Connection doesn't declare it.
+    setattr(connection, "_app_tenant_id", None)  # noqa: B010
     with connection.cursor() as cursor:
         cursor.execute(
             "SELECT set_config('app.tenant_id', %s, false)",
             (tenant,),
         )
-    # Dynamic marker attribute — psycopg's Connection doesn't declare it.
     setattr(connection, "_app_tenant_id", tenant)  # noqa: B010
 
 
@@ -109,12 +115,13 @@ async def _async_apply_tenant(connection: AsyncConnection[object]) -> None:
     tenant = _tenant_for_session()
     if getattr(connection, "_app_tenant_id", None) == tenant:
         return
+    # Dynamic marker attribute — psycopg's AsyncConnection doesn't declare it.
+    setattr(connection, "_app_tenant_id", None)  # noqa: B010
     async with connection.cursor() as cursor:
         await cursor.execute(
             "SELECT set_config('app.tenant_id', %s, false)",
             (tenant,),
         )
-    # Dynamic marker attribute — psycopg's AsyncConnection doesn't declare it.
     setattr(connection, "_app_tenant_id", tenant)  # noqa: B010
 
 

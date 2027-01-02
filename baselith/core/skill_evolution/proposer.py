@@ -238,6 +238,12 @@ class SkillProposer:
         from baselith.core.optimization.evolution.mutation import ReflectiveMutator
         from baselith.core.optimization.evolution.types import Candidate
 
+        if await self._writer.has_staged(draft.name):
+            # Most likely waiting for a person: one revision at a time, and no
+            # model call for another that could not be staged.
+            logger.info("A revision of skill '%s' is staged already", draft.name)
+            self.record_rejection(draft.source_pattern_ids)
+            return None
         mutator = ReflectiveMutator(
             self._generate,
             max_changed_lines=self._max_changed_lines,

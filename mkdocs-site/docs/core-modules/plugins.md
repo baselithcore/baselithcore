@@ -46,9 +46,12 @@ baselith/core/plugins/
 ├── permissions.py        # PluginPermissions — the parsed manifest permissions block
 ├── guards.py             # install_plugin_guards — egress, secret and tool-hook-grant lookups
 ├── hook_grants.py        # Who may read tool-hook argument/result views
-├── load_gates.py         # Compatibility/config gates before init (fail-closed)
+├── load_gates.py         # Compatibility/config gates before init
 ├── lifecycle.py          # Lifecycle management
-├── hotreload.py          # Hot reload support (names resolved to manifest names)
+├── hotreload.py          # Enable, disable, reload (names resolved to manifest names)
+├── _enable.py            # The enable step: gates, load, initialize, publish
+├── _initialize.py        # initialize() with its deadline
+├── _route_guard.py       # Stops the routes of a plugin that is not in service
 ├── _hotreload_deps.py    # Dependency checks/ordering used by hot reload
 ├── metrics.py            # Plugin metrics collection
 ├── health.py             # Health checking + PluginHealth
@@ -298,6 +301,12 @@ A runtime enable is **not persisted**: the endpoint never writes
 To finish enabling such a plugin, set `enabled: true` for it in the plugin
 config (`configs/plugins.yaml`, or the file `PLUGIN_CONFIG_PATH` names) and
 restart — its middleware is then added at app construction.
+
+What the hook mounts stops answering when the plugin is disabled, like the
+plugin's routers (see [What a disabled plugin answers](#what-a-disabled-plugin-answers)).
+Middleware the hook added keeps running, because a started Starlette stack
+cannot drop it: `POST /api/plugins/{name}/disable` then answers with
+`restart_required: true`.
 
 !!! warning "This path imports plugin code before the async loader runs"
     `apply_plugin_app_middleware` executes at app-construction time, so it is
@@ -613,6 +622,11 @@ catalog entity name stays the registry name either way.
 legacy one, so an old manifest keeps resolving its class while the schema stays
 `extra="forbid"` for everything else.
 
+`runtime:` lowers what a run may do while the plugin is at work (loop caps, autonomy
+level, tools). `from_model()` carries it as `.runtime`. It can only narrow the
+deployment's [run policy](orchestration.md#run-policy). See
+[Packaging › runtime](../plugins/packaging.md#runtime).
+
 #### Vendor extensions: the `x-` namespace
 
 A fail-closed schema has exactly as many legal keys as the core understands, so
@@ -768,14 +782,40 @@ per-file manifest.
 
 ### Load-time Admission Gates
 
-After a plugin is instantiated and before `initialize()` is called, the loader
-runs two admission gates — `compat_gate(plugin, available_versions)` and
-`config_gate(plugin, config)` in `baselith/core/plugins/load_gates.py`, thin wrappers
-that run the checks below and apply the enforcement flags. Both **fail closed**:
-a plugin whose declarations are not satisfied is skipped, because the manifest is
-the author's own statement of what is safe to run. The matching environment
-variables survive only as explicit *downgrade* flags, for booting a deployment
-while a manifest is corrected.
+Two admission gates in `baselith/core/plugins/load_gates.py` decide whether a
+plugin may run: `compat_gate` compares its declared versions with the running
+core, and `config_gate` compares its configuration with its own schema. What a
+violation does depends on the path:
+
+- **The running host** — boot, lazy activation, `enable` and `reload`, which all
+  end in the hot-reload controller — follows `BASELITH_PLUGIN_LOAD_GATES`. With
+  `warn`, the default, the plugin loads and a warning names it, the violated
+  bound or field, and says that it will be refused in a later release. With
+  `enforce` the plugin is refused: its state is `failed` and it serves nothing.
+  **`enforce` becomes the default in a later release.** The compatibility gate
+  reads the manifest before any of the plugin's code is imported.
+- **The bulk loader** (`PluginLoader.load_all_plugins`) skips the plugin.
+
+Setting `BASELITH_ENFORCE_PLUGIN_COMPAT` or `BASELITH_ENFORCE_PLUGIN_CONFIG` to
+`false` turns that one gate into a warning on every path, for the time a manifest
+is being corrected.
+
+Either way the violation is kept with the plugin's state, under
+`gate_violations` in the lifecycle metadata that `GET /api/plugins/`,
+`GET /api/plugins/{name}` and `GET /api/plugins/status/overview` return:
+
+```json
+"gate_violations": [
+  {
+    "gate": "compat",
+    "problems": ["requires core version 9.0.0..*, but running core 1.10.0"],
+    "refused": false
+  }
+]
+```
+
+The key is absent when the plugin satisfies both gates. To find what `enforce`
+would refuse, look for it in a running deployment before you switch.
 
 **Version compatibility** (`check_plugin_compatibility`,
 `baselith/core/plugins/version.py`) checks the plugin's
@@ -795,13 +835,18 @@ than relying on `packaging.version.Version`'s untyped `__gt__`/`__lt__`.
 `baselith/core/plugins/config_validation.py`) validates the
 user-supplied config against the JSON Schema returned by the plugin's
 `get_config_schema()` (Draft 7). A plugin that declares no schema is a no-op.
-Validation runs in both the single-plugin path and `load_all_plugins`, giving
-authors precise, early feedback instead of an opaque failure during init.
+A problem names the field and the rule it breaks, never the value, which may be a
+credential. Two kinds of key are not held against a schema that does not declare
+them: `enabled`, which is the host's own, and what the host merged from the
+plugin's `.env`. Values from a `.env` file are strings, so a field that can come
+from there has to accept one.
 
 | Variable | Default | Effect |
 |----------|---------|--------|
-| `BASELITH_ENFORCE_PLUGIN_COMPAT` | `true` | Skip plugins whose core/plugin-dependency version constraints are not satisfied (bulk load). Set to `false`/`0`/`no`/`off` to downgrade to warn-only. On the lazy activation path the flag only waives a `plugin_dependencies` entry that is not enabled (see below). |
-| `BASELITH_ENFORCE_PLUGIN_CONFIG` | `true` | Skip plugins whose config fails their declared JSON Schema. Same downgrade values. |
+| `BASELITH_PLUGIN_LOAD_GATES` | `warn` | What a violation does on a running host: `warn` reports it and loads the plugin, `enforce` refuses it. Anything else is `warn`. |
+| `BASELITH_ENFORCE_PLUGIN_COMPAT` | `true` | `false`/`0`/`no`/`off` makes the compatibility gate a warning on every path, and waives a `plugin_dependencies` entry that is not enabled (see below). `true` changes nothing. |
+| `BASELITH_ENFORCE_PLUGIN_CONFIG` | `true` | The same for the config gate. |
+| `BASELITH_PLUGIN_INIT_TIMEOUT` | `60` | Seconds one plugin's `initialize()` may take (see [Lifecycle hooks](#lifecycle-hooks)). `0` means no limit; anything that is not a non-negative number warns and falls back to the default. |
 
 !!! warning "Disabling a plugin now disables its dependents"
     `plugin_dependencies` are part of the compat gate, so a dependency that is absent
@@ -809,8 +854,9 @@ authors precise, early feedback instead of an opaque failure during init.
     `configs/plugins.yaml` therefore skips every plugin that depends on it as well. Either disable the
     dependents too, or set `BASELITH_ENFORCE_PLUGIN_COMPAT=false` for the duration.
 
-The same flag governs **lazy activation** (startup auto-activation, the
-request-time activator and `POST /api/plugins/<name>/enable`). By default a
+`BASELITH_PLUGIN_LOAD_GATES` does not cover `plugin_dependencies`. On a running
+host they are checked when the plugin is enabled, and an unsatisfied one refuses
+it at either stage. By default a
 `plugin_dependencies` entry that is not in the enabled discovery set blocks its
 dependent: the activator refuses it ("not in the enabled discovery set") and
 the enable step's dependency check refuses it ("not loaded"). With
@@ -827,7 +873,9 @@ enforcement is on unless the variable is explicitly `false`/`0`/`no`/`off`.
 `load_gates.is_config_gate_enforced()` is an alias of it, kept for existing
 callers. The two used to disagree on an unset environment — the gate fail-closed,
 the older helper opt-in — so the honest answer to "is plugin config enforced
-here?" depended on which function you happened to call.
+here?" depended on which function you happened to call. On a running host the
+answer also needs `BASELITH_PLUGIN_LOAD_GATES`, read by
+`load_gates.resolve_gate_stage()`.
 
 ```yaml
 # manifest.yaml — declare compatibility bounds and dependencies
@@ -889,6 +937,11 @@ of the seconds left. Requests that queued behind the failing attempt see the
 backoff too. An operator enable or reload through the plugin-management API
 goes straight to the hot-reload controller, never consults the backoff, and on
 success clears it.
+
+**A disabled plugin is never activated lazily.** Once an operator disabled it, a
+request to its prefix, an intent it handles or a plugin that depends on it does
+not bring it back: only `enable` or `reload` does. The same holds after a reload
+that failed. The check is `registry.is_suppressed(name)`.
 
 ### Resource analysis
 
@@ -953,6 +1006,15 @@ class MyPlugin(Plugin):
         await self.db.close()
 ```
 
+**`initialize()` has 60 seconds** (`BASELITH_PLUGIN_INIT_TIMEOUT`). When they run
+out it is cancelled, the plugin is `failed` with the reason in its state, the
+background tasks it spawned are cancelled, and the boot goes on with the next
+plugin. The same happens when `initialize()` raises, or when the plugin calls
+`sys.exit()` there or while it is imported. Do slow work, such as downloading a
+model, in a [background task](#background-tasks). The deadline takes effect at an
+`await`: code that blocks the event loop, like `time.sleep()` or a synchronous
+network call, cannot be interrupted.
+
 With row-level security on (`DB_RLS_ENABLED=true`), `initialize()` runs
 inside [`system_tenant_scope()`](../advanced/multi-tenancy.md#system-tenant-scope)
 (`baselith/core/plugins/init_scope.py`): activation is boot work, not a tenant's
@@ -977,7 +1039,10 @@ controller = HotReloadController(
     lifecycle_manager=lifecycle_manager,
 )
 
-# Enable a discovered/disabled plugin (optionally with fresh config)
+# Enable a discovered/disabled plugin
+await controller.enable_plugin("weather-agent")
+
+# The same, with a configuration to use instead of the configured one
 await controller.enable_plugin("weather-agent", config={"api_key": "..."})
 
 # Disable an active plugin
@@ -988,6 +1053,54 @@ await controller.reload_plugin("weather-agent")
 ```
 
 All three methods are coroutines and return a `bool` indicating success.
+`activate_plugin(name)` is what lazy activation uses: the same as
+`enable_plugin`, except that it refuses a plugin an operator disabled.
+
+**Configuration.** Without a `config`, `enable`, `reload` and `reload-all` use the
+plugin's block in `configs/plugins.yaml`, read again at that moment, so an edit of
+the file is picked up. If the file is missing or cannot be read, the configuration
+the process started with is used. An explicit `config` replaces the block; `{}`
+counts as explicit and means an empty configuration. In both cases the plugin's
+`.env` fills in the keys that are missing. Outside the FastAPI app, tell the
+controller where configurations come from with `set_config_provider()`; without a
+provider, no `config` means an empty one.
+
+**State is per process.** Enable and disable are not written to
+`configs/plugins.yaml` and do not reach other replicas or workers.
+
+### What a disabled plugin answers
+
+After `disable`, everything the plugin mounted stops: its routers (nested ones,
+plain Starlette routes and mounts included), its static files and SPA, and what
+its `setup_app_middleware` hook mounted. Until it is enabled again:
+
+| Request | Answer |
+|---|---|
+| HTTP | `503`, a problem document with the code `plugin_unavailable` and no `Retry-After` |
+| WebSocket handshake | The same `503`, or a refused handshake if the server cannot send a response to it |
+| WebSocket already open | Closed with code `1013` at its next message, in either direction |
+| HTTP response already being sent | Finishes |
+
+A router answers only while the plugin is `active`, so it is also stopped during a
+reload and after one that failed. Static files and hook mounts are served before
+the plugin is activated, and stop only when it is taken out of service.
+
+The routes stay in the application's table, and each is wrapped with one state
+lookup per request (`baselith/core/plugins/_route_guard.py`).
+Middleware that the hook added is not stopped; see
+[App-Level Middleware](#app-level-middleware).
+
+### What a reload does not replace
+
+After a reload, intents, flow handlers, agents and tools run the new code, but
+**the plugin's routes still run the code loaded before it**: they are mounted once
+per process. The reload succeeds, and its answer says so:
+`restart_required: true`, with the reason in `message`. `reload-all` lists those
+plugins in `restart_required`, and `GET /api/plugins/{name}` keeps showing the flag
+until the process restarts. A plugin with no routes and no
+`setup_app_middleware` hook reloads completely.
+
+Reload is meant for development. In production, restart the process.
 
 A plugin can be named by its **manifest name or its directory name** — they
 differ for several shipped plugins (`coding_agent` vs `coding-agent`). The
@@ -1007,8 +1120,8 @@ change without polling the registry:
 
 | Trigger | Topic | Payload |
 |---|---|---|
-| `enable_plugin` succeeds | `plugin.activated` | `{plugin, state: "active", op: "enable", ok: true}` |
-| `enable_plugin` fails | `plugin.failed` | `{plugin, state: "failed", op: "enable", ok: false}` |
+| `enable_plugin` or `activate_plugin` succeeds | `plugin.activated` | `{plugin, state: "active", op: "enable", ok: true}` |
+| `enable_plugin` or `activate_plugin` fails | `plugin.failed` | `{plugin, state: "failed", op: "enable", ok: false}` |
 | `disable_plugin` succeeds | `plugin.deactivated` | `{plugin, state: "disabled", op: "disable", ok: true}` |
 | `reload_plugin` succeeds | `plugin.reloaded` | `{plugin, state: "active", op: "reload", ok: true}` |
 | `reload_plugin` fails | `plugin.failed` | `{plugin, state: "failed", op: "reload", ok: false}` |
@@ -1162,7 +1275,14 @@ weather-agent:
 
 legacy-plugin:
   enabled: false     # Disabled
+
+telegram-poller:
+  worker: false      # Runs in the API, never in a queue worker
 ```
+
+`enabled` and `worker` are read by the host. They are not checked against the plugin's own
+configuration schema. What a worker starts is in
+[Task queue › What a worker sets up](task-queue.md#what-a-worker-sets-up).
 
 One reader and one rule (`baselith.core.plugins.config_file.read_plugin_configs` /
 `plugin_enabled`) decide which plugins run, for discovery, startup
@@ -1483,8 +1603,8 @@ AUDIT | PLUGIN | <action> plugin=<name> success=<bool> from=<ip>
 | `GET`    | `/api/plugins/`                     | List all plugins and their state |
 | `GET`    | `/api/plugins/{name}`               | Get plugin details               |
 | `POST`   | `/api/plugins/{name}/enable`        | Enable a disabled plugin         |
-| `POST`   | `/api/plugins/{name}/disable`       | Disable an active plugin         |
-| `POST`   | `/api/plugins/{name}/reload`        | Hot-reload a plugin              |
+| `POST`   | `/api/plugins/{name}/disable`       | Disable an active plugin; its routes answer `503` |
+| `POST`   | `/api/plugins/{name}/reload`        | Hot-reload a plugin (see [What a reload does not replace](#what-a-reload-does-not-replace)) |
 | `POST`   | `/api/plugins/reload-all`           | Reload all active plugins        |
 | `GET`    | `/api/plugins/metrics/{name}`       | Plugin metrics                   |
 | `DELETE` | `/api/plugins/metrics/{name}`       | Reset plugin metrics             |
@@ -1495,7 +1615,7 @@ and `POST /api/plugins/updates/check` — see
 [Plugin Updates › API](plugin-updates.md#api).
 
 !!! warning "Management Plane"
-    The reload endpoint accepts an optional `config` payload that is passed directly to the plugin's `initialize` method. Only trusted administrators should have access to this API.
+    The enable and reload endpoints accept an optional `config` payload that is passed to the plugin's `initialize` method instead of its block in `configs/plugins.yaml`. Only trusted administrators should have access to this API.
     - Implement rate limiting if you expose public APIs.
 
 ---

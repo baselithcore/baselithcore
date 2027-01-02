@@ -11,7 +11,7 @@ import re
 from typing import Any
 
 from baselith.core.observability.logging import get_logger
-from baselith.core.orchestration.checkpoint_errors import CheckpointConflictError
+from baselith.core.orchestration.run_failure import steers_run
 from baselith.core.reasoning.prompts import (
     THOUGHT_EVALUATION_PROMPT,
     THOUGHT_GENERATION_PROMPT,
@@ -26,6 +26,13 @@ logger = get_logger(__name__)
 
 _SCORE_PATTERN = re.compile(r"0\.\d+|1\.0|0|1")
 _NUMBERED_LINE_PATTERN = re.compile(r"^\d+[\.)]\s*")
+
+
+class SearchFailedError(RuntimeError):
+    """The search never got past the question: there is no thought to answer from.
+
+    Raised instead of returning the root, whose text is the question itself.
+    """
 
 
 class TreeOfThoughts:
@@ -132,11 +139,23 @@ class TreeOfThoughts:
                 "tot_generate", {"state": digest(state), "k": k}, _ask
             )
             return [ThoughtNode(content=t, depth=node.depth + 1) for t in thoughts]
-        except CheckpointConflictError:
-            raise  # the run is owned elsewhere now: stop, do not score 0
         except Exception as e:
-            logger.error(f"Error generating thoughts: {e}")
-            return []
+            return self._no_expansion(node, e)
+
+    @staticmethod
+    def _no_expansion(node: ThoughtNode, exc: Exception) -> list[ThoughtNode]:
+        """A failed generation: a dead branch, or the end of the search.
+
+        Deeper in the tree the other branches still answer. At the root there
+        is nothing else to explore, and every further iteration would repeat
+        the call that just failed.
+        """
+        if steers_run(exc):
+            raise exc
+        logger.error(f"Error generating thoughts: {exc}")
+        if node.depth == 0 and not node.children:
+            raise SearchFailedError("the first expansion failed") from exc
+        return []
 
     # Kept under its historical name: mcts_search_async and the reasoning
     # handlers call the engine through this generator signature.
@@ -203,9 +222,9 @@ class TreeOfThoughts:
                 "tot_evaluate", {"thought": digest(node.content)}, _score
             )
             return float(score)
-        except CheckpointConflictError:
-            raise
         except Exception as e:
+            if steers_run(e):
+                raise  # the run is over or parked: do not score 0
             # Failure degrades this one evaluation to 0.0 without caching it.
             logger.error(f"Error evaluating thought async: {e}")
             return 0.0
@@ -235,7 +254,7 @@ class TreeOfThoughts:
         for result in results:
             if isinstance(result, float):
                 scores.append(result)
-            elif isinstance(result, CheckpointConflictError):
+            elif isinstance(result, Exception) and steers_run(result):
                 raise result
             else:
                 if isinstance(result, BaseException):
@@ -312,6 +331,10 @@ class TreeOfThoughts:
 
         Returns:
             Dictionary with solution, steps, and tree visualization.
+
+        Raises:
+            SearchFailedError: No thought was generated, because the model was
+                unreachable or answered nothing.
         """
         identity = {
             "problem": problem,
@@ -384,6 +407,9 @@ class TreeOfThoughts:
 
             best_leaf = get_best_leaf(root)
 
+        if not root.children:
+            raise SearchFailedError("the model proposed no thought")
+
         steps = best_leaf.get_path() if best_leaf else []
 
         return {
@@ -433,20 +459,18 @@ class TreeOfThoughts:
             ]
             node.children.extend(processed_thoughts)
             return processed_thoughts
-        except CheckpointConflictError:
-            raise
         except Exception as e:
-            logger.error(f"Error generating thoughts: {e}")
-            return []
+            return self._no_expansion(node, e)
 
     async def _expand_contents(self, prompt: str, k: int) -> list[str]:
         """One expansion's thoughts, sandbox results spliced in (one step)."""
-        response = await self.llm_service.generate_response(prompt)
-        thoughts = self._parse_thoughts(response, k)
-
-        # Tool Execution Logic
+        ask = self.llm_service.generate_response
+        if self.tools:  # recorded first: a script may pause the run here
+            response = await recorded("tot_ask", digest(prompt), lambda: ask(prompt))
+        else:
+            response = await ask(prompt)
         processed: list[str] = []
-        for thought_content in thoughts:
+        for thought_content in self._parse_thoughts(response, k):
             code_match = re.search(
                 r"\[EXECUTE\](.*?)\[/EXECUTE\]", thought_content, re.DOTALL
             )

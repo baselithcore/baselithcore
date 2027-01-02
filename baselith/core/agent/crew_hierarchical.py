@@ -43,8 +43,7 @@ from baselith.core.agent._handoff import (
 )
 from baselith.core.agent.crew import CrewResult, TaskResult
 from baselith.core.observability.logging import get_logger
-from baselith.core.orchestration.autonomy import ApprovalPendingError
-from baselith.core.orchestration.checkpoint_errors import CheckpointConflictError
+from baselith.core.orchestration.run_failure import steers_run
 from baselith.core.orchestration.tool_output import UNTRUSTED_OUTPUT_SYSTEM_RULE
 
 if TYPE_CHECKING:
@@ -122,9 +121,9 @@ async def _manager_brief(
         result = await durable_agent_run(
             manager, _brief_prompt(task_prompt), scope, role="brief", index=index
         )
-    except (ApprovalPendingError, CheckpointConflictError):
-        raise  # a durable pause / lost lease, not a manager failure
     except Exception as exc:
+        if steers_run(exc):
+            raise  # it pauses or ends the run; not a manager failure
         logger.warning(f"crew manager brief failed, delegating without one: {exc}")
         return None
     return result.text or None
@@ -160,9 +159,9 @@ async def _manager_review(
             index=index,
         )
         return _parse_review(result.text)
-    except (ApprovalPendingError, CheckpointConflictError):
-        raise  # a durable pause / lost lease, not a manager failure
     except Exception as exc:
+        if steers_run(exc):
+            raise  # it pauses or ends the run; not a manager failure
         logger.warning(f"crew manager review failed, failing open to APPROVED: {exc}")
         return ReviewDecision(ReviewVerdict.APPROVED, ran=False)
 

@@ -67,7 +67,7 @@ class TestIndexingJob:
         fail_call = mock_pubsub.publish.call_args_list[1]
         event = fail_call[0][1]
         assert event.type == EventType.JOB_FAILED
-        assert event.payload["error"] == "Indexing failed"
+        assert event.payload["error"] == "Exception"
 
     def test_run_indexing_job_wrapper(
         self, mock_rq_job, mock_indexing_service, mock_pubsub

@@ -6,11 +6,18 @@ Focus: the ``route`` label must always be the matched path *template*
 value collides with an earlier static path segment.
 """
 
+import random
+from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
+from fastapi import FastAPI
 from prometheus_client import REGISTRY
+from starlette.applications import Starlette
+from starlette.routing import Mount, Route
 
+from baselith.core.api._plugin_runtime import SPAStaticFiles
 from baselith.core.middleware.http_metrics import HTTPMetricsMiddleware, _route_template
 
 
@@ -106,3 +113,69 @@ class TestMiddleware:
 
         after = REGISTRY.get_sample_value("http_requests_total", labels) or 0.0
         assert after == before
+
+
+def _routes(prefix: str) -> set[str]:
+    """Every ``route`` value the request counter holds under ``prefix``."""
+    return {
+        sample.labels["route"]
+        for metric in REGISTRY.collect()
+        for sample in metric.samples
+        if sample.name == "http_requests_total"
+        and sample.labels["route"].startswith(prefix)
+    }
+
+
+class TestInventedPaths:
+    """A client that makes paths up must not make series up."""
+
+    @staticmethod
+    def _app(tmp_path: Path) -> FastAPI:
+        (tmp_path / "index.html").write_text("<html>")
+
+        async def ping(request):
+            raise AssertionError("never requested")
+
+        sub = FastAPI()
+
+        @sub.get("/known/{item}")
+        async def known(item: str) -> str:
+            return item
+
+        app = FastAPI(root_path="/proxied")
+        app.mount("/spa-t", SPAStaticFiles(directory=str(tmp_path), html=True))
+        app.mount("/sub-t", sub)
+        app.mount("/sub-t2/{tenant}", Starlette(routes=[Route("/ping", ping)]))
+        app.router.routes.append(
+            Mount("/outer-t", routes=[Mount("/inner", app=Starlette())])
+        )
+        app.add_middleware(HTTPMetricsMiddleware)
+        return app
+
+    @pytest.mark.parametrize(
+        ("url", "prefix", "expected"),
+        [
+            ("/spa-t/{}", "/spa-t", {"/spa-t/{path}"}),
+            ("/spa-t/a/{}/b", "/spa-t", {"/spa-t/{path}"}),
+            ("/sub-t/{}", "/sub-t/", {"/sub-t/{path}"}),
+            ("/sub-t/known/{}", "/known", {"/known/{item}"}),
+            ("/sub-t2/{}/x", "/sub-t2", {"/sub-t2/{tenant}/{path}"}),
+            ("/outer-t/inner/{}", "/outer-t", {"/outer-t/inner/{path}"}),
+            ("/nowhere-t/{}", "/nowhere-t", set()),
+        ],
+    )
+    async def test_a_thousand_paths_are_one_route(
+        self, tmp_path: Path, url: str, prefix: str, expected: set[str]
+    ) -> None:
+        # Served under a proxy prefix, which is in the path and not in the label.
+        transport = httpx.ASGITransport(self._app(tmp_path), root_path="/proxied")
+        unmatched = {"method": "GET", "route": "__unmatched__", "status": "404"}
+        before = REGISTRY.get_sample_value("http_requests_total", unmatched) or 0.0
+        async with httpx.AsyncClient(transport=transport, base_url="http://t") as http:
+            for _ in range(1000):
+                await http.get("/proxied" + url.format(f"{random.getrandbits(64):x}"))
+
+        assert _routes(prefix) == expected
+        if not expected:
+            after = REGISTRY.get_sample_value("http_requests_total", unmatched)
+            assert after == before + 1000

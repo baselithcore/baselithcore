@@ -123,6 +123,30 @@ class TestSchedulerRecordsTenant:
         assert tracker.set_status.call_args.kwargs["tenant_id"] == "globex"
 
 
+def _ask(question: str) -> None:
+    return None
+
+
+class TestDescription:
+    """RQ's default description is the call, arguments included, and it is logged."""
+
+    @pytest.mark.parametrize("delay", [None, 5])
+    def test_it_names_the_function_and_nothing_else(self, queue_mocks, delay) -> None:
+        get_q, _ = queue_mocks
+        if delay is None:
+            TaskScheduler().enqueue(_ask, "private")
+            call = get_q.return_value.enqueue.call_args
+        else:
+            TaskScheduler().enqueue_in(_ask, delay, "private")
+            call = get_q.return_value.enqueue_at.call_args
+        assert call.kwargs["description"] == f"{__name__}._ask"
+
+    def test_a_caller_can_name_the_job(self, queue_mocks) -> None:
+        get_q, _ = queue_mocks
+        TaskScheduler().enqueue(_ask, "private", description="nightly")
+        assert get_q.return_value.enqueue.call_args.kwargs["description"] == "nightly"
+
+
 class TestConfiguredDefaultQueue:
     def test_enqueue_uses_configured_default_queue(self, queue_mocks) -> None:
         get_q, _ = queue_mocks

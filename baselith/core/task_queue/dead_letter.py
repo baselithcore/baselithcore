@@ -58,18 +58,10 @@ from baselith.core.observability.logging import get_logger
 from baselith.core.task_queue import get_queue, get_queue_redis_connection
 from baselith.core.task_queue.dead_letter_calls import (
     UNAVAILABLE_ARGS,
-)
-from baselith.core.task_queue.dead_letter_calls import (
-    encode_args as _encode_args,
-)
-from baselith.core.task_queue.dead_letter_calls import (
-    principal_json as _principal_json,
-)
-from baselith.core.task_queue.dead_letter_calls import (
-    principal_meta as _principal_meta,
-)
-from baselith.core.task_queue.dead_letter_calls import (
-    redact_call as _redact_call,
+    encode_args,
+    record_json,
+    record_meta,
+    redact_call,
 )
 from baselith.core.task_queue.job_death import job_killed_error, settle_dead_job
 
@@ -161,6 +153,8 @@ class DeadLetterRecord:
     #: granted scope names, never a credential), or ``""`` when it had none. A
     #: replay runs under it again: the cap must not end with the first failure.
     principal: str = ""
+    #: The same for the run policy the job was enqueued under.
+    run_policy: str = ""
 
     def to_redis(self) -> dict[str, str]:
         """Serialize to a flat ``str -> str`` mapping for a Redis hash."""
@@ -189,6 +183,7 @@ class DeadLetterRecord:
             kwargs_json=data.get("kwargs_json", UNAVAILABLE_ARGS),
             payload_b64=data.get("payload_b64", ""),
             principal=data.get("principal", ""),
+            run_policy=data.get("run_policy", ""),
         )
 
 
@@ -223,7 +218,7 @@ class DeadLetterQueue:
             in a dashboard and replayed without handing back whatever secret
             the original call carried.
         """
-        redacted = _redact_call(getattr(job, "args", ()), getattr(job, "kwargs", {}))
+        redacted = redact_call(getattr(job, "args", ()), getattr(job, "kwargs", {}))
         safe_args, safe_kwargs = redacted if redacted is not None else ([], {})
         record = DeadLetterRecord(
             job_id=job.id,
@@ -233,14 +228,15 @@ class DeadLetterQueue:
             traceback=traceback_str,
             failed_at=time.time(),
             tenant_id=str((job.meta or {}).get("tenant_id", "default")),
-            principal=_principal_json(job.meta or {}),
+            principal=record_json(job.meta or {}, "principal"),
+            run_policy=record_json(job.meta or {}, "run_policy"),
             args_repr=(repr(tuple(safe_args))[:2000] if redacted else "<unavailable>"),
             kwargs_repr=(repr(safe_kwargs)[:2000] if redacted else "<unavailable>"),
             args_json=(
-                _encode_args(safe_args) if redacted is not None else UNAVAILABLE_ARGS
+                encode_args(safe_args) if redacted is not None else UNAVAILABLE_ARGS
             ),
             kwargs_json=(
-                _encode_args(safe_kwargs) if redacted is not None else UNAVAILABLE_ARGS
+                encode_args(safe_kwargs) if redacted is not None else UNAVAILABLE_ARGS
             ),
         )
         retention = self._retention_seconds()
@@ -410,10 +406,12 @@ class DeadLetterQueue:
             func_ref,
             *args,
             **kwargs,
+            description=func_ref,  # RQ's default quotes the arguments in its log
             meta={
                 "tenant_id": record.tenant_id,
                 "replayed_from": record.job_id,
-                **_principal_meta(record.principal),
+                **record_meta("principal", record.principal),
+                **record_meta("run_policy", record.run_policy),
             },
         )
         # RQ ships no py.typed, so `enqueued.id` is `Any`.

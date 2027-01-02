@@ -17,6 +17,8 @@ from baselith.core.orchestration.checkpoint import (
     DEFAULT_RESUMABLE_LIMIT,
     MAX_RESUMABLE_LIMIT,
     RESUMABLE_STATUSES,
+    STATUS_COMPLETED,
+    STATUS_FAILED,
     Checkpoint,
 )
 from baselith.core.orchestration.checkpoint_erasure import subject_run_ids
@@ -90,9 +92,8 @@ class InMemoryCheckpointStore:
     ``history_limit`` snapshots per run (0 = unlimited).
 
     ``max_entries`` bounds the number of retained runs: once exceeded, the
-    oldest *finished* (non-resumable) run is evicted first; only when every
-    retained run is still resumable does the hard cap evict the oldest
-    resumable one. ``None`` (the default) keeps the store unbounded for
+    oldest *finished* run is evicted first; only when every retained run is
+    still unfinished does the hard cap evict the oldest of them. ``None`` (the default) keeps the store unbounded for
     backward compatibility — but the default checkpoint-store factory always
     passes a bound, because with checkpointing on by default an unbounded
     per-run dict would leak for the process lifetime.
@@ -130,12 +131,12 @@ class InMemoryCheckpointStore:
                 (
                     rid
                     for rid, data in self._store.items()
-                    if data.get("status") not in RESUMABLE_STATUSES
+                    if data.get("status") in (STATUS_COMPLETED, STATUS_FAILED)
                 ),
                 None,
             )
             if victim is None:
-                # Every retained run is resumable: the hard cap still wins —
+                # Every retained run is unfinished: the hard cap still wins —
                 # an in-memory store that OOMs the process loses them all.
                 victim = next(iter(self._store))
             self._store.pop(victim, None)
@@ -213,6 +214,28 @@ class InMemoryCheckpointStore:
         Raises:
             CheckpointLeaseHeldError: Another owner's lease is still live.
         """
+        return self._claim(run_id, owner, lease_seconds, now, counted=0)
+
+    async def claim_resume(
+        self,
+        run_id: str,
+        owner: str,
+        lease_seconds: float,
+        *,
+        now: float | None = None,
+    ) -> Checkpoint | None:
+        """:meth:`claim` that also adds one to ``resume_attempts``."""
+        return self._claim(run_id, owner, lease_seconds, now, counted=1)
+
+    def _claim(
+        self,
+        run_id: str,
+        owner: str,
+        lease_seconds: float,
+        now: float | None,
+        *,
+        counted: int,
+    ) -> Checkpoint | None:
         stored = self._store.get(run_id)
         if stored is None:
             return None
@@ -226,6 +249,7 @@ class InMemoryCheckpointStore:
             stored["version"] = stored.get("version", 0) + 1
         stored["owner"] = owner
         stored["lease_expires_at"] = current + lease_seconds
+        stored["resume_attempts"] = stored.get("resume_attempts", 0) + counted
         return Checkpoint.from_dict(_copy_state(stored))
 
     async def renew_lease(
@@ -250,6 +274,13 @@ class InMemoryCheckpointStore:
         if stored is not None and stored.get("owner") == owner:
             stored["owner"] = None
             stored["lease_expires_at"] = None
+
+    async def cancel_resume(self, run_id: str, owner: str) -> None:
+        """Undo ``owner``'s :meth:`claim_resume`: the count and the lease."""
+        stored = self._store.get(run_id)
+        if stored is not None and stored.get("owner") == owner:
+            stored["resume_attempts"] = max(stored.get("resume_attempts", 0) - 1, 0)
+            await self.release_lease(run_id, owner)
 
     async def load(self, run_id: str) -> Checkpoint | None:
         data = self._store.get(run_id)

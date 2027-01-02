@@ -8,16 +8,23 @@ argument and are bound with ``functools.partial`` at registration time.
 from __future__ import annotations
 
 import inspect
+from collections.abc import Awaitable, Callable
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from baselith.core.observability.logging import get_logger
 
+from ._untrusted import Provenance, nested_input, seal
 from .builder import NodeType, WorkflowDefinition, WorkflowNode
 from .conditions import _safe_condition
 from .durable import current_node_scope
-from .node_gate import tool_category
+from .errors import NodeFailedError
+from .node_effects import run_effect
+from .node_gate import call_context, new_call_record, tool_category
 
 if TYPE_CHECKING:
+    from baselith.core.orchestration.governed_call import ToolCallRecord
+
     from .executor import ExecutionContext, WorkflowExecutor
 
 logger = get_logger(__name__)
@@ -101,15 +108,17 @@ async def handle_subgraph(
     checkpoint = current_node_scope(context)
     # The nested run inherits the gate: a tool inside a subgraph is no less a
     # tool call than one at the top level.
-    result = await executor.execute(
-        sub,
-        initial_input=context.get_last_output(),
-        checkpoint=checkpoint,
-        gate_context=context.gate_context,
-    )
+    with nested_input(Provenance(context).last_output()):
+        result = await executor.execute(
+            sub,
+            initial_input=context.get_last_output(),
+            checkpoint=checkpoint,
+            gate_context=context.gate_context,
+        )
     if result.status != ExecutionStatus.COMPLETED:
-        raise RuntimeError(
-            f"Subgraph {sub.name!r} failed: {result.error or result.status}"
+        raise NodeFailedError(
+            f"Subgraph {sub.name!r} failed: {result.error or result.status}",
+            code=result.error_code,
         )
     return result.output
 
@@ -122,7 +131,8 @@ async def handle_agent(
     Resolution order: ``config['agent']`` (an object with ``async
     run(prompt)``, e.g. :class:`baselith.core.agent.Agent`), then ``agent_id`` in the
     executor's ``agents`` registry. The prompt is ``config['prompt']`` with
-    ``{input}`` replaced by the last output, or the last output itself.
+    ``{input}`` replaced by the last output, or the last output itself. An
+    output that came from outside is marked as data.
     """
     agent = node.config.get("agent") or executor._agents.get(node.agent_id or "")
     if agent is None:
@@ -132,7 +142,19 @@ async def handle_agent(
         )
     last = context.get_last_output()
     template = node.config.get("prompt")
-    prompt = template.replace("{input}", str(last)) if template else str(last or "")
+    given = str(last or "") if not template else str(last)
+    quotes = Provenance(context).last_output() and (
+        not template or "{input}" in template
+    )
+    if quotes:
+        given = seal(given)
+    prompt = template.replace("{input}", given) if template else given
+    if quotes:
+        from baselith.core.orchestration.tool_output import (
+            UNTRUSTED_OUTPUT_SYSTEM_RULE,
+        )
+
+        prompt = f"{UNTRUSTED_OUTPUT_SYSTEM_RULE}\n\n{prompt}"
     checkpoint = current_node_scope(context)
     if checkpoint is not None and _accepts_checkpoint(agent.run):
         # Durable run: the node visit's own scope, so the agent's tool calls
@@ -155,31 +177,38 @@ def _accepts_checkpoint(run: Any) -> bool:
 
 
 async def _enforce_tool_gate(
-    node: WorkflowNode, fn: Any, context: ExecutionContext, args: Any
+    node: WorkflowNode,
+    fn: Any,
+    context: ExecutionContext,
+    args: Any,
+    record: ToolCallRecord,
 ) -> Any:
     """Push one TOOL node call through the single enforcement chokepoint.
 
-    A no-op without ``context.gate_context``, so a standalone executor behaves
-    as it always did. The risk category is the node's ``config["category"]``;
-    an undeclared or unrecognised value is ``destructive`` - the stance the
-    Agent and ReAct loops take for an undeclared tool, never silently waved
-    through. Denials raise and fail the node (an ``ApprovalPendingError``
-    keeps its durable-pause meaning in the executor).
+    Without ``context.gate_context`` no policy is imposed on a standalone
+    executor, but the hooks, the enclosing request's contract, the rate limit
+    and the audit trail still see the call. The risk category is the node's
+    ``config["category"]``; an undeclared or unrecognised value is
+    ``destructive`` - the stance the Agent and ReAct loops take for an
+    undeclared tool, never silently waved through. Denials raise and fail the
+    node (an ``ApprovalPendingError`` keeps its durable-pause meaning in the
+    executor).
 
     Returns:
         The arguments to call the tool with: ``args`` itself, or the copy a
         pre-hook had redacted.
     """
-    gate = context.gate_context
-    if not gate:
-        return args
     # Lazy: ``baselith.core.workflows`` must stay importable without orchestration.
-    from baselith.core.orchestration.enforcement import enforce_tool_invocation
+    from baselith.core.orchestration.governed_call import gate_call
 
-    category = tool_category(node)
-    tool_name = node.tool_id or getattr(fn, "__name__", None) or node.id
-    rewritten = await enforce_tool_invocation(
-        gate, tool_name, category, args=args, accepts_rewrite=True
+    rewritten = await gate_call(
+        call_context(context),
+        node.tool_id or getattr(fn, "__name__", None) or node.id,
+        tool_category(node),
+        args=args,
+        accepts_rewrite=True,
+        record=record,
+        required_scope=getattr(fn, "required_scope", None),
     )
     return args if rewritten is None else rewritten
 
@@ -200,12 +229,12 @@ async def handle_tool(
             f"Tool node {node.id!r}: no tool registered for "
             f"tool_id={node.tool_id!r} and no config['fn']"
         )
+    record = new_call_record()
     arguments = node.config.get("arguments")
     if arguments is None:
         last_output = context.get_last_output()
-        return await _call_tool(
-            fn, await _enforce_tool_gate(node, fn, context, last_output)
-        )
+        run_args = await _enforce_tool_gate(node, fn, context, last_output, record)
+        return await _run_tool(node, context, partial(_call_tool, fn, run_args), record)
     # Named arguments (templated against the run scope), for tools that take
     # keyword parameters - the shape plugin tools are registered in.
     from ._scope import build_scope, render_value
@@ -215,13 +244,53 @@ async def handle_tool(
         raise ValueError(
             f"Tool node {node.id!r}: config['arguments'] must be a mapping"
         )
-    run_kwargs = await _enforce_tool_gate(node, fn, context, kwargs)
+    run_kwargs = await _enforce_tool_gate(node, fn, context, kwargs, record)
     if not isinstance(run_kwargs, dict):
+        record.abandon("redacted arguments are not a mapping")
         # Never fall back to the unredacted arguments.
         raise PermissionError(
             f"Tool node {node.id!r}: redacted arguments are not a mapping"
         )
-    return await _call_tool(fn, **run_kwargs)
+    return await _run_tool(node, context, partial(_call_tool, fn, **run_kwargs), record)
+
+
+async def _run_tool(
+    node: WorkflowNode,
+    context: ExecutionContext,
+    call: Callable[[], Awaitable[Any]],
+    record: ToolCallRecord,
+) -> Any:
+    """Make the node's approved call once per visit (:mod:`.node_effects`).
+
+    ``config['idempotent']`` is the author's word that repeating the call is
+    harmless, as ``ToolDefinition.idempotent`` is for a model's tool.
+
+    A tool that answers with a failed ``SkillResult`` fails the node, as one
+    that raises does: the next node would read the failure as its data.
+    """
+    from baselith.core.orchestration.effect_once import reported_failure
+
+    idempotent = node.config.get("idempotent") is True
+    result = await record.run(
+        partial(
+            run_effect,
+            node,
+            context,
+            call,
+            tool=node.tool_id or node.id,
+            category=tool_category(node),
+            idempotent=idempotent,
+        ),
+        idempotent=idempotent,
+        post=True,
+    )
+    failure = reported_failure(result)
+    if failure is not None:
+        # What the tool says may quote another system: it goes to the log.
+        logger.warning("workflow_tool_failed node=%s: %s", node.id, failure)
+        code = getattr(result, "error_code", None) or "unspecified"
+        raise NodeFailedError(f"Tool node {node.id!r}: the tool failed ({code})")
+    return result
 
 
 async def _call_tool(fn: Any, *args: Any, **kwargs: Any) -> Any:
@@ -300,8 +369,6 @@ def install_defaults(executor: WorkflowExecutor) -> None:
     Handlers that need the executor (registries, ``services``, nested runs)
     are bound to it with ``functools.partial``.
     """
-    from functools import partial
-
     from . import nodes_ai, nodes_code, nodes_data, nodes_http, nodes_list
 
     handlers = executor._handlers

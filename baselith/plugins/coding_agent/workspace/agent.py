@@ -17,10 +17,11 @@ from baselith.plugins.coding_agent.runner.durable import (
     durable_ask,
     durable_tests,
 )
+from baselith.plugins.coding_agent.runner.gate import gated_run
 from baselith.plugins.coding_agent.runner.harness import (
     TestReport,
     new_run_key,
-    parse_report,
+    parse_run,
     screen_texts,
 )
 from baselith.plugins.coding_agent.workspace import Workspace, WorkspaceResult
@@ -57,23 +58,32 @@ async def run_workspace_tests(
         return TestReport(
             problem=f"refused before running: {refused}", reason="refused"
         )
-    try:
-        host = stage({**ws.files, ws.target: code, ws.test_path: tests})
-    except ValueError as exc:
-        return TestReport(problem=str(exc), reason="refused")
-    try:
-        key = new_run_key()
-        run = await agent._execute_code(
-            build_workspace_script(ws.test_path, ws.roots, key=key),
-            mounts={host: WORK_DIR},
-        )
-    finally:
-        shutil.rmtree(host, ignore_errors=True)
-    exit_code = (
-        run.exit_code if run.exit_code is not None else (0 if run.success else 1)
-    )
-    return parse_report(
-        run.output, run.error, exit_code, run.execution_time_ms / 1000, key=key
+
+    async def sandboxed(args: dict[str, Any]) -> TestReport:
+        try:
+            host = stage(
+                {**ws.files, ws.target: args["code"], ws.test_path: args["tests"]}
+            )
+        except ValueError as exc:
+            return TestReport(problem=str(exc), reason="refused")
+        try:
+            key = new_run_key()
+            script = build_workspace_script(ws.test_path, ws.roots, key=key)
+            return parse_run(
+                await agent._execute_code(script, mounts={host: WORK_DIR}), key
+            )
+        finally:
+            shutil.rmtree(host, ignore_errors=True)
+
+    return await gated_run(
+        {
+            "code": code,
+            "tests": tests,
+            "target": ws.target,
+            "test_path": ws.test_path,
+            "files": sorted(ws.files),
+        },
+        sandboxed,
     )
 
 

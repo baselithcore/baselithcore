@@ -35,6 +35,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 from baselith.core.observability.logging import get_logger
+from baselith.core.resilience.dependency_timeout import restart_dependency_timeout
 from baselith.core.services.llm.errors import map_provider_exception, safe_error_text
 from baselith.core.services.llm.messages import Message, render_as_prompt
 from baselith.core.services.llm.providers._openai_mapping import result_from_completion
@@ -163,6 +164,7 @@ async def stream_messages(
             **request, stream=True, stream_options={"include_usage": True}
         )
         async for chunk in stream:
+            restart_dependency_timeout()
             chunk_usage = getattr(chunk, "usage", None)
             if chunk_usage is not None:
                 usage = chunk_usage
@@ -193,7 +195,7 @@ async def stream_messages(
         # which a server may fill with the prompt or a credential it echoed.
         logger.error(f"streaming message error: {safe_error_text(e)}")
         raise map_provider_exception(
-            e, provider="OpenAI-compatible", action="streaming", redact=True
+            e, provider="OpenAI-compatible", action="streaming"
         ) from None
     finally:
         if stream is not None:

@@ -15,6 +15,11 @@ The provider also participates in retention sweeps: interactions and their
 feedback, plus ``chat_feedback`` rows, older than the cutoff are purged within
 the active tenant. ``chat_feedback`` is keyed by conversation, not by user, so
 it takes part in retention only — not subject export/erasure.
+
+A retention sweep leaves out what a destruction hold covers
+(:mod:`baselith.core.privacy.holds`): the rows of a person under hold, and, while
+a tenant has any hold, its rows that name nobody (all of ``chat_feedback``, and an
+interaction with no user).
 """
 
 from __future__ import annotations
@@ -29,6 +34,7 @@ from baselith.core.context import get_tenant_or_default
 from baselith.core.db.batched_delete import delete_in_batches
 from baselith.core.db.connection import get_async_cursor
 from baselith.core.observability.logging import get_logger
+from baselith.core.privacy.holds import held_keys
 
 logger = get_logger(__name__)
 
@@ -49,22 +55,29 @@ def _row_to_dict(row: dict[str, Any]) -> dict[str, Any]:
 # Retention deletes, one bounded batch per statement (``delete_in_batches`` binds
 # the batch size as the final ``LIMIT %s``). Rows are picked by primary key so
 # each batch is an index range scan on the timestamp index, and the same rows
-# match on every pass until none remain.
+# match on every pass until none remain. The array is ``held_keys()``: it is matched
+# inside the statement, so a held row is never selected, whatever the batch.
 _PURGE_FEEDBACK = (
     "DELETE FROM feedback WHERE id IN ("
     "SELECT f.id FROM feedback AS f JOIN interactions AS i "
     "ON i.id = f.interaction_id "
-    "WHERE i.timestamp < NOW() - make_interval(secs => %s) LIMIT %s)"
+    "WHERE i.timestamp < NOW() - make_interval(secs => %s) "
+    "AND NOT (i.tenant_id || chr(31) || COALESCE(i.user_id, '') = ANY(%s)) "
+    "LIMIT %s)"
 )
 _PURGE_INTERACTIONS = (
     "DELETE FROM interactions WHERE id IN ("
     "SELECT id FROM interactions "
-    "WHERE timestamp < NOW() - make_interval(secs => %s) LIMIT %s)"
+    "WHERE timestamp < NOW() - make_interval(secs => %s) "
+    "AND NOT (tenant_id || chr(31) || COALESCE(user_id, '') = ANY(%s)) "
+    "LIMIT %s)"
 )
 _PURGE_CHAT_FEEDBACK = (
     "DELETE FROM chat_feedback WHERE id IN ("
     "SELECT id FROM chat_feedback "
-    "WHERE timestamp < NOW() - make_interval(secs => %s) LIMIT %s)"
+    "WHERE timestamp < NOW() - make_interval(secs => %s) "
+    "AND NOT (COALESCE(tenant_id, 'default') || chr(31) = ANY(%s)) "
+    "LIMIT %s)"
 )
 
 
@@ -141,15 +154,18 @@ class PostgresDataProvider:
         one commit each): a single ``DELETE`` over a large backlog outlives
         ``DB_STATEMENT_TIMEOUT_MS``, is cancelled, and leaves the next run to
         start over from nothing.
+
+        Raises:
+            HoldsUnavailableError: The destruction holds could not be read, so
+                nothing was deleted.
         """
         removed = 0
+        params = (older_than_seconds, await held_keys())
         # Feedback whose parent interaction is expiring (FK-safe ordering).
-        removed += await self._delete(_PURGE_FEEDBACK, (older_than_seconds,))
-        removed += await self._delete(_PURGE_INTERACTIONS, (older_than_seconds,))
+        removed += await self._delete(_PURGE_FEEDBACK, params)
+        removed += await self._delete(_PURGE_INTERACTIONS, params)
         # chat_feedback is conversation-keyed (no user_id) → retention only.
-        removed += await self._delete(
-            _PURGE_CHAT_FEEDBACK, (older_than_seconds,), optional=True
-        )
+        removed += await self._delete(_PURGE_CHAT_FEEDBACK, params, optional=True)
         return removed
 
     @staticmethod

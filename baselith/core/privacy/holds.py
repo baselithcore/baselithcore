@@ -35,6 +35,9 @@ from baselith.core.observability.logging import get_logger
 
 logger = get_logger(__name__)
 
+#: Joins a tenant and a subject in a key (the unit separator, ``chr(31)`` in SQL).
+_KEY_SEPARATOR = "\x1f"
+
 #: How long a source may take. A hung store must not hang a sweep for ever; a
 #: source that does not answer in time counts as unavailable.
 SOURCE_TIMEOUT_SECONDS = 10.0
@@ -116,6 +119,17 @@ class HoldReport:
             if tenant_id is None or h.tenant_id == tenant_id
         )
 
+    def keys(self) -> list[str]:
+        """What a ``DELETE`` compares its rows with, to leave out the held ones.
+
+        One key per hold, ``tenant chr(31) subject``, and one per tenant that has
+        any, ``tenant chr(31)``: the key of a row that names no subject. Nobody can
+        say such a row is not about the person held, so it waits with the others.
+        """
+        keys = {f"{h.tenant_id}{_KEY_SEPARATOR}{h.subject_id}" for h in self.holds}
+        keys |= {f"{h.tenant_id}{_KEY_SEPARATOR}" for h in self.holds}
+        return sorted(keys)
+
     @property
     def hold_ids(self) -> tuple[str, ...]:
         """The references of every hold, sorted and de-duplicated."""
@@ -168,6 +182,27 @@ async def active_holds(
     return HoldReport(HoldStatus.OK, tuple(found))
 
 
+class HoldsUnavailableError(RuntimeError):
+    """The holds could not be read, so nothing may be destroyed."""
+
+
+async def held_keys() -> list[str]:
+    """The :meth:`HoldReport.keys` of every hold, for a sweep over all tenants.
+
+    Empty when nothing is held.
+
+    Raises:
+        HoldsUnavailableError: A source did not answer. The sweep must delete
+            nothing and report a failure.
+    """
+    report = await active_holds()
+    if report.unavailable:
+        raise HoldsUnavailableError(
+            "destruction holds could not be read; nothing purged"
+        )
+    return report.keys()
+
+
 __all__ = [
     "SOURCE_TIMEOUT_SECONDS",
     "DestructionHold",
@@ -175,7 +210,9 @@ __all__ = [
     "HoldReport",
     "HoldSource",
     "HoldStatus",
+    "HoldsUnavailableError",
     "active_holds",
+    "held_keys",
     "register_hold_source",
     "registered_hold_sources",
     "unregister_hold_source",

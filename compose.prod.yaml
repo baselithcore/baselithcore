@@ -30,6 +30,9 @@ services:
       - LOG_JSON=true
       - HOST=0.0.0.0
       - PORT=8000
+      # Run events, cancels and emergency stops cross between api and worker over
+      # the cache Redis. Same value on both; "" in the shell or .env turns it off.
+      - BASELITH_RUN_EVENTS_BRIDGE=${BASELITH_RUN_EVENTS_BRIDGE-redis}
       # The public URL (https://host, no trailing slash). In production the
       # api refuses to start with AUTH_REQUIRED=true and no JWT issuer/audience
       # (startup_checks: UnboundJWTConfigError); both are derived from this
@@ -97,7 +100,9 @@ services:
           # below carries one.
           pids: 1024
           cpus: '1.0'
-          memory: 1G
+          # Reading a PDF loads Docling's models: 2.4G at its peak, 2.8G with the
+          # local embedder beside it. At 1G the kernel killed the container.
+          memory: 4G
     healthcheck:
       # No curl in the runtime stage (and pulling one in only for the probe
       # would widen the image): probe with the interpreter already there.
@@ -308,6 +313,8 @@ services:
       - APP_ENV=production
       - ENVIRONMENT=production
       - LOG_JSON=true
+      # As on `api`: without it a run in this process cannot be cancelled.
+      - BASELITH_RUN_EVENTS_BRIDGE=${BASELITH_RUN_EVENTS_BRIDGE-redis}
       # The public URL (https://host, no trailing slash). In production the
       # api refuses to start with AUTH_REQUIRED=true and no JWT issuer/audience
       # (startup_checks: UnboundJWTConfigError); both are derived from this
@@ -356,7 +363,8 @@ services:
         limits:
           pids: 1024
           cpus: '0.8'
-          memory: 1G
+          # Same peak as `api`: a queued ingestion job reads PDFs too.
+          memory: 4G
 
   # Reverse Proxy
   gateway:

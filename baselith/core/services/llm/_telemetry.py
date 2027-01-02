@@ -112,8 +112,12 @@ def report_tokens_to_middleware(count: int, model: str) -> None:
     """
     if count <= 0:
         return
+    from baselith.core.orchestration.budget_context import get_active_budget
+
     try:
-        cost_controller.track_tokens(count, model=model)
+        cost_controller.track_tokens(
+            count, model=model, budgeted=get_active_budget() is not None
+        )
     finally:
         for sink in list(_token_sinks):
             try:

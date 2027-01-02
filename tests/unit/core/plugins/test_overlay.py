@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -197,6 +198,7 @@ def test_app_middleware_hook_comes_from_overlay(
 
     class _App:
         origin = ""
+        router = SimpleNamespace(routes=[])
 
     app = _App()
     try:

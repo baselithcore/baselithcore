@@ -14,6 +14,8 @@ Checkpoint status         Event
                           reads ``error: cancelled``)
 ``awaiting_approval``     ``human`` ``{tool_name, category}``
 ``running``               none: the run is live, the caller tails it
+``not_started``           none: a fork; the caller tails it from the
+                          moment someone resumes it
 ========================  ==========================================
 
 The rebuilt event carries ``replayed_from_checkpoint: true`` and a
@@ -67,8 +69,8 @@ async def snapshot_event(checkpoint: Any) -> AgentEvent | None:
         checkpoint: The run's stored checkpoint.
 
     Returns:
-        The event to emit before closing the stream, or ``None`` for a
-        ``running`` run, which the caller tails live.
+        The event to emit before closing the stream, or ``None`` for a run
+        still to end (``running``, ``not_started``), which the caller tails live.
     """
     from baselith.core.orchestration.checkpoint import (
         STATUS_AWAITING_APPROVAL,

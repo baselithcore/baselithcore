@@ -24,12 +24,14 @@ from baselith.core.config.workflows import WorkflowsConfig
 from baselith.core.orchestration.checkpoint import (
     STATUS_COMPLETED,
     STATUS_FAILED,
+    STATUS_NOT_STARTED,
     STATUS_RUNNING,
     ApprovalPrincipal,
     Checkpoint,
     InMemoryCheckpointStore,
     record_approval_decision,
 )
+from baselith.core.orchestration.checkpoint_history import fork_run
 from baselith.core.orchestration.recovery import resume_interrupted_runs
 from baselith.core.workflows.builder import WorkflowBuilder
 from baselith.core.workflows.catalog import WorkflowCatalog
@@ -125,6 +127,25 @@ class TestWorkflowRuns:
         assert checkpoint is not None and checkpoint.status == STATUS_COMPLETED
         assert checkpoint.answer == "finished did:job"
         assert counter["n"] == 1, "the finished node replays, it does not run again"
+
+    async def test_a_fork_of_a_workflow_run_waits_for_the_workflow_resume(
+        self,
+    ) -> None:
+        store = InMemoryCheckpointStore(history_enabled=True)
+        counter = {"n": 0}
+        runtime = _gated_runtime(store, counter)
+        source = (await runtime.run("gated", "job")).run_id
+        fork = await fork_run(store, source, 1, "fork")
+        assert fork is not None and counter["n"] == 1
+        set_workflow_service(SimpleNamespace(runtime=runtime))
+
+        report = await resume_interrupted_runs(_orchestrator(), store)
+
+        assert report.resumed == [] and counter["n"] == 1
+        assert (await store.load("fork")).status == STATUS_NOT_STARTED
+
+        assert (await runtime.resume("fork")).status == AWAITING_APPROVAL
+        assert counter["n"] == 2
 
     async def test_without_a_workflow_runtime_the_run_is_failed_with_the_reason(
         self, monkeypatch: pytest.MonkeyPatch
@@ -231,7 +252,7 @@ class TestNoHandlerOnResume:
 
         report = await resume_interrupted_runs(orchestrator, store)
 
-        assert report.resumed == ["r1"]
+        assert report.failed == {"r1": "handler exploded"}
         checkpoint = await store.load("r1")
         assert checkpoint is not None and checkpoint.error == "handler exploded"
 

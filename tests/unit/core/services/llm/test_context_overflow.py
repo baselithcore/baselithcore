@@ -80,10 +80,8 @@ def test_it_is_neither_retried_nor_held_against_the_provider() -> None:
     assert error.breaker_neutral
 
 
-def test_a_redacted_mapping_still_knows_why() -> None:
-    error = map_provider_exception(
-        APIStatusError(TOO_LONG[0]), provider="X", redact=True
-    )
+def test_a_mapping_that_drops_the_text_still_knows_why() -> None:
+    error = map_provider_exception(APIStatusError(TOO_LONG[0]), provider="X")
     assert isinstance(error, LLMContextOverflowError)
     assert "8192" not in str(error)
 

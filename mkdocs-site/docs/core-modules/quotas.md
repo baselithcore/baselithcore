@@ -197,7 +197,8 @@ structured output (`structured.py`).
 - `enforce_tenant_cost_budget(model=...)` gates each call **before** any
   provider spend (at stream start for streaming);
   `record_usage_cost(model, usage)` books the call's real USD cost afterwards
-  (at stream end for streaming), pricing the whole four-bucket `Usage` record so
+  (for streaming, when the stream ends, also when the caller closes it or
+  disconnects: [Interrupted streams](services.md#interrupted-streams)), pricing the whole four-bucket `Usage` record so
   a cache read is billed at its own tier.
 - The tenant is resolved from the ambient context
   (`baselith.core.context.get_tenant_or_default()`), same as tenant request quotas —
@@ -205,7 +206,10 @@ structured output (`structured.py`).
   (`baselith.core.context.get_current_user_id()`), the same gate and booking also
   apply to that identity's [budget](#identity-usd-cost-budgets): tenant
   **and** identity budgets both enforce.
-- Both helpers **fail open on infrastructure errors**: a quota-store outage
+- Both helpers **fail open on infrastructure errors** by default (with
+  `ORCHESTRATOR_TENANT_BUDGET_ON_ERROR=closed`, which the `enterprise-secure`
+  [profile](orchestration.md#run-policy) sets, the check before a call raises
+  `CostBudgetUnavailableError` and the call is not made): a quota-store outage
   degrades to unmetered service with a warning, never to an outage of its
   own. The budget rejection itself (`CostBudgetExceededError`) always
   propagates. On the generation path the LLM span records

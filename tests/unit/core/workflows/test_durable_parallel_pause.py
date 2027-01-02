@@ -65,7 +65,7 @@ class TestFailureCancelsSiblings:
         result = await WorkflowExecutor(tools=tools).execute(self._wf(), "x")
 
         assert result.status is ExecutionStatus.FAILED
-        assert "boom" in (result.error or "")
+        assert result.error == "RuntimeError"
         assert log["cancelled"] == ["slow"] * 3
         await asyncio.sleep(0.6)
         assert log["finished"] == []  # nothing ran on after the failure

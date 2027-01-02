@@ -378,6 +378,21 @@ class TestGovernance:
         await svc.speech_to_text(audio_data=b"abc")
         assert server.calls[0]["headers"]["host"] == "voice.test"
 
+    async def test_a_strict_pin_it_cannot_serve_is_refused(
+        self, server: FakeServer, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self.pin(
+            monkeypatch,
+            GovernedClientConfig(
+                "anthropic", "claude", SecretStr("sk-ant-0000000"), None, strict=True
+            ),
+        )
+        svc = service(server, plugin="myplugin")
+        assert svc.capabilities() == VoiceCapabilities(False, False, None, None)
+        with pytest.raises(VoiceNotConfiguredError, match="strict"):
+            await svc.speech_to_text(audio_data=b"abc")
+        assert server.calls == [], "the audio went to another provider"
+
     async def test_no_pin_falls_back(
         self, server: FakeServer, monkeypatch: pytest.MonkeyPatch
     ) -> None:

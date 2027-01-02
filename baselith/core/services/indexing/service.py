@@ -7,10 +7,11 @@ Replaces legacy core/vectorstore/indexing.py with DI-based approach.
 from __future__ import annotations
 
 import time
-from collections.abc import AsyncIterator
+from collections.abc import Sequence
 from typing import Any
 
 from baselith.core.config import get_processing_config, get_vectorstore_config
+from baselith.core.context import get_current_tenant_id, get_tenant_or_default
 from baselith.core.models.domain import Document
 from baselith.core.nlp import get_embedder
 from baselith.core.observability import telemetry
@@ -22,15 +23,14 @@ from baselith.core.observability.metrics import (
     INDEXING_RUNS_TOTAL,
 )
 from baselith.core.services.vectorstore import get_vectorstore_service
-from baselith.core.utils.concurrency import bounded_gather
 
 from ._batch import build_document, flush_index_batch
-from .state import IndexedDocument, IndexingStats, IndexStateStore
+from .state import IndexedDocument, IndexingStats, IndexScope, IndexStateStore
 
 logger = get_logger(__name__)
 
-#: Document ids per filtered delete when clearing stale documents.
-_STALE_DELETE_CHUNK = 500
+#: Name the document source registry gives the source ``ingest_file`` reads with.
+_FILE_SOURCE = "filesystem"
 
 
 class IndexingService:
@@ -72,8 +72,12 @@ class IndexingService:
 
         # Persistence handling through delegate
         self._store = IndexStateStore()
-        self._indexed_items: dict[str, IndexedDocument] = {}
-        self._state_loaded = False
+        # One registry per tenant and collection: what one tenant has indexed
+        # says nothing about another's copy of the same document.
+        self._registries: dict[IndexScope, dict[str, IndexedDocument]] = {}
+        # Registries a run has checked against the store; ``ingest_file`` alone
+        # leaves one that names only the files it was given.
+        self._checked: set[IndexScope] = set()
         # Monotonic registry-mutation counter. Consumers (the chat doc-match
         # index) use it as an O(1) cache-invalidation token instead of
         # re-walking the whole registry per request. Bumped on every write:
@@ -85,15 +89,28 @@ class IndexingService:
             self._config.embedding_model,
         )
 
+    def _scope(self) -> IndexScope:
+        """The registry the current tenant writes to."""
+        return IndexScope(
+            get_tenant_or_default(),
+            str(self._config.provider),
+            str(self._config.collection_name),
+        )
+
+    @property
+    def _indexed_items(self) -> dict[str, IndexedDocument]:
+        return self._registries.setdefault(self._scope(), {})
+
     @property
     def indexed_documents(self) -> dict[str, IndexedDocument]:
         """
-        Access the current registry of indexed documents.
+        Access the current tenant's registry of indexed documents.
 
         Returns:
-            Dict[str, IndexedDocument]: Map of document IDs to their state.
+            Dict[str, IndexedDocument]: Map of document IDs to their state;
+            empty until this process has run an indexing pass for the tenant.
         """
-        return self._indexed_items
+        return self._registries.get(self._scope(), {})
 
     @property
     def index_version(self) -> int:
@@ -111,9 +128,9 @@ class IndexingService:
         Calculate the total number of documents in the index.
 
         Returns:
-            int: The size of the index state.
+            int: The size of the index state, all tenants together.
         """
-        return len(self._indexed_items)
+        return sum(len(registry) for registry in self._registries.values())
 
     @property
     def vectorstore(self) -> Any:
@@ -135,7 +152,11 @@ class IndexingService:
         sources: list[Any] | None = None,
     ) -> IndexingStats:
         """
-        Index documents from configured sources.
+        Index documents from configured sources, for the current tenant.
+
+        A document is skipped only if it is unchanged *and* was written with the
+        current embedding and chunking settings. It is removed only when the
+        source it came from was read to the end without listing it.
 
         Args:
             incremental: If True, skip unchanged documents
@@ -147,8 +168,8 @@ class IndexingService:
         start_time = time.perf_counter()
         stats = IndexingStats()
 
-        # Load persisted state on first run
-        await self._load_state()
+        # Refused here under strict isolation, before anything is embedded.
+        get_current_tenant_id()
 
         # Import here to avoid circular deps
         from baselith.core.doc_sources import (
@@ -168,6 +189,7 @@ class IndexingService:
             sources_with_name = [(s.__class__.__name__, s) for s in sources]
 
         if not sources_with_name:
+            await self._load_state()
             # Idle, not a fault: an indexing cycle ran with no document sources
             # configured (common when RAG/ingestion isn't set up). Runs on a
             # schedule, so WARNING here just floods; INFO keeps it discoverable
@@ -175,11 +197,17 @@ class IndexingService:
             logger.info("[indexing] No active document sources")
             return stats
 
+        from ._reconcile import SourceReading, plan_removals, report_kept
+        from ._sources import close_source
+
         current_document_ids: set[str] = set()
+        readings: list[SourceReading] = []
 
         try:
+            await self._load_state(sources_with_name)
             # Process each source
             for source_name, source in sources_with_name:
+                listed_before = len(current_document_ids)
                 source_stats = await self._process_source(
                     source_name,
                     source,
@@ -188,26 +216,21 @@ class IndexingService:
                 )
                 stats.new_documents += source_stats.new_documents
                 stats.skipped_documents += source_stats.skipped_documents
+                stats.failed_documents += source_stats.failed_documents
                 stats.graph_writes += source_stats.graph_writes
                 stats.per_origin[source_name] = source_stats.new_documents
+                listed = len(current_document_ids) - listed_before
+                readings.append(SourceReading.of(source_name, source, listed))
 
         finally:
-            # Close sources
             for source_name, source in sources_with_name:
-                close = getattr(source, "close", None)
-                if callable(close):
-                    try:
-                        import inspect
-
-                        if inspect.iscoroutinefunction(close):
-                            await close()
-                        else:
-                            close()
-                    except Exception as e:
-                        logger.warning(f"Error closing source {source_name}: {e}")
+                await close_source(source_name, source)
 
         # Clean up stale documents
-        stale_ids = set(self._indexed_items.keys()) - current_document_ids
+        stale_ids, kept = plan_removals(
+            self._indexed_items, current_document_ids, readings
+        )
+        report_kept(stats, readings, kept)
         if stale_ids:
             stats.deleted_documents = await self._delete_stale_documents(stale_ids)
 
@@ -219,10 +242,13 @@ class IndexingService:
         self._record_metrics(stats, incremental)
 
         logger.info(
-            "[indexing] Completed: new=%d, skipped=%d, deleted=%d, duration=%.2fs",
+            "[indexing] Completed: new=%d, skipped=%d, deleted=%d, kept=%d, "
+            "failed=%d, duration=%.2fs",
             stats.new_documents,
             stats.skipped_documents,
             stats.deleted_documents,
+            stats.kept_documents,
+            stats.failed_documents,
             stats.duration_seconds,
         )
 
@@ -245,38 +271,16 @@ class IndexingService:
         Returns:
             IndexingStats with results
         """
-        from pathlib import Path
-
         from baselith.core.doc_sources.filesystem import FilesystemDocumentSource
 
-        raw_path = Path(file_path).expanduser()  # noqa: ASYNC240 - path resolution for the traversal guard, microseconds
-        configured_root = getattr(self._proc_config, "documents_root", None)
-        allowed_root: Path | None = None
-        if isinstance(configured_root, (str, Path)):
-            allowed_root = Path(configured_root).expanduser()  # noqa: ASYNC240 - path resolution for the traversal guard, microseconds
-            if not allowed_root.is_absolute():
-                allowed_root = (Path.cwd() / allowed_root).resolve()
-            else:
-                allowed_root = allowed_root.resolve()
+        from ._sources import resolve_document_path
 
-        if raw_path.is_absolute():
-            path = raw_path.resolve()
-        elif allowed_root is not None:
-            path = (allowed_root / raw_path).resolve()
-        else:
-            path = raw_path.resolve()
-
-        # Reject path traversal and symlinks that escape the configured documents root.
-        if allowed_root is not None:
-            try:
-                path.relative_to(allowed_root)
-            except ValueError:
-                raise ValueError(
-                    f"Access denied: '{file_path}' is outside the allowed documents directory."
-                ) from None
-
-        # Use parent as root to satisfy security checks in FilesystemDocumentSource
-        source = FilesystemDocumentSource(root=path.parent)
+        path, root = resolve_document_path(
+            file_path, getattr(self._proc_config, "documents_root", None)
+        )
+        # The configured root, as in a full run: a document's id comes from its
+        # path under the root, and both ways in must give the file the same one.
+        source = FilesystemDocumentSource(root=root or path.parent)
 
         item = await source.read_item(path)
         stats = IndexingStats()
@@ -288,7 +292,7 @@ class IndexingService:
             doc = build_document(item, self._config)
             if doc is not None:
                 # flush_index_batch records tracked state + bumps stats on success.
-                await self._flush_index_batch([(item, doc)], stats)
+                await self._flush_index_batch([(item, doc)], stats, _FILE_SOURCE)
 
         return stats
 
@@ -330,19 +334,33 @@ class IndexingService:
             IndexingStats: Results for this specific source.
         """
         stats = IndexingStats()
+        signature = self._signature()
 
         logger.info(f"[indexing] Processing source: {source_name}")
 
         # Accumulate documents and flush them in batches: one embedding pass +
         # one bulk upsert per batch instead of a round-trip per document.
         batch: list[tuple[Any, Document]] = []
-        async for item in self._iter_source_items(source):
+        from ._sources import iter_source_items
+
+        async for item in iter_source_items(source):
+            if item.uid in current_document_ids:
+                # Writing it would replace the other document, on every run.
+                logger.warning(
+                    f"[indexing] Document id {item.uid} listed twice; only the "
+                    "first document with it is indexed"
+                )
+                continue
             current_document_ids.add(item.uid)
 
             # Check if document changed
             if incremental:
                 prev = self._indexed_items.get(item.uid)
-                if prev and prev.fingerprint == item.fingerprint:
+                if (
+                    prev
+                    and prev.fingerprint == item.fingerprint
+                    and prev.signature == signature
+                ):
                     stats.skipped_documents += 1
                     continue
 
@@ -352,19 +370,20 @@ class IndexingService:
                 doc = build_document(item, self._config)
             except Exception as e:
                 logger.error(f"[indexing] Failed to build document {item.uid}: {e}")
+                stats.failed_documents += 1
                 continue
             if doc is None:
                 continue
             batch.append((item, doc))
             if len(batch) >= self._config.index_batch_size:
-                await self._flush_index_batch(batch, stats)
+                await self._flush_index_batch(batch, stats, source_name)
                 batch = []
 
-        await self._flush_index_batch(batch, stats)
+        await self._flush_index_batch(batch, stats, source_name)
         return stats
 
     async def _flush_index_batch(
-        self, batch: list[tuple[Any, Document]], stats: IndexingStats
+        self, batch: list[tuple[Any, Document]], stats: IndexingStats, source: str
     ) -> None:
         """Index one accumulated batch (delegates to the batch helper)."""
         if not batch:
@@ -376,31 +395,15 @@ class IndexingService:
             batch=batch,
             indexed_items=self._indexed_items,
             stats=stats,
+            source=source,
+            signature=self._signature(),
         )
         self._registry_version += 1
 
-    async def _iter_source_items(self, source: Any) -> AsyncIterator[Any]:
-        """
-        Safely iterate over items from a source, supporting sync and async iterators.
+    def _signature(self) -> str:
+        from ._reconcile import index_signature
 
-        Args:
-            source: The source to iterate.
-
-        Yields:
-            DocumentItem: Raw document items from the source.
-        """
-        import inspect
-
-        items = source.iter_items()
-        if inspect.isawaitable(items):
-            items = await items
-
-        if hasattr(items, "__aiter__"):
-            async for item in items:
-                yield item
-        else:
-            for item in items:
-                yield item
+        return index_signature(self._config)
 
     async def _delete_stale_documents(self, stale_ids: set[str]) -> int:
         """
@@ -412,59 +415,56 @@ class IndexingService:
         Returns:
             int: Count of successfully deleted documents.
         """
-        deleted = 0
+        from ._reconcile import delete_documents
 
-        # One filtered delete per chunk of ids, not one round trip per
-        # document: a source emptied of thousands of files cost that many
-        # waited deletes. A failed chunk keeps its ids registered, so the next
-        # run retries them.
-        stale_list = list(stale_ids)
-        chunks = [
-            stale_list[start : start + _STALE_DELETE_CHUNK]
-            for start in range(0, len(stale_list), _STALE_DELETE_CHUNK)
-        ]
-        results = await bounded_gather(
-            (self.vectorstore.delete_documents(chunk) for chunk in chunks),
-            limit=self._config.index_max_concurrency,
-            return_exceptions=True,
+        deleted = await delete_documents(
+            self.vectorstore,
+            self._config.collection_name,
+            self._indexed_items,
+            stale_ids,
+            self._config.index_max_concurrency,
         )
-        for chunk, outcome in zip(chunks, results, strict=True):
-            if isinstance(outcome, BaseException):
-                logger.warning(
-                    f"[indexing] Failed to delete {len(chunk)} stale documents: "
-                    f"{outcome}"
-                )
-                continue
-            for doc_id in chunk:
-                self._indexed_items.pop(doc_id, None)
-            deleted += len(chunk)
-
         if deleted:
             self._registry_version += 1
             logger.info(f"[indexing] Deleted {deleted} stale documents")
-
         return deleted
 
     async def close(self) -> None:
         """Close resources held by the service."""
         await self._store.close()
 
-    async def _load_state(self) -> None:
+    async def _load_state(self, sources: Sequence[tuple[str, Any]] = ()) -> None:
         """
-        Fetch the previous indexing state from the persistence layer.
-        """
-        if self._state_loaded:
-            return
+        Bring the current tenant's registry up to date before a run.
 
-        self._state_loaded = True
-        self._indexed_items = await self._store.load_state()
-        self._registry_version += 1
+        Read again on every run, because another worker may have indexed in the
+        meantime, then checked against the store.
+
+        Args:
+            sources: The run's ``(name, source)`` pairs; without any there is
+                nothing to index and the store is left alone.
+        """
+        scope = self._scope()
+        known = self._registries.get(scope)
+        registry = await self._store.load_state(scope)
+        if registry is None and (scope in self._checked or not sources):
+            registry = known
+        if sources:
+            from ._reconcile import refresh_registry
+
+            registry = await refresh_registry(
+                self.vectorstore, scope, registry, sources, self._signature()
+            )
+            self._checked.add(scope)
+        if registry is not None and registry != known:
+            self._registries[scope] = registry
+            self._registry_version += 1
 
     async def _save_state(self) -> None:
         """
-        Persist the current indexing state to the persistence layer.
+        Persist the current tenant's registry to the persistence layer.
         """
-        await self._store.save_state(self._indexed_items)
+        await self._store.save_state(self._scope(), self._indexed_items)
 
     def _record_metrics(self, stats: IndexingStats, incremental: bool) -> None:
         """

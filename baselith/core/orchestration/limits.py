@@ -50,6 +50,32 @@ def _orchestration_settings() -> Any | None:
         return None
 
 
+def _default_max_iterations() -> int:
+    """Configured iteration cap of a run that sets none."""
+    return _count("loop_max_iterations", DEFAULT_MAX_ITERATIONS)
+
+
+def _default_max_tool_calls() -> int:
+    """Configured tool-call cap of a run that sets none."""
+    return _count("loop_max_tool_calls", DEFAULT_MAX_TOOL_CALLS)
+
+
+def _count(setting: str, fallback: int) -> int:
+    try:
+        return int(getattr(_orchestration_settings(), setting, fallback))
+    except (TypeError, ValueError):
+        return fallback
+
+
+def _default_budget_usd() -> float:
+    """Configured dollar cap of a run that sets none."""
+    raw = getattr(_orchestration_settings(), "loop_budget_usd", DEFAULT_BUDGET_USD)
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_BUDGET_USD
+
+
 def _default_max_tokens() -> int | None:
     """Configured cumulative token cap; ``None`` when explicitly disabled (0)."""
     config = _orchestration_settings()
@@ -96,9 +122,11 @@ class BudgetExceededError(RuntimeError):
 class LoopLimits:
     """Static caps for a single orchestrator request."""
 
-    max_iterations: int = DEFAULT_MAX_ITERATIONS
-    max_tool_calls: int = DEFAULT_MAX_TOOL_CALLS
-    budget_usd: float = DEFAULT_BUDGET_USD
+    # Default to ``ORCHESTRATOR_LOOP_MAX_ITERATIONS``, ``..._LOOP_MAX_TOOL_CALLS``
+    # and ``..._LOOP_BUDGET_USD``.
+    max_iterations: int = field(default_factory=_default_max_iterations)
+    max_tool_calls: int = field(default_factory=_default_max_tool_calls)
+    budget_usd: float = field(default_factory=_default_budget_usd)
     # Cumulative token cap for the whole request (input + output across every
     # LLM call). Defaults to ``ORCHESTRATOR_LOOP_MAX_TOKENS``; None disables
     # token enforcement (and switches token_pressure() to the context-window
@@ -110,6 +138,27 @@ class LoopLimits:
     # derive per-call timeouts so a single slow tool or LLM call can't outlive
     # the request deadline.
     max_seconds: float | None = field(default_factory=_default_max_seconds)
+
+    def narrow(self, other: LoopLimits) -> LoopLimits:
+        """The lower of each cap. ``None`` (no cap) gives way to any number."""
+        return LoopLimits(
+            max_iterations=_lower(self.max_iterations, other.max_iterations),
+            max_tool_calls=_lower(self.max_tool_calls, other.max_tool_calls),
+            budget_usd=_lower(self.budget_usd, other.budget_usd),
+            max_tokens=_lower_optional(self.max_tokens, other.max_tokens),
+            max_seconds=_lower_optional(self.max_seconds, other.max_seconds),
+        )
+
+
+def _lower[N: (int, float)](value: N, ceiling: N) -> N:
+    """``ceiling`` unless ``value`` is at or under it (a NaN never is)."""
+    return value if value <= ceiling else ceiling
+
+
+def _lower_optional[N: (int, float)](value: N | None, ceiling: N | None) -> N | None:
+    if value is None or ceiling is None:
+        return ceiling if value is None else value
+    return _lower(value, ceiling)
 
 
 @dataclass
@@ -159,6 +208,16 @@ class LoopBudget:
     started_at: float = field(default_factory=time.monotonic)
     #: Enclosing budget every recorded unit is forwarded to (see class doc).
     parent: LoopBudget | None = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        """No budget is wider than the policy of the run it is made in."""
+        self.narrow_to_policy()
+
+    def narrow_to_policy(self) -> None:
+        """Bring the caps under those of the run policy now in force."""
+        from baselith.core.orchestration.run_policy_scope import narrow_limits
+
+        self.limits = narrow_limits(self.limits)
 
     def elapsed_seconds(self) -> float:
         """Wall-clock seconds since the budget was created."""
@@ -227,7 +286,14 @@ class LoopBudget:
         return self.parent is None or self.parent.allows_iteration()
 
     def tick(self) -> None:
-        """Advance one iteration. Raises if iteration or deadline cap reached."""
+        """Advance one iteration. Raises if iteration or deadline cap reached.
+
+        Every loop passes here at each step, so this is also where it reads the
+        stops in force (:func:`~baselith.core.orchestration.run_control.check_stop`).
+        """
+        from baselith.core.orchestration.run_control import check_stop
+
+        check_stop()
         self.check_deadline()
         self.iterations += 1
         if self.parent is not None:

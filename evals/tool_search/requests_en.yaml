@@ -1,0 +1,59 @@
+# Requests of the deterministic tool-search gate, English. Each is what a person
+# would type, without looking at how the tool is described; `tools` are the right
+# ones. The Italian file asks the same things, so the two figures compare.
+# Written before the first measurement: add requests, do not reword one so that it
+# is found.
+- {id: tell-supplier, language: en, request: "Write to the supplier that we accept the quote", tools: [gmail__send_email]}
+- {id: email-report, language: en, request: "Email Marta the March report", tools: [gmail__send_email]}
+- {id: find-message, language: en, request: "Find the message where Rossi confirmed the price", tools: [gmail__search_messages]}
+- {id: draft-reply, language: en, request: "Prepare a draft reply but don't send it yet", tools: [gmail__create_draft]}
+- {id: tell-channel, language: en, request: "Let the #sales channel know the demo moved to 3pm", tools: [slack__post_message]}
+- {id: status-lunch, language: en, request: "Put me as away for lunch until two", tools: [slack__set_status]}
+- {id: book-meeting, language: en, request: "Set up a meeting with Luca tomorrow at ten", tools: [calendar__create_event]}
+- {id: my-thursday, language: en, request: "What do I have on Thursday?", tools: [calendar__list_events]}
+- {id: free-slot, language: en, request: "When are Anna and Paolo both free this week?", tools: [calendar__find_free_slot]}
+- {id: cancel-meeting, language: en, request: "Cancel Monday's meeting and warn everyone", tools: [calendar__delete_event]}
+- {id: find-contract, language: en, request: "Where is the file with the 2026 price list?", tools: [drive__search_files]}
+- {id: share-folder, language: en, request: "Give Giulia access to the budget file", tools: [drive__share_file]}
+- {id: trash-file, language: en, request: "Delete the old presentation", tools: [drive__delete_file]}
+- {id: write-minutes, language: en, request: "Write up the minutes in a new document", tools: [docs__create_document]}
+- {id: to-pdf, language: en, request: "I need this document as a PDF", tools: [docs__export_pdf]}
+- {id: add-row, language: en, request: "Add today's sales to the spreadsheet", tools: [sheets__append_row]}
+- {id: report-bug, language: en, request: "Open a bug for the login error", tools: [jira__create_issue]}
+- {id: close-issue, language: en, request: "Mark WEB-214 as done", tools: [jira__transition_issue]}
+- {id: log-hours, language: en, request: "Log three hours on WEB-214", tools: [jira__log_work]}
+- {id: open-pr, language: en, request: "Open a pull request from my branch to main", tools: [github__create_pull_request]}
+- {id: recent-commits, language: en, request: "What was committed on main since Friday?", tools: [github__list_commits]}
+- {id: rerun-ci, language: en, request: "The build failed, run it again", tools: [github__rerun_workflow]}
+- {id: new-contact, language: en, request: "Add Sara Conti from Alfa to our contacts", tools: [crm__create_contact]}
+- {id: won-deal, language: en, request: "We won the Beta deal, update it to 40,000", tools: [crm__update_deal]}
+- {id: invoice, language: en, request: "Bill the customer for the June consulting", tools: [billing__create_invoice]}
+- {id: who-owes, language: en, request: "Which customers haven't paid yet?", tools: [billing__list_unpaid]}
+- {id: refund, language: en, request: "Refund the customer who was charged twice", tools: [billing__refund_payment]}
+- {id: stop-plan, language: en, request: "The customer wants to cancel their subscription", tools: [billing__cancel_subscription]}
+- {id: balance, language: en, request: "How much money is in the company account?", tools: [bank__get_balance]}
+- {id: wire, language: en, request: "Send 1,200 euros to this IBAN", tools: [bank__make_transfer]}
+- {id: holiday, language: en, request: "I'd like to take the week of August 10 off", tools: [hr__request_leave]}
+- {id: who-works, language: en, request: "Who works in the purchasing department?", tools: [hr__list_employees]}
+- {id: payslip, language: en, request: "Get me my October payslip", tools: [hr__get_payslip]}
+- {id: expenses, language: en, request: "Claim back the taxi and lunch from Milan", tools: [expenses__submit_report]}
+- {id: flights, language: en, request: "Look for a flight from Rome to Berlin on the 12th", tools: [travel__search_flights]}
+- {id: hotel, language: en, request: "Find me a room in Turin for two nights", tools: [travel__book_hotel]}
+- {id: drive-time, language: en, request: "How long does it take to drive to the Bologna office?", tools: [maps__get_directions]}
+- {id: rain, language: en, request: "Will it rain in Naples this weekend?", tools: [weather__get_forecast]}
+- {id: convert, language: en, request: "How many dollars is 500 euros?", tools: [fx__convert_currency]}
+- {id: translate, language: en, request: "Translate this paragraph into German", tools: [text__translate]}
+- {id: transcribe, language: en, request: "Transcribe the recording of this morning's call", tools: [audio__transcribe]}
+- {id: picture, language: en, request: "Make a picture of a red bicycle for the flyer", tools: [image__generate]}
+- {id: news, language: en, request: "Look up online what competitors announced this month", tools: [web__search]}
+- {id: stock, language: en, request: "How many units of SKU 4471 do we have left?", tools: [warehouse__stock_level]}
+- {id: reorder, language: en, request: "Order 200 more boxes from the supplier", tools: [warehouse__create_purchase_order]}
+- {id: where-parcel, language: en, request: "Where is the package we sent to Genoa?", tools: [shipping__track_parcel]}
+- {id: waiting-tickets, language: en, request: "Which customer requests are still unanswered?", tools: [support__list_tickets]}
+- {id: sql, language: en, request: "Query the database for the orders of the last quarter", tools: [analytics__run_query]}
+- {id: graph, language: en, request: "Draw a graph of revenue by month", tools: [analytics__build_chart]}
+- {id: forgot-password, language: en, request: "Davide can't log in, he forgot his password", tools: [iam__reset_password]}
+- {id: give-admin, language: en, request: "Make Elena an administrator of the CRM", tools: [iam__grant_role]}
+- {id: whats-broken, language: en, request: "Is anything down right now?", tools: [monitoring__list_alerts]}
+- {id: undo-release, language: en, request: "The new version is broken, go back to the old one", tools: [deploy__rollback_release]}
+- {id: sign, language: en, request: "Send the contract to the client to be signed", tools: [contracts__request_signature]}

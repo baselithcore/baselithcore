@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import pytest
 
-from baselith.core.orchestration.checkpoint import Checkpoint
+from baselith.core.orchestration.checkpoint import STATUS_NOT_STARTED, Checkpoint
 from baselith.core.orchestration.checkpoint_memory import InMemoryCheckpointStore
 
 
@@ -46,6 +46,17 @@ async def test_prefers_evicting_non_resumable_over_resumable():
     assert await store.load("running-old") is not None
     assert await store.load("done-old") is None
     assert await store.load("done-new") is not None
+
+
+@pytest.mark.asyncio
+async def test_a_fork_waiting_to_be_resumed_is_not_taken_for_a_finished_run():
+    store = InMemoryCheckpointStore(max_entries=2)
+    await store.save(Checkpoint(run_id="fork", status=STATUS_NOT_STARTED))
+    await store.save(Checkpoint(run_id="done", status="completed"))
+    await store.save(Checkpoint(run_id="new", status="running"))
+
+    assert await store.load("fork") is not None
+    assert await store.load("done") is None
 
 
 @pytest.mark.asyncio

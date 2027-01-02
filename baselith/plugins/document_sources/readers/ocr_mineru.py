@@ -1,7 +1,8 @@
 """
 MinerU OCR Backend.
 
-Primary OCR engine converting scanned PDFs and images to Markdown text via
+Optional OCR engine (MinerU 3.x, installed by the operator: its transformers 4.x
+has known vulnerabilities, so no extra pulls it in) converting scanned PDFs and images to Markdown text via
 MinerU (https://github.com/opendatalab/MinerU). MinerU emits whole-document
 Markdown, so the output carries no per-page ``[Pagina N]`` markers (the
 Tesseract fallback still emits them).

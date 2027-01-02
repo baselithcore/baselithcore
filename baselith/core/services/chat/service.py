@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, TypeAlias
 from baselith.core.models.chat import ChatRequest, ChatResponse
 from baselith.core.observability.logging import get_logger
 from baselith.core.services.chat.exceptions import ChatServiceError
+from baselith.core.services.chat.utils.collection import exposed_collection
 from baselith.core.services.chat.utils.conversation import (
     HISTORY_TEXT_KEY,
     build_chat_memory,
@@ -303,13 +304,15 @@ class ChatService:
             context = {
                 "conversation_id": req.conversation_id,
                 "rag_only": req.rag_only,
-                "kb_label": req.kb_label,
+                "kb_label": exposed_collection(req.kb_label),
             }
 
             # Run the underlying async orchestrator in a temporary loop.
             result = asyncio.run(self.agent.process(req.query, context))
+            if result.get("error"):
+                self._record_metric("chat_request_errors_total", route="sync")
 
-            from baselith.core.services.chat.utils.pause import pause_fields
+            from baselith.core.services.chat.utils.pause import outcome_fields
 
             return ChatResponse(
                 answer=result.get("response", "")
@@ -317,7 +320,7 @@ class ChatService:
                 metadata=result.get("metadata", {}),
                 sources=response_sources(result.get("sources")),
                 conversation_id=req.conversation_id,
-                **pause_fields(result),
+                **outcome_fields(result),
             )
         except Exception:
             self._record_metric("chat_request_errors_total", route="sync")
@@ -410,7 +413,7 @@ class ChatService:
             context = {
                 "conversation_id": req.conversation_id,
                 "rag_only": req.rag_only,
-                "kb_label": req.kb_label,
+                "kb_label": exposed_collection(req.kb_label),
                 HISTORY_TEXT_KEY: history_text,
                 **(extra_context or {}),
             }
@@ -435,15 +438,17 @@ class ChatService:
                     result["response"],
                 )
                 learn()
+            if result.get("error"):
+                self._record_metric("chat_request_errors_total", route="async_sync")
 
-            from baselith.core.services.chat.utils.pause import pause_fields
+            from baselith.core.services.chat.utils.pause import outcome_fields
 
             return ChatResponse(
                 answer=result.get("response", ""),
                 metadata=result.get("metadata", {}),
                 sources=response_sources(result.get("sources")),
                 conversation_id=req.conversation_id,
-                **pause_fields(result),
+                **outcome_fields(result),
             )
         except Exception:
             self._record_metric("chat_request_errors_total", route="async_sync")

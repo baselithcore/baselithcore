@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 from baselith.core.config import get_mcp_config
 from baselith.core.observability.logging import get_logger
+from baselith.core.orchestration._categories import UNDECLARED_DESTRUCTIVE
 
 if TYPE_CHECKING:
     from baselith.core.mcp.server import MCPServer
@@ -52,7 +53,7 @@ class MCPToolAdapter:
         func: Callable[..., Coroutine[Any, Any, Any]],
         name: str | None = None,
         description: str | None = None,
-        category: str = "destructive",
+        category: str = UNDECLARED_DESTRUCTIVE,
     ) -> None:
         """
         Register a function as an MCP tool.
@@ -206,6 +207,8 @@ class MCPToolAdapter:
             url: str, extract_links: bool = False, wait_for_js: bool = False
         ) -> dict[str, Any]:
             """Scrape a URL and return content."""
+            from baselith.core.orchestration.run_failure import failure_text
+
             scraper: Any = None
             try:
                 from baselith.core.scraper.scraper import Scraper
@@ -231,10 +234,12 @@ class MCPToolAdapter:
                 }
 
             except Exception as e:
+                logger.error("mcp_scrape_url_failed", error=str(e))
                 return {
                     "url": url,
                     "status": "error",
-                    "error": str(e),
+                    # A page that was refused, and why; never what it answered.
+                    "error": failure_text(e, within="baselith.plugins.web_scraper"),
                 }
             finally:
                 # A fresh Scraper per call: without this every call leaked an
@@ -352,6 +357,8 @@ class MCPToolAdapter:
         )
         async def execute_code(code: str, timeout: int | None = None) -> dict[str, Any]:
             """Execute code in sandbox."""
+            from baselith.core.orchestration.run_failure import failure_text
+
             config = get_mcp_config()
             exec_timeout = timeout or config.mcp_execute_code_timeout
 
@@ -370,9 +377,10 @@ class MCPToolAdapter:
                 }
 
             except Exception as e:
+                logger.error("mcp_execute_code_failed", error=str(e))
                 return {
                     "status": "error",
-                    "error": str(e),
+                    "error": failure_text(e, within="baselith.core.services.sandbox"),
                 }
 
         @self.server.tool(

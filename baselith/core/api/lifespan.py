@@ -10,7 +10,6 @@ import gc
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI
@@ -24,7 +23,6 @@ from baselith.core.api.startup_checks import (
 )
 from baselith.core.config import get_app_config, get_mcp_config, get_storage_config
 from baselith.core.observability.logging import get_logger
-from baselith.core.plugins import PluginLoader, PluginRegistry
 from baselith.core.plugins.config_file import read_plugin_configs
 from baselith.core.services.bootstrap import ensure_startup_bootstrap
 
@@ -54,11 +52,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         "on" if POSTGRES_ENABLED else "off",
     )
 
-    # Settings classes ignore unknown variables, so a misspelled one costs a
-    # silent default. Say it once here instead of letting it be hunted later.
-    from baselith.core.config.drift import warn_on_suspected_typos
+    from baselith.core.bootstrap.process import (
+        check_configuration,
+        start_error_tracking,
+        start_telemetry,
+    )
+    from baselith.core.lifecycle.role import ProcessRole, set_process_role
 
-    warn_on_suspected_typos()
+    set_process_role(ProcessRole.API)
+    check_configuration()
 
     # A worker recycled (UVICORN_LIMIT_MAX_REQUESTS) or respawned by the
     # supervisor leaves its live-gauge metric files behind; its replacement is
@@ -75,11 +77,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     install_drain_signal_hook()
 
-    # CORE_DETERMINISTIC_MODE: seed the RNGs once, before anything samples.
-    from baselith.core.lifecycle.deterministic import apply_deterministic_mode
-
-    apply_deterministic_mode()
-
     # Audit trail, compliance-profile check and the consent DSR provider — each
     # individually opt-in (see baselith.core.api.startup_checks). The audit trail comes
     # up first so every later startup step is already covered by it.
@@ -89,31 +86,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # rich resource, sampling, OTLP traces/metrics, propagators, shutdown).
     # ``create_app`` already did this (it must: the middleware stack is frozen
     # before we get here). Idempotent, so this only covers other entrypoints.
-    if getattr(_app_config, "telemetry_enabled", False):
-        logger.info("📊 Initializing OpenTelemetry...")
-        try:
-            from baselith.core.observability.otel import setup_telemetry
-
-            if setup_telemetry(
-                service_name="baselith-core",
-                otlp_endpoint=getattr(_app_config, "telemetry_otel_endpoint", None),
-                app=app,
-            ):
-                logger.info("📊 OpenTelemetry initialized")
-            else:
-                logger.info("📊 OpenTelemetry inactive (SDK unavailable)")
-        except Exception as e:
-            logger.warning(f"📊 OpenTelemetry initialization skipped: {e}")
-    else:
-        logger.info("📊 OpenTelemetry disabled by configuration")
-
-    # Setup Sentry Tracking
-    try:
-        from baselith.core.observability.sentry import init_sentry
-
-        init_sentry()
-    except ImportError:
-        logger.warning("📊 Sentry initialization skipped: module not found.")
+    start_telemetry(app)
+    start_error_tracking()
 
     logger.info(
         "⏩ Skipping eager service initialization (using lazy loading based on plugin requirements)"
@@ -128,48 +102,29 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # One reader shared with create_app()'s middleware pre-discovery, so the
     # two never disagree on which plugins this process runs.
     plugin_configs: dict[str, Any] = read_plugin_configs()
-    # PLUGIN_PLUGINS_PATH: the directory marketplace installs write to, so the
-    # runtime must scan the same one (it was hard-coded to ``plugins/``).
+    from baselith.core.bootstrap.plugin_host import (
+        build_plugin_host,
+        declare_resources,
+        plugins_root,
+    )
     from baselith.core.config.plugins import get_plugin_config
 
-    plugins_root = Path(get_plugin_config().plugins_path)
+    root = plugins_root()
 
     analyzer = None
     try:
-        from baselith.core.bootstrap.lazy_init import RESOURCE_FACTORIES
         from baselith.core.config import get_storage_config
         from baselith.core.db.schema import (
             init_core_schema_best_effort,
             should_run_core_schema_init,
         )
         from baselith.core.di.lazy_registry import get_lazy_registry
-        from baselith.core.plugins.discovery import iter_entry_point_plugin_dirs
-        from baselith.core.plugins.resource_analyzer import ResourceAnalyzer
 
-        analyzer = ResourceAnalyzer(plugins_root)
-        # Entry-point plugins ship no directory under plugins/, so their
-        # required_resources have to be threaded in explicitly here — otherwise
-        # such a plugin is discovered below but activates against a resource
-        # (postgres, redis, ...) that lazy-init never brought up.
-        entry_point_plugin_dirs = iter_entry_point_plugin_dirs()
-        resource_requirements = analyzer.analyze_requirements(
-            plugin_configs, extra_dirs=entry_point_plugin_dirs
-        )
-        required_resources = resource_requirements["required"]
-        optional_resources = resource_requirements["optional"]
-
+        resources = declare_resources(root, plugin_configs)
+        analyzer = resources.analyzer
+        required_resources = resources.required
+        optional_resources = resources.optional
         lazy_registry = get_lazy_registry()
-
-        all_resources = required_resources | optional_resources
-        init_order = analyzer.get_resource_init_order(all_resources)
-
-        logger.info(f"📋 Resource initialization order: {init_order}")
-
-        for resource in init_order:
-            if resource in RESOURCE_FACTORIES:
-                factory = RESOURCE_FACTORIES[resource]
-                lazy_registry.register_factory(resource, factory)
-                logger.debug(f"Registered lazy factory for: {resource}")
 
         core_resources_initialized = set()
 
@@ -208,24 +163,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             vectorstore_service: Any = await lazy_registry.get_or_create("vectorstore")
             core_resources_initialized.add("vectorstore")
 
-        from baselith.core.interfaces.services import (
-            LLMServiceProtocol,
-            VectorStoreProtocol,
-        )
-
-        if "llm" in required_resources or "llm" in optional_resources:
-
-            async def get_llm() -> Any:
-                """
-                Dependency for retrieving the LLM service instance.
-
-                Returns:
-                    The LLM service instance from app state.
-                """
-                return await lazy_registry.get_or_create("llm")
-
-            ServiceRegistry.register(LLMServiceProtocol, get_llm)  # type: ignore[type-abstract]
-            logger.debug("Registered LLM service (lazy)")
+        from baselith.core.interfaces.services import VectorStoreProtocol
 
         if "vectorstore" in core_resources_initialized:
             ServiceRegistry.register(VectorStoreProtocol, vectorstore_service)  # type: ignore[type-abstract]
@@ -236,35 +174,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         required_resources = set()
         optional_resources = set()
 
-    from baselith.core.plugins import (
-        BackstageProvider,
-        HotReloadController,
-        PluginLifecycleManager,
-        set_backstage_provider,
-        set_hot_reload_controller,
-    )
+    from baselith.core.plugins import BackstageProvider, set_backstage_provider
 
-    lifecycle_manager = PluginLifecycleManager()
-    plugin_registry = PluginRegistry()
-    ServiceRegistry.register(PluginRegistry, plugin_registry)
-    plugin_loader = PluginLoader(
-        plugins_root, plugin_registry, lifecycle_manager=lifecycle_manager
-    )
-
-    hot_reload_controller = HotReloadController(
-        plugin_loader, plugin_registry, lifecycle_manager
-    )
-
-    set_hot_reload_controller(hot_reload_controller)
-    logger.info("🔄 Hot-reload controller initialized")
-
-    # Declared plugin capabilities: the SSRF guard screens the *address*, these
-    # screen which plugin may reach it, read a secret, or invoke a tool. Default
-    # mode is `warn`, so a deployment that has not migrated its manifests
-    # behaves exactly as before.
-    from baselith.core.plugins.guards import install_plugin_guards
-
-    install_plugin_guards(plugin_registry)
+    host = build_plugin_host(root, plugin_configs)
+    plugin_registry = host.registry
+    lifecycle_manager = host.lifecycle
+    hot_reload_controller = host.controller
 
     # === Backstage Software Catalog integration ===
     _backstage_base_url = os.environ.get(
@@ -313,34 +228,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     plugin_registry.set_activation_callback(_activate_plugin_for_runtime)
     hot_reload_controller.set_runtime_activation_hook(hooks.on_plugin_activated)
+    hot_reload_controller.set_config_provider(hooks.configured_plugin_config)
 
-    # Feed the loader's merged view (directory scan + the ``baselith.plugins``
-    # entry-point group) into discovery, so a plugin shipped as a wheel is
-    # visible to the lazy-import path and not only to an explicit
-    # ``load_all_plugins`` call. The directory scan still wins on a name clash.
-    candidate_dirs = plugin_loader.discover_plugins()
-    discoveries = (
-        analyzer.discover_plugins(plugin_configs, extra_dirs=candidate_dirs)
-        if analyzer
-        else {}
-    )
-    # Plugins shipped inside the installed wheel are opt-in: say which ones a
-    # fresh install leaves off and how to turn one on.
-    from baselith.core.plugins.discovery import announce_disabled_bundled
-
-    announce_disabled_bundled(plugin_configs, candidate_dirs)
-    for plugin_name, discovery in discoveries.items():
-        plugin_registry.register_discovered_plugin(discovery)
-        await lifecycle_manager.transition_to_discovered(
-            plugin_name,
-            metadata={
-                "directory_name": discovery.directory_name,
-                "version": discovery.metadata.version,
-                "description": discovery.metadata.description,
-            },
-        )
-
-    logger.info("🔌 Discovered %s plugins in lazy-import mode", len(discoveries))
+    discoveries = await host.discover(analyzer)
 
     # Attach pattern-detection hooks for all plugins now active (and future ones
     # that are enabled at runtime via the hot-reload controller).

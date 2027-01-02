@@ -1,5 +1,5 @@
 name: document-sources
-version: 0.3.1
+version: 0.3.2
 description: Filesystem, web, Notion, OCR (MinerU/Tesseract) and document ingestion
   sources for indexing workflows
 author: Baselith
@@ -16,9 +16,8 @@ python_dependencies:
 - openpyxl==3.1.5
 - xlrd==2.0.1
 - pdf2image==1.16.3
-- Pillow==12.1.1
+- Pillow>=13.1.0
 - pytesseract==0.3.10
-- mineru[pipeline]>=3.4.4,<4
 - docling>=2.130.0,<3
 optional_resources:
 - internet
@@ -37,5 +36,5 @@ permissions:
   - NOTION_API_TOKEN
   filesystem:
   - '*'
-integrity_sha256: abe3f2eac92d4ef2d819d58322b6cfd0b07a6fdf75d86471920b1d74c202c9cd
+integrity_sha256: a56f6859ded75b8fe59723466fb552f08c3d9d0298eaa24f3a67afda20c29ef7
 hash_surface_version: 5

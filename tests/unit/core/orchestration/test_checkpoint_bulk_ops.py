@@ -152,7 +152,7 @@ async def test_purge_terminal_runs_in_bounded_batches_as_the_system_tenant() -> 
     assert len(cursors) == 3
     for cursor in cursors:
         _, params = cursor.execute.call_args.args
-        assert params == (30 * 86400.0, 5000)
+        assert params == (30 * 86400.0, [], [], 5000)
     assert set(seen) == {"system"}
 
 

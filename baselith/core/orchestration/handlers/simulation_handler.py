@@ -151,21 +151,32 @@ class SimulationHandler(SwarmHandler):
                 # 4. Update memory with round outcome (World State update)
                 if self._colony.memory_manager:
                     from baselith.core.memory.types import MemoryType
-
-                    await self._colony.memory_manager.add_memory(
-                        content=f"Outcome of Round {r} for simulation '{query}': {round_synthesis}",
-                        memory_type=MemoryType.EPISODIC,
-                        metadata={
-                            "simulation": query,
-                            "round": r,
-                            "type": "simulation_outcome",
-                        },
+                    from baselith.core.orchestration.mixins._memory_write import (
+                        owner_metadata,
                     )
+
+                    # Owned by the caller, like every exchange: an outcome of
+                    # one user's scenario is not shared tenant knowledge.
+                    owner = owner_metadata(context)
+                    if owner is not None:
+                        await self._colony.memory_manager.add_memory(
+                            content=f"Outcome of Round {r} for simulation '{query}': {round_synthesis}",
+                            memory_type=MemoryType.EPISODIC,
+                            metadata={
+                                "simulation": query,
+                                "round": r,
+                                "type": "simulation_outcome",
+                                **owner,
+                            },
+                        )
 
                 # 5. Update current state for next round
                 current_state = (
                     f"Original Goal: {query}\nPrevious Round Outcome: {round_synthesis}"
                 )
+
+            if not all_round_results:
+                return self._fallback_response(query)
 
             # Final synthesis of the entire simulation
             final_report = await self._generate_final_simulation_report(

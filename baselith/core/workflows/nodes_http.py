@@ -37,11 +37,19 @@ from urllib.parse import urlparse
 import httpx
 from pydantic import SecretStr
 
+from baselith.core.orchestration.tool_effects import EffectUnknownError
 from baselith.core.security.ssrf import SsrfPolicy, resolve_pinned_target
 
 from ._scope import build_scope, render_value
 from .builder import WorkflowNode
-from .node_gate import gate_http_call
+from .node_effects import run_effect
+from .node_gate import (
+    HTTP_TOOL_NAME,
+    IDEMPOTENT_HTTP_METHODS,
+    gate_http_call,
+    http_category,
+    new_call_record,
+)
 
 if TYPE_CHECKING:
     from .executor import ExecutionContext, WorkflowExecutor
@@ -164,7 +172,8 @@ async def _read_capped(response: httpx.Response, limit: int) -> bytes:
     async for chunk in response.aiter_bytes():
         total += len(chunk)
         if total > limit:
-            raise RuntimeError(f"HTTP response larger than {limit} bytes")
+            # Answered, so a write took effect: this is not a request to repeat.
+            raise EffectUnknownError(f"HTTP response larger than {limit} bytes")
         chunks.append(chunk)
     return b"".join(chunks)
 
@@ -209,6 +218,8 @@ async def handle_http(
         ValueError: Invalid configuration.
         SsrfError: The target is not a permitted outbound destination.
         RuntimeError: Non-2xx status (unless allowed) or an oversized body.
+        ToolOutcomeUnknown: A ``POST`` or ``PATCH`` was sent and its answer never
+            came; nothing repeats it (:mod:`.node_effects`).
     """
     config = node.config
     scope = build_scope(context)
@@ -232,9 +243,11 @@ async def handle_http(
     elif config.get("body") is not None:
         request["content"] = str(render_value(config["body"], scope)).encode("utf-8")
 
-    # Approval of a call that writes, when the run carries a policy (opt-in:
-    # WORKFLOWS_AUTONOMY_LEVEL). Before anything leaves the process, and with
-    # what the call would send; a redaction a hook asked for is applied here.
+    # Hooks, rate limit and audit always; approval of a call that writes when the
+    # run carries a policy (opt-in: WORKFLOWS_AUTONOMY_LEVEL). Before anything
+    # leaves the process, and with what the call would send; a redaction a hook
+    # asked for is applied here.
+    record = new_call_record()
     url, headers, request = await gate_http_call(
         context,
         node,
@@ -243,46 +256,69 @@ async def handle_http(
         headers=headers,
         request=request,
         credential=credential.name if credential is not None else None,
+        record=record,
     )
 
-    policy = _policy()
-    pinned_url, host = await asyncio.to_thread(resolve_pinned_target, url, policy)
-    if credential is not None:
-        # After the egress screen, before anything is sent: the host compared
-        # is the one the connection is pinned to, parsed exactly as the screen
-        # parsed it (so ``https://api.crm.example@evil.test/`` is evil.test).
-        _check_destination(node, credential, url, host, policy.allow_internal)
-        headers.update(credential.headers)
-    client = executor._services.get("http_client")
-    owns_client = client is None
-    if client is None:
-        client = httpx.AsyncClient(
-            timeout=timeout,
-            follow_redirects=False,
-            limits=httpx.Limits(max_keepalive_connections=0),
-            verify=_tls_context(),
-        )
-    try:
-        async with client.stream(
-            method,
-            pinned_url,
-            headers={**headers, "Host": host},
-            extensions={"sni_hostname": host},
-            **request,
-        ) as response:
-            raw = await _read_capped(response, limit)
-            status = response.status_code
-            content_type = response.headers.get("content-type", "")
-    finally:
-        if owns_client:
-            await client.aclose()
+    async def _screened() -> tuple[str, str]:
+        policy = _policy()
+        pinned, host = await asyncio.to_thread(resolve_pinned_target, url, policy)
+        if credential is not None:
+            # After the egress screen, before anything is sent: the host compared
+            # is the one the connection is pinned to, parsed exactly as the screen
+            # parsed it (so ``https://api.crm.example@evil.test/`` is evil.test).
+            _check_destination(node, credential, url, host, policy.allow_internal)
+            headers.update(credential.headers)
+        return pinned, host
 
-    ok = 200 <= status < 300
-    if not ok and not config.get("allow_error_status"):
-        raise RuntimeError(f"HTTP node {node.id!r}: remote answered {status}")
-    return {
-        "status": status,
-        "ok": ok,
-        "content_type": content_type,
-        "body": _decode_body(content_type, raw),
-    }
+    async def _send(pinned_url: str, host: str) -> dict[str, Any]:
+        client = executor._services.get("http_client")
+        owns_client = client is None
+        if client is None:
+            client = httpx.AsyncClient(
+                timeout=timeout,
+                follow_redirects=False,
+                limits=httpx.Limits(max_keepalive_connections=0),
+                verify=_tls_context(),
+            )
+        try:
+            async with client.stream(
+                method,
+                pinned_url,
+                headers={**headers, "Host": host},
+                extensions={"sni_hostname": host},
+                **request,
+            ) as response:
+                raw = await _read_capped(response, limit)
+                status = response.status_code
+                content_type = response.headers.get("content-type", "")
+        finally:
+            if owns_client:
+                await client.aclose()
+
+        ok = 200 <= status < 300
+        if not ok and not config.get("allow_error_status"):
+            raise RuntimeError(f"HTTP node {node.id!r}: remote answered {status}")
+        return {
+            "status": status,
+            "ok": ok,
+            "content_type": content_type,
+            "body": _decode_body(content_type, raw),
+        }
+
+    # A write is made once per visit: replayed when the run is resumed, retried
+    # only after an answer that says it failed.
+    idempotent = method in IDEMPOTENT_HTTP_METHODS
+
+    async def _call() -> dict[str, Any]:
+        pinned_url, host = await _screened()
+        sent: dict[str, Any] = await run_effect(
+            node,
+            context,
+            lambda: _send(pinned_url, host),
+            tool=HTTP_TOOL_NAME,
+            category=http_category(method),
+            idempotent=idempotent,
+        )
+        return sent
+
+    return await record.run(_call, idempotent=idempotent, post=True)

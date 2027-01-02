@@ -8,10 +8,12 @@ from unittest.mock import patch
 
 from fastapi import Response
 
+from baselith.core.services.bootstrap import bootstrapper
 from baselith.plugins.api_routers.routes import status as status_mod
 
 
-async def test_readiness_probes_run_concurrently() -> None:
+async def test_readiness_probes_run_concurrently(monkeypatch) -> None:
+    monkeypatch.setattr(bootstrapper, "_last_error", None)
     started = 0
     all_started = asyncio.Event()
 
@@ -36,4 +38,9 @@ async def test_readiness_probes_run_concurrently() -> None:
     ):
         body = await status_mod.readiness(Response())
     assert body["status"] == "ready"
-    assert body["services"] == {"database": True, "redis": True, "vectorstore": True}
+    assert body["services"] == {
+        "database": True,
+        "redis": True,
+        "vectorstore": True,
+        "index": True,
+    }

@@ -20,6 +20,7 @@ import re
 from typing import TYPE_CHECKING, Any
 
 from baselith.core.observability.logging import get_logger
+from baselith.core.orchestration._categories import UNDECLARED_DESTRUCTIVE
 
 from .builder import WorkflowDefinition
 from .runtime import AWAITING_APPROVAL, WorkflowRuntime
@@ -35,6 +36,8 @@ _CATEGORIES = frozenset(
     {"read_only", "mutating", "destructive", "external_side_effect"}
 )
 _ANY_JSON = {"type": ["string", "number", "boolean", "object", "array", "null"]}
+#: Attribute of a tool's handler naming the workflow that registered it.
+_OWNER = "workflow_id"
 _UNSAFE = re.compile(r"[^A-Za-z0-9_.-]")
 
 
@@ -51,8 +54,15 @@ def _settings(workflow: WorkflowDefinition) -> dict[str, Any] | None:
 
 
 def unregister_workflow_tool(server: MCPServer, workflow_id: str) -> bool:
-    """Withdraw a workflow's tool; returns whether one was registered."""
-    return bool(server.unregister_tool(tool_name_for(workflow_id)))
+    """Withdraw a workflow's tool; returns whether one was registered.
+
+    Only the tool this workflow registered: a plugin may hold one of that name.
+    """
+    name = tool_name_for(workflow_id)
+    handler = getattr(server._tools.get(name), "handler", None)
+    if getattr(handler, _OWNER, None) != workflow_id:
+        return False
+    return bool(server.unregister_tool(name))
 
 
 def register_workflow_tool(
@@ -62,12 +72,15 @@ def register_workflow_tool(
 
     Returns:
         The tool name when registered, ``None`` otherwise.
+
+    Raises:
+        ValueError: The name belongs to another tool.
     """
     unregister_workflow_tool(server, workflow.id)
     settings = _settings(workflow)
     if settings is None:
         return None
-    category = settings.get("category", "destructive")
+    category = settings.get("category", UNDECLARED_DESTRUCTIVE)
     if category not in _CATEGORIES:
         logger.warning(
             "workflow_mcp_category_invalid id=%s category=%r; using 'destructive'",
@@ -94,6 +107,7 @@ def register_workflow_tool(
             "awaiting_approval": record.status == AWAITING_APPROVAL,
         }
 
+    setattr(_call, _OWNER, workflow.id)
     name = tool_name_for(workflow.id)
     server.register_tool(
         name=name,

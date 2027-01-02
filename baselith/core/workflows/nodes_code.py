@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any
 
 from ._scope import build_scope, render_value
 from .builder import WorkflowNode
-from .node_gate import gate_code_call
+from .node_gate import gate_code_call, new_call_record
 
 if TYPE_CHECKING:
     from .executor import ExecutionContext, WorkflowExecutor
@@ -99,27 +99,35 @@ async def handle_code(
         raise ValueError(f"CODE node {node.id!r}: inputs must be a mapping")
     payload = _payload(node, inputs)
 
-    # Approval of the snippet, when the run carries a policy (opt-in:
-    # WORKFLOWS_AUTONOMY_LEVEL). A redaction a hook asked for changes what runs.
+    # Hooks and audit always; approval of the snippet when the run carries a
+    # policy (opt-in: WORKFLOWS_AUTONOMY_LEVEL). A redaction a hook asked for
+    # changes what runs.
+    record = new_call_record()
     gated_code, gated_inputs = await gate_code_call(
-        context, node, code=code, inputs=inputs
+        context, node, code=code, inputs=inputs, record=record
     )
-    if gated_inputs is not inputs:
-        payload = _payload(node, gated_inputs)
-    code = gated_code
-
     timeout = config.get("timeout")
     runner = executor._services.get("code_runner") or _sandbox_runner
-    result = await runner(
-        code,
-        envs={INPUT_ENV: payload},
-        timeout=int(timeout) if timeout is not None else None,
-    )
-    if result.exit_code != 0:
-        tail = (result.stderr or "").strip()[-_STDERR_TAIL:]
-        raise RuntimeError(
-            f"CODE node {node.id!r} exited with {result.exit_code}: {tail or 'no stderr'}"
+
+    async def _run() -> Any:
+        done = await runner(
+            gated_code,
+            envs={
+                INPUT_ENV: payload
+                if gated_inputs is inputs
+                else _payload(node, gated_inputs)
+            },
+            timeout=int(timeout) if timeout is not None else None,
         )
+        if done.exit_code != 0:
+            tail = (done.stderr or "").strip()[-_STDERR_TAIL:]
+            raise RuntimeError(
+                f"CODE node {node.id!r} exited with {done.exit_code}: "
+                f"{tail or 'no stderr'}"
+            )
+        return done
+
+    result = await record.run(_run, post=True)
     text = (result.stdout or "").strip()
     try:
         return json.loads(text)

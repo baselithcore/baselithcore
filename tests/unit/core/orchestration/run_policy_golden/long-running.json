@@ -1,0 +1,26 @@
+{
+  "policy": {
+    "name": "long-running",
+    "limits": {
+      "max_iterations": 200,
+      "max_tool_calls": 500,
+      "budget_usd": 10.0,
+      "max_tokens": 4000000,
+      "max_seconds": 14400.0
+    },
+    "autonomy": null,
+    "allowed_tools": null,
+    "denied_tools": [],
+    "declared_tools_only": false,
+    "plugin_permissions_enforced": false,
+    "fail_closed": [],
+    "strict": false
+  },
+  "run_defaults": {
+    "max_iterations": 200,
+    "max_tool_calls": 500,
+    "budget_usd": 10.0,
+    "max_tokens": 4000000,
+    "max_seconds": 14400.0
+  }
+}

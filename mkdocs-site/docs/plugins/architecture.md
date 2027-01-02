@@ -237,6 +237,8 @@ The framework uses an advanced **Lazy Discovery & Activation** mechanism to ensu
     * An HTTP request matches one of its discovered routes (handled by `PluginActivationMiddleware`).
     * One of its flow handlers is invoked by the orchestrator (via a `_LazyFlowHandlerProxy`).
     * The frontend requests its static assets.
+    * A queued agent run starts in a worker, which activates the enabled plugins for that run.
+    * None of these activates a plugin an operator disabled.
 
 ### Lifecycle
 

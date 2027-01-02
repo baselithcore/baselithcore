@@ -29,6 +29,13 @@ add_message`): the executing attempt's own checkpoint manager stores it, so it
 queues behind the run's other writes instead of competing with them for the
 checkpoint's version.
 
+**A stop** covers runs nobody named (:mod:`baselith.core.orchestration.run_stops`).
+With the Redis bridge on, :attr:`RunControl.stops` is this process's copy of those
+in force. It is read in memory when it changes (:meth:`RunControl.apply_stops`),
+when a run is registered, and at every control point: :func:`check_stop` at each
+loop step, :func:`gate_stop` before each tool call. A registered run is cancelled,
+as above; anything else gets a :class:`RunStoppedError`.
+
 The registry is per process. Reaching a run that executes on another replica
 goes through the Redis control channel of
 :mod:`baselith.core.orchestration.run_events_bridge`; see
@@ -39,6 +46,7 @@ goes through the Redis control channel of
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -63,6 +71,10 @@ MAX_REASON_LENGTH = 500
 CancelOutcome = Literal["signalled", "unknown", "finished"]
 
 
+class RunStoppedError(RuntimeError):
+    """An administrator stopped what was about to run."""
+
+
 @dataclass
 class ActiveRun:
     """One attempt executing in this process."""
@@ -74,6 +86,8 @@ class ActiveRun:
     requested: bool = False
     reason: str | None = None
     manager: Any = None
+    #: What an administrator may call the agents at work in it.
+    agents: frozenset[str] = frozenset()
 
 
 class RunControl:
@@ -81,6 +95,8 @@ class RunControl:
 
     def __init__(self) -> None:
         self._active: dict[str, ActiveRun] = {}
+        #: The stops in force (``StopFlags``), while the bridge is on.
+        self.stops: Any = None
 
     def attach(self, manager: Any) -> None:
         """Register the calling task as the executor of ``manager``'s run.
@@ -100,6 +116,25 @@ class RunControl:
             tenant_id=getattr(checkpoint, "tenant_id", None),
             manager=manager,
         )
+        self.apply_stops()
+
+    def name_agents(self, *names: str | None) -> None:
+        """Record which agents work in the run the calling task executes."""
+        if self.stops is None:
+            return
+        task = asyncio.current_task()
+        for active in self._active.values():
+            if active.task is task:
+                active.agents |= {name for name in names if name}
+
+    def apply_stops(self) -> None:
+        """Cancel every run registered here that a stop in force covers."""
+        if self.stops is None:
+            return
+        for run_id, active in list(self._active.items()):
+            why = self.stops.match(active.tenant_id, active.agents)
+            if why is not None:
+                self.request_cancel(run_id, why)
 
     def detach(self, run_id: str, owner: str | None) -> None:
         """Unregister the attempt that ``owner`` ran (a newer attempt is kept)."""
@@ -209,6 +244,71 @@ def _cancel_task(task: asyncio.Task[Any]) -> None:
         loop.call_soon_threadsafe(task.cancel, CANCEL_MESSAGE)
 
 
+def _stopped(context: Mapping[str, Any]) -> tuple[str | None, bool]:
+    """``(why, cancelled)``: why what runs here must stop, if a stop covers it.
+
+    ``cancelled`` says that it is a run registered here, and its task is told.
+    """
+    control = _control
+    if control is None or control.stops is None:
+        return None, False
+    from baselith.core.context import get_current_plugin
+    from baselith.core.observability.agent_spans import (
+        current_agent_id,
+        current_agent_name,
+    )
+    from baselith.core.orchestration.budget_context import get_request_gate
+    from baselith.core.orchestration.hook_identity import (
+        ambient_tenant,
+        current_hook_scope,
+    )
+
+    agents = {
+        context.get("agent_id"),
+        current_hook_scope().agent_id,
+        current_agent_id(),
+        current_agent_name(),
+        get_current_plugin(),
+    }
+    why = control.stops.match(
+        context.get("tenant_id") or ambient_tenant(), agents - {None}
+    )
+    if why is None:
+        return None, False
+    gate = get_request_gate()
+    checkpoint = context.get("checkpoint") or (gate.checkpoint if gate else None)
+    run_id = getattr(checkpoint, "run_id", None)
+    told = run_id is not None and control.request_cancel(run_id, why) == "signalled"
+    return why, told
+
+
+def check_stop(context: Mapping[str, Any] | None = None) -> None:
+    """Obey the stops in force at a loop step. Reads memory only.
+
+    A registered run is cancelled, which takes effect at its next ``await``.
+
+    Raises:
+        RunStoppedError: A stop covers something that is not a registered run.
+    """
+    why, cancelled = _stopped(context or {})
+    if why is not None and not cancelled:
+        raise RunStoppedError(why)
+
+
+async def gate_stop(context: Mapping[str, Any]) -> None:
+    """Obey the stops in force before a tool runs: under one, this never returns.
+
+    Raises:
+        RunStoppedError: A stop covers the call.
+    """
+    why, cancelled = _stopped(context)
+    if why is None:
+        return
+    if cancelled:
+        await asyncio.sleep(0)  # where the run's own task receives its cancellation
+    raise RunStoppedError(why)
+
+
 _control: RunControl | None = None
 
 
@@ -232,6 +332,9 @@ __all__ = [
     "ActiveRun",
     "CancelOutcome",
     "RunControl",
+    "RunStoppedError",
+    "check_stop",
+    "gate_stop",
     "get_run_control",
     "reset_run_control",
 ]

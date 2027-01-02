@@ -76,6 +76,12 @@ they are not a proof against code written deliberately to evade them, so the
 sandbox isolation and the deterministic security review
 (`baselith.core.guardrails.code_review`) still apply to every result.
 
+## Controls on each run
+
+Every sandbox run passes the core tool gate as `execute_code`: a tool hook or a
+tool contract can refuse it, it counts on the request's tool-call budget, and it
+leaves its own audit record. A spent budget ends the task.
+
 ## Input is data
 
 Code, errors, test output, lessons from earlier attempts and instructions pass

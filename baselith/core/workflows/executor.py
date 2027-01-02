@@ -22,6 +22,7 @@ from .conditions import (  # noqa: F401  (re-export: tests and callers import fr
     _safe_condition,
 )
 from .durable import run_durable_node
+from .errors import NodeFailedError, error_code, error_text, is_final, leaves_graph
 from .versioning import VersionMismatchError, pin_run_definition
 
 logger = get_logger(__name__)
@@ -98,6 +99,8 @@ class WorkflowResult:
     node_results: dict[str, NodeResult] = field(default_factory=dict)
     started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     completed_at: datetime | None = None
+    #: Why a run that started failed (``run_failure``): ``budget_exceeded``, …
+    error_code: str | None = None
 
     @property
     def duration_ms(self) -> float:
@@ -245,9 +248,6 @@ class WorkflowExecutor:
             started_at=datetime.now(UTC),
         )
 
-        # Lazy: baselith.core.workflows must stay importable without orchestration.
-        from baselith.core.orchestration.autonomy import ApprovalPendingError
-
         try:
             # Find start node
             start_node = workflow.get_start_node()
@@ -262,15 +262,12 @@ class WorkflowExecutor:
             result.output = context.get_last_output()
             result.node_results = context.node_results
 
-        except ApprovalPendingError:
-            # Durable human-in-the-loop pause from a HUMAN gate — not a
-            # failure. Propagate so the orchestrator surfaces the
-            # awaiting-approval response with the run id.
-            raise
         except Exception as e:
+            if leaves_graph(e):
+                raise  # a pause, a lost lease, a stop: the caller's to handle
             logger.error(f"Workflow execution failed: {e}", exc_info=True)
             result.status = ExecutionStatus.FAILED
-            result.error = str(e)
+            result.error, result.error_code = error_text(e), error_code(e)
             result.node_results = context.node_results
 
         result.completed_at = datetime.now(UTC)
@@ -357,7 +354,7 @@ class WorkflowExecutor:
         start_time = time.perf_counter()
         handler = self._handlers.get(node.type)
         output = None
-        error = None
+        error = code = None
         status = ExecutionStatus.COMPLETED
 
         try:
@@ -380,13 +377,10 @@ class WorkflowExecutor:
                 logger.warning(f"No handler for node type: {node.type}")
 
         except Exception as e:
-            from baselith.core.orchestration.autonomy import ApprovalPendingError
-
-            if isinstance(e, ApprovalPendingError):
-                # Durable pause, not a node failure: no FAILED record, the
-                # typed exception must reach the orchestrator intact.
-                raise
-            error = str(e)
+            if leaves_graph(e):
+                raise  # not a node failure: no FAILED record, the type intact
+            logger.error(f"Workflow node {node.id} failed: {e}")
+            error, code = error_text(e), error_code(e)
             status = ExecutionStatus.FAILED
 
         duration = (time.perf_counter() - start_time) * 1000
@@ -404,7 +398,7 @@ class WorkflowExecutor:
             note_branch_output(output)
 
         if status == ExecutionStatus.FAILED:
-            raise Exception(error)
+            raise NodeFailedError(error, code=code)
         return output
 
     async def _run_node_attempts(
@@ -424,19 +418,15 @@ class WorkflowExecutor:
                             self._invoke_handler(handler, node, context),
                             timeout=node.timeout,
                         )
-                    except TimeoutError as err:
+                    except TimeoutError:
                         raise TimeoutError(
                             f"Node execution timed out after {node.timeout}s"
-                        ) from err
+                        ) from None
                 return await self._invoke_handler(handler, node, context)
             except TimeoutError:
                 raise
             except Exception as exc:
-                from baselith.core.orchestration.autonomy import ApprovalPendingError
-
-                if isinstance(exc, ApprovalPendingError):
-                    raise  # durable pause — never a retryable failure
-                if attempt >= max(0, node.retries):
+                if is_final(exc) or attempt >= max(0, node.retries):
                     raise
                 delay = node.retry_backoff * (2**attempt)
                 logger.warning(

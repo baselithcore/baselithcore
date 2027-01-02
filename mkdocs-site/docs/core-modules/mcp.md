@@ -428,7 +428,7 @@ inside the `tasks/*` runner alike:
 
 | Setting | Default | Behaviour when exceeded |
 |---|---|---|
-| `MCP_TOOL_CALL_TIMEOUT_SECONDS` | `60.0` | The handler is **cancelled** (so its own cleanup runs) and the result is an execution error: `Tool 'x' timed out after 60.0s and was cancelled.` `0` disables the deadline. |
+| `MCP_TOOL_CALL_TIMEOUT_SECONDS` | `60.0` | The handler is **cancelled** (so its own cleanup runs) and the result is an execution error: `Tool 'x' timed out after 60.0s and was cancelled.` On a tool that is not `read_only` the text adds that the outcome is unknown and the call must not be repeated. `0` disables the deadline. |
 | `MCP_MAX_TOOL_RESULT_BYTES` | `1048576` (1 MiB) | The text blocks collapse into one truncated block plus a notice, `structuredContent` is **dropped** (a cut object would violate the schema the tool declared), `isError` stays `false`, and `_meta` carries `truncated: true`, `originalBytes` and `maxBytes`. `0` disables the cap. |
 
 A hung tool otherwise pins the request — and on HTTP the connection behind it —
@@ -668,6 +668,12 @@ is chosen by the client and is only echoed back: the server keys each stream by
 an identity it mints itself, so two clients that both send `id: 1` never replace
 each other's stream, and one disconnecting never closes the other's.
 
+A tool name belongs to whoever registered it first: `register_tool` raises `ValueError`
+for a name that is taken, because replacing a tool would answer its callers with another
+one, under another autonomy category. Withdraw it with `unregister_tool` to replace it.
+A plugin or a workflow that asks for a taken name does not get that tool (the log says
+which); its other tools are registered as usual.
+
 Registering a tool, resource, template or prompt — or removing a tool with
 `server.unregister_tool(name)`, which returns whether the tool existed —
 announces the matching `list_changed` to the streams that opted in (the send
@@ -814,6 +820,8 @@ baselith/core/mcp/
 ├── http_authz.py               # admission gate: origin, auth, mcp:invoke, rate limit
 ├── handlers.py                 # JSON-RPC dispatch, initialize, server/discover
 ├── tool_handlers.py            # tools/list + tools/call (tool-error taxonomy, MRTR input_required)
+├── tool_governance.py          # the gate of an inbound call: hooks, autonomy, rate limit, audit
+├── tool_results.py             # shaping, validating and capping a tools/call result
 ├── resource_handlers.py        # resources/* (concrete + templates)
 ├── prompt_handlers.py          # prompts/*
 ├── completion.py               # completion/complete
@@ -1867,11 +1875,52 @@ categories that require approval at that level are rejected (MCP transports
 have no human-approval channel, so the gate is fail-closed). Set
 `MCP_AUTONOMY_LEVEL=fully_autonomous` only when the MCP client itself
 enforces human approval (e.g. Claude Desktop's per-tool prompts), or pass
-`MCPServer(autonomy_policy=AutonomyPolicy(level=...))` explicitly. Built-in
+`MCPServer(autonomy_policy=AutonomyPolicy(level=...))` explicitly. The level
+applies to the HTTP endpoint (`MCP_HTTP_TRANSPORT_ENABLED`) as it does to stdio; before,
+HTTP always ran supervised whatever was set. Over HTTP `fully_autonomous` lets every
+client that may call the endpoint run side-effecting tools, so check who holds the
+`MCP_HTTP_REQUIRED_SCOPE` first. Built-in
 tools are pre-categorized — `execute_code` and `index_document` are
 `mutating`, `scrape_url` is `external_side_effect`. For in-process agent
 loops with a human channel, use `baselith.core.orchestration.enforce_approval`
 instead.
+
+### What else an inbound call passes
+
+A `tools/call` goes through the gate an agent's tool call goes through
+(`baselith/core/mcp/tool_governance.py`), with or without the tasks extension:
+
+- **Tool hooks.** A process-wide [`pre` hook](orchestration.md#tool-hooks-hookspy)
+  can refuse the call, or have personal data masked in the arguments before the
+  handler gets them; `post` hooks see the result. The hook event names the agent
+  `mcp:<server name>`.
+- **Rate limit.** The [tool burst limit](orchestration.md#tool-burst-rate-limit-rate_limitpy),
+  when it is enabled, beside the HTTP endpoint's own per-identity budget.
+- **Audit.** One [`tool.invoke` or `tool.blocked`](audit-trail.md#tool-invocations-toolinvoke-toolblocked)
+  record per call, with its outcome, after a `tool.start` for a tool that is not
+  `read_only`. A task that stops to ask for input runs its handler again with the
+  answer, so each round is gated and recorded. A task cancelled before its first step
+  leaves the `tool.start` alone.
+
+`resources/read` and `prompts/get` are not tool calls: they return data or a rendered
+prompt and run no tool, so they do not pass this gate and a tool hook never sees them.
+
+A refusal is a JSON-RPC error (`-32603`) that says what refused the call and why.
+When the answer of a call was lost (a timeout, a broken connection) and the tool is
+not `read_only`, the result says that the outcome is unknown and the call must not
+be repeated. The server cannot deduplicate it: two `tools/call` with the same
+arguments are two calls. A plugin's tool runs on behalf of its plugin, whose
+declared [permissions](../plugins/packaging.md#permissions) apply.
+
+Each call starts a run of its own: the [run policy](orchestration.md#run-policy) of the
+deployment and of the tenant applies to it, and so does the `required_scope` of the
+tool (`register_tool(..., required_scope="crm:write")`) when the client acts by
+delegation.
+
+`MCP_GOVERNED_TOOL_CALLS=false` goes back to the autonomy check alone, except for a call
+that a run policy or a required scope restricts. It exists for
+one minor release, for a deployment whose MCP clients relied on a call that is now
+refused, and will then be removed.
 
 !!! warning "Breaking change in 0.27"
     Previously the gate was off unless a policy was passed and undeclared
@@ -2173,6 +2222,7 @@ MCP_HTTP_REQUIRED_SCOPE=mcp:invoke       # capability demanded per request; empt
 MCP_HTTP_RATE_LIMIT_PER_MINUTE=120       # per-identity budget; 0 disables
 MCP_RESOURCE_URL=                        # pins the RFC 8707 resource identifier
 MCP_REQUIRE_TOKEN_AUDIENCE=              # unset = enforced in production only
+MCP_GOVERNED_TOOL_CALLS=true             # false: autonomy check only, no hooks, rate limit or audit (one minor release)
 MCP_TOOL_CALL_TIMEOUT_SECONDS=60.0       # server-side deadline on one tools/call; 0 disables
 MCP_MAX_TOOL_RESULT_BYTES=1048576        # cap on a serialized tool result; 0 disables
 MCP_CACHE_TTL_MS=60000

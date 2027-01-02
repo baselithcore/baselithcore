@@ -22,7 +22,7 @@ from baselith.core.plugins.manifest_model import (
     load_manifest_model,
     validate_manifest_data,
 )
-from baselith.core.plugins.permissions import parse_permissions
+from baselith.core.plugins.permissions import PluginRuntime, parse_permissions
 
 __all__ = [
     "VENDOR_EXTENSION_PREFIX",
@@ -103,6 +103,7 @@ class PluginMetadata:
         subcomponent_of: str = "",
         llm_scopes: list[dict[str, str]] | None = None,
         permissions: Any = None,
+        runtime: PluginRuntime | None = None,
         entry_point: str = "",
         frontend: Any = None,
         health_endpoint: str | None = None,
@@ -257,6 +258,8 @@ class PluginMetadata:
         # treats differently from an explicit empty declaration — see
         # baselith.core.plugins.permissions.
         self.permissions = parse_permissions(permissions)
+        # Ceilings of the run policy the plugin lowers for its own work.
+        self.runtime = runtime
 
     @staticmethod
     def _normalize_llm_scopes(
@@ -339,6 +342,8 @@ class PluginMetadata:
             "id": self.plugin_id,
             "repository": self.repository,
         }
+        if self.runtime is not None:
+            data["runtime"] = self.runtime.model_dump(mode="json", exclude_unset=True)
         data.update(self.extensions)
         return data
 
@@ -364,6 +369,7 @@ class PluginMetadata:
             python_dependencies=model.python_dependencies,
             plugin_dependencies=model.plugin_dependencies,
             permissions=model.permissions,
+            runtime=model.runtime,
             min_core_version=model.min_core_version,
             max_core_version=model.max_core_version,
             homepage=model.homepage,

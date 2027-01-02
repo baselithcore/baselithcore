@@ -4,12 +4,18 @@ import logging
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel, Field
 
 from baselith.core.middleware.platform_guard import platform_admin
 from baselith.core.utils.logsafe import sanitize_log_value
 
-from .app_setup import plugin_restart_required
+from ._api_models import (
+    PluginActionResponse,
+    PluginEnableRequest,
+    PluginListResponse,
+    PluginReloadRequest,
+    PluginStatusResponse,
+)
+from .app_setup import plugin_restart_reason
 from .hotreload import HotReloadController
 from .lifecycle import PluginState
 from .metrics import get_metrics_collector
@@ -21,53 +27,6 @@ router = APIRouter(
     tags=["Plugin Management"],
     dependencies=[Depends(platform_admin("plugin management"))],
 )
-
-
-class PluginEnableRequest(BaseModel):
-    """Request to enable a plugin."""
-
-    config: dict[str, Any] | None = Field(
-        default=None, description="Optional plugin configuration"
-    )
-
-
-class PluginReloadRequest(BaseModel):
-    """Request to reload a plugin."""
-
-    config: dict[str, Any] | None = Field(
-        default=None, description="Optional new configuration"
-    )
-
-
-class PluginActionResponse(BaseModel):
-    """Response for plugin actions."""
-
-    success: bool
-    message: str
-    plugin_name: str
-    state: str | None = None
-    restart_required: bool = Field(
-        default=False,
-        description="Enabled, but its app middleware cannot join the running "
-        "app: set `enabled: true` in the plugin config and restart.",
-    )
-
-
-class PluginListResponse(BaseModel):
-    """Response for plugin listing."""
-
-    plugins: list[dict[str, Any]]
-    total: int
-    active: int
-    disabled: int
-    failed: int
-
-
-class PluginStatusResponse(BaseModel):
-    """Response for plugin status."""
-
-    lifecycle: dict[str, Any]
-    dependency_graph: dict[str, list[str]]
 
 
 # Global controller instance (will be set during app startup)
@@ -94,8 +53,57 @@ def get_controller() -> HotReloadController:
     return _controller
 
 
+def _restart_reason(
+    app: Any, controller: HotReloadController, plugin_name: str
+) -> str | None:
+    """Why the plugin's current state needs a restart to be fully true."""
+    disabled = controller.lifecycle.get_state(plugin_name) == PluginState.DISABLED
+    return plugin_restart_reason(app, plugin_name, disabled=disabled)
+
+
+def _action_response(
+    http_request: Request, plugin_name: str, success: bool, done: str, failed: str
+) -> PluginActionResponse:
+    """Log and describe the outcome of an enable, disable or reload.
+
+    Args:
+        http_request: The request, for the application and the caller's address.
+        plugin_name: The name the caller used.
+        success: Whether the controller completed the action.
+        done: The action in the past tense, e.g. ``"enabled"``.
+        failed: The action as an infinitive, e.g. ``"enable"``.
+    """
+    controller = get_controller()
+    canonical = controller.resolve_plugin_name(plugin_name)
+    state = controller.lifecycle.get_state(canonical)
+    reason = (
+        _restart_reason(http_request.app, controller, canonical) if success else None
+    )
+    logger.info(
+        "AUDIT | PLUGIN | %s result plugin=%r success=%s from=%s restart=%s",
+        failed,
+        sanitize_log_value(plugin_name),
+        success,
+        http_request.client.host if http_request.client else "unknown",
+        reason is not None,
+    )
+    if not success:
+        outcome = f"failed to {failed}"
+    elif reason is not None:
+        outcome = f"{done}; {reason}"
+    else:
+        outcome = f"{done} successfully"
+    return PluginActionResponse(
+        success=success,
+        message=f"Plugin '{plugin_name}' {outcome}",
+        plugin_name=plugin_name,
+        state=state.value if state else None,
+        restart_required=reason is not None,
+    )
+
+
 @router.get("/", response_model=PluginListResponse)
-async def list_plugins() -> PluginListResponse:
+async def list_plugins(http_request: Request) -> PluginListResponse:
     """
     List all plugins with their current state.
 
@@ -129,6 +137,10 @@ async def list_plugins() -> PluginListResponse:
                 plugin_metadata.required_resources if plugin_metadata else []
             ),
             "metadata": metadata,
+            "restart_required": _restart_reason(
+                http_request.app, controller, plugin_name
+            )
+            is not None,
         }
         plugins_data.append(plugin_info)
 
@@ -147,7 +159,7 @@ async def list_plugins() -> PluginListResponse:
 
 
 @router.get("/{plugin_name}", response_model=dict[str, Any])
-async def get_plugin_info(plugin_name: str) -> dict[str, Any]:
+async def get_plugin_info(plugin_name: str, http_request: Request) -> dict[str, Any]:
     """
     Get detailed information about a specific plugin.
 
@@ -180,6 +192,8 @@ async def get_plugin_info(plugin_name: str) -> dict[str, Any]:
         "name": plugin_name,
         "state": state.value,
         "lifecycle_metadata": metadata,
+        "restart_required": _restart_reason(http_request.app, controller, plugin_name)
+        is not None,
     }
 
     if plugin_metadata:
@@ -205,13 +219,18 @@ async def get_plugin_info(plugin_name: str) -> dict[str, Any]:
 
 @router.post("/{plugin_name}/enable", response_model=PluginActionResponse)
 async def enable_plugin(
-    plugin_name: str, request: PluginEnableRequest, http_request: Request
+    plugin_name: str,
+    http_request: Request,
+    request: PluginEnableRequest | None = None,
 ) -> PluginActionResponse:
-    """Enable a disabled plugin for this process (not persisted to config).
+    """Enable a plugin for this process (not persisted to config).
+
+    Without a `config` in the body the plugin gets its block in the plugin
+    config file.
 
     Args:
         plugin_name: Name of the plugin to enable
-        request: Enable request with optional configuration
+        request: Optional configuration to use instead
 
     Returns:
         Action response; ``restart_required`` flags pending app middleware.
@@ -221,25 +240,10 @@ async def enable_plugin(
     safe_name = sanitize_log_value(plugin_name)
     logger.info("AUDIT | PLUGIN | enable plugin=%r from=%s", safe_name, client)
 
-    success = await controller.enable_plugin(plugin_name, request.config)
-
-    canonical = controller.resolve_plugin_name(plugin_name)
-    state = controller.lifecycle.get_state(canonical)
-    restart_required = success and plugin_restart_required(http_request.app, canonical)
-    logger.info(
-        "AUDIT | PLUGIN | enable result plugin=%r success=%s from=%s restart=%s",
-        *(safe_name, success, client, restart_required),
+    success = await controller.enable_plugin(
+        plugin_name, request.config if request else None
     )
-    outcome = "enabled successfully" if success else "failed to enable"
-    if restart_required:
-        outcome = "enabled; set `enabled: true` in its config and restart to finish"
-    return PluginActionResponse(
-        success=success,
-        message=f"Plugin '{plugin_name}' {outcome}",
-        plugin_name=plugin_name,
-        state=state.value if state else None,
-        restart_required=restart_required,
-    )
+    return _action_response(http_request, plugin_name, success, "enabled", "enable")
 
 
 @router.post("/{plugin_name}/disable", response_model=PluginActionResponse)
@@ -247,13 +251,16 @@ async def disable_plugin(
     plugin_name: str, http_request: Request
 ) -> PluginActionResponse:
     """
-    Disable an active plugin.
+    Disable an active plugin for this process (not persisted to config).
+
+    Its routes answer `503` until it is enabled again, and neither a request nor
+    an intent activates it.
 
     Args:
         plugin_name: Name of the plugin to disable
 
     Returns:
-        Action response with success status
+        Action response; ``restart_required`` flags app middleware that stays.
     """
     controller = get_controller()
     client = http_request.client.host if http_request.client else "unknown"
@@ -261,65 +268,48 @@ async def disable_plugin(
     logger.info("AUDIT | PLUGIN | disable plugin=%r from=%s", safe_name, client)
 
     success = await controller.disable_plugin(plugin_name)
-
-    state = controller.lifecycle.get_state(controller.resolve_plugin_name(plugin_name))
-    logger.info(
-        "AUDIT | PLUGIN | disable result plugin=%r success=%s from=%s",
-        safe_name,
-        success,
-        client,
-    )
-    return PluginActionResponse(
-        success=success,
-        message=f"Plugin '{plugin_name}' {'disabled successfully' if success else 'failed to disable'}",
-        plugin_name=plugin_name,
-        state=state.value if state else None,
-    )
+    return _action_response(http_request, plugin_name, success, "disabled", "disable")
 
 
 @router.post("/{plugin_name}/reload", response_model=PluginActionResponse)
 async def reload_plugin(
-    plugin_name: str, request: PluginReloadRequest, http_request: Request
+    plugin_name: str,
+    http_request: Request,
+    request: PluginReloadRequest | None = None,
 ) -> PluginActionResponse:
     """
     Reload a plugin (hot-reload).
 
+    Without a `config` in the body the plugin gets its block in the plugin
+    config file.
+
     Args:
         plugin_name: Name of the plugin to reload
-        request: Reload request with optional new configuration
+        request: Optional configuration to use instead
 
     Returns:
-        Action response with success status
+        Action response; ``restart_required`` is set when the plugin has routes,
+        which run the previous code until the process restarts.
     """
     controller = get_controller()
     client = http_request.client.host if http_request.client else "unknown"
     safe_name = sanitize_log_value(plugin_name)
     logger.info("AUDIT | PLUGIN | reload plugin=%r from=%s", safe_name, client)
 
-    success = await controller.reload_plugin(plugin_name, request.config)
-
-    state = controller.lifecycle.get_state(controller.resolve_plugin_name(plugin_name))
-    logger.info(
-        "AUDIT | PLUGIN | reload result plugin=%r success=%s from=%s",
-        safe_name,
-        success,
-        client,
+    success = await controller.reload_plugin(
+        plugin_name, request.config if request else None
     )
-    return PluginActionResponse(
-        success=success,
-        message=f"Plugin '{plugin_name}' {'reloaded successfully' if success else 'failed to reload'}",
-        plugin_name=plugin_name,
-        state=state.value if state else None,
-    )
+    return _action_response(http_request, plugin_name, success, "reloaded", "reload")
 
 
 @router.post("/reload-all", response_model=dict[str, Any])
 async def reload_all_plugins(http_request: Request) -> dict[str, Any]:
     """
-    Reload all active plugins.
+    Reload all active plugins, each with its block in the plugin config file.
 
     Returns:
-        Dictionary mapping plugin names to reload status
+        Reload status per plugin, and the plugins whose routes run the previous
+        code until the process restarts
     """
     controller = get_controller()
     client = http_request.client.host if http_request.client else "unknown"
@@ -342,6 +332,11 @@ async def reload_all_plugins(http_request: Request) -> dict[str, Any]:
             "succeeded": success_count,
             "failed": total_count - success_count,
         },
+        "restart_required": [
+            name
+            for name, success in results.items()
+            if success and _restart_reason(http_request.app, controller, name)
+        ],
     }
 
 

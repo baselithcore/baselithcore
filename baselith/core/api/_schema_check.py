@@ -67,17 +67,21 @@ def resolve_schema_check_mode(
 def _read_revisions() -> tuple[str, str, bool]:
     """Return ``(current, head, ahead)``; blocking, so callers run it in a thread.
 
-    ``ahead`` is true when the database is stamped with a revision this
-    package does not know: a newer image migrated it (a rollback, or an old
-    pod restarting mid rolling deploy). That is not a stale schema — new
-    migrations are expand-only — so it must not stop the older code.
+    ``ahead`` is true when the database is stamped with a later release's
+    revision: a newer image migrated it (a rollback, or an old pod restarting
+    mid rolling deploy). That is not a stale schema — new migrations are
+    expand-only — so it must not stop the older code. An unknown revision that
+    is not a later one (``is_newer_revision``) counts as a mismatch.
     """
     from alembic.runtime.migration import MigrationContext
     from alembic.script import ScriptDirectory
     from alembic.util import CommandError
     from sqlalchemy import create_engine
 
-    from baselith.core.db.migration_config import build_alembic_config
+    from baselith.core.db.migration_config import (
+        build_alembic_config,
+        is_newer_revision,
+    )
 
     alembic_cfg = build_alembic_config()
     script = ScriptDirectory.from_config(alembic_cfg)
@@ -109,9 +113,9 @@ def _read_revisions() -> tuple[str, str, bool]:
     ahead = False
     if current_rev not in ("none", head_rev):
         try:
-            ahead = script.get_revision(current_rev) is None
+            script.get_revision(current_rev)
         except CommandError:  # alembic's answer for an id it cannot resolve
-            ahead = True
+            ahead = is_newer_revision(current_rev, head_rev)
     return current_rev, head_rev, ahead
 
 
@@ -128,8 +132,9 @@ async def check_schema_revision(
 
     Raises:
         SchemaRevisionMismatchError: The mode is ``strict`` and the database is
-            behind the packaged head. A database *ahead* of it (stamped by a
-            newer image) only warns, so a rollback can start.
+            behind the packaged head, or at a revision no release can place.
+            A database *ahead* of it (stamped by a newer image) only warns, so
+            a rollback can start.
     """
     mode = resolve_schema_check_mode(
         getattr(get_storage_config(), "db_schema_check", None),

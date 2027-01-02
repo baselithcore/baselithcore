@@ -62,4 +62,17 @@ def read_capped_logs(
     return text + TRUNCATION_NOTICE if truncated else text
 
 
-__all__ = ["MAX_LOG_BYTES", "TRUNCATION_NOTICE", "read_capped_logs"]
+def host_failure(exc: BaseException) -> str:
+    """What stands in for stderr when the sandbox failed and not the code.
+
+    The stderr of the code that ran is the result the caller asked for. An error
+    of the container runtime is not: it can name mounts, images and the
+    environment, so only its kind is told. What this package refuses itself
+    (the image is missing, the pool is full) is told in full.
+    """
+    from baselith.core.orchestration.run_failure import failure_text
+
+    return failure_text(exc, within="baselith.core.services.sandbox")
+
+
+__all__ = ["MAX_LOG_BYTES", "TRUNCATION_NOTICE", "host_failure", "read_capped_logs"]

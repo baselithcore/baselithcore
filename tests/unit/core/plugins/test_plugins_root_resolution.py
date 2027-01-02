@@ -121,6 +121,7 @@ class MyPlugin(Plugin):
 class _FakeApp:
     def __init__(self) -> None:
         self.middleware: list[Any] = []
+        self.router = SimpleNamespace(routes=[])
 
     def add_middleware(self, cls: Any, **kwargs: Any) -> None:
         self.middleware.append(cls)

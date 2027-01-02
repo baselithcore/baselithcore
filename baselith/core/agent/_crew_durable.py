@@ -167,6 +167,8 @@ async def durable_agent_run(
             "text": result.text,
             "tool_calls_made": list(result.tool_calls_made),
             "iterations": result.iterations,
+            "history_shortened": result.history_shortened,
+            "user_text_cut": result.user_text_cut,
         }
 
     record = await scope.run_step(f"crew_{role}", args, _execute, category="crew")
@@ -175,4 +177,6 @@ async def durable_agent_run(
         text=str(record.get("text", "")),
         tool_calls_made=list(record.get("tool_calls_made") or []),
         iterations=int(record.get("iterations", 0)),
+        history_shortened=int(record.get("history_shortened", 0)),
+        user_text_cut=bool(record.get("user_text_cut", False)),
     )

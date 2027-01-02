@@ -505,7 +505,8 @@ classification.reason       # the model's step-by-step reasoning
 outside the taxonomy all degrade to `in_scope` at confidence `0.0` (with a
 warning) — availability over false blocks. Without `allowed_topics`,
 `out_of_scope` is undecidable and a model that returns it anyway is coerced
-to the fail-open verdict.
+to the fail-open verdict (`available=False` on the result). The orchestrator then goes on,
+or refuses the request with `ORCHESTRATOR_MODERATION_ON_ERROR=closed`.
 
 In the orchestrator this powers the **opt-in third inbound layer**
 (`BASELITH_INPUT_GUARD_TAXONOMY=true`, one LLM call per request): whatever

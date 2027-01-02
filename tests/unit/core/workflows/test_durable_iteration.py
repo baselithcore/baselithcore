@@ -27,7 +27,8 @@ from baselith.core.workflows.executor import ExecutionStatus, WorkflowExecutor
 
 pytestmark = pytest.mark.unit
 
-PARALLEL_ON = OrchestrationConfig(durable_parallel=True)
+#: The in-process ledger: this is built before the suite pins it in the environment.
+PARALLEL_ON = OrchestrationConfig(durable_parallel=True, tool_ledger="memory")
 
 
 def _chain(*nodes: WorkflowNode) -> WorkflowDefinition:

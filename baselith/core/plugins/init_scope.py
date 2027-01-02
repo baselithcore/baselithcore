@@ -1,4 +1,4 @@
-"""The tenant identity a plugin's ``initialize()`` runs under.
+"""The plugin and tenant identity a plugin's ``initialize()`` runs under.
 
 Activating a plugin is boot work, not a request: it registers permissions,
 opens stores, reads its own settings and starts background loops — none of it
@@ -23,16 +23,26 @@ cache key or store namespace moves.
 
 from __future__ import annotations
 
-from contextlib import AbstractContextManager, nullcontext
-from typing import Any
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 
 __all__ = ["plugin_init_scope"]
 
 
-def plugin_init_scope() -> AbstractContextManager[Any]:
-    """``system_tenant_scope()`` when RLS is enabled, else a no-op context."""
+@contextmanager
+def plugin_init_scope(plugin_name: str | None = None) -> Iterator[None]:
+    """Bind the plugin being activated, and the system tenant when RLS is on.
+
+    Args:
+        plugin_name: The plugin's manifest ``name``. Bound so that what
+            ``initialize()`` reads, and every task it starts, is held to the
+            permissions the plugin declared, like its routes are.
+    """
+    from baselith.core.context import plugin_scope
     from baselith.core.db import connection
 
-    if not connection.DB_RLS_ENABLED:
-        return nullcontext()
-    return connection.system_tenant_scope()
+    tenant = (
+        connection.system_tenant_scope() if connection.DB_RLS_ENABLED else nullcontext()
+    )
+    with plugin_scope(plugin_name), tenant:
+        yield

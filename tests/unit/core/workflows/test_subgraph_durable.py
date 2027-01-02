@@ -49,7 +49,8 @@ def _graphs(counters: _Counters) -> Any:
         WorkflowBuilder("inner")
         .start()
         .tool("fetch", tool_id="fetch")
-        .tool("enrich", tool_id="enrich")
+        # A read: a call with effects cut short like this is never re-run.
+        .tool("enrich", tool_id="enrich", category="read_only")
         .end()
         .build()
     )

@@ -15,6 +15,7 @@ from baselith.core.security.bounded_body import (
     read_truncated,
 )
 
+from ..fetchers.base import reason_of
 from ..models import CrawlError, CrawlResult, CrawlStats, ExtractedData, ScrapedPage
 from ..utils import (
     extract_domain,
@@ -161,7 +162,7 @@ class CrawlEngine:
                             final_url=url,
                             status_code=0,
                             html="",
-                            error=str(e),
+                            error=reason_of(e),
                         ),
                         ExtractedData(),
                     )

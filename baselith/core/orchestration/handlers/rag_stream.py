@@ -22,17 +22,15 @@ import asyncio
 from collections.abc import AsyncGenerator
 from typing import Any
 
-from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.handlers.rag import (
     RAG_NOT_FOUND_MESSAGE,
     StandardRagHandler,
-    build_rag_user_prompt_async,
+    _history_of,
+    build_rag_sources,
     rag_system_prompt,
     user_memories_of,
 )
 from baselith.core.orchestration.mixins._speculative import claim_prefetch
-
-logger = get_logger(__name__)
 
 
 class StandardRagStreamHandler:
@@ -126,12 +124,9 @@ class StandardRagStreamHandler:
         Yields:
             Response text chunks as the LLM produces them.
         """
-        try:
-            results, context_text, sources = await self._retrieve(query, context)
-        except Exception as exc:
-            logger.error(f"Error in streaming RAG retrieval: {exc}")
-            yield "An error occurred while searching for information."
-            return
+        # A failed retrieval raises: the stream's loop records the run as failed
+        # and writes the one failure line every stream uses.
+        results, context_text, sources = await self._retrieve(query, context)
 
         if not results:
             yield RAG_NOT_FOUND_MESSAGE
@@ -143,13 +138,33 @@ class StandardRagStreamHandler:
         context["sources"] = sources
 
         about_user = user_memories_of(context)
-        async for chunk in self._rag.llm_service.generate_response_stream(
-            prompt=await build_rag_user_prompt_async(
-                context_text, query, context.get("history_text", ""), about_user
-            ),
-            system_prompt=rag_system_prompt(about_user),
-        ):
-            yield chunk
+        from baselith.core.orchestration.handlers.rag_fitting import RagRequest
+        from baselith.core.reasoning.overflow_recovery import OverflowRetry
+        from baselith.core.services.llm._closing import closing_stream
+        from baselith.core.services.llm.errors import LLMContextOverflowError
+
+        retry = OverflowRetry(
+            RagRequest(results, context_text, query, _history_of(context), about_user),
+            RagRequest.shorter,
+        )
+        started = False
+        while True:
+            answer = self._rag.llm_service.generate_response_stream(
+                prompt=await retry.request.prompt(),
+                system_prompt=rag_system_prompt(about_user),
+            )
+            try:
+                async with closing_stream(answer):
+                    async for chunk in answer:
+                        started = True
+                        yield chunk
+                return
+            except LLMContextOverflowError as refusal:
+                if started:
+                    raise  # text already shown cannot be taken back
+                retry.shorten(refusal)
+                # Cite what the model reads, not what was left out.
+                context["sources"] = build_rag_sources(retry.request.results)
 
 
 __all__ = ["StandardRagStreamHandler"]

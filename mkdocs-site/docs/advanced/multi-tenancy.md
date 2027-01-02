@@ -1045,6 +1045,10 @@ deleted = await purge_tenant_data("tenant-123")  # {table: rows_deleted}
 It is idempotent and covers tenant-scoped data only — the tenant entity row
 itself is owned by `TenantService` (`baselith/core/services/tenant/service.py`).
 
+While the tenant has a [destruction hold](../core-modules/privacy.md#destruction-holds),
+or when the holds cannot be read, the call deletes nothing and raises
+`TenantPurgeHeldError` (a `TenantPurgeBlockedError` whose `purged` is empty).
+
 After the tables, the same call erases the two stores that hold tenant data
 without a `tenant_id` column (`purge_tenant_stores`,
 `baselith/core/services/tenant/purge_stores.py`):

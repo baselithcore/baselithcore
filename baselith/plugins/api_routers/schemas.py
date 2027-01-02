@@ -309,12 +309,15 @@ class RunState(_Open):
 
 
 class RunForked(BaseModel):
-    """``POST /runs/{run_id}/fork`` — the fresh, resumable fork."""
+    """``POST /runs/{run_id}/fork`` — the fresh fork, waiting to be resumed."""
 
     source_run_id: str
     source_version: int
     run_id: str
-    status: str
+    status: str = Field(
+        description="``not_started``: the fork executes nothing until it is resumed "
+        "with ``POST /approvals/{run_id}/resume``."
+    )
     steps: int = Field(description="Recorded steps carried into the fork")
 
 
@@ -332,8 +335,8 @@ class RunCancelResult(BaseModel):
     delivered: Literal["local", "broadcast"] | None = Field(
         default=None,
         description="With ``cancel_requested``: ``local`` when this replica "
-        "executes the run, ``broadcast`` when the request was published for "
-        "the replica that does (cross-replica control, Redis bridge on).",
+        "executes the run, ``broadcast`` when the process that does confirmed "
+        "the cancel (cross-replica control, Redis bridge on).",
     )
 
 

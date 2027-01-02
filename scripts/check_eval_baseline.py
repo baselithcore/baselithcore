@@ -48,6 +48,7 @@ _SUITES: dict[str, str] = {
     "retrieval": "*.yaml",
     "runs": "*.json",
     "scenarios": "*.yaml",
+    "tool_search": "*.yaml",
 }
 
 #: Suites whose entries are summed into one ratchet floor, because a case may
@@ -57,6 +58,11 @@ _SUITES: dict[str, str] = {
 #: another, which a per-directory floor reads as a deletion. The floor is on
 #: the total: every case still has a run behind it.
 _COUNTED_TOGETHER: dict[str, tuple[str, ...]] = {"runs": ("runs", "scenarios")}
+
+#: Floors that are part of the baseline themselves: ``<prefix><language>`` holds the
+#: number of ``evals/tool_search/floors.yaml``. Unlike a case count, which a
+#: refreshed baseline may lower with the change in plain sight, these only rise.
+_FLOOR_PREFIX = "tool_search_found_"
 
 #: Baseline keys that carry metadata rather than a per-suite case count.
 DATASET_HASH_KEY = "dataset_sha256"
@@ -114,7 +120,16 @@ def count_suites(evals_dir: Path) -> dict[str, int]:
     }
     for name, members in _COUNTED_TOGETHER.items():
         counts[name] = sum(_count_suite(evals_dir, member) for member in members)
-    return counts
+    return {**counts, **_tool_search_floors(evals_dir)}
+
+
+def _tool_search_floors(evals_dir: Path) -> dict[str, int]:
+    """The floors of the tool-search corpus, as baseline entries."""
+    path = evals_dir / "tool_search" / "floors.yaml"
+    if not path.is_file():
+        return {}
+    found = yaml.safe_load(path.read_text(encoding="utf-8"))["found"]
+    return {f"{_FLOOR_PREFIX}{language}": int(n) for language, n in found.items()}
 
 
 def load_baseline_document(baseline_file: Path) -> dict[str, Any]:
@@ -145,7 +160,13 @@ def check_eval_baseline(evals_dir: Path, baseline: dict[str, Any]) -> list[str]:
         if suite in _METADATA_KEYS:
             continue
         current = counts.get(suite, 0)
-        if current < int(floor):
+        if suite.startswith(_FLOOR_PREFIX):
+            if current < int(floor):
+                violations.append(
+                    f"evals/tool_search/floors.yaml: {suite} is {current}, it was "
+                    f"{floor} and may only rise: make the search find them again"
+                )
+        elif current < int(floor):
             violations.append(
                 f"evals/{suite}: {current} case(s), baseline floor is {floor} "
                 "— eval corpora are a ratchet: restore the deleted cases or "
@@ -171,13 +192,22 @@ def write_baseline(evals_dir: Path, baseline_file: Path) -> dict[str, Any]:
 
     ``dataset_version`` increments only when the corpus hash actually
     changed, so re-stamping an unchanged baseline is a no-op.
+
+    Raises:
+        ValueError: A tool-search floor is lower than the one recorded.
     """
     previous = load_baseline_document(baseline_file)
+    counts = count_suites(evals_dir)
+    for key, recorded in previous.items():
+        if key.startswith(_FLOOR_PREFIX) and counts.get(key, 0) < int(recorded):
+            raise ValueError(
+                f"{key} would go from {recorded} to {counts.get(key, 0)}: it may only rise"
+            )
     digest = dataset_sha256(evals_dir)
     version = int(previous.get(DATASET_VERSION_KEY, 0) or 0)
     if not previous or previous.get(DATASET_HASH_KEY) != digest:
         version += 1
-    document: dict[str, Any] = dict(count_suites(evals_dir))
+    document: dict[str, Any] = dict(counts)
     document[DATASET_HASH_KEY] = digest
     document[DATASET_VERSION_KEY] = version
     baseline_file.write_text(
@@ -196,7 +226,11 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.update_baseline:
-        document = write_baseline(EVALS_DIR, BASELINE_FILE)
+        try:
+            document = write_baseline(EVALS_DIR, BASELINE_FILE)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
         print(f"Baseline updated: {document}")
         return 0
 

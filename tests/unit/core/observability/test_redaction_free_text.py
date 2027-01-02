@@ -149,6 +149,59 @@ class TestLogValue:
         assert redact_value(text) == text
 
 
+class TestUrlInsideText:
+    """A driver's error message quotes the connection string it was given."""
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (
+                "Error 111 connecting to redis://app:hunter2@cache:6379/0.",
+                "Error 111 connecting to redis://[REDACTED]@cache:6379/0.",
+            ),
+            # Without the mask the e-mail pass kept "hun***@db.example.com".
+            (
+                "postgres://app:hunter2@db.example.com/x refused",
+                "postgres://[REDACTED]@db.example.com/x refused",
+            ),
+            ("redis://:hunter2@cache", "redis://[REDACTED]@cache"),
+            ("redis://u:hun@ter2@cache", "redis://[REDACTED]@cache"),
+            ("https://hunter2@git.test/r", "https://[REDACTED]@git.test/r"),
+            (
+                "è a://u:hunter2@b, poi c://u:hunter3@d",
+                "è a://[REDACTED]@b, poi c://[REDACTED]@d",
+            ),
+        ],
+    )
+    def test_the_userinfo_is_masked_everywhere(self, text, expected):
+        assert redact_value(text) == expected
+        assert redact_secrets(text) == expected
+        assert redact_text(text) == expected
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "https://host:8443/@scope/pkg",
+            "https://host?next=@home",
+            "https://host#@home",
+            "see https://host then @home",
+            '{"url": "https://host", "user": "@home"}',
+            "{'url': 'https://host', 'user': '@home'}",
+            "<https://host><@home>",
+            "://@host",
+        ],
+    )
+    def test_an_at_sign_outside_the_authority_is_kept(self, text):
+        assert redact_value(text) == text
+        assert redact_secrets(text) == text
+
+    def test_custom_mask(self):
+        text = "redis://u:hunter2@cache"
+        assert redact_secrets(text, mask="***") == "redis://***@cache"
+        text = "redis://u:hunter2@cache.test"
+        assert redact_text(text, mask="***") == "redis://***@cache.test"
+
+
 class TestUnparseableUrl:
     """A URL ``urlsplit`` refuses may still carry a password."""
 
@@ -157,7 +210,56 @@ class TestUnparseableUrl:
         [
             ("redis://u:pw@host:port/0", "redis://host:port/0"),
             ("//u:pw@host:port/0", "//host:port/0"),
+            # No authority to keep: nothing before the last '@' is safe.
+            (" //u:pw@[bad", "[bad"),
+            ("redis:\n//u:pw@[bad", "[bad"),
+            ("redis:/\t/u:pw@host:port/0", "host:port/0"),
+            ("x://[bad", "x://[bad"),
+            (" //[bad", " //[bad"),
         ],
     )
     def test_userinfo_is_dropped(self, url, expected):
         assert redact_url_credentials(url) == expected
+
+
+class TestUnescapedDelimiterInPassword:
+    """A generated password often holds a ``/``, and nobody escapes it.
+
+    The authority then ends inside the password, no user or password is found,
+    and the URL used to come back whole.
+    """
+
+    @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            ("redis://:s3/cr@host:6379/0", "redis://host:6379/0"),
+            ("redis://u:s3/cr@host:6379/0", "redis://host:6379/0"),
+            ("redis://u:s3/c/r@host:6379", "redis://host:6379"),
+            ("redis://u:s3/c@r@host:6379", "redis://host:6379"),
+            ("postgres+asyncpg://u:s3/cr@host/db", "postgres+asyncpg://host/db"),
+            ("redis://u:s3?cr@host:6379", "redis://host:6379"),
+            ("redis://u:s3#cr@host:6379", "redis://host:6379"),
+            # The part before the '/' reads as a port, or as nothing.
+            ("redis://:12/cr@host:6379/0", "redis://host:6379/0"),
+            ("redis://:/cr@host:6379/0", "redis://host:6379/0"),
+        ],
+    )
+    def test_the_password_is_dropped(self, url, expected):
+        assert redact_url_credentials(url) == expected
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://example.com/@user/post",
+            "https://example.com:8443/@user/post",
+            "https://example.com?mail=a@b.co",
+            "redis://h:99999/a@b/c",
+            "redis://h:/a@b",
+            "redis://host:bad/0",
+            "redis:///0",
+            "mailto:a@b.co",
+            "/var/run/redis@1.sock",
+        ],
+    )
+    def test_an_at_sign_that_is_not_userinfo_is_kept(self, url):
+        assert redact_url_credentials(url) == url

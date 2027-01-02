@@ -188,6 +188,14 @@ def _reject_unpriced_model(model: str) -> None:
     )
 
 
+class CostBudgetUnavailableError(ConnectionError):
+    """The tenant's spend cannot be read, and the run policy refuses to guess.
+
+    A ``ConnectionError``: a service the answer needs is out of reach, so the run
+    fails with ``provider_unavailable`` and may be tried again.
+    """
+
+
 async def enforce_tenant_cost_budget(
     *, model: str | None = None, manager: QuotaManager | None = None
 ) -> None:
@@ -203,7 +211,9 @@ async def enforce_tenant_cost_budget(
     Raises:
         CostBudgetExceededError: When the tenant's recorded spend has reached
             a configured window limit. Infrastructure errors are swallowed
-            (fail-open) with a warning.
+            (fail-open) with a warning, unless the run policy fails closed.
+        CostBudgetUnavailableError: The spend cannot be read and the run policy
+            fails closed (``ORCHESTRATOR_TENANT_BUDGET_ON_ERROR=closed``).
         UnknownModelCostRejected: When *model* has no pricing entry and the
             policy is ``reject``. Deliberately outside the fail-open guard: a
             configured refusal to run the call is not an infrastructure
@@ -221,6 +231,17 @@ async def enforce_tenant_cost_budget(
     except CostBudgetExceededError:
         raise
     except Exception as exc:
+        from baselith.core.orchestration.run_policy import TENANT_BUDGET
+        from baselith.core.orchestration.run_policy_scope import fails_closed
+
+        if fails_closed(TENANT_BUDGET):
+            logger.error(
+                "tenant_cost_budget_unavailable_call_refused",
+                extra={"tenant_id": tenant_id, "error": type(exc).__name__},
+            )
+            raise CostBudgetUnavailableError(
+                "The tenant's spend cannot be checked right now; try again later"
+            ) from exc
         logger.warning(
             "tenant_cost_budget_check_failed_open",
             extra={"tenant_id": tenant_id, "error": str(exc)},
@@ -252,6 +273,7 @@ async def record_tenant_llm_cost(
 
 
 __all__ = [
+    "CostBudgetUnavailableError",
     "UnknownModelCostConfig",
     "UnknownModelCostPolicy",
     "UnknownModelCostRejected",

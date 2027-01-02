@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from baselith.core.orchestration.tool_output import wrap_untrusted
 from baselith.core.workflows.executor import ExecutionStatus, WorkflowExecutor
 from baselith.core.workflows.serialization import load_definition
 
@@ -67,8 +68,8 @@ async def test_documented_workflow_runs_end_to_end():
     assert result.status is ExecutionStatus.COMPLETED, result.error
     assert result.output == "Go to Settings > Security > Reset password."
     assert seen["retrieve"] == ("How do I reset my password?", 4)
-    assert seen["prompt"].startswith(
-        "Context:\nOpen Settings, then Security.\n---\nChoose Reset password."
-    )
+    passages = "Open Settings, then Security.\n---\nChoose Reset password."
+    sealed = wrap_untrusted(passages, source="workflow")
+    assert seen["prompt"].startswith(f"Context:\n{sealed}")
     assert seen["prompt"].rstrip().endswith("Question: How do I reset my password?")
     assert "only from the context" in seen["system"]

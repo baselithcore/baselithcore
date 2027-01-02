@@ -1,14 +1,14 @@
-"""Tests for the Sentry ``before_send`` scrubber."""
+"""Masking by name, for a deployment that sends its text (``SENTRY_SEND_CONTENT``)."""
 
 from __future__ import annotations
 
 from typing import Any
 
-from baselith.core.observability.sentry import _before_send
+from baselith.core.observability.sentry import _before_send_content
 
 
 def _scrub(payload: dict[str, Any]) -> dict[str, Any]:
-    return _before_send(payload, {})
+    return _before_send_content(payload, {})
 
 
 def test_scrubs_sensitive_request_headers() -> None:
@@ -30,20 +30,22 @@ def test_scrubs_sensitive_request_headers() -> None:
     assert headers["User-Agent"] == "pytest"
 
 
-def test_scrubs_password_and_token_keys_in_data() -> None:
+def test_the_request_body_is_never_sent() -> None:
+    event = {"request": {"method": "POST", "data": {"question": "private"}}}
+    assert _scrub(event) == {"request": {"method": "POST"}}
+
+
+def test_scrubs_password_and_token_keys_at_any_depth() -> None:
     event = {
-        "request": {
-            "data": {
-                "username": "alice",
-                "password": "hunter2",
-                "api_key": "pk_xxx",
-                "session_token": "tok",
-                "nested": {"jwt": "abc.def.ghi", "ok": 1},
-            }
+        "extra": {
+            "username": "alice",
+            "password": "hunter2",
+            "api_key": "pk_xxx",
+            "session_token": "tok",
+            "nested": {"jwt": "abc.def.ghi", "ok": 1},
         }
     }
-    out = _scrub(event)
-    data = out["request"]["data"]
+    data = _scrub(event)["extra"]
     assert data["username"] == "alice"
     assert data["password"] == "[REDACTED]"
     assert data["api_key"] == "[REDACTED]"

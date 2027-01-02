@@ -474,7 +474,7 @@ class TestParallelToolCalls:
             ]
         )
 
-        async def _deny(tool, args=None):
+        async def _deny(tool, args=None, record=None):
             raise ApprovalPendingError("awaiting operator", "destructive", "run-1")
 
         agent._enforce_tool_gates = _deny  # type: ignore[method-assign]

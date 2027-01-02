@@ -16,6 +16,17 @@ from baselith.core.config.scraper import ScraperConfig, get_scraper_config
 from ..models import ScrapedPage
 
 
+def reason_of(exc: BaseException) -> str:
+    """What a page's reader is told about an error this package did not word.
+
+    A refusal by the address guard in full, anything else by its kind: a client's
+    or a browser's message can quote the request, its headers and proxy included.
+    """
+    from baselith.core.orchestration.run_failure import failure_text
+
+    return failure_text(exc, within="baselith.plugins.web_scraper")
+
+
 class FetchError(Exception):
     """Exception raised when fetching fails."""
 

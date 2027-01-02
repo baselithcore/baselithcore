@@ -59,13 +59,16 @@ async def _run_indexing_logic(incremental: bool, job_id: str) -> int:
 
     except Exception as e:
         logger.error(f"[job] Indexing job failed: {e}", exc_info=True)
+        from baselith.core.orchestration.run_failure import failure_text
+
+        reason = failure_text(e, within="baselith.core.services.indexing")
         # 4. Publish Failed
         try:
             await _publish(
                 RealtimeEvent(
                     type=EventType.JOB_FAILED,
                     job_id=job_id,
-                    payload={"error": str(e)},
+                    payload={"error": reason},
                 )
             )
         except Exception as e:

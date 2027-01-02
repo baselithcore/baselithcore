@@ -19,6 +19,7 @@ baselith/core/models/
 ├── pricing.py     # ModelPrice, DEFAULT_PRICING, get_price, estimate_cost
 ├── routing.py     # ModelRouter, RoutingPolicy, TaskCategory, Complexity, RoutingDecision
 ├── routing_stats.py # RoutingScoreboard, LearnedModelRouter, RouteStats
+├── stage_time.py  # How a chain's time is divided among its stages
 └── fallback.py    # FallbackChain, Provider, FallbackOutcome, AllProvidersFailedError
 ```
 
@@ -489,17 +490,41 @@ outcome = await chain.run(prompt="…")
 print(outcome.provider, len(outcome.attempts))
 ```
 
-### Two timeouts, two jobs
+### Stage and chain timeouts
 
 | Argument | Scope | Effect when exceeded |
 | -------- | ----- | -------------------- |
 | `stage_timeout_seconds` | One stage (a `Provider.timeout_seconds` wins over it) | That stage becomes a failed attempt; the chain moves on |
+| `share_timeout_seconds` | The stages that have no limit of their own | The same: each gets a share of this time |
 | `total_timeout_seconds` | The whole `run()`, measured on `time.monotonic()` | Remaining stages are **skipped**, recorded as `skipped=True` with `error="chain_deadline_exceeded"` |
 
-Both default to `None` (unbounded). When a total budget is set, each stage's
+All default to `None` (unbounded). When a total budget is set, each stage's
 effective timeout is `min(stage_timeout, time remaining)` — so no single stage
 can outlive the chain — and a stage reached with zero budget left is never
 started at all.
+
+A total budget alone lets the first stage spend all of it: a provider that hangs
+then leaves nothing for the healthy one behind it. `share_timeout_seconds` divides
+the time among the stages that can still answer (`baselith.core.models.stage_time`).
+A stage gets an equal part of the time left, at least 30 seconds and never more than
+half while another stage can follow. The last stage gets everything. A stage whose
+breaker is open takes no share.
+
+| Budget | Stages | First stage | Second, when the first used its share | Third |
+| ------ | ------ | ----------- | ------------------------------------- | ----- |
+| 120 s | 2 | 60 s | 60 s | |
+| 120 s | 3 | 40 s | 40 s | 40 s |
+| 120 s | 5 | 30 s | 30 s | 30 s (then 15 s, 15 s) |
+| 40 s | 2 | 20 s | 20 s | |
+
+A provider that is sending its answer is not cut at the end of its share: the limit
+restarts with every event the provider receives, up to the total budget.
+
+A stage cut off by its limit counts as a failure for the provider's
+[circuit breaker](resilience.md#a-caller-that-leaves-a-dependency-that-hangs), so a
+provider that hangs is skipped after a few requests instead of costing every one of
+them its share. A stage that started with only the seconds its predecessors left is
+cut off without being counted.
 
 !!! warning "A per-stage timeout does not bound the chain"
     Without `total_timeout_seconds` the worst case is
@@ -523,6 +548,10 @@ except AllProvidersFailedError as exc:
         # e.g. ("local", True, "chain_deadline_exceeded")
 ```
 
+`attempt.error` is the type of the error and its HTTP status, such as
+`RateLimitError (HTTP 429)`. The provider's own message goes to the log only: it can
+quote a prompt or a credential.
+
 ### Runtime wiring
 
 The chain is wired into `LLMService.generate_response()` via
@@ -534,9 +563,10 @@ can only switch provider before the first chunk reaches the caller): declare ord
 skipped; budget/deadline errors are fatal. The serving provider is recorded on
 the span (`gen_ai.baselith.serving_provider`) and in GenAI metrics.
 
-The runtime supplies both bounds from config: `stage_timeout_seconds` from
-`LLM_FALLBACK_STAGE_TIMEOUT` (unset ⇒ unbounded per stage) and
+The runtime supplies the bounds from config: `stage_timeout_seconds` from
+`LLM_FALLBACK_STAGE_TIMEOUT` (unset ⇒ the stages share the total, as above) and
 `total_timeout_seconds` from `LLM_FALLBACK_TOTAL_TIMEOUT`, which **falls back
 to `LLM_REQUEST_TIMEOUT` (default `120.0`)** rather than to "unbounded" — a
-chain has no business outliving the request that started it. See
+chain has no business outliving the request that started it. A run whose
+`LoopBudget` has less time left than that shares what the run has. See
 [LLM service](services.md) for details.

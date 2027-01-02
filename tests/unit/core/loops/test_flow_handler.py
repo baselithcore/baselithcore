@@ -84,3 +84,32 @@ class TestBudget:
         handler = _handler([False, False], max_attempts=5)
         result = await handler.handle("goal: green", {"loop_budget": budget})
         assert result["metadata"]["loop"]["status"] == "budget_exceeded"
+
+
+async def test_a_run_another_executor_took_over_is_not_attempted_again():
+    """The heartbeat is where a campaign without recorded steps finds out."""
+    from baselith.core.orchestration.checkpoint_errors import CheckpointConflictError
+
+    store = InMemoryCheckpointStore()
+    checkpoint = Checkpoint(run_id="r", query="q")
+    await store.save(checkpoint)
+    attempts: list[int] = []
+
+    def act_factory(query, context):
+        async def act(attempt_context):
+            attempts.append(attempt_context.attempt)
+            theirs = await store.load("r")
+            await store.save(theirs)
+
+        return act
+
+    def verify_factory(query, context):
+        async def verify():
+            return False, "still red"
+
+        return verify
+
+    handler = LoopFlowHandler(act_factory, verify_factory, max_attempts=3)
+    with pytest.raises(CheckpointConflictError):
+        await handler.handle("q", {"checkpoint": CheckpointManager(store, checkpoint)})
+    assert attempts == [1]

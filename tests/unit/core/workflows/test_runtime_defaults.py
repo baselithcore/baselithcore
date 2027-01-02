@@ -17,7 +17,9 @@ def _plugin(*tools, initialized=True, broken=False):
         return list(tools)
 
     return SimpleNamespace(
-        is_initialized=lambda: initialized, get_mcp_tools=get_mcp_tools
+        is_initialized=lambda: initialized,
+        get_mcp_tools=get_mcp_tools,
+        metadata=SimpleNamespace(name="sample"),
     )
 
 

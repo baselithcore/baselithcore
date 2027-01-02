@@ -11,9 +11,10 @@ accepts, so rejected knowledge stays re-proposable.
 
 A candidate skill is *staged* outside the catalog (see
 :mod:`baselith.core.skill_evolution.staging`) and judged there; it is published
-into the catalog only once the gate has accepted it and, for a new skill, a
-person has approved it. A rejected, denied or failed candidate is deleted, so
-no tenant ever reads a skill that was not accepted.
+into the catalog only once the gate has accepted it and a person has approved
+it. A rejected, denied or failed candidate is deleted, and a revision nobody has
+decided on yet stays staged (see :mod:`baselith.core.skill_evolution.approval`),
+so no tenant ever reads a skill that was not accepted.
 
 Tenancy: patterns are stored per tenant (Postgres backend), but managed
 skills land in one shared catalog served to every tenant. To keep
@@ -30,6 +31,7 @@ from typing import Any
 from baselith.core.context import get_tenant_or_default
 from baselith.core.events import EventNames, get_event_bus
 from baselith.core.observability.logging import get_logger
+from baselith.core.skill_evolution.approval import SkillApprovalMixin
 from baselith.core.skill_evolution.gating import SkillGate
 from baselith.core.skill_evolution.impact import SkillImpactTracker
 from baselith.core.skill_evolution.maintainer import (
@@ -39,7 +41,7 @@ from baselith.core.skill_evolution.maintainer import (
 )
 from baselith.core.skill_evolution.proposer import SkillProposer
 from baselith.core.skill_evolution.store import InMemoryPatternStore, PatternStore
-from baselith.core.skill_evolution.types import GateDecision, PatternStatus
+from baselith.core.skill_evolution.types import GateDecision
 from baselith.core.skill_evolution.writer import ManagedSkillWriter
 
 logger = get_logger(__name__)
@@ -55,7 +57,7 @@ __all__ = [
 _DEFAULT_TENANT = "default"
 
 
-class SkillEvolutionService:
+class SkillEvolutionService(SkillApprovalMixin):
     """Compose maintainer, proposer, gate, and impact tracking."""
 
     def __init__(
@@ -127,10 +129,11 @@ class SkillEvolutionService:
         Requires a configured proposer, gate, AND ``validate`` — synthesis
         without validation is refused (fail closed). The candidate is staged
         outside the catalog, judged there, and published only when the gate
-        accepts it and, for a NEW skill, a person approves it. Source
-        patterns are promoted only after it is published; a rejected,
-        denied or failed candidate is deleted, leaves them CANDIDATE, and
-        puts them on the proposer's rejection cooldown.
+        accepts it and a person approves it. Source patterns are promoted
+        only after it is published; a rejected, denied or failed candidate is
+        deleted, leaves them CANDIDATE, and puts them on the proposer's
+        rejection cooldown. A revision that nobody could be asked about stays
+        staged, ``pending`` on the decision, for :meth:`decide_pending`.
 
         Args:
             validate: Async validator (``skill_name -> score`` or
@@ -143,13 +146,13 @@ class SkillEvolutionService:
                 text into them is a data-leak vector.
             autonomy_policy: The policy deciding whether an eval-accepted
                 skill still needs human approval under the ``self_modify``
-                category. ``None`` is the default: a NEW skill needs approval
-                (the supervised policy) and a revision of an existing one
-                does not. Pass a policy to choose for both, and
+                category. ``None`` is the supervised policy: a new skill and
+                a revision of an existing one both need it. Pass
                 ``AutonomyPolicy(level=AutonomyLevel.FULLY_AUTONOMOUS)`` to
-                opt out. Denied or unavailable approval deletes the candidate
-                (fail closed).
-            human_intervention: Approval channel consulted by the policy.
+                opt out.
+            human_intervention: Approval channel consulted by the policy. A
+                "no" deletes the candidate. Without a channel a new skill is
+                deleted and a revision stays pending.
 
         Returns:
             The gate's decision, or None when refused or no proposal ripened.
@@ -169,6 +172,8 @@ class SkillEvolutionService:
             )
             return None
 
+        from baselith.core.orchestration.autonomy import AutonomyPolicy
+
         # A candidate whose approval is still pending is not an orphan (see
         # ``mark_approval_pending``): only dead runs' leftovers go.
         await self.writer.purge_stale_staging()
@@ -180,40 +185,23 @@ class SkillEvolutionService:
             await self._audit_propose(proposal)
             decision = await self.gate.review(proposal.name, validate, publish=False)
             if decision.accepted:
-                policy = await self._approval_policy(proposal.name, autonomy_policy)
-                if policy is not None:
-                    decision = await self._require_human_approval(
-                        proposal.name, decision, policy, human_intervention
-                    )
+                decision = await self._require_human_approval(
+                    proposal.name,
+                    decision,
+                    autonomy_policy or AutonomyPolicy(),
+                    human_intervention,
+                    proposal.source_pattern_ids,
+                )
             if decision.accepted:
                 decision = await self.gate.publish(decision)
             published = decision.accepted
         finally:
-            if not published:
+            # A process that stops while a person is deciding leaves a revision
+            # waiting, like one that had nobody to ask.
+            if not published and not await self._revision_pending(proposal.name):
                 await self._discard_candidate(proposal.name)
-        if decision.accepted:
-            for pattern_id in proposal.source_pattern_ids:
-                await self.store.set_status(pattern_id, PatternStatus.PROMOTED)
-        else:
-            self.proposer.record_rejection(proposal.source_pattern_ids)
+        await self._settle_patterns(decision, proposal.source_pattern_ids)
         return decision
-
-    async def _approval_policy(
-        self, skill_name: str, explicit: Any | None
-    ) -> Any | None:
-        """The policy that governs this candidate, or ``None`` for no approval.
-
-        An explicit policy is the caller's decision and is used as given. With
-        none, a new skill is held for a person (the supervised policy) and a
-        revision of a skill that already stands is not.
-        """
-        if explicit is not None:
-            return explicit
-        if (await self.writer.read_meta(skill_name))["version"] >= 1:
-            return None
-        from baselith.core.orchestration.autonomy import AutonomyPolicy
-
-        return AutonomyPolicy()
 
     async def _discard_candidate(self, skill_name: str) -> None:
         """Delete whatever is left of a candidate that did not stand (never raises)."""
@@ -224,65 +212,6 @@ class SkillEvolutionService:
                 "Could not delete the rejected candidate of skill '%s': %s",
                 skill_name,
                 exc,
-            )
-
-    async def _require_human_approval(
-        self,
-        skill_name: str,
-        decision: GateDecision,
-        policy: Any,
-        human: Any | None,
-    ) -> GateDecision:
-        """Hold an eval-accepted candidate for human review (fail closed).
-
-        The request carries the SHA-256 of the staged text and a bounded
-        preview of it, so what a person approves is what is published. The
-        candidate is marked as waiting while the person decides, so the next
-        cycle's stale purge does not delete it from under them.
-        """
-        from baselith.core.orchestration.autonomy import SELF_MODIFY, enforce_approval
-
-        text = await self.writer.read_staged(skill_name)
-        digest = await self.writer.staged_digest(skill_name)
-        preview = None if text is None else _preview(text)
-        await self.writer.mark_approval_pending(skill_name)
-        try:
-            await enforce_approval(
-                policy,
-                SELF_MODIFY,
-                skill_name,
-                human,
-                args_digest=digest,
-                args_preview=preview,
-                reason="a generated skill is about to join the shared skill catalog",
-            )
-            await self.writer.clear_approval_pending(skill_name)
-            return decision
-        except Exception as exc:
-            logger.warning(
-                "Skill '%s' passed the eval gate but was not approved for "
-                "self-modification (%s); deleting the candidate.",
-                skill_name,
-                exc,
-            )
-            rolled_back = await self.writer.discard(skill_name)
-            try:
-                from baselith.core.observability.audit import (
-                    AuditEventType,
-                    get_audit_logger,
-                )
-
-                await get_audit_logger().log(
-                    AuditEventType.SELF_MODIFY_ROLLBACK,
-                    resource=skill_name,
-                    action="skill_evolution.approval_rollback",
-                    details={"reason": str(exc), "rolled_back": rolled_back},
-                    success=False,
-                )
-            except Exception:  # pragma: no cover - observability only
-                logger.debug("skill_rollback_audit_failed", exc_info=True)
-            return decision.model_copy(
-                update={"accepted": False, "rolled_back": rolled_back}
             )
 
     async def _audit_propose(self, proposal: Any) -> None:
@@ -311,19 +240,6 @@ class SkillEvolutionService:
                 for name, impact in self.impact.stats().items()
             },
         }
-
-
-#: Characters of a staged skill shown to the person asked to approve it.
-_PREVIEW_CHARS = 4_000
-
-
-def _preview(text: str) -> str:
-    """The head of a staged skill for an approval request, with the cut said."""
-    if len(text) <= _PREVIEW_CHARS:
-        return text
-    return (
-        f"{text[:_PREVIEW_CHARS]}\n[... {len(text) - _PREVIEW_CHARS} more characters]"
-    )
 
 
 def make_activation_guard(

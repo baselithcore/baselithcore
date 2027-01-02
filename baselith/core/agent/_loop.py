@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
+from baselith.core.agent._ambient_checkpoint import inherited_checkpoint
 from baselith.core.agent._durable_turns import durable_turn, turn_identity
 from baselith.core.agent._nested import published_gate
 from baselith.core.agent._repeat_guard import (
@@ -142,7 +143,7 @@ def _turn_call(
 
     async def _generate(
         on_text: Callable[[str], None] | None,
-    ) -> tuple[LLMResult, int]:
+    ) -> tuple[LLMResult, dict[str, Any]]:
         if on_live is not None:
             on_live()
         extra = {"on_text": on_text} if on_text is not None else {}
@@ -179,7 +180,7 @@ def _turn_call(
             identity,
             lambda: _generate(on_text),
             message_from_result,
-            lambda shortened: sent.replay(messages, shortened),
+            lambda recorded: sent.replay(messages, recorded),
         )
 
     return _durable
@@ -203,9 +204,14 @@ def drive_run(
     :func:`~baselith.core.orchestration.hook_identity.identified_stream` so
     it never leaks into the consumer. The ledger and the checkpoint still see
     only ``run_id`` / ``checkpoint``.
+
+    Inside a durable request, an agent given no ``checkpoint`` records under the
+    request's (:mod:`baselith.core.agent._ambient_checkpoint`).
     """
     from baselith.core.orchestration.hook_identity import identified_stream
 
+    if checkpoint is None:
+        checkpoint = inherited_checkpoint(agent, prompt, history)
     events = drive(
         agent,
         prompt,
@@ -404,12 +410,14 @@ async def drive(
             if reopened:
                 continue
             yield Completed(
-                result=AgentResult(
-                    output=text,
-                    text=text,
-                    tool_calls_made=tool_calls_made,
-                    iterations=iteration,
-                    messages=messages,
+                result=sent.cuts.onto(
+                    AgentResult(
+                        output=text,
+                        text=text,
+                        tool_calls_made=tool_calls_made,
+                        iterations=iteration,
+                        messages=messages,
+                    )
                 )
             )
             return
@@ -438,12 +446,14 @@ async def drive(
         if reopened:
             continue
         yield Completed(
-            result=AgentResult(
-                output=parsed,
-                text=text,
-                tool_calls_made=tool_calls_made,
-                iterations=iteration,
-                messages=messages,
+            result=sent.cuts.onto(
+                AgentResult(
+                    output=parsed,
+                    text=text,
+                    tool_calls_made=tool_calls_made,
+                    iterations=iteration,
+                    messages=messages,
+                )
             )
         )
         return

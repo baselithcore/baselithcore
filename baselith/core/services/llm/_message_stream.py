@@ -24,6 +24,7 @@ from __future__ import annotations
 from contextlib import aclosing
 from typing import TYPE_CHECKING, Any, cast
 
+from baselith.core.resilience.dependency_timeout import lift_dependency_timeout
 from baselith.core.services.llm._deadline import stream_within_deadline
 from baselith.core.services.llm._fallback_support import fatal_exception_types
 from baselith.core.services.llm._provider_call import stream_in_provider_slot
@@ -111,6 +112,10 @@ async def stream_attempt(
                 if isinstance(event, StreamEnd):
                     final = event.result
                 elif isinstance(event, TextDelta) and event.text:
+                    if not emitted:
+                        # Cut off now, the turn would start again on the next
+                        # provider with this text already on screen.
+                        lift_dependency_timeout()
                     emitted.append(event.text)
                     on_text(event.text)
     except Exception as exc:

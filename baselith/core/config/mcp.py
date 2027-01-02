@@ -110,6 +110,15 @@ class MCPConfig(AliasedSettings):
             "human approval (e.g. Claude Desktop tool prompts)."
         ),
     )
+    mcp_governed_tool_calls: bool = Field(
+        default=True,
+        alias="MCP_GOVERNED_TOOL_CALLS",
+        description=(
+            "Pass inbound tools/call through the same gate as an agent's tools "
+            "(hooks, autonomy, rate limit, audit). false keeps the autonomy "
+            "check only; temporary, removed in the next minor release."
+        ),
+    )
 
     # === Transport Settings ===
     mcp_stdio_transport_enabled: bool = Field(
@@ -421,16 +430,9 @@ class MCPConfig(AliasedSettings):
                 :data:`MIN_TOOL_RESULT_BYTES`.
 
         Note:
-            ``validate_assignment`` is deliberately **not** enabled on this
-            class, so assigning a smaller value to an already-built config
-            would skip this check. That is accepted: the class has exactly one
-            construction site (:func:`get_mcp_config`, fully validated), no
-            code assigns to the field, and nothing builds it through the
-            validation-skipping idioms (``model_construct`` /
-            ``model_copy(update=...)``). Enabling it here alone would also give
-            false assurance about the path that actually reads the value —
-            ``ToolHandlerMixin._cap_result`` resolves it with ``getattr`` on a
-            duck-typed config object, which Pydantic cannot police at all.
+            ``validate_assignment`` is off, so assigning to a built config skips
+            this check; nothing does, and ``ToolHandlerMixin._cap_result`` reads
+            the value from a duck-typed object Pydantic cannot police anyway.
         """
         if 0 < value < MIN_TOOL_RESULT_BYTES:
             raise ValueError(

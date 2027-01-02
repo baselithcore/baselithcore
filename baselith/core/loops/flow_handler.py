@@ -46,6 +46,7 @@ from baselith.core.loops.goal import HardenedGoal
 from baselith.core.loops.priming import prime_lessons
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.checkpoint_scope import save_checkpoint
+from baselith.core.orchestration.run_failure import steers_run
 
 if TYPE_CHECKING:
     from baselith.core.skill_evolution.store import PatternStore
@@ -173,6 +174,8 @@ class LoopFlowHandler:
         try:
             primer = await prime_lessons(goal, self._pattern_store)
         except Exception as exc:
+            if steers_run(exc):
+                raise
             logger.warning("loop_priming_failed error=%s", exc)
             return goal
         if not primer:
@@ -188,6 +191,8 @@ class LoopFlowHandler:
                 checkpoint.checkpoint.plugin_data["loop_last_progress_at"] = time.time()
                 await save_checkpoint(checkpoint)
             except Exception as exc:  # heartbeat must never fail the attempt
+                if steers_run(exc):
+                    raise  # another executor has the run: this copy must not go on
                 logger.debug("loop_heartbeat_write_failed error=%s", exc)
         try:
             from baselith.core.api.events import EventType

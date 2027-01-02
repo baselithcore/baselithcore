@@ -1,14 +1,15 @@
 """The approval gate of the workflow nodes that act on the outside world.
 
-A TOOL node has always gone through
-:func:`~baselith.core.orchestration.enforcement.enforce_tool_invocation` when the
-run carries a gate context. An HTTP node that writes to a remote system and a
-CODE node that runs a snippet did not: they sent the request and ran the code
-under no policy, whatever the run's autonomy level said about the same actions
-when a model asked for them through a tool. This module is the one place they
-reach the chokepoint, and it is **opt-in**: nothing here runs unless
-``WORKFLOWS_AUTONOMY_LEVEL`` is set, so a deployment that never sets it sees the
-workflows it has always seen.
+TOOL, HTTP and CODE nodes do what a model's tool call does, so each call goes
+through the same gate and leaves the same one audit record
+(:mod:`baselith.core.orchestration.governed_call`), whoever started the run.
+
+Two groups of controls are told apart. Hooks, plugin permissions, the rate limit
+and the audit trail apply to every node, always: a hook that forbids a call
+forbids it here too. *Approval* of an HTTP or CODE node, with the request's tool
+contract and tool-call budget, is **opt-in**: it applies only where
+``WORKFLOWS_AUTONOMY_LEVEL`` is set, so a deployment that never sets it is not
+asked to approve, or to list in a contract, nodes it never had to.
 
 Categories are derived from what the node *does*, never from its configuration:
 a definition can be uploaded through the API, and one that declared its own HTTP
@@ -38,16 +39,21 @@ from typing import TYPE_CHECKING, Any, Final
 from .builder import NodeType, WorkflowNode
 
 if TYPE_CHECKING:
+    from baselith.core.orchestration.governed_call import ToolCallRecord
+
     from .executor import ExecutionContext
 
 __all__ = [
     "HTTP_TOOL_NAME",
     "CODE_TOOL_NAME",
+    "IDEMPOTENT_HTTP_METHODS",
     "SAFE_HTTP_METHODS",
+    "call_context",
     "gate_active",
     "gate_code_call",
     "gate_http_call",
     "http_category",
+    "new_call_record",
     "node_category",
     "tool_category",
 ]
@@ -56,8 +62,14 @@ __all__ = [
 HTTP_TOOL_NAME: Final = "workflow_http"
 CODE_TOOL_NAME: Final = "workflow_code"
 
+#: What an HTTP or CODE node answers to only with ``WORKFLOWS_AUTONOMY_LEVEL`` set.
+_OPT_IN_CONTROLS: Final = ("autonomy_policy", "contract_validator", "loop_budget")
+
 #: HTTP methods that only read.
 SAFE_HTTP_METHODS: Final = frozenset({"GET", "HEAD", "OPTIONS"})
+
+#: HTTP methods that write, and may be sent again: they name a state, not an act.
+IDEMPOTENT_HTTP_METHODS: Final = frozenset({"PUT", "DELETE"})
 
 
 def tool_category(node: WorkflowNode) -> str:
@@ -66,10 +78,11 @@ def tool_category(node: WorkflowNode) -> str:
     An undeclared or unrecognised value is the most restrictive category, the
     stance the Agent and ReAct loops take for an undeclared tool.
     """
-    from baselith.core.orchestration.autonomy import ALL_CATEGORIES, DESTRUCTIVE
+    from baselith.core.orchestration._categories import UNDECLARED_DESTRUCTIVE
+    from baselith.core.orchestration.autonomy import ALL_CATEGORIES
 
-    declared = node.config.get("category", DESTRUCTIVE)
-    return str(declared) if declared in ALL_CATEGORIES else DESTRUCTIVE
+    declared = node.config.get("category")
+    return str(declared) if declared in ALL_CATEGORIES else UNDECLARED_DESTRUCTIVE
 
 
 def http_category(method: str) -> str:
@@ -101,8 +114,36 @@ def node_category(node: WorkflowNode) -> str | None:
     return None
 
 
+def new_call_record() -> ToolCallRecord:
+    """An empty audit record for one node call (orchestration imported lazily)."""
+    from baselith.core.orchestration.governed_call import ToolCallRecord
+
+    return ToolCallRecord()
+
+
+def call_context(context: ExecutionContext) -> dict[str, Any]:
+    """The gate context of a node's call: the run's own, and who is calling.
+
+    A run without one (a standalone executor, a catalog run with approval off)
+    still answers to the request it is nested in, and its calls still carry the
+    tenant, the run and the workflow.
+    """
+    from baselith.core.orchestration.budget_context import with_request_controls
+    from baselith.core.orchestration.hook_identity import ambient_tenant
+
+    checkpoint = context.__dict__.get("_checkpoint")
+    return with_request_controls(
+        {
+            "tenant_id": ambient_tenant(),
+            "run_id": getattr(checkpoint, "run_id", None),
+            "agent_id": f"workflow:{context.workflow_id}",
+            **(context.gate_context or {}),
+        }
+    )
+
+
 def gate_active(context: ExecutionContext) -> Mapping[str, Any] | None:
-    """The gate context HTTP and CODE nodes are held to, or ``None`` for none.
+    """The gate context an HTTP or CODE node needs approval under, or ``None``.
 
     Both halves must hold: the run carries a gate context (the catalog runtime
     builds one, and the orchestrator's flow handler passes the request's), and
@@ -122,10 +163,10 @@ def gate_active(context: ExecutionContext) -> Mapping[str, Any] | None:
 
 async def _through_chokepoint(
     context: ExecutionContext,
-    gate: Mapping[str, Any],
     name: str,
     category: str,
     args: dict[str, Any],
+    record: ToolCallRecord | None,
 ) -> dict[str, Any]:
     """Run ``args`` through the chokepoint; the arguments to act with.
 
@@ -138,13 +179,17 @@ async def _through_chokepoint(
         PermissionError: A pre-hook's redaction came back in a shape the node
             cannot act on (never falls back to the unredacted arguments).
     """
-    from baselith.core.orchestration.enforcement import enforce_tool_invocation
+    from baselith.core.orchestration.governed_call import gate_call
 
+    gate = call_context(context)
+    if gate_active(context) is None:
+        for key in _OPT_IN_CONTROLS:
+            gate.pop(key, None)
     checkpoint = context.__dict__.get("_checkpoint")
-    if checkpoint is not None and gate.get("checkpoint") is not checkpoint:
-        gate = {**gate, "checkpoint": checkpoint}
-    rewritten = await enforce_tool_invocation(
-        gate, name, category, args=args, accepts_rewrite=True
+    if checkpoint is not None:
+        gate["checkpoint"] = checkpoint
+    rewritten = await gate_call(
+        gate, name, category, args=args, accepts_rewrite=True, record=record
     )
     if rewritten is None:
         return args
@@ -169,10 +214,10 @@ async def gate_http_call(
     headers: dict[str, str],
     request: dict[str, Any],
     credential: str | None,
+    record: ToolCallRecord | None = None,
 ) -> tuple[str, dict[str, str], dict[str, Any]]:
     """Gate one HTTP node call; return the ``(url, headers, request)`` to send.
 
-    A no-op returning its inputs while gating is off (see :func:`gate_active`).
     ``request`` is the ``httpx`` keyword set the node built (``params``, and
     ``json`` or ``content``).
 
@@ -186,6 +231,7 @@ async def gate_http_call(
             shown to a reviewer).
         request: ``params`` plus ``json`` or ``content``.
         credential: Name of the operator credential the node uses, if any.
+        record: Holds the call's audit record; the node sends through it.
 
     Returns:
         The values to send: the input ones, or the copies a pre-hook had
@@ -197,9 +243,6 @@ async def gate_http_call(
             channel.
         ApprovalPendingError: The run is paused for a reviewer.
     """
-    gate = gate_active(context)
-    if gate is None:
-        return url, headers, request
     args: dict[str, Any] = {
         "method": method,
         "url": url,
@@ -216,7 +259,7 @@ async def gate_http_call(
         # sent under is exactly what they need to read.
         args["sends_as"] = credential
     final = await _through_chokepoint(
-        context, gate, HTTP_TOOL_NAME, http_category(method), args
+        context, HTTP_TOOL_NAME, http_category(method), args, record
     )
     if final is args:
         return url, headers, request
@@ -238,10 +281,16 @@ async def gate_code_call(
     *,
     code: str,
     inputs: dict[str, Any],
+    record: ToolCallRecord | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Gate one CODE node run; return the ``(code, inputs)`` to run.
 
-    A no-op returning its inputs while gating is off (see :func:`gate_active`).
+    Args:
+        context: The node's execution context.
+        node: The CODE node.
+        code: The snippet.
+        inputs: The values handed to it.
+        record: Holds the call's audit record; the node runs through it.
 
     Raises:
         PermissionError: A redaction could not be applied.
@@ -249,12 +298,9 @@ async def gate_code_call(
             channel.
         ApprovalPendingError: The run is paused for a reviewer.
     """
-    gate = gate_active(context)
-    if gate is None:
-        return code, inputs
     args: dict[str, Any] = {"language": "python", "code": code, "inputs": inputs}
     final = await _through_chokepoint(
-        context, gate, CODE_TOOL_NAME, _code_category(), args
+        context, CODE_TOOL_NAME, _code_category(), args, record
     )
     if final is args:
         return code, inputs

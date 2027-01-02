@@ -21,26 +21,29 @@ local fan-out (see ``run_events.publish_run_event``); a dropped listener
 connection is retried with backoff. Opt-in via
 ``BASELITH_RUN_EVENTS_BRIDGE=redis`` (wired in the app lifespan).
 
-The same connection carries the control messages: ``control:run:<run_id>`` with
-``{"op": "cancel", "reason": ...}`` asks whichever replica executes the run to
-cancel it (see :mod:`baselith.core.orchestration.run_control`). Every replica
-hears it; only the one that has the run registered acts, and it acts on no
-other run. ``{"op": "message", "id": ..., "text": ...}`` hands that replica a
-message from the run's user (:mod:`baselith.core.orchestration.run_messages`).
-The control channel trusts Redis exactly as the event channel does: anything that
-can publish to this Redis can cancel a run or speak to it as its user.
+The same connection carries what one process asks of another about a run: cancel
+it, hand it a message, obey a stop
+(:mod:`baselith.core.orchestration.run_control_channel`).
+
+The bridge runs in every API process and, for as long as it lasts, in the process
+of a queued agent job (:func:`start_configured_bridge`).
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
+import os
 from collections import deque
 from typing import Any
 
 from baselith.core.api.events import AgentEvent
 from baselith.core.observability.logging import get_logger
+from baselith.core.orchestration.run_control_channel import (
+    CONTROL_PATTERNS,
+    RUN_CONTROL_CHANNEL_PREFIX,
+    RunControlChannel,
+)
 from baselith.core.orchestration.run_event_log import RunEventLog
 from baselith.core.realtime.subscriptions import close_pubsub, iter_messages
 
@@ -48,8 +51,10 @@ logger = get_logger(__name__)
 
 RUN_EVENTS_CHANNEL_PREFIX = "events:run:"
 
-#: Channel prefix of the cross-replica run-control messages.
-RUN_CONTROL_CHANNEL_PREFIX = "control:run:"
+_PATTERNS = (f"{RUN_EVENTS_CHANNEL_PREFIX}*", *CONTROL_PATTERNS)
+
+#: Longest a start waits for the subscription and the first read of the stops.
+READY_TIMEOUT_SECONDS = 2.0
 
 _active_bridge: RedisRunEventsBridge | None = None
 
@@ -71,7 +76,7 @@ _RECONNECT_DELAY_SECONDS = 2.0
 _PUBLISH_BATCH = 64
 
 
-class RedisRunEventsBridge:
+class RedisRunEventsBridge(RunControlChannel):
     """Cross-replica run-event fan-out over Redis pub/sub."""
 
     def __init__(
@@ -92,7 +97,7 @@ class RedisRunEventsBridge:
             log_ttl_seconds: Seconds each run's event log outlives its last
                 event; ``0`` keeps no log.
         """
-        self._publisher = publisher
+        super().__init__(publisher)
         self._subscriber = subscriber
         self._redis_url = redis_url
         self._listener_task: asyncio.Task[None] | None = None
@@ -102,7 +107,8 @@ class RedisRunEventsBridge:
         # overtake each other on different connections.
         self._outbox: deque[tuple[str, AgentEvent]] = deque()
         self._sender: asyncio.Task[None] | None = None
-        self._receiving: set[asyncio.Task[None]] = set()
+        self._watcher: asyncio.Task[None] | None = None
+        self._ready = asyncio.Event()
 
     def _build_client(self) -> Any:
         from baselith.core.cache.redis_cache import create_redis_client
@@ -113,7 +119,9 @@ class RedisRunEventsBridge:
 
     async def start(self) -> None:
         """Install the broadcaster and start the listener task."""
+        from baselith.core.orchestration.run_control import get_run_control
         from baselith.core.orchestration.run_events import set_run_event_broadcaster
+        from baselith.core.orchestration.run_stops import StopFlags
 
         if self._publisher is None:
             self._publisher = self._build_client()
@@ -121,27 +129,54 @@ class RedisRunEventsBridge:
             self._subscriber = self._build_client()
         if self._log_ttl_seconds > 0:
             self.log = RunEventLog(self._publisher, self._log_ttl_seconds)
-        self._listener_task = asyncio.get_running_loop().create_task(
+        self.stops = get_run_control().stops = StopFlags(self._publisher)
+        loop = asyncio.get_running_loop()
+        self._listener_task = loop.create_task(
             self._listen(), name="run-events-bridge-listener"
+        )
+        self._watcher = loop.create_task(
+            self._watch_stops(), name="run-events-bridge-stops"
         )
         set_run_event_broadcaster(self.broadcast)
         global _active_bridge
         _active_bridge = self
         logger.info("run_events_bridge_started")
 
-    async def stop(self) -> None:
-        """Uninstall the broadcaster and tear the listener down (idempotent)."""
+    async def wait_ready(self, timeout: float = READY_TIMEOUT_SECONDS) -> bool:
+        """Wait until cancels are heard and the stops were read; False if not yet."""
+        try:
+            await asyncio.wait_for(self._ready.wait(), timeout)
+        except TimeoutError:
+            logger.warning("run_events_bridge_not_ready", extra={"timeout_s": timeout})
+            return False
+        return True
+
+    async def stop(self, *, drain_timeout: float = 0.0) -> None:
+        """Uninstall the broadcaster and tear the listener down (idempotent).
+
+        Args:
+            drain_timeout: Longest to wait for the events still queued. A process
+                that ends right after its run would lose the run's outcome.
+        """
+        from baselith.core.orchestration.run_control import get_run_control
         from baselith.core.orchestration.run_events import set_run_event_broadcaster
 
+        if drain_timeout > 0 and self._sender is not None and not self._sender.done():
+            await asyncio.wait({self._sender}, timeout=drain_timeout)
         set_run_event_broadcaster(None)
         global _active_bridge
         if _active_bridge is self:
             _active_bridge = None
-        task, self._listener_task = self._listener_task, None
-        if task is not None:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await task
+        control = get_run_control()
+        if self.stops is not None and control.stops is self.stops:
+            control.stops = None
+        tasks = (self._listener_task, self._watcher)
+        self._listener_task = self._watcher = None
+        for task in tasks:
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
         sender, self._sender = self._sender, None
         if sender is not None:
             sender.cancel()
@@ -221,68 +256,20 @@ class RedisRunEventsBridge:
             if isinstance(results[n], Exception)
         ]
 
-    async def publish_cancel(self, run_id: str, reason: str | None = None) -> bool:
-        """Ask the replica executing ``run_id`` to cancel it.
-
-        Returns False when the message certainly reached nobody (no publisher,
-        Redis refused it, or no subscriber is listening, this replica's own
-        listener included). True means it was published — not that a replica
-        acted: the caller watches the run's event stream for the outcome.
-        """
-        return await self._publish_control(run_id, {"op": "cancel", "reason": reason})
-
-    async def publish_message(self, run_id: str, message_id: str, text: str) -> bool:
-        """Hand the replica executing ``run_id`` a message from its user.
-
-        Returns what :meth:`publish_cancel` does; the sender finds the message on
-        the run's checkpoint once the replica has stored it.
-        """
-        return await self._publish_control(
-            run_id, {"op": "message", "id": message_id, "text": text}
-        )
-
-    async def _publish_control(self, run_id: str, message: dict[str, Any]) -> bool:
-        """Publish one control message; False when it certainly reached nobody."""
-        publisher = self._publisher
-        if publisher is None:
-            return False
-        try:
-            receivers = await publisher.publish(
-                f"{RUN_CONTROL_CHANNEL_PREFIX}{run_id}", json.dumps(message)
-            )
-        except Exception as exc:
-            logger.warning(
-                "run_control_publish_failed",
-                extra={"run_id": run_id, "error": str(exc)},
-            )
-            return False
-        return not (isinstance(receivers, int) and receivers == 0)
-
-    def _handle_control(self, run_id: str, data: Any) -> None:
-        """Apply one control message to the run registered in this process."""
-        from baselith.core.orchestration.run_control import get_run_control
-        from baselith.core.orchestration.run_messages import receive_message
-
-        try:
-            message = json.loads(data)
-        except (TypeError, ValueError):
-            logger.warning("run_control_malformed_message", extra={"run_id": run_id})
-            return
-        if not isinstance(message, dict):
-            return
-        control = get_run_control()
-        if message.get("op") == "cancel":
-            reason = message.get("reason")
-            control.request_cancel(run_id, reason if isinstance(reason, str) else None)
-        elif message.get("op") == "message" and control.is_local(run_id):
-            # On its own task: a slow store must not hold the listener up.
-            task = asyncio.get_running_loop().create_task(
-                receive_message(run_id, message), name="run-message-receive"
-            )
-            self._receiving.add(task)
-            task.add_done_callback(self._receiving.discard)
-
     # -- listen side -------------------------------------------------------
+
+    async def _watch_stops(self) -> None:
+        """Read the stops every few seconds, for the announcement that was lost."""
+        from baselith.core.orchestration.run_stops import REFRESH_SECONDS
+
+        while True:
+            await asyncio.sleep(REFRESH_SECONDS)
+            await self._sync_stops()
+
+    async def _subscribed(self) -> None:
+        """The subscription is up: read what was said while nobody listened."""
+        if await self._sync_stops():
+            self._ready.set()
 
     async def _listen(self) -> None:
         """Re-inject every bridged event into the local stream, forever.
@@ -298,23 +285,23 @@ class RedisRunEventsBridge:
             pubsub: Any = None
             try:
                 pubsub = subscriber.pubsub()
-                await pubsub.psubscribe(
-                    f"{RUN_EVENTS_CHANNEL_PREFIX}*", f"{RUN_CONTROL_CHANNEL_PREFIX}*"
-                )
+                await pubsub.psubscribe(*_PATTERNS)
                 # iter_messages, not pubsub.listen(): the latter inherits the
                 # pool's socket_timeout and dies on the first idle gap — see
                 # baselith.core.realtime.subscriptions.
                 async for message in iter_messages(
                     pubsub, ignore_subscribe_messages=False
                 ):
+                    if message.get("type") == "psubscribe":
+                        # One confirmation per pattern; ``data`` counts them.
+                        if message.get("data") == len(_PATTERNS):
+                            self._in_background(self._subscribed(), "run-stops-read")
+                        continue
                     if message.get("type") != "pmessage":
                         continue
                     channel = str(message.get("channel", ""))
-                    if channel.startswith(RUN_CONTROL_CHANNEL_PREFIX):
-                        self._handle_control(
-                            channel.removeprefix(RUN_CONTROL_CHANNEL_PREFIX),
-                            message.get("data"),
-                        )
+                    if not channel.startswith(RUN_EVENTS_CHANNEL_PREFIX):
+                        self._handle_control(channel, message.get("data"))
                         continue
                     run_id = channel.removeprefix(RUN_EVENTS_CHANNEL_PREFIX)
                     if not run_id:
@@ -350,10 +337,34 @@ class RedisRunEventsBridge:
                 await asyncio.sleep(_RECONNECT_DELAY_SECONDS)
 
 
+async def start_configured_bridge() -> RedisRunEventsBridge | None:
+    """Start this process's bridge, or ``None`` when the deployment has it off.
+
+    Returns once cancels are heard here and the stops in force are known, or
+    after :data:`READY_TIMEOUT_SECONDS`: a Redis that is down does not keep a
+    process from starting.
+    """
+    if os.environ.get("BASELITH_RUN_EVENTS_BRIDGE", "").strip().lower() != "redis":
+        return None
+    from baselith.core.config.orchestration import get_orchestration_config
+    from baselith.core.orchestration.run_event_log import configured_log_ttl
+
+    # The feeds read a run's checkpoint first: without a store nobody could read
+    # the log.
+    checkpointed = get_orchestration_config().checkpoint_enabled
+    bridge = RedisRunEventsBridge(
+        log_ttl_seconds=configured_log_ttl() if checkpointed else 0
+    )
+    await bridge.start()
+    await bridge.wait_ready()
+    return bridge
+
+
 __all__ = [
     "RUN_CONTROL_CHANNEL_PREFIX",
     "RUN_EVENTS_CHANNEL_PREFIX",
     "RedisRunEventsBridge",
     "get_active_bridge",
     "get_run_event_log",
+    "start_configured_bridge",
 ]

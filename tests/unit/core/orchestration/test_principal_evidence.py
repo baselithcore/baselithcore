@@ -101,7 +101,11 @@ class TestTheAuditEvent:
         )
 
         (event,) = sink.events
-        assert set(event.details) == {"agent_id"}
+        assert set(event.details) == {
+            "agent_id",
+            "run_policy",
+            "run_policy_fingerprint",
+        }
 
     async def test_the_user_comes_from_the_principal_when_no_context_names_one(
         self, sink

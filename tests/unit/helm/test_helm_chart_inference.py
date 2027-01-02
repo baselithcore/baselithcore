@@ -31,7 +31,10 @@ def test_default_render_deploys_no_model_server_and_sets_no_endpoint() -> None:
         d for d in _by_kind(out, "Deployment") if "tei" in d["metadata"]["name"]
     ]
     data = _config(out)
-    assert not any(k.startswith("BASELITH_") for k in data)
+    # The run-control channel is no endpoint; any other key would be one.
+    assert {k for k in data if k.startswith("BASELITH_")} == {
+        "BASELITH_RUN_EVENTS_BRIDGE"
+    }
 
 
 def test_tei_enabled_deploys_two_servers_and_wires_both_urls() -> None:

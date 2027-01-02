@@ -1,0 +1,10 @@
+# What the tool search finds today, per language: requests of requests_<language>.yaml
+# for which a right tool is among the eight (Recall@8) a search returns. Ranked by
+# keyword, as an agent does when it is given no embedder.
+#
+# scripts/run_regression_evals.py fails when it finds fewer, and when it finds more:
+# raise the number then, so the gain cannot be lost later. It never goes down:
+# scripts/check_eval_baseline.py refuses a lower one.
+found:
+  en: 42
+  it: 18

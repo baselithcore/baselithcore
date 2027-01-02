@@ -11,7 +11,7 @@ import asyncio
 import time
 from typing import Any
 
-from baselith.core.mcp.errors import InvalidParams
+from baselith.core.mcp.errors import InvalidParams, internal_error_text
 from baselith.core.mcp.modern import request_meta
 from baselith.core.mcp.mrtr import InputRequired
 from baselith.core.mcp.tasks import (
@@ -118,7 +118,10 @@ class TaskHandlerMixin:
                 logger.warning("mcp_task_failed", task_id=task.task_id, error=str(exc))
                 if task.status not in TERMINAL_STATUSES:
                     task.status = FAILED
-                    task.error = {"code": -32603, "message": str(exc)}
+                    task.error = {
+                        "code": -32603,
+                        "message": internal_error_text(exc),
+                    }
             return
 
     async def _local_task(self, params: dict[str, Any]) -> Task | None:

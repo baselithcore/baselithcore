@@ -87,14 +87,15 @@ class BoundedLedger:
     call from waiting out the connection pool's own 30-second timeout; the
     **circuit breaker** keeps a sustained outage from paying even that, on
     every effectful tool, for as long as the database is down. Both surface as
-    an exception, and every caller already treats a ledger error as "proceed
-    unrecorded" — the deliberate fail-open in
-    :func:`baselith.core.reasoning.react_tool_gate.claim_ledger_entry`.
+    an exception, and every caller treats a ledger error as "proceed
+    unrecorded" unless the run policy says otherwise — the one decision in
+    :mod:`baselith.core.orchestration.tool_effects`, before the call and after it.
 
-    Failing open is the accepted trade: a database outage costs the
+    Failing open is the default trade: a database outage costs the
     exactly-once guarantee rather than the ability to act at all. An operator
-    who needs the opposite has ``ORCHESTRATOR_TOOL_LEDGER=postgres``, which
-    refuses to start without it.
+    who needs the opposite sets ``ORCHESTRATOR_TOOL_LEDGER_ON_ERROR=closed``
+    (the ``enterprise-secure`` profile does): a call that cannot be recorded is
+    then not made.
     """
 
     def __init__(self, inner: Any, timeout: float = LEDGER_TIMEOUT_SECONDS) -> None:
@@ -138,6 +139,10 @@ class BoundedLedger:
         """Record that the call failed, so a retry is allowed."""
         await self._bounded("fail", key, error)
 
+    async def mark_unknown(self, key: str, reason: str) -> None:
+        """Record that the call's answer was lost, so nothing repeats it."""
+        await self._bounded("mark_unknown", key, reason)
+
     def __getattr__(self, name: str) -> Any:
         """Pass anything else (``purge_completed_before``) to the real ledger."""
         return getattr(self._inner, name)
@@ -165,7 +170,8 @@ def _build(backend: str, *, demanded: bool) -> ToolLedger:
 
     Args:
         backend: The backend to build, after ``auto`` has been resolved.
-        demanded: Whether the operator asked for Postgres by name. It is a
+        demanded: Whether the operator asked for Postgres by name, or the run
+            policy stops on a ledger error. It is a
             separate argument because ``auto`` resolves *to* ``"postgres"``,
             so reading the resolved name would make an automatic choice fail
             as loudly as a demanded one — which is the opposite of what
@@ -186,8 +192,8 @@ def _build(backend: str, *, demanded: bool) -> ToolLedger:
     except Exception as exc:
         if demanded:
             raise DurableLedgerUnavailable(
-                "ORCHESTRATOR_TOOL_LEDGER=postgres, but the Postgres ledger "
-                f"could not be built: {exc}"
+                "ORCHESTRATOR_TOOL_LEDGER or the run policy requires the Postgres "
+                f"ledger, which could not be built: {exc}"
             ) from exc
         logger.warning(
             "tool_ledger_degraded_to_memory",
@@ -249,7 +255,12 @@ def get_tool_ledger() -> ToolLedger | None:
                 extra={"reason": "POSTGRES_ENABLED is off", "consequence": _DEGRADED},
             )
 
-    _ledger = _build(backend, demanded=configured == "postgres")
+    from baselith.core.orchestration.run_policy import TOOL_LEDGER
+    from baselith.core.orchestration.run_policy_scope import fails_closed
+
+    # A policy that stops on a ledger error does not settle for a lesser ledger.
+    demanded = configured == "postgres" or fails_closed(TOOL_LEDGER)
+    _ledger = _build(backend, demanded=demanded)
     logger.info("tool_ledger_selected", extra={"backend": type(_ledger).__name__})
     return _ledger
 

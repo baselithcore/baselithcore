@@ -317,7 +317,9 @@ class TestIndexingServiceIsolation:
 
                         doc = build_document(item)
                         assert doc is not None
-                        await svc._flush_index_batch([(item, doc)], IndexingStats())
+                        await svc._flush_index_batch(
+                            [(item, doc)], IndexingStats(), "filesystem"
+                        )
 
                         # Verify that the provider received the tenant_id
                         assert mock_provider.upsert.called

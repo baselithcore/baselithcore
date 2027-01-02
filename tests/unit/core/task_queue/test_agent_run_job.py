@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from types import SimpleNamespace
 
 import pytest
 from rq.exceptions import NoSuchJobError
 
+from baselith.core.orchestration.checkpoint import (
+    STATUS_FAILED,
+    Checkpoint,
+    InMemoryCheckpointStore,
+)
 from baselith.core.task_queue.jobs import agent_run as job_module
 from baselith.core.task_queue.status import TaskStatus, TaskTracker
 
@@ -85,7 +91,16 @@ def harness(monkeypatch):
     monkeypatch.setattr(job_module, "_get_tracker", lambda: tracker)
     monkeypatch.setattr(job_module, "_get_webhooks", lambda: webhooks)
     _rq_job_is(monkeypatch, None)
+    _checkpoints_are(monkeypatch, None)
     return tracker, webhooks
+
+
+def _checkpoints_are(monkeypatch, store):
+    """Where the job looks up how its run ended."""
+    monkeypatch.setattr(
+        "baselith.core.orchestration.checkpoint_factory.get_default_checkpoint_store",
+        lambda: store,
+    )
 
 
 def _rq_job_is(monkeypatch, status):
@@ -182,7 +197,7 @@ class TestRetryAwareFailure:
     def test_last_attempt_marks_failed_and_notifies(self, failing, monkeypatch):
         tracker, webhooks = failing
         self._run_with(monkeypatch, _Job(retries_left=0))
-        assert tracker.failed == [("job-1", "provider down")]
+        assert tracker.failed == [("job-1", "RuntimeError")]  # the text is logged
         assert tracker.retrying == []
         assert [e for e, _ in webhooks.emitted] == ["agent.failed"]
 
@@ -339,3 +354,77 @@ class TestWebhookTenant:
         assert ran is True
         assert webhooks.tenants == ["acme"]
         assert get_current_tenant_id() != "acme"  # the binding does not leak
+
+
+class _Failed:
+    """A response of a run that reported its failure instead of raising."""
+
+    answer = "Error processing request: provider 503"
+    metadata: dict = {}
+    error = True
+
+    def __init__(self, code):
+        self.error_code = code
+
+
+class TestReportedFailure:
+    """A run that returns a failure fails the job like one that raised."""
+
+    def _run_with(self, monkeypatch, code, retries_left):
+        async def fake_chat(req, **_kwargs):
+            return _Failed(code)
+
+        job = _Job(retries_left=retries_left)
+        monkeypatch.setattr(job_module, "_handle_chat", fake_chat)
+        monkeypatch.setattr(job_module, "get_current_job", lambda: job)
+        with pytest.raises(job_module.AgentRunFailedError, match="provider 503"):
+            job_module.run_agent_task("hello")
+        return job
+
+    def test_it_is_retried_while_attempts_are_left(self, harness, monkeypatch):
+        tracker, webhooks = harness
+        job = self._run_with(monkeypatch, "provider_unavailable", 2)
+        assert tracker.completed == [] and tracker.failed == []
+        assert tracker.retrying == [("job-1", 2)] and job.retries_left == 2
+        assert webhooks.emitted == []
+
+    def test_the_last_attempt_fails_the_job(self, harness, monkeypatch):
+        tracker, webhooks = harness
+        self._run_with(monkeypatch, "provider_unavailable", 0)
+        assert tracker.completed == [] and len(tracker.failed) == 1
+        assert [event for event, _ in webhooks.emitted] == ["agent.failed"]
+
+    @pytest.mark.parametrize("code", ["budget_exceeded", "input_blocked"])
+    def test_what_a_retry_would_repeat_is_not_retried(self, code, harness, monkeypatch):
+        tracker, webhooks = harness
+        job = self._run_with(monkeypatch, code, 2)
+        assert job.retries_left == 0, "RQ would have run the same failure again"
+        assert tracker.retrying == [] and len(tracker.failed) == 1
+        assert [event for event, _ in webhooks.emitted] == ["agent.failed"]
+
+    @pytest.mark.parametrize(
+        ("error", "retries_left"), [("cancelled", 0), ("provider 503", 2)]
+    )
+    def test_only_a_run_somebody_stopped_gives_its_attempts_up(
+        self, error, retries_left, harness, monkeypatch
+    ):
+        """The response says "failed" for both: the run's record tells them apart."""
+        tracker, _ = harness
+        store = InMemoryCheckpointStore()
+        run_id = job_module.agent_job_run_id("job-1")
+        ended = Checkpoint(run_id=run_id, status=STATUS_FAILED, error=error)
+        asyncio.run(store.save(ended))
+        _checkpoints_are(monkeypatch, store)
+
+        job = self._run_with(monkeypatch, None, 2)
+        assert job.retries_left == retries_left
+        assert bool(tracker.failed) is (error == "cancelled")
+
+    def test_an_unreadable_record_does_not_hide_the_failure(self, harness, monkeypatch):
+        class _Down:
+            async def load(self, run_id):
+                raise ConnectionError("database down")
+
+        _checkpoints_are(monkeypatch, _Down())
+        job = self._run_with(monkeypatch, "budget_exceeded", 2)
+        assert job.retries_left == 0

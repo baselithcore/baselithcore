@@ -98,7 +98,8 @@ memory). It exports and erases the durable run state of a subject:
   history snapshots and completed tool-ledger rows older than the horizon are
   deleted with the interactions (the query, tool results and answer a run keeps
   are personal data, and used to outlive the horizon). A run that is `running` or
-  `awaiting_approval` is never touched, whatever its age. The in-memory and SQLite
+  `awaiting_approval`, or a fork not started yet, is never touched, whatever its
+  age. The in-memory and SQLite
   stores cannot purge and simply keep their runs. **Behaviour change:** a
   deployment that already sets `PRIVACY_RETENTION_DAYS` now trims its run state
   too; one that does not is unaffected.
@@ -197,8 +198,9 @@ The honest gaps:
   memory, where one worker cannot reach another. Entries expire after
   `CHAT_MEMORY_TTL` (default one hour); a tenant purge drops the tenant's whole
   Redis keyspace.
-- **No retention sweep covers run state.** Completed checkpoints stay until deleted;
-  erase them per subject or per tenant.
+- **Run state is kept until a horizon is set.** Without `PRIVACY_RETENTION_DAYS` or
+  `RETENTION_CHECKPOINT_DAYS`, finished checkpoints stay until erased per subject or
+  per tenant.
 - **A run still executing re-persists its in-memory state** at its next step, after
   an erasure. Erase once the run is finished or cancelled.
 
@@ -208,7 +210,8 @@ for the deployment as configured, each store above marked *reported* that this
 deployment actually runs, with the reason. `result.to_dict()` gives
 `{"deleted": ..., "unreachable": ...}`. An empty `unreachable` means nothing this
 code knows of was missed, not that no other store exists. A blocked purge
-(`TenantPurgeBlockedError`) carries the same map.
+(`TenantPurgeBlockedError`) carries the same map. A tenant with a
+[destruction hold](#destruction-holds) is not purged at all.
 
 ## Retention enforcement (Art. 5(1)(e))
 
@@ -251,6 +254,8 @@ the deployment actually runs on Postgres that nothing trims.
 | `RETENTION_WEBHOOK_OUTBOX_DAYS` | `dead` outbox entries older than N days | `pending` (delivered ones are removed on delivery) |
 | `USER_MEMORY_RETENTION_DAYS` | [user memories](user-memories.md) not said again for N days (default 180, never 0; only while `USER_MEMORY_ENABLED`) | those of a person under a destruction hold |
 | `RETENTION_DELETE_BATCH_ROWS` | rows per `DELETE` statement of **every** sweep above and the privacy and tenant-purge ones (default 5,000) | |
+
+What a [destruction hold](#destruction-holds) covers stays too, whatever its age.
 
 Terminal states are named positively in each statement, so a state added later
 is kept until someone decides it is finished. The same `RetentionScheduler`
@@ -389,10 +394,38 @@ one of three statuses, and the difference between them is the point:
   `complete` is false. The deferral is audited as `erase_deferred`, unsuccessful.
   Callers that serialise the report must carry these fields: a deferred erasure
   that reads `erased: {}, failed: []` looks like "nothing was held".
-- **A retention sweep is not keyed by subject**, so core cannot filter it: a
-  `RetentionProvider` that deletes rows about people asks `active_holds` itself,
-  per tenant, and skips what is held. A provider that cannot read the holds
-  should raise, which the sweep reports in `failed`.
+- **Every retention sweep leaves out what is held**, inside the `DELETE` itself:
+
+    | Rows | Kept while |
+    | --- | --- |
+    | `interactions` and their `feedback`, user memories | the person they name is held |
+    | finished runs and their history | the person who started the run, or the user it was about, is held |
+    | tool ledger | the run of the row is held, or is already gone while its tenant has a hold |
+    | rows that name nobody: `chat_feedback`, A2A tasks, webhook deliveries and outbox, online evaluation results, an interaction or a run without a user | their **tenant** has any hold |
+
+    A row that names nobody may be about the person held, and nothing in it can
+    say otherwise, so it waits. The next sweep after the release deletes it. When
+    the holds cannot be read nothing is deleted and the sweep reports the table or
+    provider in `failed` (online evaluation:
+    `mas_eval_online_failures_total{stage="retention"}`). The holds are read when a
+    sweep starts on a table.
+- **A tenant purge stops** when the tenant has any hold, or when the holds cannot be
+  read: `purge_tenant_data` deletes nothing and raises `TenantPurgeHeldError`, with
+  the references in `hold_ids`.
+- **Your own `RetentionProvider`** has to do the same. `await held_keys()` returns
+  what to compare with (`tenant || chr(31) || subject`, and `tenant || chr(31)` for a
+  row that names nobody) and raises `HoldsUnavailableError` when a source does not
+  answer, which the sweep reports in `failed`:
+
+    ```python
+    from baselith.core.privacy import held_keys
+
+    keys = await held_keys()  # before the first delete
+    # DELETE ... WHERE ... AND NOT (tenant_id || chr(31) || user_id = ANY(%s))
+    ```
+
+- Not covered: the audit trail, which holds references rather than content and is
+  trimmed as a chain, and what expires by itself (Redis keys, in-process memory).
 - A source is given at most `SOURCE_TIMEOUT_SECONDS` (10) to answer.
 
 ## Tenant-limited export

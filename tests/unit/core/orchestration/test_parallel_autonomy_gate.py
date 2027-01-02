@@ -7,6 +7,8 @@ approval are gated through ``enforce_approval`` before execution.
 
 from __future__ import annotations
 
+import pytest
+
 from baselith.core.orchestration.autonomy import AutonomyLevel, AutonomyPolicy
 from baselith.core.orchestration.parallel import (
     ParallelToolExecutor,
@@ -168,24 +170,28 @@ async def test_pending_approval_does_not_hold_concurrency_slot() -> None:
 
 
 async def test_loop_budget_caps_tool_calls() -> None:
-    from baselith.core.orchestration.limits import LoopBudget, LoopLimits
+    from baselith.core.orchestration.limits import (
+        BudgetExceededError,
+        LoopBudget,
+        LoopLimits,
+    )
 
     budget = LoopBudget(limits=LoopLimits(max_tool_calls=1))
     executor = ParallelToolExecutor(loop_budget=budget)
+    ran: list[str] = []
 
     async def read_tool() -> str:
+        ran.append("read_tool")
         return "ok"
 
     executor.register_tool("read_tool", read_tool, category="read_only")
-    results = await executor.execute_parallel(
-        [ToolCall(tool_name="read_tool"), ToolCall(tool_name="read_tool")]
-    )
-    # First call succeeds; second trips the tool-call cap and is skipped.
-    successes = [r for r in results if r.success]
-    failures = [r for r in results if not r.success]
-    assert len(successes) == 1
-    assert len(failures) == 1
-    assert "budget" in (failures[0].error or "").lower()
+    # The second call trips the cap: that ends the run, and is not one more
+    # failed call for the caller to read past.
+    with pytest.raises(BudgetExceededError):
+        await executor.execute_parallel(
+            [ToolCall(tool_name="read_tool"), ToolCall(tool_name="read_tool")]
+        )
+    assert ran == ["read_tool"]
 
 
 async def test_contract_validator_blocks_forbidden_tool() -> None:

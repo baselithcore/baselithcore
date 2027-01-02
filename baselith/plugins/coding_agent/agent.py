@@ -31,18 +31,19 @@ from pydantic import BaseModel
 from baselith.core.guardrails.code_review import review_code
 from baselith.core.observability.agent_spans import agent_span
 from baselith.core.observability.logging import get_logger
-from baselith.core.orchestration.checkpoint_errors import CheckpointConflictError
+from baselith.core.orchestration.run_failure import steers_run
 
 from .compliance import mark_generated
 from .llm import ask_typed
 from .prompts import TEXT_SYSTEM_PROMPT, explain_prompt
 from .runner import flows
 from .runner.durable import coding_scope, digest, durable_ask, durable_tests
+from .runner.gate import gated_run, note_sandbox_failure
 from .runner.harness import (
     TestReport,
     build_test_script,
     new_run_key,
-    parse_report,
+    parse_run,
     screen,
 )
 from .types import CodeExecutionResult, CodeLanguage, CodingResult
@@ -174,6 +175,9 @@ class CodingAgent:
                     code, language="python", timeout=self.execution_timeout
                 )
         except Exception as exc:
+            if steers_run(exc):
+                raise
+            note_sandbox_failure(exc)
             # Sandbox infrastructure failure (e.g. Docker unavailable): a failed result the
             # loop reports as evidence, logged so a broken integration never hides.
             logger.error(
@@ -195,14 +199,13 @@ class CodingAgent:
             return TestReport(
                 problem=f"refused before running: {refused}", reason="refused"
             )
-        key = new_run_key()
-        run = await self._execute_code(build_test_script(code, tests, key=key))
-        exit_code = (
-            run.exit_code if run.exit_code is not None else (0 if run.success else 1)
-        )
-        return parse_report(
-            run.output, run.error, exit_code, run.execution_time_ms / 1000, key=key
-        )
+
+        async def sandboxed(args: dict[str, Any]) -> TestReport:
+            key = new_run_key()
+            script = build_test_script(args["code"], args["tests"], key=key)
+            return parse_run(await self._execute_code(script), key)
+
+        return await gated_run({"code": code, "tests": tests}, sandboxed)
 
     def _extract_code(self, response: str) -> str:
         """The first fenced block of ``response``, or the whole text (pre-1.1 helper)."""
@@ -304,9 +307,9 @@ class CodingAgent:
             scope = coding_scope(task, {"language": lang, "original": digest(original)})
             try:
                 result = await run(_Call(self, lang, self.max_fix_attempts, scope))
-            except CheckpointConflictError:
-                raise  # the run is owned elsewhere now: not a coding failure
             except Exception as exc:
+                if steers_run(exc):
+                    raise  # it ends or pauses the run: not a coding failure
                 logger.error(
                     "coding_task_error", task=task, error_type=type(exc).__name__
                 )
@@ -397,9 +400,9 @@ class CodingAgent:
         ) as span:
             try:
                 result = await workspace_result(self, workspace, problem, lang)
-            except CheckpointConflictError:
-                raise  # the run is owned elsewhere now: not a coding failure
             except Exception as exc:
+                if steers_run(exc):
+                    raise  # it ends or pauses the run: not a coding failure
                 logger.error(
                     "coding_task_error",
                     task="fix_workspace",
@@ -489,4 +492,6 @@ class CodingAgent:
             try:
                 return await self._ask_llm(explain_prompt(lang, code))
             except Exception as exc:
+                if steers_run(exc):
+                    raise
                 return f"Error explaining code: {exc}"

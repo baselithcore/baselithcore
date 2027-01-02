@@ -400,10 +400,8 @@ class TestStartupCost:
 
 @pytest.mark.asyncio
 class TestAmbientCheckpoint:
-    async def test_a_parent_that_is_not_durable_still_records_the_nested_run(
-        self,
-    ) -> None:
-        """Inside a durable request the nested agent joins the request's checkpoint."""
+    async def test_a_parent_and_its_nested_agent_join_the_request(self) -> None:
+        """Inside a durable request both are recorded, each under its own scope."""
         from baselith.core.orchestration.checkpoint_scope import bind_checkpoint
 
         store = InMemoryCheckpointStore()
@@ -420,5 +418,4 @@ class TestAmbientCheckpoint:
 
         recorded = [key for key in manager.checkpoint.steps if "agent_tool:" in key]
         assert recorded, "the nested agent's turn was not recorded under a child scope"
-        # The parent had no checkpoint of its own, so its turns are not recorded.
-        assert not [k for k in manager.checkpoint.steps if "agent_tool:" not in k]
+        assert [k for k in manager.checkpoint.steps if "agent_tool:" not in k]

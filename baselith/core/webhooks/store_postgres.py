@@ -20,6 +20,7 @@ they are stored as written, and the store says so once at first use.
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from typing import Any
 
 from psycopg.rows import dict_row
@@ -43,12 +44,14 @@ __all__ = ["PostgresWebhookStore"]
 # picked by primary key off ``ix_webhook_deliveries_created_at`` (migration 012).
 _PURGE_DELIVERIES = (
     "DELETE FROM webhook_deliveries WHERE id IN ("
-    "SELECT id FROM webhook_deliveries WHERE created_at < %s LIMIT %s)"
+    "SELECT id FROM webhook_deliveries WHERE created_at < %s "
+    "AND NOT (tenant_id || chr(31) = ANY(%s)) LIMIT %s)"
 )
 _PURGE_FINISHED_DELIVERIES = (
     "DELETE FROM webhook_deliveries WHERE id IN ("
     "SELECT id FROM webhook_deliveries "
-    "WHERE created_at < %s AND status IN ('success', 'failed') LIMIT %s)"
+    "WHERE created_at < %s AND status IN ('success', 'failed') "
+    "AND NOT (tenant_id || chr(31) = ANY(%s)) LIMIT %s)"
 )
 
 _UPSERT_ENDPOINT = """
@@ -271,7 +274,7 @@ class PostgresWebhookStore:
         return [self._delivery_from_row(row) for row in rows]
 
     async def purge_deliveries_before(
-        self, cutoff: float, *, finished_only: bool = False
+        self, cutoff: float, *, finished_only: bool = False, held: Sequence[str] = ()
     ) -> int:
         """Drop delivery records created before *cutoff* (unix seconds).
 
@@ -285,8 +288,11 @@ class PostgresWebhookStore:
             finished_only: Keep deliveries that are still ``pending``. The
                 runtime retention sweep passes it: an unfinished delivery is
                 state, not history.
+            held: The keys under a destruction hold
+                (:func:`~baselith.core.privacy.holds.held_keys`): the deliveries
+                of their tenants are kept, since none says whom it is about.
         """
         statement = _PURGE_FINISHED_DELIVERIES if finished_only else _PURGE_DELIVERIES
         return await delete_in_batches(
-            statement, (cutoff,), cursor_factory=get_async_cursor
+            statement, (cutoff, list(held)), cursor_factory=get_async_cursor
         )

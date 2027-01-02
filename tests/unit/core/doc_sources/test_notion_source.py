@@ -442,3 +442,41 @@ class TestFactory:
         )
 
         assert "notion" in registered_sources()
+
+
+class TestListing:
+    """What the source could not read must not look like a removal."""
+
+    async def test_everything_read(self):
+        fake = FakeNotion()
+        fake.search_pages = [[page(A, "One"), page(B, "Gone", archived=True)]]
+        fake.children[A] = [[block("paragraph", LONG)]]
+        source = fake.source()
+        await collect(source)
+        assert source.listing.incomplete is None and not source.listing.unread
+
+    async def test_a_page_whose_blocks_fail_is_skipped_and_noted(self):
+        fake = FakeNotion()
+        fake.search_pages = [[page(A, "One"), page(B, "Two")]]
+        fake.children[B] = [[block("paragraph", LONG)]]
+        fake.failures[f"/blocks/{A}/children"] = [500, 500, 500]
+        source = fake.source()
+        assert [i.metadata["title"] for i in await collect(source)] == ["Two"]
+        assert "500" in source.listing.incomplete
+        await collect(source)  # the next pass starts clean
+        assert source.listing.incomplete is None
+
+    async def test_a_root_that_cannot_be_read_is_noted(self):
+        fake = FakeNotion()
+        fake.pages = {B: page(B, "Visible")}
+        fake.children[B] = [[block("paragraph", LONG)]]
+        source = fake.source([A, B])
+        await collect(source)
+        assert "404" in source.listing.incomplete
+
+    async def test_a_page_without_text_is_unread(self):
+        fake = FakeNotion()
+        fake.search_pages = [[page(A, "Stub")]]
+        source = fake.source()
+        assert await collect(source) == []
+        assert source.listing.unread == {f"notion:{A}"}

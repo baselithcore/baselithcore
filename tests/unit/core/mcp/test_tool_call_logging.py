@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 
 import baselith.core.mcp.tool_handlers as tool_handlers_module
+import baselith.core.mcp.tool_results as tool_results_module
 from baselith.core.mcp.server import MCPServer
 
 pytestmark = [pytest.mark.unit]
@@ -149,7 +150,8 @@ async def test_the_schema_violation_log_carries_no_tool_output(
 ) -> None:
     """``str(ValidationError)`` embeds the offending instance, i.e. the output."""
     recorder = _Recorder()
-    monkeypatch.setattr(tool_handlers_module, "logger", recorder)
+    # Logged where the result is shaped.
+    monkeypatch.setattr(tool_results_module, "logger", recorder)
     server = MCPServer()
 
     @server.tool(

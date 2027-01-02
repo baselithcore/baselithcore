@@ -8,7 +8,8 @@ re-enters interrupted `running` runs via ``process(run_id=..., resume=True)``
 — completed tool steps replay from the store, so recovery is idempotent.
 
 Runs paused ``awaiting_approval`` are intentionally left alone: they are
-waiting for a human decision (the /approvals API), not for a restart.
+waiting for a human decision (the /approvals API), not for a restart. So are
+forks nobody has resumed (``not_started``): they were never interrupted.
 
 Ownership is decided by the per-run lease
 (:mod:`baselith.core.orchestration.checkpoint_lease`), not guessed from
@@ -34,6 +35,10 @@ from baselith.core.orchestration.checkpoint import (
 from baselith.core.orchestration.checkpoint_projection import (
     RunState,
     project_run_states,
+)
+from baselith.core.orchestration.recovery_attempts import (
+    configured_max_resume_attempts,
+    was_cut_short,
 )
 from baselith.core.orchestration.recovery_resume import resume_eligible, resume_one
 from baselith.core.orchestration.recovery_stale import (
@@ -68,7 +73,8 @@ class RecoveryReport:
 
     Attributes:
         resumed: Runs re-entered and finished by this sweep.
-        failed: ``run_id`` to error, for resumes that raised.
+        failed: ``run_id`` to error, for resumes that raised or ended without an
+            outcome, and for runs closed for lack of progress.
         skipped: Runs listed but left alone (not ``running``, live lease, claimed
             by another worker, still within the silence guard, or gone).
         backlog: Runs that were eligible but beyond ``max_runs``, plus runs listed
@@ -93,6 +99,7 @@ async def resume_interrupted_runs(
     concurrency: int = DEFAULT_RESUME_CONCURRENCY,
     run_ids: Sequence[str] | None = None,
     states: Mapping[str, RunState] | None = None,
+    max_resume_attempts: int | None = None,
 ) -> RecoveryReport:
     """Resume runs left in the ``running`` state by a crash/restart.
 
@@ -116,10 +123,16 @@ async def resume_interrupted_runs(
             means skip, an expired one means resume.
         concurrency: Runs re-entered at the same time (at least 1). The claim on
             each run's lease is still atomic, so concurrency never lets two
-            executors share a run.
+            executors share a run. Runs an earlier resume of which was cut short
+            are re-entered after the others and one at a time: if one of them is
+            what takes the process down, it takes no other run with it.
         run_ids: The resumable page, when the caller already listed it (the
             recovery cycle lists once for both sweeps); ``None`` lists it.
         states: Their projection, when the caller already read it.
+        max_resume_attempts: Times a run is re-entered without completing a step
+            before it is failed (:mod:`~baselith.core.orchestration.recovery_attempts`);
+            ``0`` turns the limit off, ``None`` reads
+            ``recovery_max_resume_attempts`` from the orchestration settings.
 
     Returns:
         RecoveryReport listing resumed, failed (run_id → error) and skipped
@@ -138,6 +151,11 @@ async def resume_interrupted_runs(
     """
     from baselith.core.db.connection import system_tenant_scope
 
+    limit = (
+        configured_max_resume_attempts()
+        if max_resume_attempts is None
+        else max_resume_attempts
+    )
     report = RecoveryReport()
     held = False
     if lock is not None:
@@ -181,14 +199,26 @@ async def resume_interrupted_runs(
             else:
                 report.skipped.append(run_id)
         chosen = eligible[:max_runs]
+        alone = [r for r in chosen if was_cut_short(known.get(r), limit)]
+        together = [r for r in chosen if r not in alone]
         gate = asyncio.Semaphore(max(1, concurrency))
 
         async def _guarded(run_id: str) -> tuple[str, str | None]:
             async with gate:
-                return await resume_one(orchestrator, store, run_id, known.get(run_id))
+                return await resume_one(
+                    orchestrator,
+                    store,
+                    run_id,
+                    known.get(run_id),
+                    max_attempts=limit,
+                )
 
-        outcomes = await asyncio.gather(*(_guarded(run_id) for run_id in chosen))
-        for run_id, (outcome, error) in zip(chosen, outcomes, strict=True):
+        results = await asyncio.gather(*(_guarded(run_id) for run_id in together))
+        outcomes = dict(zip(together, results, strict=True))
+        for run_id in sorted(alone, key=lambda r: known[r].resume_attempts):
+            outcomes[run_id] = await _guarded(run_id)
+        for run_id in chosen:
+            outcome, error = outcomes[run_id]
             if outcome == "resumed":
                 report.resumed.append(run_id)
             elif outcome == "failed":
@@ -249,6 +279,7 @@ async def run_recovery_cycle(
     resume_after_seconds: float | None = None,
     tenant_id: str | None = None,
     lock: Any | None = None,
+    max_resume_attempts: int | None = None,
 ) -> tuple[RecoveryReport, StaleSweepReport]:
     """Run both halves of recovery once: resume, then fail what is wedged.
 
@@ -279,6 +310,7 @@ async def run_recovery_cycle(
             Leased runs are governed by their lease instead.
         tenant_id: Optional tenant scope.
         lock: Optional cross-replica mutex for the resume pass.
+        max_resume_attempts: See :func:`resume_interrupted_runs`.
 
     Returns:
         The two reports, in ``(resume, stale)`` order. A sweep that raised
@@ -298,6 +330,7 @@ async def run_recovery_cycle(
             min_idle_seconds=resume_after_seconds,
             run_ids=run_ids,
             states=states,
+            max_resume_attempts=max_resume_attempts,
         )
     except Exception as exc:
         logger.warning("recovery_resume_sweep_failed error=%s", exc)

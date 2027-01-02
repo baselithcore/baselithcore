@@ -291,6 +291,11 @@ class WorkflowRuntime:
         from baselith.core.orchestration.autonomy import ApprovalPendingError
         from baselith.core.orchestration.checkpoint import CheckpointLeaseHeldError
         from baselith.core.orchestration.checkpoint_principal import RunPrincipalScope
+        from baselith.core.orchestration.hook_identity import hook_run_scope
+        from baselith.core.orchestration.run_policy_scope import (
+            RunPolicyScope,
+            resume_run_policy,
+        )
 
         record = record or self._new_record(
             workflow, source, run_id or uuid.uuid4().hex
@@ -301,6 +306,9 @@ class WorkflowRuntime:
         identity = RunPrincipalScope()
         bound = contextlib.ExitStack()
         try:
+            # Every call its nodes make is recorded under this run.
+            bound.enter_context(hook_run_scope(record.run_id))
+            bound.enter_context(RunPolicyScope())
             # The run's dollar/token/wall-clock caps (see run_budget): every LLM
             # call of its nodes is charged here, or to an enclosing run's budget.
             budget, owned = bound.enter_context(run_budget())
@@ -311,8 +319,9 @@ class WorkflowRuntime:
                 # The run continues under the identity it started with.
                 checkpoint = manager.checkpoint
                 identity.rebind(checkpoint.inputs, checkpoint.tenant_id)
-            # With WORKFLOWS_AUTONOMY_LEVEL set the run carries an approval
-            # policy; unset, this adds nothing and the call is what it was.
+                resume_run_policy(checkpoint.inputs)
+            # With WORKFLOWS_AUTONOMY_LEVEL set, or a run policy that caps the
+            # level, the run carries an approval policy; else this adds nothing.
             gate = run_gate_kwargs(self._config, workflow, record.run_id, manager)
             result = await asyncio.wait_for(
                 self._factory().execute(
@@ -344,7 +353,9 @@ class WorkflowRuntime:
             await self._fail_checkpoint(manager, record.error)
         except Exception as exc:
             logger.error("workflow_run_failed id=%s error=%s", workflow.id, exc)
-            record.status, record.error = FAILED, f"{type(exc).__name__}: {exc}"
+            from .errors import error_text
+
+            record.status, record.error = FAILED, error_text(exc)
             await self._fail_checkpoint(manager, record.error)
         finally:
             identity.release()
@@ -375,8 +386,12 @@ class WorkflowRuntime:
         checkpoint and restored on resume. ``None`` (the run charges an
         enclosing budget) records a detached snapshot holder instead.
         """
-        if not contains_human_gate(workflow) and not gate_needs_checkpoint(
-            self._config, workflow
+        # A run that resumes has one, whatever today's settings would need: without
+        # it the gate that paused it is gone, and its finished nodes run again.
+        if not (
+            resume
+            or contains_human_gate(workflow)
+            or gate_needs_checkpoint(self._config, workflow)
         ):
             return None
         store = self._store()

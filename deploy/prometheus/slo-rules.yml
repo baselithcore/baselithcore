@@ -21,37 +21,45 @@ groups:
       # burn-rate alerts below had no input to fire on. The SLI vanished
       # exactly while the service was healthy, which is the one state where
       # you need it to say 100%.
+      # The 1e-9 floor only turns an idle 0/0 into 0. A floor of 1 is one request
+      # per second: below that traffic it shrinks every error ratio.
       - record: slo:http_error_ratio:rate5m
         expr: |
           (sum(rate(http_requests_total{status=~"5.."}[5m])) or vector(0))
-          / clamp_min(sum(rate(http_requests_total[5m])), 1)
+          / clamp_min(sum(rate(http_requests_total[5m])), 1e-9)
       - record: slo:http_error_ratio:rate30m
         expr: |
           (sum(rate(http_requests_total{status=~"5.."}[30m])) or vector(0))
-          / clamp_min(sum(rate(http_requests_total[30m])), 1)
+          / clamp_min(sum(rate(http_requests_total[30m])), 1e-9)
       - record: slo:http_error_ratio:rate1h
         expr: |
           (sum(rate(http_requests_total{status=~"5.."}[1h])) or vector(0))
-          / clamp_min(sum(rate(http_requests_total[1h])), 1)
+          / clamp_min(sum(rate(http_requests_total[1h])), 1e-9)
       - record: slo:http_error_ratio:rate6h
         expr: |
           (sum(rate(http_requests_total{status=~"5.."}[6h])) or vector(0))
-          / clamp_min(sum(rate(http_requests_total[6h])), 1)
+          / clamp_min(sum(rate(http_requests_total[6h])), 1e-9)
 
       # --- Latency SLI: fraction of requests slower than the 1s objective ---
+      # Slow requests over all requests, not `1 - fast / all`, which reads 1 (all
+      # slow) when there is no traffic.
       - record: slo:http_latency_slow_ratio:rate5m
         expr: |
-          1 - (
-            (sum(rate(http_request_duration_seconds_bucket{le="1.0"}[5m])) or vector(0))
-            / clamp_min(sum(rate(http_request_duration_seconds_count[5m])), 1)
+          (
+            sum(rate(http_request_duration_seconds_count[5m]))
+            - (sum(rate(http_request_duration_seconds_bucket{le="1.0"}[5m])) or vector(0))
           )
+          / clamp_min(sum(rate(http_request_duration_seconds_count[5m])), 1e-9)
       - record: slo:http_latency_slow_ratio:rate1h
         expr: |
-          1 - (
-            (sum(rate(http_request_duration_seconds_bucket{le="1.0"}[1h])) or vector(0))
-            / clamp_min(sum(rate(http_request_duration_seconds_count[1h])), 1)
+          (
+            sum(rate(http_request_duration_seconds_count[1h]))
+            - (sum(rate(http_request_duration_seconds_bucket{le="1.0"}[1h])) or vector(0))
           )
+          / clamp_min(sum(rate(http_request_duration_seconds_count[1h])), 1e-9)
 
+  # The last condition of each burn alert wants more than two bad requests in the
+  # long window: on a quiet service a single one is a large share of the traffic.
   - name: baselith-slo-alerts
     rules:
       # Availability error budget = 0.001 (99.9% SLO).
@@ -60,6 +68,8 @@ groups:
           slo:http_error_ratio:rate5m > (14.4 * 0.001)
           and
           slo:http_error_ratio:rate1h > (14.4 * 0.001)
+          and
+          sum(increase(http_requests_total{status=~"5.."}[1h])) > 2
         for: 2m
         labels:
           severity: critical
@@ -73,6 +83,8 @@ groups:
           slo:http_error_ratio:rate30m > (6 * 0.001)
           and
           slo:http_error_ratio:rate6h > (6 * 0.001)
+          and
+          sum(increase(http_requests_total{status=~"5.."}[6h])) > 2
         for: 15m
         labels:
           severity: warning
@@ -87,6 +99,11 @@ groups:
           slo:http_latency_slow_ratio:rate5m > (14.4 * 0.01)
           and
           slo:http_latency_slow_ratio:rate1h > (14.4 * 0.01)
+          and
+          (
+            sum(increase(http_request_duration_seconds_count[1h]))
+            - (sum(increase(http_request_duration_seconds_bucket{le="1.0"}[1h])) or vector(0))
+          ) > 2
         for: 5m
         labels:
           severity: critical

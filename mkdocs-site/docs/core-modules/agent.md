@@ -110,7 +110,7 @@ result.iterations        # LLM round-trips used
 | `autonomy_policy` | the request's policy, else the standalone guard | Left at its default, an agent built **inside an orchestrated request** is gated by the policy, approval channel and checkpoint that request runs under (see [Inside an orchestrated request](#inside-an-orchestrated-request)). With no request to inherit from, tools **explicitly declared** `category="destructive"` are refused (see [Safe defaults for a standalone run](#safe-defaults-for-a-standalone-run)); every other tool runs as before. An `AutonomyPolicy` replaces both with the real approval gate: tools whose category needs approval at the active level go through the enforcement chokepoint. `None` is the explicit opt-out — no guard, gate inert, the request's policy ignored. |
 | `tool_ledger` | process-wide ledger | With a stable `run_id`, every non-`read_only` tool is recorded before it executes and replayed instead of re-executed on a retry of the same run. Defaults to the ledger `ORCHESTRATOR_TOOL_LEDGER` selected (`baselith/core/orchestration/ledger_factory.py`) — durable where the deployment has Postgres; pass one explicitly to override it |
 | `tool_timeout` | `120.0` (`DEFAULT_TOOL_TIMEOUT_SECONDS`) | Per-call wall-clock cap in seconds, shrunk further to whatever an ambient `LoopBudget` has left. `None` removes the cap — the behaviour before this release, where a tool that never returned pinned the agent |
-| `loop_limits` | orchestrator defaults | Caps for a run with no ambient `LoopBudget`: by default the orchestrator's `LoopLimits()` (`budget_usd`, `max_tool_calls`, `ORCHESTRATOR_LOOP_MAX_TOKENS`, `ORCHESTRATOR_LOOP_MAX_SECONDS`) with the iteration cap widened to `max_iterations`. An explicit `LoopLimits` replaces them; `None` disables the default budget. Under an ambient budget the default and `None` reuse it, while an explicit `LoopLimits` is still enforced through a nested child budget that also charges the ambient one (once). |
+| `loop_limits` | orchestrator defaults | Caps for a run with no ambient `LoopBudget`: by default the orchestrator's `LoopLimits()` (`budget_usd`, `max_tool_calls`, `ORCHESTRATOR_LOOP_MAX_TOKENS`, `ORCHESTRATOR_LOOP_MAX_SECONDS`) with the iteration cap widened to `max_iterations`. An explicit `LoopLimits` replaces them; `None` disables the default budget. Under an ambient budget the default and `None` reuse it, while an explicit `LoopLimits` is still enforced through a nested child budget that also charges the ambient one (once). A [run policy](orchestration.md#run-policy) with ceilings lowers all of these, `None` included. |
 
 `agent.tool_names` reads back the tools an agent is armed with — their names
 in declaration order, as a `tuple[str, ...]`. It is the public counterpart of
@@ -193,9 +193,12 @@ agent = Agent(tools=[answer_faq, *hidden, search_tool(hidden, embedder)])
 - **A search loads eight tools at most.** They can be called from the next model call
   on. A tool named exactly in the query comes first.
 - **Choose the ranking by who writes.** By keyword a request only finds a tool whose
-  name, description or argument names share a word with it, so an Italian request over
-  English descriptions finds little. By meaning it does. When the embedder fails, that
-  search is by keyword and `tool_search_embedder_failed` is logged.
+  name, description or argument names share a word with it, or one that looks like it
+  (`documento` and `document`), so an Italian request over English descriptions still
+  finds little: [18 of 54](evaluation.md#tool-search-recall) in the repository's own
+  measurement, against 42 in English. By meaning it finds as much as in English. When the
+  embedder fails, that search is by keyword and `tool_search_embedder_failed` is logged. A
+  search that finds nothing logs `tool_search_empty`, without the request's text.
 - **Claude 4.5 and later** defer tools natively: every definition is sent with
   `defer_loading` and a search result refers to the tools it found. The tool list never
   changes, so the prompt cache and the thinking blocks tied to it stay valid. Keep one
@@ -355,6 +358,14 @@ a tool raises is still an error observation the model can read.
     match and every effectful tool executes again. Without a `run_id` it is
     never consulted at all.
 
+!!! warning "A call whose answer was lost is not repeated"
+    When a tool with effects times out, or its connection breaks after the request went
+    out, nobody knows whether it did its work. The call is recorded as `unknown`, the
+    model is told so, and the same call is refused until a person resolves it with
+    `baselith ledger resolve`. Declare
+    `ToolDefinition(..., idempotent=True)` for a tool that may be called again. See
+    [Orchestration › When the answer is lost](orchestration.md#when-the-answer-is-lost).
+
 !!! info "A retry may take a different path — it still replays"
     Ledger keys are content-addressed: tool, canonical arguments, tenant, the
     `run_id`, and how many identical calls the run already requested
@@ -375,8 +386,9 @@ a tool raises is still an error observation the model can read.
     never recorded. A replayed turn charges no cost or tokens (it still counts
     as an iteration). `run_id` defaults to the checkpoint's. Turns run their
     calls sequentially in this mode. The tools a call revealed
-    ([deferred tools](#deferred-tools)) are replayed with it. Without a
-    checkpoint nothing changes.
+    ([deferred tools](#deferred-tools)) are replayed with it. An agent that runs
+    inside an orchestrated request uses that request's checkpoint when you pass
+    none. Without a checkpoint nothing changes.
 
 ## Safe defaults for a standalone run
 
@@ -431,9 +443,12 @@ runs inside it reads them, so a plugin handler that builds
   audit, and `agent_tool_undeclared_category_not_gated` is logged once per tool
   name. **Declare the category** (`ToolDefinition(category="mutating")`,
   `"external_side_effect"`, `"destructive"`, or `"read_only"` for a
-  side-effect-free tool) to have the request's policy gate it;
+  side-effect-free tool) to have the request's policy gate it. Under the
+  `enterprise-secure` [run profile](orchestration.md#run-policy) such a tool is refused,
+  inside a request or not;
 - an agent given its own `autonomy_policy` (an `AutonomyPolicy`, or an explicit
-  `None`) governs itself as it always did, and the agent's own
+  `None`) governs itself as it always did, up to the ceiling of the
+  [run policy](orchestration.md#run-policy) when there is one, and the agent's own
   `_human_intervention` / `_checkpoint` win over the request's;
 - the destructive-tool guard above stays armed whenever the agent finds **no**
   policy, so a nested agent is never less guarded than the same agent
@@ -644,12 +659,40 @@ return less when the answer must not be missed.
 
 When a provider refuses a request because the conversation does not fit the model, the
 client raises `LLMContextOverflowError`. The loop then shortens the conversation and sends
-it again, up to three times: older messages first, then the middle of the newest tool
-results. The prompt is never shortened. When nothing more can be saved, the error leaves
-`run()`.
+it again, up to three times. What goes first is what can be looked up again:
+
+1. the assistant's text and the tool results of older turns, to a short excerpt;
+2. the middle of the newest tool results;
+3. only when all of that saves next to nothing, the middle of what the user wrote in
+   *earlier* turns (`history=`). Both ends stay.
+
+The prompt is never shortened, nor is a message the user sent
+[while the run was working](orchestration.md#a-message-from-the-user). A shortened tool
+result keeps its untrusted-output envelope closed, whatever the tool returned. When nothing
+more can be saved, the error leaves `run()`.
+
+An instruction can be lost in step 3, so it never happens silently. Where the text was cut
+the model reads that part of the message is missing and that it should ask before an action
+the missing part could have ruled out. The caller reads it on the result:
+
+```python
+result = await agent.run("Settle the open invoices.", history=earlier_turns)
+if result.user_text_cut:          # part of an earlier user message was left out
+    ...
+result.history_shortened          # how many times the conversation was shortened
+```
+
+`result.messages` stays the whole conversation. A note in the prompt is advice to a model,
+not a control, and a small model may ignore it (a 7B one did whenever it was tried): check
+`user_text_cut` before acting on the result. What must never happen without a person belongs in a
+[contract or an autonomy policy](orchestration.md), which no shortening touches.
 
 A durable run records how often a turn was shortened, so a resumed run rebuilds the same
-conversation. The ReAct native loop does the same; the text-parsed loop does not. See
+conversation. A run recorded by a release that shortened by other rules cannot be rebuilt
+word for word: it goes on without the earlier turns' thinking blocks, which a provider would
+refuse over a different text. Both ReAct loops and the
+[document answers](orchestration.md#a-request-too-long-for-the-model) recover the same way.
+See
 [Services › error taxonomy](services.md#a-conversation-that-does-not-fit) for which
 provider errors are recognised.
 
@@ -704,8 +747,8 @@ generated run id, a new one per run and the same on both phases of every call
 in it, and the agent's `name` as the agent id when the agent has such an
 attribute (the class does not define one) and nothing else names the agent. A
 checkpoint, a `run_id` passed to `agent.run` and a host scope always win, and
-the generated id never reaches the idempotency ledger, a checkpoint, an audit
-record or an approval request. A `run_events` stream binds it only while the
+the generated id names the run in hook events and audit records only: it never
+reaches the idempotency ledger, a checkpoint or an approval request. A `run_events` stream binds it only while the
 next event is being produced, so the code consuming the stream never finds it
 set between events. Each task of a `Crew` and each turn of a group chat that
 wraps `agent.run` is its own run with its own id; a `hook_run_scope` around the
@@ -788,7 +831,9 @@ construction. Each task runs a bounded delegate → execute → review cycle
 
 Any manager LLM failure (brief, review call, or malformed review JSON)
 **fails open**: the worker output is accepted as `approved` and a warning is
-logged — coordination is never allowed to block delivery. A model reviewing a
+logged — coordination is never allowed to block delivery. A spent budget, a pending
+approval, a lost lease or an administrator's stop is not a manager failure: it ends or
+pauses the crew at once. A model reviewing a
 model is not an approval gate, so the crew does not refuse a deliverable it could
 not have judged. What it does is say so: `TaskResult.reviewed` is `True` when the
 manager actually judged the output (approved or asked for a revision), and `False`
@@ -1041,7 +1086,7 @@ feeds `CapabilitySelector`.
 | Selector | Strategy | On failure |
 |---|---|---|
 | `RoundRobinSelector` | Deterministic rotation in registration order | — |
-| `LLMManagerSelector(llm_service, transcript_tail=10, handoff=None)` | A manager model reads the roster (name + capabilities), the topic and the transcript tail, and names the next speaker via strict JSON with its **reasoning first** | Fails open to round-robin on LLM error, malformed JSON, or an unknown name — a flaky manager slows the conversation, it never ends it (each fallback logs a warning) |
+| `LLMManagerSelector(llm_service, transcript_tail=10, handoff=None)` | A manager model reads the roster (name + capabilities), the topic and the transcript tail, and names the next speaker via strict JSON with its **reasoning first** | Fails open to round-robin on LLM error, malformed JSON, or an unknown name — a flaky manager slows the conversation, it never ends it (each fallback logs a warning). A spent budget does end it |
 | `CapabilitySelector` | Keyword match of the last message (the topic, before anyone spoke) against participant capability tokens; highest overlap speaks next | No overlap anywhere falls back to round-robin |
 
 The moderator reads other agents' words, so `LLMManagerSelector` takes the same

@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-import baselith.core.orchestration.handlers.swarm_handler as sh
+import baselith.core.orchestration.handlers.swarm_execution as sh
 from baselith.core.config.swarm import SwarmConfig
 from baselith.core.orchestration.checkpoint import Checkpoint, CheckpointManager
 from baselith.core.orchestration.checkpoint_memory import InMemoryCheckpointStore
@@ -31,11 +31,14 @@ class _Death(BaseException):
 
 
 class _LLM:
-    """Counts calls by kind; can kill the 'process' on chosen ones."""
+    """Counts calls by kind; can fail, or kill the 'process', on chosen ones."""
 
-    def __init__(self, *, die_on: set[str] | None = None) -> None:
+    def __init__(
+        self, *, die_on: set[str] | None = None, fail_on: set[str] | None = None
+    ) -> None:
         self.calls: Counter[str] = Counter()
         self._die_on = die_on or set()
+        self._fail_on = fail_on or set()
 
     async def generate_response(
         self, prompt: str, model: Any = None, json: bool = False, **_: Any
@@ -51,6 +54,8 @@ class _LLM:
         self.calls[kind] += 1
         if kind in self._die_on:
             raise _Death(kind)
+        if kind in self._fail_on:
+            raise ConnectionError(kind)
         return _dumps(_SUBTASKS) if kind == "decompose" else f"out:{kind}"
 
 
@@ -61,11 +66,6 @@ def _dumps(value: Any) -> str:
 @pytest.fixture(autouse=True)
 def _no_budget(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sh, "enforce_iteration", lambda ctx: None)
-
-    async def _noop(ctx: Any, name: str) -> None:
-        return None
-
-    monkeypatch.setattr(sh, "enforce_tool_invocation", _noop)
 
 
 def _handler(llm: _LLM) -> SwarmHandler:
@@ -112,9 +112,9 @@ async def test_resume_after_synthesis_crash_replays_decomposition_and_subtasks()
 @pytest.mark.asyncio
 async def test_a_failed_subtask_is_not_recorded_and_reruns_alone() -> None:
     store = InMemoryCheckpointStore()
-    # The sub-task's death is captured by the gather as a failed result; the
-    # synthesis death then ends the pass.
-    first = _LLM(die_on={"dig deeper", "synthesize"})
+    # The sub-task's failure leaves a partial result; the death during the
+    # synthesis then ends the pass.
+    first = _LLM(fail_on={"dig deeper"}, die_on={"synthesize"})
     with pytest.raises(_Death):
         await _handler(first).handle("topic", {"checkpoint": await _fresh(store)})
 

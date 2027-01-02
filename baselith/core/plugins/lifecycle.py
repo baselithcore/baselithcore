@@ -321,6 +321,22 @@ class PluginLifecycleManager:
 
             logger.info(f"Plugin {plugin_name}: UNLOADING → REMOVED")
 
+    def record_gate_violations(
+        self, plugin_name: str, violations: list[dict[str, Any]]
+    ) -> None:
+        """
+        Keep the load gates a plugin did not satisfy with its metadata.
+
+        Args:
+            plugin_name: Name of the plugin
+            violations: One entry per violated gate; an empty list clears the
+                record of an earlier activation
+        """
+        if violations:
+            self._metadata.setdefault(plugin_name, {})["gate_violations"] = violations
+        else:
+            self._metadata.get(plugin_name, {}).pop("gate_violations", None)
+
     def get_plugin_metadata(self, plugin_name: str) -> dict[str, Any] | None:
         """
         Retrieve lifecycle metadata for a specific plugin.

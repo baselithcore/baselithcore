@@ -159,13 +159,13 @@ async def test_a_typed_answer_is_reopened_too(run: _Run) -> None:
     assert result.output.value == 2
 
 
-async def test_an_agent_without_a_checkpoint_reads_the_ambient_run(run: _Run) -> None:
+async def test_an_agent_without_a_checkpoint_joins_the_ambient_run(run: _Run) -> None:
     await run.say("alpha")()
     model = _Model(_say("done"))
     with bind_checkpoint(run.manager):
         await run.agent(model).run("the task")
     assert model.reads() == [["alpha"]]
-    assert run.manager.checkpoint.steps == {}
+    assert len(run.manager.checkpoint.steps) == 1, "the turn was not recorded"
 
 
 class TestReplay:

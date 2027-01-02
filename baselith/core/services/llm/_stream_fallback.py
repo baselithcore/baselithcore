@@ -21,14 +21,21 @@ over there could silently change the contract the caller is consuming.
 Budget and deadline errors never fall through — the same rule the buffered
 path applies: a request that ran out of budget must not spend more of it on
 a second provider.
+
+The chain's time limits apply to the wait for the first chunk, which is when a
+hung provider can still be replaced. A stream that is producing is not cut off
+by them, whether what arrives is text or the model's reasoning.
 """
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import AsyncIterator, Iterator
 from typing import TYPE_CHECKING, Any
 
 from baselith.core.observability.logging import get_logger
+from baselith.core.resilience import retry
+from baselith.core.services.llm._closing import closing_stream
 from baselith.core.services.llm._deadline import stream_within_deadline
 from baselith.core.services.llm._fallback_support import (
     _breaker_open,
@@ -36,8 +43,22 @@ from baselith.core.services.llm._fallback_support import (
     fatal_exception_types,
     parse_fallback_chain,
     record_fallback_served,
+    stage_clock,
 )
-from baselith.core.services.llm.exceptions import LLMProviderError, describe_exception
+from baselith.core.services.llm._stream_accounting import StreamUsageSink
+from baselith.core.services.llm.errors import (
+    RETRYABLE_ERRORS,
+    LLMServerError,
+    is_retryable,
+    neutral_error_text,
+    retry_after_from_exception,
+    safe_error_text,
+)
+from baselith.core.services.llm.exceptions import (
+    LLMProviderError,
+    RateLimitError,
+    describe_exception,
+)
 
 if TYPE_CHECKING:
     from baselith.core.services.llm.service import LLMService
@@ -47,9 +68,10 @@ logger = get_logger(__name__)
 #: One provider chunk: the text delta and the cumulative token count.
 Chunk = tuple[str, int]
 
-#: Never an empty string: every httpx timeout class stringifies to ``""``,
-#: which is exactly what a hung local model server produces.
-_describe = describe_exception
+#: What an opening is retried on: the provider answered "not now". A timeout or
+#: a refused connection goes to the next stage instead, because the caller is
+#: watching an empty screen and has already waited once.
+_RETRY_OPENING = (RateLimitError, LLMServerError)
 
 
 def _candidates(
@@ -82,9 +104,10 @@ async def _empty() -> AsyncIterator[Chunk]:
 
 async def _prepend(first: Chunk, rest: AsyncIterator[Chunk]) -> AsyncIterator[Chunk]:
     """Re-yield the peeked chunk, then the remainder of the stream."""
-    yield first
-    async for chunk in rest:
-        yield chunk
+    async with closing_stream(rest):
+        yield first
+        async for chunk in rest:
+            yield chunk
 
 
 async def _aclose(stream: AsyncIterator[Chunk]) -> None:
@@ -96,6 +119,52 @@ async def _aclose(stream: AsyncIterator[Chunk]) -> None:
         await closer()
     except Exception as exc:  # closing an already-dead stream may fail
         logger.debug("llm_stream_close_failed", extra={"error": str(exc)})
+
+
+@retry(
+    max_attempts=3,
+    base_delay=1.0,
+    max_delay=30.0,
+    retryable_exceptions=_RETRY_OPENING,
+)
+async def _first_chunk(
+    serving: LLMService,
+    provider: str,
+    model: str,
+    prompt: str,
+    stream_kwargs: dict[str, Any],
+) -> tuple[Chunk | None, AsyncIterator[Chunk]]:
+    """Open one stage's stream and wait for its first chunk.
+
+    Retried like a buffered call is: nothing has reached the caller yet.
+
+    Returns:
+        The first chunk, ``None`` when the provider answered with no content,
+        and the stream it came from.
+    """
+    sink = stream_kwargs.get("usage_sink")
+    meter = sink if isinstance(sink, StreamUsageSink) else None
+    if meter is not None:
+        meter.begin(provider, model)
+    stream = stream_within_deadline(
+        serving.provider.generate_stream(prompt=prompt, model=model, **stream_kwargs)
+    )
+    try:
+        return await anext(stream), stream
+    except StopAsyncIteration:
+        return None, stream
+    except BaseException as exc:
+        await _aclose(stream)
+        if not isinstance(exc, Exception) or isinstance(exc, fatal_exception_types()):
+            raise
+        if meter is not None:
+            meter.discard()
+        if isinstance(exc, RETRYABLE_ERRORS) or not is_retryable(exc):
+            raise
+        # A provider without the neutral error classes, recognised by its text.
+        raise RateLimitError(
+            safe_error_text(exc), retry_after=retry_after_from_exception(exc)
+        ) from exc
 
 
 async def open_stream(
@@ -112,9 +181,9 @@ async def open_stream(
         model: Already-resolved model for the primary stage.
         stream_kwargs: Extra provider kwargs (system prompt, temperature,
             max_tokens, and the ``usage_sink`` list a provider appends its
-            metered usage to) passed through unchanged to every stage. Every
-            stage shares the sink, so the serving stage's record is its last
-            entry.
+            metered usage to) passed through unchanged to every stage. A
+            :class:`~baselith.core.services.llm._stream_accounting.StreamUsageSink`
+            is told which stage is being asked.
 
     Returns:
         ``(chunks, serving_service, serving_provider, serving_model)`` — the
@@ -132,47 +201,59 @@ async def open_stream(
             and deadline overruns never fall through.
     """
     fatal = fatal_exception_types()
-    primary = service.config.provider
+    stages = list(_candidates(service, model))
+    clock = stage_clock(service, len(stages))
+    # A single provider is bounded by its client's own timeouts, as it is on
+    # the buffered path: there is no chain to divide time in.
+    chained = len(stages) > 1
     failures: list[str] = []
 
-    for provider, use_model, existing in _candidates(service, model):
+    for index, (provider, use_model, existing) in enumerate(stages):
         if _breaker_open(provider):
             failures.append(f"{provider}:{use_model} (circuit_open)")
             logger.warning("llm_stream_provider_skipped", extra={"provider": provider})
             continue
+        remaining = clock.remaining()
+        if chained and remaining is not None and remaining <= 0:
+            failures.append(f"{provider}:{use_model} (chain_deadline_exceeded)")
+            logger.warning("llm_stream_deadline_skipped", extra={"provider": provider})
+            continue
         serving = existing or _clone_service(service, provider, use_model)
-        # Deadline applies from the first chunk on: a provider that stalls
-        # before emitting anything must fail over, not hang the request.
-        stream = stream_within_deadline(
-            serving.provider.generate_stream(
-                prompt=prompt, model=use_model, **stream_kwargs
-            )
+        stages_left = 1 + sum(
+            not _breaker_open(later) for later, _, _ in stages[index + 1 :]
+        )
+        limit = (
+            clock.limit(stages_left, while_producing=True)
+            if chained
+            else contextlib.nullcontext()
         )
         try:
-            first = await stream.__anext__()
-        except StopAsyncIteration:
-            # Empty but healthy: the provider answered with no content.
-            return _empty(), serving, provider, use_model
+            async with limit:
+                first, stream = await _first_chunk(
+                    serving, provider, use_model, prompt, stream_kwargs
+                )
         except fatal:
-            await _aclose(stream)
             raise
         except Exception as exc:  # any failure to open tries the next stage
-            failures.append(f"{provider}:{use_model} ({_describe(exc)})")
-            await _aclose(stream)
+            failures.append(f"{provider}:{use_model} ({neutral_error_text(exc)})")
             logger.warning(
                 "llm_stream_provider_failed",
-                extra={"provider": provider, "error": _describe(exc)},
+                extra={"provider": provider, "error": describe_exception(exc)},
             )
             continue
 
-        if provider != primary:
+        # By model as well as provider: a smaller model of the same provider is
+        # a fallback too, at a price of its own.
+        if index:
             record_fallback_served(
-                primary=primary,
+                primary=service.config.provider,
                 served_by=provider,
                 served_model=use_model,
                 path="stream",
             )
-        return _prepend(first, stream), serving, provider, use_model
+        # No first chunk is an empty answer from a healthy provider.
+        chunks = _empty() if first is None else _prepend(first, stream)
+        return chunks, serving, provider, use_model
 
     raise LLMProviderError(
         f"All stream providers failed: {', '.join(failures) or '<empty>'}"

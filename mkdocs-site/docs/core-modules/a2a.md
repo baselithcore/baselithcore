@@ -687,7 +687,9 @@ that in two ways:
   few live rows instead of the table (9.1 ms to 0.04 ms on 300,000 finished tasks).
   `PostgresTaskStore.purge_terminal(older_than_seconds)` deletes `completed`,
   `canceled`, `failed` and `rejected` tasks in bounded batches (opt-in:
-  `RETENTION_A2A_TASK_DAYS`, default `0` keeps them).
+  `RETENTION_A2A_TASK_DAYS`, default `0` keeps them). Tasks of a tenant
+  under a [destruction hold](privacy.md#destruction-holds) are kept: a task does not
+  say whom it is about.
 
 ```python
 from baselith.core.a2a import PostgresTaskStore

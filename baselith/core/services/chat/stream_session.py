@@ -16,11 +16,14 @@ from typing import TYPE_CHECKING, Any
 
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.checkpoint_errors import CheckpointLeaseHeldError
+from baselith.core.orchestration.run_failure import RUN_ERROR_CODE_KEY
+from baselith.core.services.chat.utils.collection import exposed_collection
 from baselith.core.services.chat.utils.conversation import (
     HISTORY_TEXT_KEY,
     learner,
     load_history,
     recording_stream,
+    stream_answered,
 )
 from baselith.core.services.chat.utils.streaming import on_stream_end
 
@@ -51,6 +54,7 @@ class ChatStream:
             ``replayed`` stream re-emits events a client may already hold.
         sources: The documents the answer cited, once the stream has been
             drained (see the property).
+        error_code: Why the run failed, once the stream has been drained.
     """
 
     def __init__(
@@ -80,6 +84,16 @@ class ChatStream:
         raw = self._context.get("sources") if self._context else None
         return response_sources(raw) or None
 
+    @property
+    def error_code(self) -> str | None:
+        """The code of a run that failed or was refused, ``None`` for an answer.
+
+        The last chunk of a failed run is a line of text like any other; this
+        is what tells it apart. Read it after the last chunk.
+        """
+        code = self._context.get(RUN_ERROR_CODE_KEY) if self._context else None
+        return code if isinstance(code, str) else None
+
     def __aiter__(self) -> ChatStream:
         return self
 
@@ -101,7 +115,10 @@ async def open_chat_stream(
     Raises:
         CheckpointLeaseHeldError: ``run_id`` names a run another executor is
             still streaming; raised before any chunk exists.
+        CollectionNotExposedError: ``kb_label`` names a collection clients may
+            not search.
     """
+    collection = exposed_collection(req.kb_label)
     start = time.perf_counter()
     try:
         service._record_metric("chat_requests_total", route="stream")
@@ -116,7 +133,10 @@ async def open_chat_stream(
                 _single_response(),
                 run_id=run_id,
                 mode=_FRESH,
-                context={"sources": response.sources},
+                context={
+                    "sources": response.sources,
+                    RUN_ERROR_CODE_KEY: response.error_code,
+                },
             )
 
         learn = learner(req.query, req.conversation_id)
@@ -125,7 +145,7 @@ async def open_chat_stream(
         context: dict[str, Any] = {
             "conversation_id": req.conversation_id,
             "rag_only": req.rag_only,
-            "kb_label": req.kb_label,
+            "kb_label": collection,
             HISTORY_TEXT_KEY: history_text,
         }
 
@@ -137,6 +157,11 @@ async def open_chat_stream(
                 route="stream",
                 value=time.perf_counter() - start,
             )
+            if context.get(RUN_ERROR_CODE_KEY):
+                service._record_metric("chat_request_errors_total", route="stream")
+
+        def _answered() -> bool:
+            return stream_answered(context)
 
         if run_id is None:
             # Nobody can resume this run by a key, but whoever started it can
@@ -153,6 +178,7 @@ async def open_chat_stream(
                         turns,
                         req.query,
                         on_complete=learn,
+                        answered=_answered,
                     ),
                     _latency,
                 ),
@@ -179,6 +205,7 @@ async def open_chat_stream(
                 req.query,
                 # A replayed answer is a message that was already read.
                 on_complete=None if opened.mode == MODE_REPLAYED else learn,
+                answered=_answered,
             )
         return ChatStream(
             on_stream_end(source, _latency),

@@ -54,33 +54,36 @@ async def stream_within_deadline[T](stream: AsyncIterator[T]) -> AsyncIterator[T
     remaining seconds; an overrun cancels the underlying stream and surfaces
     as ``BudgetExceededError("max_seconds")`` — consistent with the
     non-streaming path. Outside an orchestrated request this is a plain
-    pass-through.
+    pass-through. Closing this generator closes ``stream``.
     """
     import asyncio
 
     # Lazy: a module-level import of baselith.core.orchestration would be circular.
     from baselith.core.orchestration.budget_context import get_active_budget
     from baselith.core.orchestration.limits import BudgetExceededError
+    from baselith.core.services.llm._closing import closing_stream
 
     budget = get_active_budget()
     if budget is None or budget.remaining_seconds() is None:
-        async for item in stream:
-            yield item
+        async with closing_stream(stream):
+            async for item in stream:
+                yield item
         return
 
-    iterator = stream.__aiter__()
-    while True:
-        remaining = budget.remaining_seconds()
-        if remaining is not None and remaining <= 0:
-            raise BudgetExceededError("max_seconds", budget.snapshot())
-        try:
-            # The `yield` below is deliberately OUTSIDE this block: a yield
-            # suspended inside an active `asyncio.timeout` lets the deadline
-            # fire while another task holds the event loop.
-            async with asyncio.timeout(remaining):
-                item = await iterator.__anext__()
-        except StopAsyncIteration:
-            return
-        except TimeoutError:
-            raise BudgetExceededError("max_seconds", budget.snapshot()) from None
-        yield item
+    async with closing_stream(stream):
+        iterator = stream.__aiter__()
+        while True:
+            remaining = budget.remaining_seconds()
+            if remaining is not None and remaining <= 0:
+                raise BudgetExceededError("max_seconds", budget.snapshot())
+            try:
+                # The `yield` below is deliberately OUTSIDE this block: a yield
+                # suspended inside an active `asyncio.timeout` lets the deadline
+                # fire while another task holds the event loop.
+                async with asyncio.timeout(remaining):
+                    item = await iterator.__anext__()
+            except StopAsyncIteration:
+                return
+            except TimeoutError:
+                raise BudgetExceededError("max_seconds", budget.snapshot()) from None
+            yield item

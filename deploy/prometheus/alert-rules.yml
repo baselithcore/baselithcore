@@ -1,13 +1,20 @@
 groups:
   - name: baselith-core-alerts
     rules:
+      # Summed on both sides: divided series by series, every 5xx series is its own
+      # denominator and the ratio is always 1. The second condition wants more than
+      # two failed requests, so that one 5xx on a quiet service does not page.
       - alert: HighErrorRate
-        expr: rate(http_requests_total{status=~"5.."}[5m]) / rate(http_requests_total[5m]) > 0.05
+        expr: |
+          sum(rate(http_requests_total{status=~"5.."}[5m]))
+          / sum(rate(http_requests_total[5m])) > 0.05
+          and
+          sum(increase(http_requests_total{status=~"5.."}[5m])) > 2
         for: 2m
         labels:
           severity: critical
         annotations:
-          summary: "High HTTP error rate on {{ $labels.instance }}"
+          summary: "High HTTP error rate"
           description: "More than 5% of HTTP requests have resulted in 5xx errors over the last 5 minutes."
 
       - alert: HighApiLatency
@@ -28,14 +35,17 @@ groups:
           summary: "High CPU usage on {{ $labels.instance }}"
           description: "CPU usage is above 80% for the last 5 minutes."
 
+      # Against the memory limit of the `api` service in compose.prod.yaml (4G):
+      # change the two together. Virtual memory is no yardstick, a process reserves
+      # several times what it uses and the kernel kills it long before.
       - alert: HighMemoryUsage
-        expr: (process_resident_memory_bytes / process_virtual_memory_bytes) * 100 > 85
+        expr: process_resident_memory_bytes{job="baselith-core"} / (4 * 1024 * 1024 * 1024) * 100 > 85
         for: 5m
         labels:
           severity: warning
         annotations:
           summary: "High Memory usage on {{ $labels.instance }}"
-          description: "Process memory usage is above 85% for the last 5 minutes."
+          description: "The process has used more than 85% of the container memory limit for the last 5 minutes."
 
   # Online evaluation (EVAL_ENABLED + EVAL_ONLINE_ENABLED). The monitor decides
   # (floor, trailing reference, hysteresis: EVAL_ONLINE_*); these rules page on

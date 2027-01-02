@@ -285,10 +285,12 @@ class WorkflowScheduler:
             logger.error(
                 "scheduled_workflow_error", workflow_id=workflow.id, error=str(exc)
             )
+            from .errors import error_text
+
             result = WorkflowResult(
                 workflow_id=workflow.id,
                 status=ExecutionStatus.FAILED,
-                error=f"Scheduled run raised {type(exc).__name__}: {exc}",
+                error=f"Scheduled run failed: {error_text(exc)}",
             )
         if result.status == ExecutionStatus.FAILED:
             await self._emit_failure(workflow, result)

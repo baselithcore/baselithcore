@@ -16,8 +16,9 @@ opt-in (see ``tests/integration/test_tool_ledger_postgres.py``)::
 
     BASELITH_TEST_REAL_DB=1 python -m pytest tests/unit/core/orchestration/test_checkpoint_store_contract.py
 
-It builds the pre-upgrade table in a throwaway schema and applies migration
-013 to it, so the migration and the store are tested together. The CI
+``_checkpoint_postgres_backend`` builds the pre-upgrade table in a throwaway
+schema and applies the migrations that added columns to it, so the migrations
+and the store are tested together. The CI
 ``integration_test`` job runs it with a Postgres service and
 ``BASELITH_TEST_INTEGRATION_STRICT=1``, under which a missing database fails
 the case instead of skipping it (this module sits outside
@@ -26,18 +27,18 @@ the case instead of skipping it (this module sits outside
 
 from __future__ import annotations
 
-import contextlib
-import importlib.util
-import os
+import asyncio
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from baselith.core.orchestration.checkpoint import (
+    STATUS_COMPLETED,
+    STATUS_NOT_STARTED,
     STATUS_RUNNING,
     Checkpoint,
     CheckpointConflictError,
@@ -45,107 +46,13 @@ from baselith.core.orchestration.checkpoint import (
     CheckpointManager,
     InMemoryCheckpointStore,
 )
+from baselith.core.orchestration.checkpoint_history import list_runs
 from baselith.core.orchestration.checkpoint_sqlite import SQLiteCheckpointStore
 from baselith.core.orchestration.limits import LoopBudget
+from tests.unit.core.orchestration._checkpoint_postgres_backend import postgres_backend
+from tests.unit.core.orchestration._fork_scenario import Died, forked, sweep
 
 pytestmark = [pytest.mark.unit, pytest.mark.contract]
-
-MIGRATION_013 = (
-    Path(__file__).resolve().parents[4]
-    / "baselith"
-    / "core"
-    / "db"
-    / "migrations"
-    / "versions"
-    / "014_checkpoint_leases.py"
-)
-
-#: The table exactly as migration 007 created it, before the lease columns.
-_PRE_013_TABLE = """
-CREATE TABLE agent_checkpoints (
-    run_id      TEXT PRIMARY KEY,
-    tenant_id   TEXT NOT NULL DEFAULT 'default',
-    status      TEXT NOT NULL DEFAULT 'running',
-    data        JSONB NOT NULL,
-    version     INTEGER NOT NULL DEFAULT 0,
-    updated_at  TIMESTAMPTZ DEFAULT NOW()
-)
-"""
-
-
-class _Op:
-    def __init__(self, cur: Any) -> None:
-        self._cur = cur
-
-    def execute(self, sql: str) -> None:
-        self._cur.execute(sql)
-
-
-def _skip_unless_strict(reason: str) -> None:
-    """Skip — or fail, in the integration job, where Postgres must be there."""
-    strict = os.environ.get("BASELITH_TEST_INTEGRATION_STRICT", "").strip().lower()
-    if strict in {"1", "true", "yes"}:
-        pytest.fail(f"skipped under BASELITH_TEST_INTEGRATION_STRICT=1: {reason}")
-    pytest.skip(reason)
-
-
-@contextlib.contextmanager
-def _postgres_backend(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[[], Any]]:
-    from tests.integration.test_tool_ledger_postgres import (
-        _conninfo,
-        _pg_available,
-        _real_db_enabled,
-    )
-
-    if not _real_db_enabled():
-        _skip_unless_strict(
-            "set BASELITH_TEST_REAL_DB=1 to run against a real Postgres"
-        )
-    if not _pg_available():
-        _skip_unless_strict("PostgreSQL not reachable (docker compose up -d postgres)")
-
-    import psycopg
-
-    schema = f"itest_ckpt_{uuid.uuid4().hex[:8]}"
-    spec = importlib.util.spec_from_file_location("mig_013", MIGRATION_013)
-    assert spec is not None and spec.loader is not None
-    migration = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(migration)
-    with psycopg.connect(_conninfo(), autocommit=True) as conn, conn.cursor() as cur:
-        cur.execute(f"CREATE SCHEMA {schema}")
-        cur.execute(f"SET search_path TO {schema}")
-        cur.execute(_PRE_013_TABLE)
-        migration.op = _Op(cur)
-        migration.upgrade()
-
-    @contextlib.asynccontextmanager
-    async def _cursor(
-        *, row_factory: Any = None, read_only: bool = False
-    ) -> AsyncIterator[Any]:
-        conn = await psycopg.AsyncConnection.connect(_conninfo(), autocommit=True)
-        try:
-            await conn.execute(f"SET search_path TO {schema}")
-            kwargs = {"row_factory": row_factory} if row_factory is not None else {}
-            async with conn.cursor(**kwargs) as cur:
-                yield cur
-        finally:
-            await conn.close()
-
-    from baselith.core.orchestration.checkpoint_postgres import (
-        PostgresCheckpointStore,
-    )
-
-    monkeypatch.setattr(
-        "baselith.core.orchestration.checkpoint_postgres.get_async_cursor", _cursor
-    )
-    try:
-        yield PostgresCheckpointStore
-    finally:
-        with (
-            psycopg.connect(_conninfo(), autocommit=True) as conn,
-            conn.cursor() as cur,
-        ):
-            cur.execute(f"DROP SCHEMA {schema} CASCADE")
 
 
 @pytest.fixture(params=["memory", "sqlite", "postgres"])
@@ -159,22 +66,22 @@ def open_store(
     state on every step save.
     """
     if request.param == "memory":
-        shared = InMemoryCheckpointStore()
+        shared = InMemoryCheckpointStore(history_enabled=True)
         yield lambda: shared
     elif request.param == "sqlite":
         path = tmp_path / "checkpoints.db"
         opened: list[SQLiteCheckpointStore] = []
 
         def _open() -> SQLiteCheckpointStore:
-            opened.append(SQLiteCheckpointStore(path))
+            opened.append(SQLiteCheckpointStore(path, history_enabled=True))
             return opened[-1]
 
         yield _open
         for store in opened:
             store.close()
     else:
-        with _postgres_backend(monkeypatch) as store_cls:
-            yield store_cls
+        with postgres_backend(monkeypatch) as store_cls:
+            yield lambda: store_cls(history_enabled=True)
 
 
 def _normalized(checkpoint: Checkpoint) -> dict[str, Any]:
@@ -398,3 +305,162 @@ async def test_a_stale_manager_that_reloads_the_run_is_still_fenced(open_store):
     stored = await store.load(run_id)
     assert stored is not None
     assert stored.owner == "worker-b" and not stored.steps
+
+
+# --------------------------------------------------------------------------- #
+# The count of resumptions without progress
+# --------------------------------------------------------------------------- #
+
+
+async def test_a_recovery_claim_counts_and_a_plain_claim_does_not(open_store):
+    store = open_store()
+    run_id = f"count-{uuid.uuid4().hex[:8]}"
+    assert await store.claim_resume("missing-run", "a", 30.0) is None
+    await store.save(Checkpoint(run_id=run_id, query="q"))
+
+    first = await store.claim_resume(run_id, "sweep-a", 30.0)
+    assert (first.owner, first.resume_attempts) == ("sweep-a", 1)
+    # The attempt adopts the lease it was handed: same owner, nothing counted.
+    assert (await store.claim(run_id, "sweep-a", 30.0)).resume_attempts == 1
+    # Refused: another owner is alive, so nothing was re-entered.
+    with pytest.raises(CheckpointLeaseHeldError):
+        await open_store().claim_resume(run_id, "sweep-b", 30.0)
+    assert (await open_store().load(run_id)).resume_attempts == 1
+
+    await store.release_lease(run_id, "sweep-a")
+    assert (await open_store().claim(run_id, "somebody", 30.0)).resume_attempts == 1
+    await store.release_lease(run_id, "somebody")
+    assert (await store.claim_resume(run_id, "sweep-c", 30.0)).resume_attempts == 2
+
+
+async def test_racing_recovery_claims_count_once(open_store):
+    store = open_store()
+    run_id = f"race-{uuid.uuid4().hex[:8]}"
+    await store.save(Checkpoint(run_id=run_id, query="q"))
+
+    outcomes = await asyncio.gather(
+        *(store.claim_resume(run_id, f"sweep-{n}", 30.0) for n in range(5)),
+        return_exceptions=True,
+    )
+
+    won = [o for o in outcomes if isinstance(o, Checkpoint)]
+    assert len(won) == 1 and won[0].resume_attempts == 1
+    assert all(
+        isinstance(o, CheckpointLeaseHeldError) for o in outcomes if o is not won[0]
+    )
+    assert (await store.load(run_id)).resume_attempts == 1
+
+
+async def test_a_cancelled_recovery_claim_gives_the_count_and_the_lease_back(
+    open_store,
+):
+    store = open_store()
+    run_id = f"cancel-{uuid.uuid4().hex[:8]}"
+    await store.save(Checkpoint(run_id=run_id, query="q"))
+    before = await store.load(run_id)
+    await store.claim_resume(run_id, "sweep-a", 30.0)
+
+    await store.cancel_resume(run_id, "sweep-b")  # not theirs: no effect
+    assert (await store.load(run_id)).resume_attempts == 1
+    await store.cancel_resume(run_id, "sweep-a")
+
+    after = await open_store().load(run_id)
+    assert after.resume_attempts == 0
+    assert after.owner is None and after.lease_expires_at is None
+    assert after.updated_at == before.updated_at, "a cancelled claim is not progress"
+
+
+async def test_a_new_step_puts_the_count_back_to_zero_and_a_replay_does_not(
+    open_store,
+):
+    store = open_store()
+    run_id = f"progress-{uuid.uuid4().hex[:8]}"
+    await store.save(Checkpoint(run_id=run_id, query="q"))
+
+    async def _tool() -> str:
+        return "done"
+
+    claimed = await store.claim_resume(run_id, "sweep-a", 30.0)
+    await CheckpointManager(store, claimed, owner="sweep-a").run_step("t", {}, _tool)
+    await store.release_lease(run_id, "sweep-a")
+    assert (await open_store().load(run_id)).resume_attempts == 0
+
+    claimed = await store.claim_resume(run_id, "sweep-b", 30.0)
+    manager = CheckpointManager(store, claimed, owner="sweep-b")
+    await manager.run_step("t", {}, _tool)  # recorded already: replayed
+    claimed.plugin_data["note"] = "a full save keeps the count"
+    await store.save(claimed)
+    assert (await open_store().load(run_id)).resume_attempts == 1
+
+
+async def test_a_checkpoint_written_before_the_count_existed_loads_with_zero(
+    open_store,
+):
+    store = open_store()
+    run_id = f"old-{uuid.uuid4().hex[:8]}"
+
+    class _Older(Checkpoint):
+        def to_dict(self) -> dict[str, Any]:
+            document = super().to_dict()
+            del document["resume_attempts"]
+            return document
+
+    await store.save(_Older(run_id=run_id, query="q"))
+
+    assert (await open_store().load(run_id)).resume_attempts == 0
+    assert (await store.claim_resume(run_id, "sweep", 30.0)).resume_attempts == 1
+
+
+async def test_recovery_leaves_a_fork_alone_until_someone_resumes_it(open_store):
+    store = open_store()
+    orchestrator, payer, fork = await forked(store)
+
+    for _ in range(3):
+        await sweep(orchestrator, open_store())
+
+    assert (await open_store().load(fork)).status == STATUS_NOT_STARTED
+    assert fork not in await store.list_resumable()
+    waiting = await list_runs(store, status=STATUS_NOT_STARTED)
+    assert [run["run_id"] for run in waiting] == [fork]
+    assert payer.attempts == [] and payer.paid == 1
+
+    result = await orchestrator.process("pay", run_id=fork, resume=True)
+
+    assert result["response"] == "done"
+    assert payer.attempts == [fork] and payer.paid == 2
+    assert (await open_store().load(fork)).status == STATUS_COMPLETED
+
+
+async def test_racing_resumes_start_a_fork_once(open_store):
+    store = open_store()
+    orchestrator, payer, fork = await forked(store)
+    payer.before = lambda: asyncio.sleep(0.3)  # hold the run while the others try
+
+    outcomes = await asyncio.gather(
+        *(orchestrator.process("pay", run_id=fork, resume=True) for _ in range(4)),
+        return_exceptions=True,
+    )
+
+    refused = [o for o in outcomes if isinstance(o, CheckpointLeaseHeldError)]
+    assert len(refused) == 3
+    assert payer.attempts == [fork] and payer.paid == 2
+
+
+async def test_a_fork_that_was_resumed_and_crashed_is_recovered(open_store):
+    """Killed before its first step is saved: the start itself is what is on disk."""
+    store = open_store()
+    orchestrator, payer, fork = await forked(store)
+
+    async def _die() -> None:
+        raise Died
+
+    payer.before = _die
+    with pytest.raises(Died):
+        await orchestrator.process("pay", run_id=fork, resume=True)
+    assert (await open_store().load(fork)).status == STATUS_RUNNING
+
+    payer.before = None
+    await sweep(orchestrator, open_store())
+
+    assert payer.attempts == [fork, fork] and payer.paid == 2
+    assert (await open_store().load(fork)).status == STATUS_COMPLETED

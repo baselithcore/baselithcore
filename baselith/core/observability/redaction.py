@@ -72,6 +72,11 @@ _EMAIL_REGEX = re.compile(
     r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
 )
 
+# The userinfo of a URL inside running text (``redis://user:pw@host``), up to the
+# last ``@`` of its authority. Runs before the e-mail pass, which would take
+# ``pw@host.tld`` for an address and keep the first letters of the password.
+_USERINFO_REGEX = re.compile(r"://[^\s/?#\"'<>]+@")
+
 # --- key=value pairs inside free text ----------------------------------------
 #
 # A key in running text is a credential when one of its words *ends* in a
@@ -192,8 +197,13 @@ def _mask_email(match: re.Match[str]) -> str:
     return f"{masked}@{domain}"
 
 
+def _mask_userinfo(text: str, mask: str) -> str:
+    return _USERINFO_REGEX.sub(lambda _m: f"://{mask}@", text)
+
+
 def _mask_text_unfiltered(value: str) -> str:
     """Every masking pass, unconditionally: the reference for :func:`_mask_text`."""
+    value = _mask_userinfo(value, _REDACTED)
     value = _EMAIL_REGEX.sub(_mask_email, value)
     return _mask_credentials(value, _CREDENTIALS_REGEX, _REDACTED)
 
@@ -207,7 +217,7 @@ def _mask_text(value: str) -> str:
     skipped pass is skipped on a *necessary* condition of its regex, so the
     result is identical to :func:`_mask_text_unfiltered`:
 
-    * an email needs a literal ``@``;
+    * an email and a URL's userinfo need a literal ``@``;
     * a credential pair needs one of the keywords in its key, and a bearer
       token needs the word ``bearer`` (itself a keyword). The check is a
       lowercase substring test, which equals the regexes' case-insensitive
@@ -219,6 +229,7 @@ def _mask_text(value: str) -> str:
     if not value.isascii():
         return _mask_text_unfiltered(value)
     if "@" in value:
+        value = _mask_userinfo(value, _REDACTED)
         value = _EMAIL_REGEX.sub(_mask_email, value)
     if _contains_any(value.lower(), _CREDENTIAL_NEEDLES):
         return _mask_credentials(value, _CREDENTIALS_REGEX, _REDACTED)
@@ -291,12 +302,17 @@ def redact_url_credentials(url: str) -> str:
         return _REDACTED
     try:
         parts = urlsplit(url)
+        # ``.port`` raises ValueError on a non-numeric or out-of-range port:
+        # read it first, ``redis://u:s3/x@host`` shows up as user-less here.
+        port = parts.port
         if parts.username is None and parts.password is None:
-            return url
+            # ``redis://:12/x@host``: an authority that names no host is a
+            # password cut short by its own ``/``.
+            cut_short = parts.netloc and not parts.hostname
+            return _strip_userinfo(url) if cut_short else url
         host = parts.hostname or ""
-        # ``.port`` raises ValueError on a non-numeric or out-of-range port.
-        if parts.port:
-            host = f"{host}:{parts.port}"
+        if port:
+            host = f"{host}:{port}"
     except ValueError:  # malformed URL (bad IPv6 netloc, bad port)
         # Fail closed: a URL urlsplit cannot parse may still carry userinfo,
         # and returning it unchanged would log the password.
@@ -304,18 +320,32 @@ def redact_url_credentials(url: str) -> str:
     return urlunsplit((parts.scheme, host, parts.path, parts.query, parts.fragment))
 
 
+_URL_LEAD = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]*:)?//")
+_HOST_PORT = re.compile(r"[^:@\[\]]+(?::\d*)?\Z")
+
+
 def _strip_userinfo(url: str) -> str:
-    """Drop everything up to the last ``@`` of the authority, without parsing."""
-    scheme, sep, rest = url.partition("://")
-    if not sep:
-        # Scheme-relative (``//user:pw@host``) still has an authority.
-        sep = "//" if url.startswith("//") else ""
-        scheme, rest = "", url[len(sep) :]
-    authority, slash, tail = rest.partition("/")
-    if "@" not in authority:
+    """Drop the userinfo of a URL that does not parse, without parsing it.
+
+    Normally that is everything up to the last ``@`` of the authority. An
+    unescaped ``/`` in a password ends the authority too early, and no ``@`` is
+    left in it: unless what remains reads as ``host`` or ``host:port``, the cut
+    then moves to the last ``@`` of the whole string.
+    """
+    lead = _URL_LEAD.match(url)
+    if lead is None:
+        # ``urlsplit`` skips spaces and control characters this does not: it saw
+        # an authority somewhere, so nothing before the last ``@`` is safe.
+        return url.rpartition("@")[2]
+    rest = url[lead.end() :]
+    authority = rest.partition("/")[0]
+    if "@" in authority:
+        cut = authority.rindex("@") + 1
+    elif _HOST_PORT.match(authority):
         return url
-    host = authority.rsplit("@", 1)[1]
-    return f"{scheme}{sep}{host}{slash}{tail}"
+    else:
+        cut = rest.rfind("@") + 1
+    return lead.group() + rest[cut:]
 
 
 def redact_sensitive(
@@ -407,14 +437,15 @@ def redact_secrets(
     ``Authorization``…) and OAuth ``code`` values, in ``key=value``,
     ``key: value``, JSON and Python-repr (``"key": "value"``, ``'key': 'v'``)
     forms, ``key <credential-shaped value>``, plus standalone
-    ``Bearer <token>`` and JWT-looking strings. A numeric ``code`` (an
+    ``Bearer <token>``, JWT-looking strings and the ``user:password@`` of a URL.
+    A numeric ``code`` (an
     HTTP/error status) is kept. ``secrets`` are masked wherever they appear,
     whatever surrounds them.
     """
     for secret in secrets:
         if secret:
             text = text.replace(secret, mask)
-    return _mask_credentials(text, _SECRET_PAIR, mask)
+    return _mask_credentials(_mask_userinfo(text, mask), _SECRET_PAIR, mask)
 
 
 def redact_text(text: str, *, mask: str = _REDACTED) -> str:
@@ -431,7 +462,8 @@ def redact_text(text: str, *, mask: str = _REDACTED) -> str:
     Returns:
         The redacted text.
     """
-    return redact_secrets(_EMAIL_REGEX.sub(_mask_email, text), mask=mask)
+    text = _EMAIL_REGEX.sub(_mask_email, _mask_userinfo(text, mask))
+    return _mask_credentials(text, _SECRET_PAIR, mask)
 
 
 def safe_snippet(

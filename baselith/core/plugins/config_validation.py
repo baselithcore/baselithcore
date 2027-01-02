@@ -23,6 +23,20 @@ from baselith.core.observability.logging import get_logger
 
 logger = get_logger(__name__)
 
+#: Validators whose message names keys only. The others quote the rejected
+#: value, which may be a credential.
+_KEY_ONLY_VALIDATORS = frozenset({"required", "additionalProperties", "dependencies"})
+
+
+def _describe(error: Any) -> str:
+    """Say what a ``jsonschema`` error violates, without the value it rejects."""
+    if error.validator in _KEY_ONLY_VALIDATORS:
+        return str(error.message)
+    expected = repr(error.validator_value)
+    if len(expected) > 200:
+        return f"does not satisfy '{error.validator}'"
+    return f"does not satisfy '{error.validator}' ({expected})"
+
 
 def is_config_enforcement_enabled() -> bool:
     """Whether an invalid plugin config blocks loading.
@@ -53,7 +67,9 @@ def validate_plugin_config(
     """Validate a plugin config against its JSON Schema.
 
     Pure inspection — never raises; the caller decides whether to warn or skip
-    based on :func:`is_config_enforcement_enabled`.
+    based on :func:`is_config_enforcement_enabled`. The problems name the
+    config field and the rule it breaks, never the value: they reach the log and
+    the plugin admin API, and the field may hold a credential.
 
     Args:
         schema: JSON Schema from ``Plugin.get_config_schema()``. An empty or
@@ -87,5 +103,5 @@ def validate_plugin_config(
     problems: list[str] = []
     for error in sorted(validator.iter_errors(config or {}), key=str):
         location = "/".join(str(p) for p in error.absolute_path) or "<root>"
-        problems.append(f"config at '{location}': {error.message}")
+        problems.append(f"config at '{location}': {_describe(error)}")
     return problems

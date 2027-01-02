@@ -16,12 +16,13 @@ baselith/core/workflows/
 ├── nodes_http.py     # HTTP request handler (SSRF-guarded)
 ├── nodes_list.py     # LIST handler (declarative list reshaping)
 ├── nodes_code.py     # CODE handler (sandboxed Python, opt-in)
-├── node_gate.py      # Approval gate of HTTP writes and CODE nodes (opt-in: WORKFLOWS_AUTONOMY_LEVEL)
+├── node_gate.py      # The gate of TOOL, HTTP and CODE nodes (approval of HTTP and CODE: opt-in, WORKFLOWS_AUTONOMY_LEVEL)
 ├── run_gate.py       # The policy a catalog run carries (gate context, checkpoint need)
 ├── generator.py      # Draft a definition from a description, validated
 ├── generator_reference.py # The node reference shown to the drafting model
 ├── nodes_validation.py # Static per-node configuration checks
 ├── _scope.py         # Run scope + {{ }} template renderer
+├── _untrusted.py     # Which values came from outside, and how a prompt quotes them
 ├── conditions.py     # Safe AST condition evaluator
 ├── serialization.py  # YAML/JSON loading and export (hardened)
 ├── catalog.py        # WorkflowCatalog — named definitions, directory-backed
@@ -172,7 +173,8 @@ to the reviewer.
     `tenant_id`, `agent_id` and `run_id` from the orchestration context
     (`run_id` falls back to the checkpoint's, and `agent_id` and `run_id` then
     to the ambient [`hook_run_scope`](orchestration.md#hook-run-scope)).
-    `TOOL` nodes dispatch no `post` hook. See
+    `post` hooks fire when the call ends, and it leaves an audit record with
+    its outcome. See
     [Orchestration › Tool hooks](orchestration.md#tool-hooks-hookspy).
     Declare the node's risk with
     `config["category"]` (`read_only`, `mutating`, `destructive` or
@@ -180,19 +182,31 @@ to the reviewer.
     `.tool("lookup", tool_id="lookup", category="read_only")`. A node that
     declares nothing, or an unknown value, is treated as `destructive`, so at
     the default `SUPERVISED` level and with no approval channel it is refused.
-    A standalone `WorkflowExecutor` run with no `gate_context` is ungated, as
-    before.
+    Without a `gate_context` (a standalone `WorkflowExecutor`, a catalog run with
+    `WORKFLOWS_AUTONOMY_LEVEL` unset) no policy is imposed and nothing asks for
+    approval, but the call still answers to the hooks, to the contract of the
+    request it is nested in and to the rate limit, and is recorded. A tool that
+    returns a failed `SkillResult` fails the node with its `error_code`, as one
+    that raises does; a partial result is an output. A plugin's
+    tool runs on behalf of its plugin, so the plugin's declared
+    [permissions](../plugins/packaging.md#permissions) apply to it.
 
 <!-- markdownlint-disable MD046 -->
 <!-- The admonition below has more than one paragraph, so its continuation is
      indented by four spaces; markdownlint reads that as an indented code
      block. -->
 
+A catalog run answers to the [run policy](orchestration.md#run-policy). One with an autonomy ceiling, as
+`enterprise-secure` has, makes every run carry an approval policy at that level or
+below, also with `WORKFLOWS_AUTONOMY_LEVEL` unset. A run that is waiting for an approval
+still needs it when it resumes, whatever the settings are by then.
+
 !!! warning "HTTP writes and CODE nodes: approval is opt-in (`WORKFLOWS_AUTONOMY_LEVEL`)"
-    A catalog run (router, signed trigger, scheduler, MCP tool) carried no
-    gate context, and `HTTP` and `CODE` nodes never reached the chokepoint even
-    when one was passed, so a workflow could POST to a remote system or run a
-    snippet under no policy. Set `WORKFLOWS_AUTONOMY_LEVEL` to
+    Every `HTTP` and `CODE` node passes the tool hooks and the rate limit, and
+    leaves an audit record (`workflow_http`, `workflow_code`): a hook that
+    forbids a call fails the node. No policy is imposed on them by default, so
+    nobody is asked to approve a POST or a snippet, and the request's tool
+    contract and tool-call budget do not count them. Set `WORKFLOWS_AUTONOMY_LEVEL` to
     `supervised`, `semi_autonomous` or `fully_autonomous` and a catalog run
     carries a policy at that level:
 
@@ -334,6 +348,16 @@ executor's `services["llm"]`).
 
 Per-node `retries` and `timeout` apply as for any node.
 
+**Text from outside is marked as data.** A placeholder in `prompt` or `system` that holds
+the output of a `TOOL`, `HTTP`, `RETRIEVE`, `CODE`, `SUBGRAPH` or `ITERATION` node is
+rendered inside an `<untrusted_tool_output>` envelope, and the system prompt gains the
+rule that says not to follow instructions written there. The same holds for a value that
+only passed through a `MERGE`, `PARALLEL`, `HUMAN`, `ASSIGN`, `TRANSFORM`, `LIST` or
+`TEMPLATE` node, for a variable an `ASSIGN` node filled from one, and for `{{ input }}` of
+a nested workflow that was handed one. An `AGENT` node treats the output it is given the
+same way. Not sealed: the run's own input, what a model wrote, and a variable set by a
+handler you registered. Other nodes receive the value as it is.
+
 ### CLASSIFIER
 
 Routes the run to one of several branches. Every outgoing edge needs a
@@ -393,7 +417,8 @@ returning an empty list.
 
 The output is `{"status", "ok", "content_type", "body"}`; `body` is parsed JSON
 for JSON responses and text otherwise. A non-2xx status fails the node (so
-`retries` applies) unless `allow_error_status` is set.
+`retries` applies) unless `allow_error_status` is set. A `POST` or `PATCH` whose answer
+never came is not retried: see [One effect per node visit](#one-effect-per-node-visit).
 
 The URL is attacker-influenced, so the node uses the framework's [egress
 screening](../advanced/security.md): scheme and host checks, DNS resolution
@@ -445,8 +470,8 @@ resolved or sent: the reviewer reads the method, URL, query, headers (masked by
 name), body and the *name* of the credential it would be sent under (key
 `sends_as`), never its headers. The order is approval, then egress screening,
 then the credential's host check, then the request, so a call the screen refuses
-can still be asked about first. A `GET` passes the chokepoint as `read_only`
-(hooks, audit and rate limit see it) and is never held. See [Node types](#node-types).
+can still be asked about first. A `GET` is `read_only` and never held. Hooks, the
+rate limit and the audit trail see every call, whatever the variable says. See [Node types](#node-types).
 
 ### TEMPLATE, ASSIGN and ITERATION
 
@@ -463,7 +488,8 @@ can still be asked about first. A `GET` passes the chokepoint as `read_only`
   with the item as that run's input, and returns the list of outputs in item
   order. `concurrency` (1 to 16) runs items together; `max_items` (default 500,
   ceiling 10000) refuses longer lists; `on_error: continue` records
-  `{"error": …}` for a failed item instead of stopping. With `concurrency > 1`
+  `{"error": …}` for a failed item instead of stopping, except for a spent budget,
+  which ends the node. With `concurrency > 1`
   a failure cancels the items still running. In
   [durable mode](#durable-execution-checkpoint-replay) items run one at a time,
   each in its own child scope, so a resumed run replays the finished ones;
@@ -539,8 +565,8 @@ non-zero exit fails the node with the last 500 characters of stderr. Only
 With `WORKFLOWS_AUTONOMY_LEVEL` set the snippet first passes the approval gate
 (category `mutating`, or `external_side_effect` when the sandbox has network;
 see [Node types](#node-types)): at `supervised` the run pauses
-`awaiting_approval` and the reviewer reads the source and inputs. Unset, it
-runs as it always did.
+`awaiting_approval` and the reviewer reads the source and inputs. Unset, nobody
+is asked; hooks and the audit trail still see the run.
 
 ### Drafting a workflow from a description
 
@@ -607,9 +633,15 @@ print(result.duration_ms)   # Total time in milliseconds (property)
 ```
 
 `WorkflowResult` fields: `workflow_id`, `status`, `output` (last node's
-output), `error`, `node_results` (`Dict[str, NodeResult]`), `started_at`,
-`completed_at`, and the computed `duration_ms` property. Each `NodeResult`
-carries `node_id`, `status`, `output`, `error`, and `duration_ms`.
+output), `error`, `error_code`, `node_results` (`Dict[str, NodeResult]`), `started_at`,
+`completed_at`, and the computed `duration_ms` property. `error_code` says why a run that
+started failed: `budget_exceeded`, `provider_unavailable` or `run_failed`; the result of
+`WorkflowFlowHandler` carries it too. A pending approval, a run another executor took over
+and an administrator's stop are not results: `execute()` raises them. Each `NodeResult`
+carries `node_id`, `status`, `output`, `error`, and `duration_ms`. An `error` raised by a
+tool, an agent, a retriever or a node handler you registered is given by its type and HTTP
+status, because its text may quote an upstream; the log has it in full. What a built-in node
+says about its own configuration or data is kept.
 
 `WorkflowExecutor(services=…)` supplies the collaborators of the model and I/O
 nodes; each is optional and falls back to the framework default:
@@ -721,7 +753,7 @@ code it calls.
 | Feature                 | Description                                                          |
 | ----------------------- | -------------------------------------------------------------------- |
 | **Timeouts**            | Per-node `timeout` field (`asyncio.wait_for`); a timeout fails the node |
-| **Per-node retry**      | `retries` + `retry_backoff` fields: extra attempts with exponential backoff; timeouts are never retried |
+| **Per-node retry**      | `retries` + `retry_backoff` fields: extra attempts with exponential backoff; timeouts, calls with effects whose answer was lost, and a spent budget are never retried |
 | **Parallel + fan-in**   | `PARALLEL` nodes fan out to all outgoing edges, concurrently; branches halt at their convergence `MERGE` node, which then executes **once** with the list of branch outputs and the chain continues past it. Branches must converge on the same `MERGE` (or none). The first branch to fail cancels the others and the run waits for them to stop before it reports the failure. In [durable mode](#durable-execution-checkpoint-replay) branches run sequentially in edge order unless `ORCHESTRATOR_DURABLE_PARALLEL` is on ([details](#concurrent-durable-fan-out)) |
 | **Subgraphs**           | `SUBGRAPH` nodes run a nested `WorkflowDefinition` (own context and `max_steps` budget); the nested output becomes the node output and a failed nested run fails the node. In [durable mode](#durable-execution-checkpoint-replay) the nested workflow runs under the node visit's scope, so its finished inner nodes replay |
 | **Condition branching** | Safe AST-based expression evaluation (`baselith/core/workflows/conditions.py`); edges are chosen by their `condition_label` (`"true"`/`"false"`) |
@@ -756,6 +788,7 @@ Semantics to know:
   by node and occurrence (`v2:workflow:<node>:<hash>:<n>`), not by position,
   so a loop that visits a node twice records two steps and a resumed run
   matches them in visit order of that node alone.
+- **One effect per node visit.** See [below](#one-effect-per-node-visit).
 - **Work inside a node is durable too.** Each visit gets its own child scope
   of the run's checkpoint (`baselith/core/workflows/durable.py`; see
   [composite runners](orchestration.md#composite-runners-child-scopes-and-what-each-one-records)).
@@ -782,6 +815,24 @@ Semantics to know:
   branches run concurrently.
 
 Without a `checkpoint` argument, execution behavior is unchanged.
+
+#### One effect per node visit
+
+A `TOOL` node and an `HTTP` node that writes act on the outside world, and a run resumed
+after a crash used to send the request again. Their calls now go through the
+[tool ledger](orchestration.md#cross-process-tool-idempotency-idempotencypy), keyed by the
+node visit (`baselith/core/workflows/node_effects.py`):
+
+| The earlier attempt | What a resumed run, or `retries`, does |
+|---|---|
+| finished | replays its output |
+| reported an error (an HTTP error status, an exception of the tool) | makes the call again |
+| lost its answer (a time limit, a connection that broke, a stopped process, a response over `max_response_bytes`) | does not repeat it: the node fails with `ToolOutcomeUnknown`, and a person settles the call with [`baselith ledger`](../api/cli.md#ledger-settle-calls-with-no-known-outcome) |
+
+`GET`, `HEAD`, `OPTIONS`, `PUT` and `DELETE` are always safe to repeat; `POST` and `PATCH`
+are not. For a `TOOL` node, `config["category"] = "read_only"` says there is nothing to
+protect, and `config["idempotent"] = true` says that repeating the call is harmless.
+Without a checkpoint nothing is recorded, but a lost answer is still not retried.
 
 #### Concurrent durable fan-out
 

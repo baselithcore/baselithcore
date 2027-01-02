@@ -17,6 +17,7 @@ ambient tenant on top.
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from typing import Any
 
 from psycopg.rows import dict_row
@@ -46,7 +47,8 @@ FROM online_eval_results
 # (migration 013); the batch size is the final ``LIMIT %s``.
 _PURGE = (
     "DELETE FROM online_eval_results WHERE id IN ("
-    "SELECT id FROM online_eval_results WHERE created_at < %s LIMIT %s)"
+    "SELECT id FROM online_eval_results WHERE created_at < %s "
+    "AND NOT (tenant_id || chr(31) = ANY(%s)) LIMIT %s)"
 )
 
 
@@ -130,14 +132,14 @@ class PostgresOnlineEvalStore:
             rows = await cur.fetchall()
         return [_record(row) for row in rows]
 
-    async def purge_before(self, cutoff: float) -> int:
+    async def purge_before(self, cutoff: float, *, held: Sequence[str] = ()) -> int:
         """Delete results older than ``cutoff`` (unix seconds), in bounded batches.
 
         Each batch is its own short statement (``RETENTION_DELETE_BATCH_ROWS``),
         so a sweep over a large store neither holds one long transaction nor
-        outlives ``DB_STATEMENT_TIMEOUT_MS``.
+        outlives ``DB_STATEMENT_TIMEOUT_MS``. ``held``: see the protocol.
         """
         with system_tenant_scope():
             return await delete_in_batches(
-                _PURGE, (cutoff,), cursor_factory=get_async_cursor
+                _PURGE, (cutoff, list(held)), cursor_factory=get_async_cursor
             )

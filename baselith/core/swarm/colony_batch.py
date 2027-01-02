@@ -103,8 +103,13 @@ async def _execute(
     scope: Any | None,
     index: int,
 ) -> tuple[str, bool, Any]:
-    """Run (or replay) one allocated task; ``(task_id, ok, payload)``."""
-    from baselith.core.orchestration.limits import BudgetExceededError
+    """Run (or replay) one allocated task; ``(task_id, ok, payload)``.
+
+    A task that waits for a person hands its pause back as the payload: the
+    others finish their work before the batch pauses.
+    """
+    from baselith.core.orchestration.autonomy import ApprovalPendingError
+    from baselith.core.orchestration.run_failure import failure_text, steers_run
 
     async def _live() -> Any:
         if agent is None:
@@ -132,12 +137,17 @@ async def _execute(
             out = recorded["result"]
         colony.complete_task(task.id, success=True, result=out)
         return task.id, True, out
-    except (asyncio.CancelledError, BudgetExceededError):
+    except asyncio.CancelledError:
         colony.complete_task(task.id, success=False)
-        raise  # fatal → propagate to cancel the whole group
+        raise
     except Exception as exc:
         colony.complete_task(task.id, success=False)
-        return task.id, False, str(exc)
+        if isinstance(exc, ApprovalPendingError):
+            return task.id, False, exc
+        if steers_run(exc):
+            raise  # ends the run → propagate to cancel the whole group
+        logger.warning(f"Swarm task {task.id} failed: {exc}")
+        return task.id, False, failure_text(exc)
 
 
 async def _wrap(live: Any) -> dict[str, Any]:
@@ -149,7 +159,8 @@ async def run_batch(
     colony: Colony, tasks: list[Task], execute_fn: Any
 ) -> Colony.BatchResult:
     """Body of :meth:`Colony.execute_batch` (budget already bound)."""
-    from baselith.core.orchestration.limits import BudgetExceededError
+    from baselith.core.orchestration.autonomy import ApprovalPendingError
+    from baselith.core.orchestration.durable_fanout import restore_pause
     from baselith.core.swarm.colony import Colony
 
     result = Colony.BatchResult()
@@ -176,11 +187,12 @@ async def run_batch(
     # 2. Execute all allocated tasks concurrently under a TaskGroup so a fatal
     #    error deterministically cancels the siblings (structured
     #    concurrency), rather than leaving orphaned tasks running as
-    #    ``gather`` could. A per-request LoopBudget breach is fatal to the
-    #    whole batch: the sub-agents share the ambient budget, so once it is
-    #    exhausted no sibling can make progress.
+    #    ``gather`` could. What ends the run is fatal to the whole batch: a
+    #    spent budget is shared by every sub-agent, and a lost lease or an
+    #    administrator's stop holds for all of them.
     running: list[asyncio.Task[tuple[str, bool, Any]]] = []
-    budget_error: BudgetExceededError | None = None
+    fatal: Exception | None = None
+    pause: ApprovalPendingError | None = None
     try:
         async with asyncio.TaskGroup() as tg:
             running = [
@@ -197,23 +209,28 @@ async def run_batch(
                 )
                 for index, task, winner in allocations
             ]
-    except* BudgetExceededError as eg:
+    except* Exception as eg:  # silent-ok: raised below, after the harvest
         # Siblings were cancelled by the group; re-raise after harvesting the
         # tasks that already finished.
-        budget_error = eg.exceptions[0]  # type: ignore[assignment]
+        fatal = eg.exceptions[0]
 
     for tt, (_, task, _winner) in zip(running, allocations, strict=True):
         if tt.cancelled():
-            result.failed.setdefault(task.id, "cancelled: batch budget exceeded")
+            result.failed.setdefault(task.id, "cancelled: the batch was stopped")
             continue
         if tt.exception() is not None:
-            continue  # the fatal error is handled via budget_error
+            continue  # the fatal error is handled via ``fatal``
         task_id, ok, payload = tt.result()
         if ok:
             result.completed[task_id] = payload
+        elif isinstance(payload, ApprovalPendingError):
+            pause = pause or payload
         else:
             result.failed[task_id] = payload
 
-    if budget_error is not None:
-        raise budget_error
+    if fatal is not None:
+        raise fatal
+    if pause is not None:
+        await restore_pause(scope)
+        raise pause
     return result

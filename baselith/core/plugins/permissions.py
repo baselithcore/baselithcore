@@ -56,13 +56,20 @@ plugin says it needs.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Any
+from functools import lru_cache
+from typing import TYPE_CHECKING, Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+if TYPE_CHECKING:
+    from baselith.core.orchestration.run_policy import RunPolicy
 
 __all__ = [
     "PermissionMode",
     "PluginPermissions",
+    "PluginRuntime",
     "parse_permissions",
     "resolve_permission_mode",
 ]
@@ -92,9 +99,9 @@ def resolve_permission_mode(value: str | None = None) -> PermissionMode:
         value: Raw setting; ``None`` reads ``BASELITH_PLUGIN_PERMISSIONS``.
 
     Returns:
-        The selected mode. Anything unrecognised falls back to ``warn``: an
-        operator's typo must not silently disable the observation window, and
-        must not silently start denying traffic either.
+        The selected mode; unset or empty is ``warn``. Anything unrecognised
+        is ``enforce``, and is logged: whoever mistyped ``enforce`` meant to
+        refuse, and a typo must not leave that control off.
     """
     if value is None:
         import os
@@ -105,7 +112,26 @@ def resolve_permission_mode(value: str | None = None) -> PermissionMode:
         return PermissionMode.ENFORCE
     if normalized in {"off", "false", "0", "no", "none", "disabled"}:
         return PermissionMode.OFF
+    if normalized not in {"", PermissionMode.WARN.value}:
+        _report_unknown_mode(normalized)
+        return PermissionMode.ENFORCE
     return PermissionMode.WARN
+
+
+@lru_cache(maxsize=8)
+def _report_unknown_mode(value: str) -> None:
+    """Log a mode nobody defined, once per value: every guarded call asks."""
+    from baselith.core.observability.logging import get_logger
+
+    get_logger(__name__).error(
+        "plugin_permission_mode_unknown",
+        extra={
+            "setting": MODE_ENV_VAR,
+            "value": value,
+            "applied": PermissionMode.ENFORCE.value,
+            "expected": [mode.value for mode in PermissionMode],
+        },
+    )
 
 
 def _string_tuple(raw: Any, *, lower: bool = False) -> tuple[str, ...]:
@@ -219,3 +245,45 @@ def parse_permissions(raw: Any) -> PluginPermissions:
         filesystem=_string_tuple(raw.get("filesystem")),
         tool_hooks=_string_tuple(raw.get("tool_hooks")),
     )
+
+
+class PluginRuntime(BaseModel):
+    """A manifest's ``runtime:`` block: less than the deployment would allow.
+
+    Each field lowers one ceiling of the run policy while the plugin is at work.
+    There is none that raises one, and a value above the deployment's is ignored
+    with a warning (an error where the policy is strict).
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    max_iterations: int | None = Field(default=None, ge=1)
+    max_tool_calls: int | None = Field(default=None, ge=0)
+    budget_usd: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    max_tokens: int | None = Field(default=None, ge=1)
+    max_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    autonomy: Literal["supervised", "semi_autonomous", "fully_autonomous"] | None = None
+    allowed_tools: tuple[str, ...] | None = None
+    denied_tools: tuple[str, ...] = ()
+
+    def policy(self, plugin: str) -> RunPolicy:
+        """The block as a :class:`~baselith.core.orchestration.run_policy.RunPolicy`."""
+        from baselith.core.orchestration.autonomy import AutonomyLevel, AutonomyPolicy
+        from baselith.core.orchestration.run_policy import OPEN_LIMITS, RunPolicy
+
+        caps = self.model_dump(
+            include=set(vars(OPEN_LIMITS)), exclude_none=True, exclude_unset=True
+        )
+        return RunPolicy(
+            name=plugin,
+            limits=replace(OPEN_LIMITS, **caps),
+            autonomy=(
+                None
+                if self.autonomy is None
+                else AutonomyPolicy(level=AutonomyLevel[self.autonomy.upper()])
+            ),
+            allowed_tools=(
+                None if self.allowed_tools is None else frozenset(self.allowed_tools)
+            ),
+            denied_tools=frozenset(self.denied_tools),
+        )

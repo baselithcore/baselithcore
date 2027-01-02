@@ -101,10 +101,8 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 # human-readable mirror of the spec surface (and as the subject of the
 # `requirements_sync` gate), it is just no longer what the image installs.
 #
-# The extras are the capability groups the image bakes in. `mineru` is
-# deliberately absent (it conflicts with `huggingface`, see [tool.uv] conflicts
-# in pyproject.toml), and two more were removed once the built image was
-# actually inspected, because they could not work inside it:
+# The extras are the capability groups the image bakes in. Two were removed once
+# the built image was actually inspected, because they could not work inside it:
 #
 #   * `ocr` (pytesseract, pdf2image). Both are thin wrappers around SYSTEM
 #     binaries — `tesseract` and poppler's `pdftoppm` — and no stage here
@@ -395,6 +393,86 @@ if orphans:
     sys.exit(1)
 PY
 
+# --- Docling's models ---
+# The `document_sources` plugin reads PDFs with Docling. Its layout and table
+# models come from Hugging Face on first use and its OCR weights from another
+# host, written into site-packages; the image runs offline (HF_HUB_OFFLINE=1),
+# as a user that cannot write there, on a read-only root. So every PDF failed
+# in Docling and fell back to the plain-text reader: no tables, no headings,
+# and a scan gave no text at all. They are baked here, into the tree the
+# runtime stage copies, and DOCLING_ARTIFACTS_PATH points Docling at them.
+#
+# libgl1 and GLib: Docling's table model and RapidOCR import OpenCV, whose
+# wheel links both. The runtime stage installs them as well; this copy is for
+# the download and the check below.
+#
+# Skipped for ML_RUNTIME=remote: there is no torch for Docling to run on.
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    [ "${ML_RUNTIME}" = "remote" ] || { \
+        rm -f /etc/apt/apt.conf.d/docker-clean \
+        && apt-get update \
+        && apt-get install -y --no-install-recommends libgl1 libglib2.0-0t64; }
+
+RUN mkdir -p /build/models/docling && [ "${ML_RUNTIME}" = "remote" ] || python - <<'PY'
+import shutil, sys
+from pathlib import Path
+site = Path("/install") / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+sys.path.insert(0, site.as_posix())
+from docling.utils.model_downloader import download_models
+
+out = Path("/build/models/docling")
+# The code and picture-classifier models serve options the reader leaves off.
+download_models(
+    output_dir=out, progress=False, with_layout=True, with_tableformer=True,
+    with_code_formula=False, with_picture_classifier=False, with_rapidocr=True,
+)
+# Two copies nothing here loads, 303MB of 730: the layout model in ONNX form
+# (onnxruntime is not in the locked set) and the `fast` table model (the reader
+# keeps Docling's default, `accurate`).
+for unused in (
+    out / "docling-project--docling-layout-heron-onnx",
+    out / "docling-project--docling-models" / "model_artifacts" / "tableformer" / "fast",
+):
+    shutil.rmtree(unused, ignore_errors=True)
+need = ("docling-project--docling-layout*", "docling-project--docling-models", "RapidOcr")
+missing = [n for n in need if not any(p.is_dir() and any(p.rglob("*")) for p in out.glob(n))]
+if missing:
+    print(f"ERROR: Docling models not downloaded: {', '.join(missing)}", file=sys.stderr)
+    sys.exit(1)
+size = sum(f.stat().st_size for f in out.rglob("*") if f.is_file())
+print(f"[docker] cached Docling models: {size >> 20} MB in {out}")
+PY
+
+# The same pipeline options as the plugin's reader, with the network cut and an
+# empty cache, on a scanned page: it loads the layout model, the table model and
+# the OCR weights, so one that was not baked fails the build here and not the
+# first document of a deployment, where the fallback would hide it.
+RUN --network=none [ "${ML_RUNTIME}" = "remote" ] || \
+    HOME=/tmp/docling-smoke HF_HOME=/tmp/docling-smoke/hf HF_HUB_OFFLINE=1 \
+    DOCLING_ARTIFACTS_PATH=/build/models/docling python - <<'PY'
+import sys
+from pathlib import Path
+site = Path("/install") / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+sys.path.insert(0, site.as_posix())
+from docling.datamodel.base_models import InputFormat
+from docling.datamodel.pipeline_options import PdfPipelineOptions
+from docling.document_converter import DocumentConverter, PdfFormatOption
+from PIL import Image, ImageDraw, ImageFont
+
+page = Image.new("RGB", (1000, 260), "white")
+ImageDraw.Draw(page).text((40, 90), "INVOICE 01234567897", fill="black", font=ImageFont.load_default(size=56))
+pdf = Path("/tmp/docling-smoke.pdf")
+page.save(pdf, "PDF")
+options = PdfPipelineOptions(do_ocr=True, do_table_structure=True)
+converter = DocumentConverter(format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=options)})
+text = converter.convert(pdf).document.export_to_markdown()
+if "01234567897" not in text.replace(" ", ""):
+    print(f"ERROR: the baked Docling models did not read the page offline: {text!r}", file=sys.stderr)
+    sys.exit(1)
+print("[docker] Docling reads a scanned page offline with the baked models")
+PY
+
 # ============================================================
 # Stage 2: the project's own distribution
 # ============================================================
@@ -475,6 +553,10 @@ ENV PYTHONUNBUFFERED=1 \
     # production, and an outbound call the egress policy has to allow. The
     # chart's TEI pods download their own models and are not affected.
     HF_HUB_OFFLINE=1 \
+    # Docling's layout, table and OCR models, baked in the deps stage. Without
+    # it Docling asks the Hub, which the line above forbids, and tries to write
+    # its OCR weights into site-packages.
+    DOCLING_ARTIFACTS_PATH=/app/models/docling \
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
     # Thread caps. torch and OpenBLAS size their pools from the number of CPUs
     # they can see, which is the HOST's count — not the container's CPU limit.
@@ -521,6 +603,19 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     fi
 # The model cache IS written at runtime (HF_HOME=/app/models), so it is owned.
 COPY --from=deps --chown=appuser:appuser /build/models /app/models
+
+# --- OpenCV's shared libraries ---
+# Docling's table model and RapidOCR import OpenCV, whose wheel links libGL and
+# GLib even though nothing here has a display. In their own step and not in the
+# browser's list below, because PDFs need them under BROWSER_RUNTIME=none too.
+# An ARG ends with its stage, so ML_RUNTIME is declared again, same default.
+ARG ML_RUNTIME="local"
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    [ "${ML_RUNTIME}" = "remote" ] || { \
+        rm -f /etc/apt/apt.conf.d/docker-clean \
+        && apt-get update \
+        && apt-get install -y --no-install-recommends libgl1 libglib2.0-0t64; }
 
 # --- Playwright's Chromium ---
 # Above the source COPYs on purpose: this installs Chromium plus its apt
@@ -622,7 +717,7 @@ COPY --from=app /install-app /install-app
 # configs/plugins.yaml on every plugin enable/disable, and a plugin may persist
 # state under its own directory.
 COPY --chown=appuser:appuser backend.py ./
-# Alembic config for the pre-deploy Job's `alembic upgrade head`. The scripts
+# Alembic config for the bare `alembic` CLI (`alembic downgrade`). The scripts
 # themselves live in baselith/core/db/migrations (copied with baselith/ below); alembic.ini
 # points there relative to itself, and the in-app ensure_schema() and
 # `baselith db migrate` locate them through the package, not the cwd.
@@ -641,8 +736,8 @@ COPY --chown=appuser:appuser configs/ configs/
 #
 # Nothing the image runs needs any of it. The API entrypoint is
 # `uvicorn backend:app`, the worker is `baselith queue worker` (a console
-# script from /install-app), and the migration Job runs `alembic upgrade head`
-# against alembic.ini + baselith/core/db/migrations/, both copied above. Verified by grepping
+# script from /install-app), and the migration Job runs `baselith db migrate`
+# against baselith/core/db/migrations/, copied above. Verified by grepping
 # baselith/core/, backend.py, the compose files and every Helm template for a reference
 # to scripts/ — the only one was this COPY.
 #

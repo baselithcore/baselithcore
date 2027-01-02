@@ -29,6 +29,7 @@ from typing import Any
 
 from baselith.core.observability.logging import get_logger
 
+from ._logs import host_failure
 from .policy import build_sandbox_runtime_kwargs
 
 logger = get_logger(__name__)
@@ -427,7 +428,7 @@ class SandboxPool:
             pooled.is_healthy = False
             return {
                 "stdout": "",
-                "stderr": str(e),
+                "stderr": host_failure(e),
                 "exit_code": 1,
                 "execution_time": time.time() - start_time,
             }

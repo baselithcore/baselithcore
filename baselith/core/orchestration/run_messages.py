@@ -8,8 +8,8 @@ twin of the one a cancel makes (:mod:`baselith.core.orchestration.run_cancel`):
 The run is …                              What happens
 ========================================  ====================================
 unknown, or started by someone else       :class:`RunNotFoundError`
-``completed`` / ``failed``, or being      :class:`RunFinishedError`
-cancelled
+``completed`` / ``failed``, being         :class:`RunFinishedError`
+cancelled, or a fork nobody started
 ``running``, registered in this process   its executor stores the message
 ``running``, on another replica           sent over the Redis bridge, then
                                           looked for on the checkpoint;

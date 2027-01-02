@@ -42,6 +42,9 @@ import uuid
 import requests
 from locust import HttpUser, between, events, task
 
+# Locust puts the directory of its locustfile on sys.path.
+from outcome import chat_failure, frame_failure
+
 _API_KEY = os.getenv("BASELITH_API_KEY", "")
 _API_PREFIX = os.getenv("BASELITH_API_PREFIX", "/v1")
 # `/chat` needs a reachable LLM provider. Where there is none — the scheduled CI
@@ -53,10 +56,6 @@ _SKIP_CHAT = os.getenv("BASELITH_PERF_SKIP_CHAT", "").strip().lower() in {
     "true",
     "yes",
 }
-
-# A turn whose retrieval failed is still a 200: the API answers with this text.
-# Counted as a success, a run in which no chat ever reached the model looks fast.
-_ERROR_ANSWER = "An error occurred"
 
 
 class BaselithUser(HttpUser):
@@ -92,8 +91,10 @@ class BaselithUser(HttpUser):
             name="POST /chat",
         ) as response:
             # Any other status keeps Locust's own verdict.
-            if response.status_code == 200 and _ERROR_ANSWER in response.text:
-                response.failure("the answer is an error message")
+            if response.status_code == 200:
+                failure = chat_failure(response.text)
+                if failure:
+                    response.failure(failure)
 
     @task(5)
     def chat_stream(self) -> None:
@@ -103,7 +104,7 @@ class BaselithUser(HttpUser):
         started = time.perf_counter()
         ttft_ms: float | None = None
         finished = False
-        failed_answer = False
+        failure: str | None = None
         with self.client.post(
             f"{_API_PREFIX}/chat/stream",
             json={
@@ -118,7 +119,7 @@ class BaselithUser(HttpUser):
             try:
                 for raw in response.iter_lines():
                     line = raw.decode("utf-8", "replace") if raw else ""
-                    failed_answer = failed_answer or _ERROR_ANSWER in line
+                    failure = failure or frame_failure(line)
                     if "[DONE]" in line:
                         finished = True
                     elif ttft_ms is None and line.startswith("data:"):
@@ -131,10 +132,13 @@ class BaselithUser(HttpUser):
             response.request_meta["response_time"] = (
                 time.perf_counter() - started
             ) * 1000
-            if failed_answer:
-                response.failure("the answer is an error message")
+            if response.status_code != 200:
+                response.failure(f"HTTP {response.status_code}")
                 return
-            if response.status_code == 200 and ttft_ms is not None and finished:
+            if failure:
+                response.failure(failure)
+                return
+            if ttft_ms is not None and finished:
                 response.success()
             else:
                 response.failure("stream ended without a data frame and [DONE]")

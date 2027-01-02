@@ -5,6 +5,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from baselith.core.services.indexing.state import IndexedDocument
+
 
 @pytest.mark.asyncio
 async def test_redis_state_management(indexing_service):
@@ -30,20 +32,34 @@ async def test_redis_state_management(indexing_service):
         args, _ = mock_redis.set.call_args
         saved_state = json.loads(args[1])
         assert "doc_old" in saved_state
+        # The tenant's own keyspace, where erasing the tenant finds it.
+        assert args[0].split(":")[1] == "default"
+        assert args[0].endswith(":test-collection")
 
 
 @pytest.mark.asyncio
-async def test_load_state_error(indexing_service):
+async def test_an_unreadable_registry_is_not_an_empty_one(indexing_service):
     mock_redis = AsyncMock()
     mock_redis.get = AsyncMock(side_effect=Exception("Redis down"))
 
-    # Reset state to ensure load is called
-    indexing_service._state_loaded = False
     with patch.object(
         indexing_service._store, "_get_redis_client", return_value=mock_redis
     ):
+        state = await indexing_service._store.load_state(indexing_service._scope())
         await indexing_service._load_state()  # Should not raise
-        assert indexing_service._state_loaded is True
+    assert state is None
+
+
+@pytest.mark.asyncio
+async def test_the_registry_of_an_earlier_release_is_dropped(indexing_service):
+    mock_redis = AsyncMock()
+    mock_redis.get = AsyncMock(return_value=None)
+
+    with patch.object(
+        indexing_service._store, "_get_redis_client", return_value=mock_redis
+    ):
+        await indexing_service._load_state()
+    mock_redis.delete.assert_awaited_once_with("baselith:indexing:state")
 
 
 @pytest.mark.asyncio
@@ -80,18 +96,11 @@ async def test_close_redis_error(indexing_service):
 
 
 @pytest.mark.asyncio
-async def test_load_state_already_loaded(indexing_service):
-    indexing_service._state_loaded = True
-    # Hits line 449
-    await indexing_service._load_state()
-
-
-@pytest.mark.asyncio
-async def test_load_state_no_redis(indexing_service):
-    indexing_service._state_loaded = False
+async def test_load_state_no_redis_keeps_what_this_process_knows(indexing_service):
+    indexing_service._indexed_items["doc"] = IndexedDocument(fingerprint="fp")
     with patch.object(indexing_service._store, "_get_redis_client", return_value=None):
         await indexing_service._load_state()
-        assert indexing_service._state_loaded is True
+    assert set(indexing_service.indexed_documents) == {"doc"}
 
 
 @pytest.mark.asyncio

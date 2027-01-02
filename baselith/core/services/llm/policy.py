@@ -13,7 +13,8 @@ Resolution is identity-derived and safe by construction:
   bound only at framework chokepoints (plugin-context middleware, orchestrator
   dispatch) — never self-declared by the plugin.
 * The resolver must be cheap and total (cached, never raising); any failure or
-  invalid value degrades to "no policy", i.e. the deployment-default provider.
+  invalid value degrades to "no policy", i.e. the deployment-default provider,
+  unless the last answer it gave for that plugin was a strict pin.
 * Credentials are **not** part of a policy. A policy names a provider/model;
   the provider's key always comes from central configuration
   (:class:`baselith.core.config.services.LLMConfig`), so secrets never live in the
@@ -56,10 +57,15 @@ class PluginLLMPolicy:
         model: Model id to pin. When set it wins over the plugin's own
             per-call ``model=`` overrides — a pin is governance, not a hint.
             ``None`` keeps the provider's configured default model.
+        strict: Refuse the call when the pin cannot be served, instead of using
+            the deployment default, and never fail over to another provider.
+            For a pin that says where data may go. Off by default: a pin is
+            normally a preference that must not cost availability.
     """
 
     provider: str | None = None
     model: str | None = None
+    strict: bool = False
 
     def is_empty(self) -> bool:
         """True when the policy pins nothing (equivalent to no policy)."""
@@ -72,6 +78,11 @@ class PluginLLMPolicy:
 # signature are still supported (see ``_call_resolver``).
 _PluginLLMPolicyResolver = Callable[[str, "str | None"], "PluginLLMPolicy | None"]
 _plugin_llm_policy_resolver: _PluginLLMPolicyResolver | None = None
+
+#: The strict pins the resolver last answered, by plugin and scope: what is left
+#: to go by when it raises. Of this process only, and only once it has answered;
+#: before that a strict pin cannot be told from no pin.
+_strict_pins: dict[tuple[str, str | None], PluginLLMPolicy] = {}
 
 
 def set_plugin_llm_policy_resolver(
@@ -89,6 +100,8 @@ def set_plugin_llm_policy_resolver(
     """
     global _plugin_llm_policy_resolver
     _plugin_llm_policy_resolver = resolver
+    if resolver is None:
+        _strict_pins.clear()
 
 
 def _call_resolver(
@@ -96,35 +109,55 @@ def _call_resolver(
 ) -> PluginLLMPolicy | None:
     """Invoke the resolver, tolerating the legacy single-arg signature.
 
-    Never raises: any resolver error degrades to ``None`` (deployment default).
+    A resolver error degrades to ``None`` (deployment default): a glitch there
+    must not take down plugins nobody restricted.
+
+    Raises:
+        PinnedProviderUnavailableError: It failed, and its last answer for this
+            plugin was a strict pin. Where the data may go now is not known.
     """
     try:
-        return resolver(plugin_name, scope)
-    except TypeError:
-        # Back-compat: a resolver registered with the old ``(plugin_name,)``
-        # signature — call it without the scope (it pins every scope alike).
         try:
-            return resolver(plugin_name)  # type: ignore[call-arg]
-        except Exception:
-            logger.debug(
-                "llm_policy_resolver_failed",
-                extra={"plugin": plugin_name},
-                exc_info=True,
-            )
-            return None
-    except Exception:
-        logger.debug(
-            "llm_policy_resolver_failed", extra={"plugin": plugin_name}, exc_info=True
+            policy = resolver(plugin_name, scope)
+        except TypeError:
+            # Back-compat: a resolver registered with the old ``(plugin_name,)``
+            # signature — call it without the scope (it pins every scope alike).
+            policy = resolver(plugin_name)  # type: ignore[call-arg]
+    except Exception as exc:
+        strict = _strict_pins.get((plugin_name, scope))
+        logger.error(
+            "llm_policy_resolver_failed",
+            extra={"plugin": plugin_name, "refused": strict is not None},
+            exc_info=True,
         )
-        return None
+        if strict is None:
+            return None
+        from baselith.core.services.llm.exceptions import (
+            PinnedProviderUnavailableError,
+        )
+
+        raise PinnedProviderUnavailableError(
+            "This plugin has a strict LLM provider pin and its policy cannot be read"
+        ) from exc
+    if policy is not None and policy.strict and not policy.is_empty():
+        _strict_pins[(plugin_name, scope)] = policy
+    else:
+        _strict_pins.pop((plugin_name, scope), None)
+    return policy
 
 
 def _validate(
     policy: PluginLLMPolicy | None, plugin_name: str
 ) -> PluginLLMPolicy | None:
-    """Drop empty policies and those naming an unsupported provider."""
+    """Drop empty policies and those naming an unsupported provider.
+
+    A strict one is kept whatever it names: dropped, it would read as "not
+    pinned" and the call would go to the default provider.
+    """
     if policy is None or policy.is_empty():
         return None
+    if policy.strict:
+        return policy
     if policy.provider is not None and policy.provider not in SUPPORTED_PROVIDERS:
         logger.warning(
             "Ignoring LLM policy for plugin %r: unsupported provider %r",
@@ -145,8 +178,12 @@ def resolve_plugin_llm_policy(
     (``scope=None``); only then to the deployment default. Degrades to ``None``
     whenever no resolver is registered, the resolver raises, or the policy is
     empty/invalid — a policy-store outage or a bad row can never break LLM
-    availability. A policy naming an unsupported provider is dropped entirely
-    (its ``model`` alone could belong to that provider).
+    availability, except for a plugin last known to be pinned strictly. A policy
+    naming an unsupported provider is dropped entirely (its ``model`` alone could
+    belong to that provider).
+
+    Raises:
+        PinnedProviderUnavailableError: See :func:`_call_resolver`.
     """
     resolver = _plugin_llm_policy_resolver
     if resolver is None:
@@ -162,8 +199,8 @@ def resolve_plugin_llm_policy(
 # --------------------------------------------------------------------------- #
 #
 # The resolver is installed by an admin plugin at activation, which happens in
-# the API process. A queue worker loads no plugins, so `resolve_active_llm_policy`
-# there always answers "no policy" — a plugin's pinned provider applied to its
+# the API process. Most queue jobs start no plugin, so `resolve_active_llm_policy`
+# there answers "no policy" — a plugin's pinned provider applied to its
 # HTTP calls while its background work silently kept using the deployment
 # default. Same plugin, two different models, and nothing on screen to say so.
 #
@@ -201,6 +238,8 @@ def policy_as_meta(policy: PluginLLMPolicy | None) -> dict[str, str] | None:
         meta["provider"] = policy.provider
     if policy.model:
         meta["model"] = policy.model
+    if policy.strict:
+        meta["strict"] = "true"
     return meta
 
 
@@ -213,6 +252,7 @@ def policy_from_meta(meta: Mapping[str, object] | None) -> PluginLLMPolicy | Non
     policy = PluginLLMPolicy(
         provider=provider if isinstance(provider, str) and provider else None,
         model=model if isinstance(model, str) and model else None,
+        strict=meta.get("strict") == "true",
     )
     return _validate(policy, "<job>")
 
@@ -232,11 +272,28 @@ def resolve_active_llm_policy() -> PluginLLMPolicy | None:
     return resolve_plugin_llm_policy(plugin)
 
 
+def job_llm_policy() -> PluginLLMPolicy | None:
+    """The policy a job queued from this context has to carry.
+
+    With the resolver down it is the strict pin last known for the plugin: a job
+    that carried none would run on the default provider.
+    """
+    from baselith.core.context import get_current_plugin
+    from baselith.core.services.llm.exceptions import PinnedProviderUnavailableError
+
+    try:
+        policy = resolve_active_llm_policy()
+    except PinnedProviderUnavailableError:
+        policy = _strict_pins.get((get_current_plugin() or "", None))
+    return policy or get_bound_llm_policy()
+
+
 __all__ = [
     "SUPPORTED_PROVIDERS",
     "PluginLLMPolicy",
     "bind_llm_policy",
     "get_bound_llm_policy",
+    "job_llm_policy",
     "policy_as_meta",
     "policy_from_meta",
     "reset_llm_policy",

@@ -18,6 +18,7 @@ import asyncio
 from typing import TYPE_CHECKING, Any
 
 from baselith.core.observability.logging import get_logger
+from baselith.core.resilience.dependency_timeout import restart_dependency_timeout
 from baselith.core.services.llm.exceptions import LLMProviderError, describe_exception
 from baselith.core.services.llm.providers._anthropic_response import require_complete
 from baselith.core.services.llm.stop_reasons import (
@@ -62,6 +63,8 @@ async def _whole_message(api: Any, request: dict[str, Any], ceiling: float) -> A
     """
     try:
         async with asyncio.timeout(ceiling) as limit, api.stream(**request) as stream:
+            async for _event in stream:
+                restart_dependency_timeout()
             return require_complete(await stream.get_final_message())
     except TimeoutError:
         if not limit.expired():

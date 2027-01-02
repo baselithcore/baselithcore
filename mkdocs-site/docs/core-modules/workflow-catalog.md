@@ -216,7 +216,9 @@ workflow service — never to the chat orchestrator. Finished nodes replay from
 the checkpoint. The sweep fails the run, with the reason on the checkpoint,
 when its workflow left the catalog or when `WORKFLOWS_ENABLED` is off in the
 process that sweeps; it leaves the run for the next sweep while the workflow
-service is still starting or every run slot is taken. See
+service is still starting or every run slot is taken. A run that the sweep resumed
+three times without completing a node (`ORCHESTRATOR_RECOVERY_MAX_RESUME_ATTEMPTS`) is
+failed with `resume_attempts_exhausted`; resuming it through the API is not counted. See
 [Orchestration › Crash recovery](orchestration.md#crash-recovery-orchestrator_checkpoint_resume_on_startup).
 
 ## Run budget

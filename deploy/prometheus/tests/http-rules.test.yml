@@ -1,0 +1,373 @@
+# promtool unit tests of the HTTP alerts, on the traffic a ratio gets wrong: none,
+# little, and a lot. They cover the compose rules and the Helm chart's together,
+# so the same traffic must raise both.
+#
+# `helm-rules.yml` is the chart's rule object, rendered; it is not committed.
+# `tests/unit/test_prometheus_rules.py` renders it and runs this file when
+# `promtool` is installed. By hand, from the repository root:
+#
+#   work=$(mktemp -d) && cp -R deploy/prometheus/. "$work"
+#   helm template release deploy/helm/baselithcore --set prometheusRule.enabled=true \
+#     -s templates/prometheusrule.yaml | python -c 'import sys, yaml; \
+#     print(yaml.safe_dump(yaml.safe_load(sys.stdin)["spec"]))' > "$work/tests/helm-rules.yml"
+#   chmod -R a+rX "$work"  # the image does not run as root
+#   docker run --rm -v "$work:/rules:ro" --entrypoint promtool prom/prometheus:v3.5.5 \
+#     test rules /rules/tests/http-rules.test.yml
+#
+# Every check names all the alerts firing at that moment; an empty list is silence.
+rule_files:
+  - ../alert-rules.yml
+  - ../slo-rules.yml
+  - helm-rules.yml
+
+evaluation_interval: 30s
+
+tests:
+  - name: no traffic
+    interval: 30s
+    input_series:
+      - series: 'http_requests_total{namespace="default",job="baselith-core",method="GET",route="/chat",status="200"}'
+        values: '7x840'
+      - series: 'http_request_duration_seconds_count{namespace="default",job="baselith-core",method="GET",route="/chat"}'
+        values: '7x840'
+      - series: 'http_request_duration_seconds_bucket{namespace="default",job="baselith-core",method="GET",route="/chat",le="1.0"}'
+        values: '7x840'
+      - series: 'http_request_duration_seconds_bucket{namespace="default",job="baselith-core",method="GET",route="/chat",le="10.0"}'
+        values: '7x840'
+      - series: 'http_request_duration_seconds_bucket{namespace="default",job="baselith-core",method="GET",route="/chat",le="+Inf"}'
+        values: '7x840'
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 10m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 2h
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 7h
+        exp_samples: []
+
+  - name: 0.1 requests/s, all fast
+    interval: 30s
+    input_series:
+      - series: 'http_requests_total{namespace="default",job="baselith-core",method="GET",route="/chat",status="200"}'
+        values: '0+3x840'
+      - series: 'http_request_duration_seconds_count{namespace="default",job="baselith-core",method="GET",route="/chat"}'
+        values: '0+3x840'
+      - series: 'http_request_duration_seconds_bucket{namespace="default",job="baselith-core",method="GET",route="/chat",le="1.0"}'
+        values: '0+3x840'
+      - series: 'http_request_duration_seconds_bucket{namespace="default",job="baselith-core",method="GET",route="/chat",le="10.0"}'
+        values: '0+3x840'
+      - series: 'http_request_duration_seconds_bucket{namespace="default",job="baselith-core",method="GET",route="/chat",le="+Inf"}'
+        values: '0+3x840'
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 10m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 2h
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 7h
+        exp_samples: []
+
+  - name: 0.1 requests/s, all fast, and a single 5xx at 2h
+    interval: 30s
+    input_series:
+      - series: 'http_requests_total{namespace="default",job="baselith-core",method="GET",route="/chat",status="200"}'
+        values: '0+3x239 717+3x240'
+      - series: 'http_requests_total{namespace="default",job="baselith-core",method="GET",route="/chat",status="500"}'
+        values: '0x239 1x240'
+      - series: 'http_request_duration_seconds_count{namespace="default",job="baselith-core",method="GET",route="/chat"}'
+        values: '0+3x480'
+      - series: 'http_request_duration_seconds_bucket{namespace="default",job="baselith-core",method="GET",route="/chat",le="1.0"}'
+        values: '0+3x480'
+      - series: 'http_request_duration_seconds_bucket{namespace="default",job="baselith-core",method="GET",route="/chat",le="10.0"}'
+        values: '0+3x480'
+      - series: 'http_request_duration_seconds_bucket{namespace="default",job="baselith-core",method="GET",route="/chat",le="+Inf"}'
+        values: '0+3x480'
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 121m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 123m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 125m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 130m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 140m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 3h
+        exp_samples: []
+
+  # The 5xx is every request of the last minutes, and still one request.
+  - name: one request every 15 minutes and a single 5xx at 2h
+    interval: 30s
+    input_series:
+      - series: 'http_requests_total{namespace="default",job="baselith-core",method="GET",route="/chat",status="200"}'
+        values: '0x29 1x29 2x29 3x29 4x29 5x29 6x29 7x29 7x29 8x29 9x29 10x29 11x29'
+      - series: 'http_requests_total{namespace="default",job="baselith-core",method="GET",route="/chat",status="500"}'
+        values: '0x239 1x149'
+      - series: 'http_request_duration_seconds_count{namespace="default",job="baselith-core",method="GET",route="/chat"}'
+        values: '0x29 1x29 2x29 3x29 4x29 5x29 6x29 7x29 8x29 9x29 10x29 11x29 12x29'
+      - series: 'http_request_duration_seconds_bucket{namespace="default",job="baselith-core",method="GET",route="/chat",le="1.0"}'
+        values: '0x29 1x29 2x29 3x29 4x29 5x29 6x29 7x29 8x29 9x29 10x29 11x29 12x29'
+      - series: 'http_request_duration_seconds_bucket{namespace="default",job="baselith-core",method="GET",route="/chat",le="10.0"}'
+        values: '0x29 1x29 2x29 3x29 4x29 5x29 6x29 7x29 8x29 9x29 10x29 11x29 12x29'
+      - series: 'http_request_duration_seconds_bucket{namespace="default",job="baselith-core",method="GET",route="/chat",le="+Inf"}'
+        values: '0x29 1x29 2x29 3x29 4x29 5x29 6x29 7x29 8x29 9x29 10x29 11x29 12x29'
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 121m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 123m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 125m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 130m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 140m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 3h
+        exp_samples: []
+
+  - name: 0.13 requests/s, a quarter of them 5xx
+    interval: 30s
+    input_series:
+      - series: 'http_requests_total{namespace="default",job="baselith-core",method="GET",route="/chat",status="200"}'
+        values: '0+3x840'
+      - series: 'http_requests_total{namespace="default",job="baselith-core",method="GET",route="/chat",status="500"}'
+        values: '0+1x840'
+      - series: 'http_request_duration_seconds_count{namespace="default",job="baselith-core",method="GET",route="/chat"}'
+        values: '0+4x840'
+      - series: 'http_request_duration_seconds_bucket{namespace="default",job="baselith-core",method="GET",route="/chat",le="1.0"}'
+        values: '0+4x840'
+      - series: 'http_request_duration_seconds_bucket{namespace="default",job="baselith-core",method="GET",route="/chat",le="10.0"}'
+        values: '0+4x840'
+      - series: 'http_request_duration_seconds_bucket{namespace="default",job="baselith-core",method="GET",route="/chat",le="+Inf"}'
+        values: '0+4x840'
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 2h
+        exp_samples:
+          - labels: '{alertname="BaselithcoreHttpErrorRatio"}'
+            value: 1
+          - labels: '{alertname="ErrorBudgetBurnFast"}'
+            value: 1
+          - labels: '{alertname="ErrorBudgetBurnSlow"}'
+            value: 1
+          - labels: '{alertname="HighErrorRate"}'
+            value: 1
+
+  # The first 5xx is the birth of its series, which `increase` cannot count.
+  - name: one request a minute, every one a 5xx from 1h on
+    interval: 1m
+    input_series:
+      - series: 'http_requests_total{namespace="default",job="baselith-core",method="GET",route="/chat",status="200"}'
+        values: '0+1x59 59x60'
+      - series: 'http_requests_total{namespace="default",job="baselith-core",method="GET",route="/chat",status="500"}'
+        values: '_x60 1+1x60'
+      - series: 'http_request_duration_seconds_count{namespace="default",job="baselith-core",method="GET",route="/chat"}'
+        values: '0+1x120'
+      - series: 'http_request_duration_seconds_bucket{namespace="default",job="baselith-core",method="GET",route="/chat",le="1.0"}'
+        values: '0+1x120'
+      - series: 'http_request_duration_seconds_bucket{namespace="default",job="baselith-core",method="GET",route="/chat",le="10.0"}'
+        values: '0+1x120'
+      - series: 'http_request_duration_seconds_bucket{namespace="default",job="baselith-core",method="GET",route="/chat",le="+Inf"}'
+        values: '0+1x120'
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 59m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 68m
+        exp_samples:
+          - labels: '{alertname="HighErrorRate"}'
+            value: 1
+          - labels: '{alertname="ErrorBudgetBurnFast"}'
+            value: 1
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 90m
+        exp_samples:
+          - labels: '{alertname="BaselithcoreHttpErrorRatio"}'
+            value: 1
+          - labels: '{alertname="ErrorBudgetBurnFast"}'
+            value: 1
+          - labels: '{alertname="ErrorBudgetBurnSlow"}'
+            value: 1
+          - labels: '{alertname="HighErrorRate"}'
+            value: 1
+
+  # Too few for the 5m window of HighErrorRate; the longer windows see it.
+  - name: one request every 3 minutes, every one a 5xx from 1h on
+    interval: 30s
+    input_series:
+      - series: 'http_requests_total{namespace="default",job="baselith-core",method="GET",route="/chat",status="200"}'
+        values: '0x5 1x5 2x5 3x5 4x5 5x5 6x5 7x5 8x5 9x5 10x5 11x5 12x5 13x5 14x5 15x5 16x5 17x5 18x5 19x5 19x119'
+      - series: 'http_requests_total{namespace="default",job="baselith-core",method="GET",route="/chat",status="500"}'
+        values: '_x120 1x5 2x5 3x5 4x5 5x5 6x5 7x5 8x5 9x5 10x5 11x5 12x5 13x5 14x5 15x5 16x5 17x5 18x5 19x5 20x5'
+      - series: 'http_request_duration_seconds_count{namespace="default",job="baselith-core",method="GET",route="/chat"}'
+        values: '0x5 1x5 2x5 3x5 4x5 5x5 6x5 7x5 8x5 9x5 10x5 11x5 12x5 13x5 14x5 15x5 16x5 17x5 18x5 19x5 20x5 21x5 22x5 23x5 24x5 25x5 26x5 27x5 28x5 29x5 30x5 31x5 32x5 33x5 34x5 35x5 36x5 37x5 38x5 39x5'
+      - series: 'http_request_duration_seconds_bucket{namespace="default",job="baselith-core",method="GET",route="/chat",le="1.0"}'
+        values: '0x5 1x5 2x5 3x5 4x5 5x5 6x5 7x5 8x5 9x5 10x5 11x5 12x5 13x5 14x5 15x5 16x5 17x5 18x5 19x5 20x5 21x5 22x5 23x5 24x5 25x5 26x5 27x5 28x5 29x5 30x5 31x5 32x5 33x5 34x5 35x5 36x5 37x5 38x5 39x5'
+      - series: 'http_request_duration_seconds_bucket{namespace="default",job="baselith-core",method="GET",route="/chat",le="10.0"}'
+        values: '0x5 1x5 2x5 3x5 4x5 5x5 6x5 7x5 8x5 9x5 10x5 11x5 12x5 13x5 14x5 15x5 16x5 17x5 18x5 19x5 20x5 21x5 22x5 23x5 24x5 25x5 26x5 27x5 28x5 29x5 30x5 31x5 32x5 33x5 34x5 35x5 36x5 37x5 38x5 39x5'
+      - series: 'http_request_duration_seconds_bucket{namespace="default",job="baselith-core",method="GET",route="/chat",le="+Inf"}'
+        values: '0x5 1x5 2x5 3x5 4x5 5x5 6x5 7x5 8x5 9x5 10x5 11x5 12x5 13x5 14x5 15x5 16x5 17x5 18x5 19x5 20x5 21x5 22x5 23x5 24x5 25x5 26x5 27x5 28x5 29x5 30x5 31x5 32x5 33x5 34x5 35x5 36x5 37x5 38x5 39x5'
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 59m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 90m
+        exp_samples:
+          - labels: '{alertname="BaselithcoreHttpErrorRatio"}'
+            value: 1
+          - labels: '{alertname="ErrorBudgetBurnFast"}'
+            value: 1
+          - labels: '{alertname="ErrorBudgetBurnSlow"}'
+            value: 1
+
+  - name: 100 requests/s, 0.03% of them 5xx
+    interval: 30s
+    input_series:
+      - series: 'http_requests_total{namespace="default",job="baselith-core",method="GET",route="/chat",status="200"}'
+        values: '0+2999x840'
+      - series: 'http_requests_total{namespace="default",job="baselith-core",method="GET",route="/chat",status="500"}'
+        values: '0+1x840'
+      - series: 'http_request_duration_seconds_count{namespace="default",job="baselith-core",method="GET",route="/chat"}'
+        values: '0+3000x840'
+      - series: 'http_request_duration_seconds_bucket{namespace="default",job="baselith-core",method="GET",route="/chat",le="1.0"}'
+        values: '0+3000x840'
+      - series: 'http_request_duration_seconds_bucket{namespace="default",job="baselith-core",method="GET",route="/chat",le="10.0"}'
+        values: '0+3000x840'
+      - series: 'http_request_duration_seconds_bucket{namespace="default",job="baselith-core",method="GET",route="/chat",le="+Inf"}'
+        values: '0+3000x840'
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 10m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 2h
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 7h
+        exp_samples: []
+
+  - name: 100 requests/s, 10% of them 5xx from 2h on
+    interval: 30s
+    input_series:
+      - series: 'http_requests_total{namespace="default",job="baselith-core",method="GET",route="/chat",status="200"}'
+        values: '0+3000x239 717000+2700x240'
+      - series: 'http_requests_total{namespace="default",job="baselith-core",method="GET",route="/chat",status="500"}'
+        values: '0x239 0+300x240'
+      - series: 'http_request_duration_seconds_count{namespace="default",job="baselith-core",method="GET",route="/chat"}'
+        values: '0+3000x480'
+      - series: 'http_request_duration_seconds_bucket{namespace="default",job="baselith-core",method="GET",route="/chat",le="1.0"}'
+        values: '0+3000x480'
+      - series: 'http_request_duration_seconds_bucket{namespace="default",job="baselith-core",method="GET",route="/chat",le="10.0"}'
+        values: '0+3000x480'
+      - series: 'http_request_duration_seconds_bucket{namespace="default",job="baselith-core",method="GET",route="/chat",le="+Inf"}'
+        values: '0+3000x480'
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 119m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 135m
+        exp_samples:
+          - labels: '{alertname="BaselithcoreHttpErrorRatio"}'
+            value: 1
+          - labels: '{alertname="ErrorBudgetBurnFast"}'
+            value: 1
+          - labels: '{alertname="HighErrorRate"}'
+            value: 1
+
+  - name: 0.1 requests/s, a single slow one at 2h
+    interval: 30s
+    input_series:
+      - series: 'http_requests_total{namespace="default",job="baselith-core",method="GET",route="/chat",status="200"}'
+        values: '0+3x480'
+      - series: 'http_request_duration_seconds_count{namespace="default",job="baselith-core",method="GET",route="/chat"}'
+        values: '0+3x480'
+      - series: 'http_request_duration_seconds_bucket{namespace="default",job="baselith-core",method="GET",route="/chat",le="1.0"}'
+        values: '0+3x239 716+3x240'
+      - series: 'http_request_duration_seconds_bucket{namespace="default",job="baselith-core",method="GET",route="/chat",le="10.0"}'
+        values: '0+3x480'
+      - series: 'http_request_duration_seconds_bucket{namespace="default",job="baselith-core",method="GET",route="/chat",le="+Inf"}'
+        values: '0+3x480'
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 121m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 123m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 125m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 130m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 140m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 3h
+        exp_samples: []
+
+  - name: 0.13 requests/s, half of them slower than 1s
+    interval: 30s
+    input_series:
+      - series: 'http_requests_total{namespace="default",job="baselith-core",method="GET",route="/chat",status="200"}'
+        values: '0+4x480'
+      - series: 'http_request_duration_seconds_count{namespace="default",job="baselith-core",method="GET",route="/chat"}'
+        values: '0+4x480'
+      - series: 'http_request_duration_seconds_bucket{namespace="default",job="baselith-core",method="GET",route="/chat",le="1.0"}'
+        values: '0+2x480'
+      - series: 'http_request_duration_seconds_bucket{namespace="default",job="baselith-core",method="GET",route="/chat",le="10.0"}'
+        values: '0+4x480'
+      - series: 'http_request_duration_seconds_bucket{namespace="default",job="baselith-core",method="GET",route="/chat",le="+Inf"}'
+        values: '0+4x480'
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 2h
+        exp_samples:
+          - labels: '{alertname="BaselithcoreHttpLatencyHigh"}'
+            value: 1
+          - labels: '{alertname="HighApiLatency"}'
+            value: 1
+          - labels: '{alertname="HighApiLatencyP99"}'
+            value: 1
+          - labels: '{alertname="LatencyBudgetBurnFast"}'
+            value: 1
+
+  # A 3600 MiB process with 16 GiB of address space, in a 4 GiB container. The
+  # 1600 MB before that is an ordinary reading, with the local embedder loaded.
+  - name: a process close to its memory limit
+    interval: 30s
+    input_series:
+      - series: 'process_resident_memory_bytes{job="baselith-core",instance="api:8000"}'
+        values: '1600000000x59 3774873600x60'
+      - series: 'process_virtual_memory_bytes{job="baselith-core",instance="api:8000"}'
+        values: '17179869184x120'
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 29m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 40m
+        exp_samples:
+          - labels: '{alertname="HighMemoryUsage"}'
+            value: 1

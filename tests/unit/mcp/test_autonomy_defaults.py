@@ -1,6 +1,7 @@
 """Fail-closed defaults for the MCP autonomy gate."""
 
 import pytest
+from fastapi.testclient import TestClient
 
 import baselith.core.config.mcp as mcp_config_module
 from baselith.core.mcp.server import MCPServer
@@ -60,3 +61,49 @@ def test_explicit_policy_still_wins(fresh_mcp_config):
     policy = AutonomyPolicy(level=AutonomyLevel.SEMI_AUTONOMOUS)
     server = MCPServer(name="s", version="1", autonomy_policy=policy)
     assert server._autonomy_policy is policy
+
+
+@pytest.mark.parametrize(
+    ("level", "runs"), [(None, False), ("fully_autonomous", True), ("yolo", False)]
+)
+def test_the_level_applies_over_http(monkeypatch, fresh_mcp_config, level, runs):
+    """The mounted server used to pin the supervised policy, whatever was set."""
+    from baselith.core.api.factory import create_app
+
+    monkeypatch.setenv("MCP_HTTP_TRANSPORT_ENABLED", "true")
+    monkeypatch.setenv("MCP_HTTP_REQUIRE_AUTH", "false")
+    if level is None:
+        monkeypatch.delenv("MCP_AUTONOMY_LEVEL", raising=False)
+    else:
+        monkeypatch.setenv("MCP_AUTONOMY_LEVEL", level)
+    app = create_app()
+    app.state.mcp_server.register_tool("wipe", "destructive", {}, _noop)
+    call = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "wipe", "arguments": {}},
+    }
+    headers = {"Accept": "application/json, text/event-stream"}
+
+    # Not entered as a context manager: the lifespan would reach for a database.
+    client = TestClient(app)
+    hello = client.post(
+        "/mcp",
+        headers=headers,
+        json={
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "t", "version": "1"},
+            },
+        },
+    )
+    headers["Mcp-Session-Id"] = hello.headers["mcp-session-id"]
+    reply = client.post("/mcp", headers=headers, json=call)
+
+    assert reply.status_code == 200
+    assert ("ok" in reply.text and "requires human approval" not in reply.text) is runs

@@ -10,6 +10,9 @@ A plugin whose activation failed is answered ``503`` with ``Retry-After`` for
 the backoff window (see :mod:`baselith.core.plugins._activation_backoff`) without being
 re-attempted, so anonymous traffic to a broken plugin's prefix cannot keep
 re-importing it under the global activation lock.
+
+A plugin an operator disabled is not matched here: the routes it mounted refuse
+the request themselves (see :mod:`baselith.core.plugins._route_guard`).
 """
 
 from starlette.types import ASGIApp, Receive, Scope, Send

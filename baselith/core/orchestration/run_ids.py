@@ -18,6 +18,9 @@ decides what an attempt under that id does:
 * a ``running`` or ``failed`` run — ``resume=True``: recorded steps replay,
   the rest runs. A run whose lease another executor still holds raises
   :class:`~baselith.core.orchestration.checkpoint_errors.CheckpointLeaseHeldError`;
+* the ``cancelled`` run of a queued job — its cancellation: only an operator
+  cancels one, and the queue's retry must not undo that. (A chat run records the
+  same when its client disconnects, which is what a retry is for.)
 * a run paused ``awaiting_approval`` — the pause, unchanged (a decision goes
   through ``/approvals``, not a retry);
 * a run recorded for a *different* query (a client reusing a request id) —
@@ -35,6 +38,7 @@ from baselith.core.orchestration.checkpoint import (
     STATUS_COMPLETED,
     Checkpoint,
 )
+from baselith.core.orchestration.run_cancel import stays_cancelled
 
 logger = get_logger(__name__)
 
@@ -94,6 +98,11 @@ async def process_with_stable_run_id(
     recorded = await recorded_outcome(existing)
     if recorded is not None:
         return recorded
+    if stays_cancelled(existing, context):
+        from baselith.core.orchestration.mixins._failure_paths import cancelled_result
+
+        logger.info("stable_run_stays_cancelled run=%s", run_id)
+        return cancelled_result(existing.intent, run_id)
     logger.info("stable_run_resumed run=%s status=%s", run_id, existing.status)
     resumed: dict[str, Any] = await orchestrator.process(
         query, context, run_id=run_id, resume=True

@@ -12,7 +12,8 @@ caching and cost accounting all stay identical to the default service.
 Fail-open by design: an unusable policy (unsupported provider, missing
 credentials, provider pinned without a model on a cross-provider switch) is
 logged and the default service is served instead — central governance must
-never break LLM availability.
+never break LLM availability. The exception is a policy marked ``strict``: it
+says where data may go, so a call it cannot serve is refused.
 """
 
 from __future__ import annotations
@@ -26,7 +27,9 @@ from baselith.core.config import get_llm_config
 from baselith.core.observability.logging import get_logger
 from baselith.core.services.llm._late_binding import mark_funnel_issued
 from baselith.core.services.llm.credentials import resolve_llm_credential
+from baselith.core.services.llm.exceptions import PinnedProviderUnavailableError
 from baselith.core.services.llm.policy import (
+    SUPPORTED_PROVIDERS,
     PluginLLMPolicy,
     get_bound_llm_policy,
     resolve_active_llm_policy,
@@ -41,10 +44,11 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 # Default singleton + per-(provider, model) policy clones. The clone cache is
-# keyed by the *effective* pair so two plugins pinned to the same target share
-# one provider client instead of building N.
+# keyed by the *effective* pair (and by whether the pin is strict, which turns
+# failover off) so two plugins pinned to the same target share one provider
+# client instead of building N.
 _default_service: LLMService | None = None
-_policy_services: dict[tuple[str, str], LLMService] = {}
+_policy_services: dict[tuple[str, str, bool], LLMService] = {}
 _lock = threading.Lock()
 
 
@@ -214,16 +218,46 @@ def _get_default_service() -> LLMService:
     return _default_service
 
 
+def require_servable(policy: PluginLLMPolicy) -> None:
+    """Refuse a strict policy that does not name a target.
+
+    Raises:
+        PinnedProviderUnavailableError: An unsupported provider, or another
+            provider than the default without a model for it.
+    """
+    if policy.provider and policy.provider not in SUPPORTED_PROVIDERS:
+        raise refused(policy, "this deployment does not support that provider")
+    if (
+        policy.provider
+        and policy.provider != get_llm_config().provider
+        and not policy.model
+    ):
+        raise refused(policy, "it names no model for that provider")
+
+
+def refused(policy: PluginLLMPolicy, reason: str) -> PinnedProviderUnavailableError:
+    """The error of a strict pin that cannot be served."""
+    return PinnedProviderUnavailableError(
+        f"This plugin is pinned to LLM provider {policy.provider or 'default'!r} "
+        f"(strict) and the pin cannot be served: {reason}"
+    )
+
+
 def _service_for_policy(policy: PluginLLMPolicy) -> LLMService | None:
     """A cached service honouring *policy*, or ``None`` to use the default.
 
     Cross-provider pins require an explicit model (the default model belongs
     to the default provider and would be meaningless — likely a hard error —
     on another one), so a provider-only cross pin is ignored.
+
+    Raises:
+        PinnedProviderUnavailableError: The policy is strict and unusable.
     """
     base = get_llm_config()
     provider = policy.provider or base.provider
     model = policy.model or base.model
+    if policy.strict:
+        require_servable(policy)
     if policy.provider and policy.provider != base.provider and not policy.model:
         logger.warning(
             "LLM policy pins provider %r without a model (default model %r "
@@ -233,7 +267,7 @@ def _service_for_policy(policy: PluginLLMPolicy) -> LLMService | None:
             base.provider,
         )
         return None
-    key = (provider, model)
+    key = (provider, model, policy.strict)
     service = _policy_services.get(key)
     if service is not None:
         return service
@@ -253,10 +287,19 @@ def _service_for_policy(policy: PluginLLMPolicy) -> LLMService | None:
                     # provider's URL across a switch aims the call at the
                     # wrong server (see ``api_base_for``).
                     "api_base": api_base_for(base, provider),
+                    # A fallback stage is another provider.
+                    **({"fallback_chain": ""} if policy.strict else {}),
                 }
             )
             service = LLMService(config=config)
         except Exception as exc:
+            if policy.strict:
+                logger.error(
+                    "Strict LLM policy target %s/%s unusable: %s", provider, model, exc
+                )
+                from baselith.core.services.llm.errors import neutral_error_text
+
+                raise refused(policy, neutral_error_text(exc)) from exc
             logger.warning(
                 "LLM policy target %s/%s unusable — serving the default "
                 "provider instead: %s",
@@ -279,14 +322,17 @@ def get_llm_service() -> LLMService:
     Returns the config-default singleton, or — when the bound plugin has an
     operator-pinned LLM policy, or a policy was bound explicitly for this
     context (background jobs, see :func:`baselith.core.services.llm.policy.bind_llm_policy`)
-    — a cached clone routed to the pinned provider/model. Never raises on
-    policy problems (falls back to default).
+    — a cached clone routed to the pinned provider/model. A policy problem
+    falls back to the default, unless the policy is strict.
 
     Returns:
         LLMService: The shared service instance for this context.
+
+    Raises:
+        PinnedProviderUnavailableError: The pin is strict and cannot be served.
     """
     # A live resolver wins; the bound policy is the fallback for processes that
-    # host no plugins (a queue worker), where the resolver was never installed
+    # started no plugin (most queue jobs), where the resolver was never installed
     # and the pin travels on the job instead. See baselith.core.services.llm.policy.
     policy = resolve_active_llm_policy() or get_bound_llm_policy()
     if policy is None:

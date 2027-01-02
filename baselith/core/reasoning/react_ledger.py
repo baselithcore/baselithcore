@@ -15,11 +15,15 @@ Mixed into :class:`baselith.core.reasoning.react.ReActAgent` through
 from __future__ import annotations
 
 import asyncio
+import contextlib
+from functools import partial
 from typing import Any
 
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.call_keys import CallOccurrences
-from baselith.core.reasoning.react_failure import control_flow_errors, release_claim
+from baselith.core.orchestration.governed_call import ToolCallRecord, note_replayed
+from baselith.core.orchestration.tool_effects import EffectState, settle_effect
+from baselith.core.reasoning.react_failure import ToolObservation, control_flow_errors
 from baselith.core.reasoning.react_tool_gate import (
     claim_ledger_entry,
     new_ledger,
@@ -176,6 +180,7 @@ class ToolLedgerMixin:
         run_kwargs: dict[str, Any] | None = None,
         occurrence: int | None = None,
         gate: asyncio.Semaphore | None = None,
+        record: ToolCallRecord | None = None,
     ) -> str:
         """Run an already-gated tool, durably when a checkpoint is attached.
 
@@ -198,7 +203,25 @@ class ToolLedgerMixin:
         here when omitted); ``gate`` bounds how many calls *execute* at once —
         held around the call itself, not the step, so a replayed call takes no
         slot and every step takes its replay cursor in emission order.
+        ``record`` is the call's audit record, written here once it ended.
         """
+        record = record or ToolCallRecord()
+
+        async def _call(drawn: int | None) -> str:
+            async with gate or contextlib.nullcontext():
+                return await record.run(
+                    partial(
+                        self._invoke_tool_ledgered,
+                        tool,
+                        args,
+                        kwargs,
+                        occurrence=drawn,
+                        run_args=run_args,
+                        run_kwargs=run_kwargs,
+                    ),
+                    idempotent=tool.idempotent,
+                )
+
         if self._checkpoint is not None:
             payload = {"args": list(args), "kwargs": kwargs}
             step_options: dict[str, Any] = {"category": tool.category}
@@ -214,35 +237,17 @@ class ToolLedgerMixin:
                 occurrence = self._draw_step_occurrence(tool, args, kwargs)
             if occurrence is not None:
                 step_options["occurrence"] = occurrence
-            drawn = occurrence
-
-            async def _execute() -> str:
-                if gate is None:
-                    return await self._invoke_tool_ledgered(
-                        tool,
-                        args,
-                        kwargs,
-                        occurrence=drawn,
-                        run_args=run_args,
-                        run_kwargs=run_kwargs,
-                    )
-                async with gate:
-                    return await self._invoke_tool_ledgered(
-                        tool,
-                        args,
-                        kwargs,
-                        occurrence=drawn,
-                        run_args=run_args,
-                        run_kwargs=run_kwargs,
-                    )
-
-            result = await self._checkpoint.run_step(
-                tool.name, payload, _execute, **step_options
+            result = str(
+                await self._checkpoint.run_step(
+                    tool.name, payload, partial(_call, occurrence), **step_options
+                )
             )
-            return str(result)
-        return await self._invoke_tool_ledgered(
-            tool, args, kwargs, run_args=run_args, run_kwargs=run_kwargs
-        )
+            # Still open when the step replayed: the tool did not run again.
+            await record.settle(
+                "failure" if observation_is_error(result) else "success", replayed=True
+            )
+            return result
+        return await _call(None)
 
     async def _invoke_tool_ledgered(
         self,
@@ -268,7 +273,9 @@ class ToolLedgerMixin:
         exec_args = args if run_args is None else run_args
         exec_kwargs = kwargs if run_kwargs is None else run_kwargs
         if tool.is_read_only:
-            return await self._invoke_tool_uncheckpointed(tool, exec_args, exec_kwargs)
+            return str(
+                await self._invoke_tool_uncheckpointed(tool, exec_args, exec_kwargs)
+            )
         ledger_args = dict(kwargs) if kwargs else {"__args__": list(args)}
         run_id, step = self._ledger_identity()
         if occurrence is None:
@@ -283,24 +290,40 @@ class ToolLedgerMixin:
             tenant_id=self._ledger_tenant(),
         )
         if replayed is not None:
+            note_replayed(known=not observation_is_error(replayed))
             return replayed
+        ledger = self._ledger()
         try:
             observation = await self._invoke_tool_uncheckpointed(
                 tool, exec_args, exec_kwargs
             )
         except control_flow_errors() as exc:
             # The run stops or pauses here: free the claim for the resume.
-            if key is not None:
-                await release_claim(self._ledger(), key, exc)
+            await settle_effect(ledger, key, "failed", _interrupted(exc))
             raise
-        if key is not None:
-            try:
-                if observation_is_error(observation):
-                    await self._ledger().fail(key, observation)
-                else:
-                    await self._ledger().complete(key, observation)
-            except Exception as exc:  # the ledger must not break the loop
-                logger.warning(
-                    "tool_ledger_record_failed tool=%s error=%s", tool.name, exc
-                )
+        except asyncio.CancelledError as exc:
+            await settle_effect(
+                ledger, key, "unknown", _interrupted(exc), idempotent=tool.idempotent
+            )
+            raise
+        state: EffectState = (
+            observation.effect
+            if isinstance(observation, ToolObservation)
+            else "failed"
+            if observation_is_error(observation)
+            else "landed"
+        )
+        observation = str(observation)
+        await settle_effect(
+            ledger,
+            key,
+            state,
+            observation,
+            tool=tool.name,
+            idempotent=tool.idempotent,
+        )
         return observation
+
+
+def _interrupted(cause: BaseException) -> str:
+    return f"interrupted: {type(cause).__name__}"

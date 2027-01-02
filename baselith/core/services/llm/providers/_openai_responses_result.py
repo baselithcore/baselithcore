@@ -31,6 +31,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from baselith.core.observability.logging import get_logger
 from baselith.core.services.llm._message_types import (
     ContentBlock,
     Message,
@@ -51,6 +52,8 @@ from baselith.core.services.llm.providers._openai_responses_input import carrier
 from baselith.core.services.llm.stop_reasons import STOP_MAX_TOKENS, STOP_REFUSAL
 from baselith.core.services.llm.tool_calling import LLMResult, ToolCall
 from baselith.core.services.llm.usage import Usage
+
+logger = get_logger(__name__)
 
 __all__ = [
     "failure_for_code",
@@ -85,7 +88,7 @@ _CLIENT_ERROR_CODES = frozenset(
 )
 _SERVER_ERROR_CODES = frozenset({"server_error", "vector_store_timeout"})
 
-#: Longest slice of the provider's own error message kept in an exception.
+#: Longest slice of the provider's own error message that is logged.
 _MAX_ERROR_CHARS = 300
 
 
@@ -158,8 +161,9 @@ def failure_for_code(code: str, message: str = "") -> LLMProviderError:
     Args:
         code: The ``error.code`` the API reported (``unknown`` when it sent
             none).
-        message: The provider's own message; bounded and credential-masked
-            before it is kept.
+        message: The provider's own message. Logged, bounded and
+            credential-masked; the error names the code only, because its text
+            reaches clients and this one may quote the prompt.
 
     Returns:
         The most specific neutral error: rate limit, server error, a rejected
@@ -169,7 +173,9 @@ def failure_for_code(code: str, message: str = "") -> LLMProviderError:
     from baselith.core.observability.redaction import redact_secrets
 
     detail = redact_secrets(message[:_MAX_ERROR_CHARS]).strip()
-    text = f"OpenAI response failed ({code})" + (f": {detail}" if detail else "")
+    if detail:
+        logger.error(f"OpenAI response failed ({code}): {detail}")
+    text = f"OpenAI response failed ({code})"
     if code == "rate_limit_exceeded":
         return LLMRateLimitError(text)
     if code in _SERVER_ERROR_CODES:

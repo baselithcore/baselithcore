@@ -1,5 +1,8 @@
 """Tests for the SQLite checkpoint store (durable dev/air-gapped backend)."""
 
+import json
+import sqlite3
+
 import pytest
 
 from baselith.core.orchestration.checkpoint import (
@@ -136,6 +139,47 @@ class TestHistory:
             await store.save(cp)
         snaps = await store.list_snapshots("r1")
         assert [s["version"] for s in snaps] == [3, 4]
+        store.close()
+
+
+class TestFileFromAnOlderRelease:
+    """A file without the ``resume_attempts`` column, and the way back."""
+
+    INSERT = (
+        "INSERT INTO checkpoints (tenant_id, status, updated_at, data, version,"
+        " owner, lease_expires_at, run_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    )
+
+    def _row(self, run_id):
+        document = {"run_id": run_id, "query": "q", "version": 1}
+        data = json.dumps(document)
+        return ("default", STATUS_RUNNING, 1.0, data, 1, None, None, run_id)
+
+    async def test_the_count_starts_at_zero(self, db_path):
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                "CREATE TABLE checkpoints (run_id TEXT PRIMARY KEY, tenant_id TEXT"
+                " NOT NULL, status TEXT NOT NULL, updated_at REAL NOT NULL,"
+                " data TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 0,"
+                " owner TEXT, lease_expires_at REAL)"
+            )
+            conn.execute(self.INSERT, self._row("old"))
+
+        store = SQLiteCheckpointStore(db_path)
+        loaded = await store.load("old")
+        assert loaded is not None and loaded.resume_attempts == 0
+        claimed = await store.claim_resume("old", "sweep", 30.0)
+        assert claimed is not None and claimed.resume_attempts == 1
+        store.close()
+
+    async def test_the_older_release_still_writes_the_upgraded_file(self, db_path):
+        SQLiteCheckpointStore(db_path).close()
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(self.INSERT, self._row("back"))
+
+        store = SQLiteCheckpointStore(db_path)
+        loaded = await store.load("back")
+        assert loaded is not None and loaded.resume_attempts == 0
         store.close()
 
 

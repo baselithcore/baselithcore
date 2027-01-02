@@ -23,5 +23,5 @@ permissions:
   - '*'
   secrets: []
   filesystem: []
-integrity_sha256: 84f348c6ee81c6bfed67fe66a1c6bb4e788266e70f2473996991ddf5c0dbc895
+integrity_sha256: 9085f6ece852b2500ee05720f555201706d72d524d0ac03ed6d742e3f936d74c
 hash_surface_version: 5

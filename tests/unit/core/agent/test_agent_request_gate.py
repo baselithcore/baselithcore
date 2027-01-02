@@ -403,10 +403,12 @@ class TestARequestPausesOnANestedAgent:
         from baselith.core.orchestration.orchestrator import Orchestrator
 
         calls, wipe = _wipe()
+        # One model for both passes: the resumed one replays the turn that asked
+        # for the tool and only makes the call that never happened.
+        svc = _service([_call("wipe", {"target": "db"}), LLMResult(text="ok")])
 
         class Handler:
             async def handle(self, query: str, context: dict[str, Any]) -> dict:
-                svc = _service([_call("wipe", {"target": "db"}), LLMResult(text="ok")])
                 await Agent(tools=[wipe], llm_service=svc).run(query)
                 return {"response": "done"}
 

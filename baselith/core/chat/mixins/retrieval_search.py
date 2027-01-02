@@ -130,7 +130,9 @@ class RetrievalSearchMixin:
             vector_store = get_vectorstore_service()
             need = max(0, self.service.FINAL_TOP_K - len(hits))
             qv = state.query_vector
-            if need > 0 and indexed_items and qv is not None:
+            # The registry lists this tenant's documents only if this process
+            # indexed them; a first hit proves there are some either way.
+            if need > 0 and (hits or indexed_items) and qv is not None:
                 seen_docs: list[str] = sorted(
                     {
                         doc

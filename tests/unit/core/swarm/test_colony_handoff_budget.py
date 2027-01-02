@@ -190,7 +190,7 @@ class TestBatchBudgetCancellation:
         result = await colony.execute_batch(tasks, execute_fn)
         # Both tasks accounted for; the batch completed despite one failure.
         assert len(result.completed) + len(result.failed) == 2
-        assert any("boom" in v for v in result.failed.values())
+        assert list(result.failed.values()) == ["ValueError"]
 
 
 @pytest.mark.asyncio

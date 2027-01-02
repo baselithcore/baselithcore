@@ -18,8 +18,17 @@ try:
 except ImportError:
     ollama = None  # type: ignore[assignment]
 
+from baselith.core.resilience.circuit_breaker import get_circuit_breaker
+from baselith.core.resilience.dependency_timeout import restart_dependency_timeout
+from baselith.core.services.llm._closing import closing_stream
 from baselith.core.services.llm.cost_control import estimate_tokens
+from baselith.core.services.llm.errors import map_provider_exception
 from baselith.core.services.llm.exceptions import LLMProviderError, describe_exception
+from baselith.core.services.llm.providers._ollama_request import (
+    chat_messages,
+    chat_options,
+    usage_from_ollama,
+)
 from baselith.core.services.llm.tool_calling import (
     LLMResult,
     LLMToolSpec,
@@ -29,6 +38,8 @@ from baselith.core.services.llm.tool_calling import (
 )
 
 logger = get_logger(__name__)
+
+_BREAKER = "ollama_provider"
 
 
 def _to_ollama_tools(tools: list[LLMToolSpec]) -> list[dict[str, Any]]:
@@ -157,6 +168,20 @@ class OllamaProvider:
             except Exception as e:
                 logger.warning(f"Error closing Ollama client: {e}")
 
+    def _record_usage(self, kwargs: dict[str, Any], response: Any) -> None:
+        """Publish the reply's token counts to the caller's sink, if any."""
+        sink = kwargs.get("usage_sink")
+        usage = usage_from_ollama(response)
+        if isinstance(sink, list) and not usage.is_empty:
+            sink.append(usage)
+
+    def _failure(self, exc: Exception, action: str = "") -> LLMProviderError:
+        """*exc* in the shared error classes, naming the server that was called."""
+        return map_provider_exception(
+            exc, provider="Ollama", action=action, endpoint=self._endpoint()
+        )
+
+    @get_circuit_breaker(_BREAKER)
     async def generate(
         self, prompt: str, model: str, json_mode: bool = False, **kwargs: Any
     ) -> tuple[str, int]:
@@ -167,13 +192,15 @@ class OllamaProvider:
             prompt: User message content.
             model: Name of the local model (e.g., 'llama3').
             json_mode: If True, instructs Ollama to format output as JSON.
-            **kwargs: Extra parameters for the model.
+            **kwargs: ``system``, ``temperature``, ``max_tokens``, ``top_p``,
+                ``seed`` and ``usage_sink``.
 
         Returns:
             tuple[str, int]: Response text and combined token count.
 
         Raises:
-            LLMProviderError: If server is unreachable or generation fails.
+            LLMProviderError: The call failed. The subclass says whether the
+                server was unreachable, refused the request or broke.
         """
         client = self._ensure_client()
         if not client:
@@ -182,21 +209,17 @@ class OllamaProvider:
             )
 
         try:
-            request_kwargs = {}
+            request_kwargs = chat_options(kwargs)
             if json_mode:
                 request_kwargs["format"] = "json"
 
-            messages = []
-            if "system" in kwargs:
-                messages.append({"role": "system", "content": kwargs["system"]})
-            messages.append({"role": "user", "content": prompt})
-
             # Execute the asynchronous chat request.
-            response = await client.chat(  # type: ignore[call-overload]
+            response = await client.chat(
                 model=model,
-                messages=messages,
+                messages=chat_messages(prompt, kwargs.get("system")),
                 **request_kwargs,
             )
+            self._record_usage(kwargs, response)
 
             # Robust content and token extraction as Ollama schema can vary by version.
             content = self._extract_content(response)
@@ -206,10 +229,9 @@ class OllamaProvider:
 
         except Exception as e:
             logger.error(f"Ollama generation error: {describe_exception(e)}")
-            raise LLMProviderError(
-                f"Ollama error against {self._endpoint()}: {describe_exception(e)}"
-            ) from e
+            raise self._failure(e) from e
 
+    @get_circuit_breaker(_BREAKER)
     async def generate_structured(
         self,
         prompt: str,
@@ -236,7 +258,7 @@ class OllamaProvider:
             tools: Tools the model may call.
             tool_choice: Selection policy (best-effort; see above).
             response_format: Optional structured-output constraint.
-            **kwargs: ``system``, ``temperature``, ``max_tokens``.
+            **kwargs: As for :meth:`generate`.
 
         Returns:
             LLMResult: text and/or structured tool calls with token usage.
@@ -248,12 +270,11 @@ class OllamaProvider:
             )
 
         try:
-            messages: list[dict[str, Any]] = []
-            if "system" in kwargs:
-                messages.append({"role": "system", "content": kwargs["system"]})
-            messages.append({"role": "user", "content": prompt})
-
-            request_kwargs: dict[str, Any] = {"model": model, "messages": messages}
+            request_kwargs: dict[str, Any] = {
+                "model": model,
+                "messages": chat_messages(prompt, kwargs.get("system")),
+                **chat_options(kwargs),
+            }
             expose_tools = tools and not (
                 tool_choice is not None and tool_choice.mode == "none"
             )
@@ -265,15 +286,8 @@ class OllamaProvider:
                 # JSON mode.
                 request_kwargs["format"] = response_format.schema
 
-            options: dict[str, Any] = {}
-            if "temperature" in kwargs:
-                options["temperature"] = kwargs["temperature"]
-            if "max_tokens" in kwargs:
-                options["num_predict"] = kwargs["max_tokens"]
-            if options:
-                request_kwargs["options"] = options
-
             response = await client.chat(**request_kwargs)
+            self._record_usage(kwargs, response)
 
             content = self._extract_content(response)
             tool_calls = self._extract_tool_calls(response)
@@ -284,15 +298,14 @@ class OllamaProvider:
                 tool_calls=tool_calls,
                 stop_reason="tool_use" if tool_calls else "stop",
                 tokens_used=tokens_used,
+                usage=usage_from_ollama(response),
                 native=True,
                 raw=response,
             )
 
         except Exception as e:
             logger.error(f"Ollama structured generation error: {describe_exception(e)}")
-            raise LLMProviderError(
-                f"Ollama error against {self._endpoint()}: {describe_exception(e)}"
-            ) from e
+            raise self._failure(e) from e
 
     def _extract_tool_calls(self, response: Any) -> list[ToolCall]:
         """Parse Ollama tool calls, tolerating dict- and object-shaped schemas.
@@ -329,6 +342,7 @@ class OllamaProvider:
             )
         return calls
 
+    @get_circuit_breaker(_BREAKER)
     async def generate_stream(
         self, prompt: str, model: str, **kwargs: Any
     ) -> AsyncIterator[tuple[str, int]]:
@@ -338,24 +352,22 @@ class OllamaProvider:
         Args:
             prompt: User message content.
             model: Target local model name.
+            **kwargs: As for :meth:`generate`.
 
         Yields:
-            tuple[str, int]: Chunks of text and current estimation of total tokens.
+            tuple[str, int]: Chunks of text and current estimation of total
+            tokens; the last one, without text, carries the server's count.
         """
         client = self._ensure_client()
         if not client:
             raise LLMProviderError("Ollama client not initialized")
 
         try:
-            messages = []
-            if "system" in kwargs:
-                messages.append({"role": "system", "content": kwargs["system"]})
-            messages.append({"role": "user", "content": prompt})
-
             stream = await client.chat(
                 model=model,
-                messages=messages,
+                messages=chat_messages(prompt, kwargs.get("system")),
                 stream=True,
+                **chat_options(kwargs),
             )
 
             # Estimate prompt tokens once; accumulate per-delta instead of
@@ -365,21 +377,25 @@ class OllamaProvider:
             # word and paragraph breaks. Only the leading blank before the
             # first word is dropped, as the OpenAI-compatible stream does.
             started = False
-            async for chunk in stream:
-                content = self._extract_content(chunk, strip=False)
-                if not started:
-                    content = content.lstrip()
-                    started = bool(content)
-                if content:
-                    tokens += estimate_tokens(content)
-                    yield content, tokens
+            async with closing_stream(stream):
+                async for chunk in stream:
+                    # Also when it only carries the model's reasoning.
+                    restart_dependency_timeout()
+                    content = self._extract_content(chunk, strip=False)
+                    if not started:
+                        content = content.lstrip()
+                        started = bool(content)
+                    if content:
+                        tokens += estimate_tokens(content)
+                        yield content, tokens
+                    usage = usage_from_ollama(chunk)
+                    if not usage.is_empty:  # only the last chunk has counts
+                        self._record_usage(kwargs, chunk)
+                        yield "", usage.total
 
         except Exception as e:
             logger.error(f"Ollama streaming error: {describe_exception(e)}")
-            raise LLMProviderError(
-                f"Ollama streaming error against {self._endpoint()}: "
-                f"{describe_exception(e)}"
-            ) from e
+            raise self._failure(e, "streaming") from e
 
     def _extract_content(self, response: Any, *, strip: bool = True) -> str:
         """

@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Any
 
 from baselith.core.observability.logging import get_logger
 
+from ._logs import host_failure
 from .policy import build_sandbox_runtime_kwargs
 
 if TYPE_CHECKING:
@@ -216,7 +217,7 @@ async def stream_docker_execution(
             _put(_exit_frame(exit_code, time.time() - start_time, rate))
         except Exception as e:
             logger.error(f"Sandbox (Docker) stream failed: {e}")
-            _put({"stream": "stderr", "data": str(e)})
+            _put({"stream": "stderr", "data": host_failure(e)})
             _put(_exit_frame(1, time.time() - start_time, rate))
         finally:
             if container is not None:

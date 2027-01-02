@@ -28,6 +28,7 @@ from typing import Any
 from baselith.core.auth.principal import current_principal
 from baselith.core.context import get_current_user_id
 from baselith.core.observability.logging import get_logger
+from baselith.core.orchestration.run_failure import RUN_ERROR_CODE_KEY
 from baselith.core.services.chat.utils.history import ChatHistoryManager, HistoryTurns
 
 logger = get_logger(__name__)
@@ -104,10 +105,13 @@ async def recording_stream(
     turns: HistoryTurns,
     query: str,
     on_complete: Callable[[], None] | None = None,
+    answered: Callable[[], bool] | None = None,
 ) -> AsyncIterator[str]:
     """Pass a response stream through, recording the turn once it completes.
 
-    ``on_complete`` is called after that, and only then.
+    ``on_complete`` is called after that, and only then. ``answered`` is asked
+    once the stream ended: ``False`` (its text was a failure line, a refusal or
+    a pause notice, see :func:`stream_answered`) records nothing either.
 
     A stream the client abandons (or that raises) is not recorded: a partial
     answer stored as the assistant's turn would be replayed to the model as
@@ -124,6 +128,8 @@ async def recording_stream(
     finally:
         # Closing this wrapper closes the source as well (see on_stream_end).
         await aclose_quietly(source)
+    if answered is not None and not answered():
+        return
     await record_turn(manager, key, turns, query, "".join(chunks))
     if on_complete is not None:
         on_complete()
@@ -205,6 +211,11 @@ def is_recordable(result: dict[str, Any]) -> bool:
     )
 
 
+def stream_answered(context: dict[str, Any]) -> bool:
+    """:func:`is_recordable` for a stream, read from the context it ran on."""
+    return not context.get(RUN_ERROR_CODE_KEY) and not context.get("awaiting_approval")
+
+
 __all__ = [
     "HISTORY_TEXT_KEY",
     "build_chat_memory",
@@ -214,4 +225,5 @@ __all__ = [
     "load_history",
     "record_turn",
     "recording_stream",
+    "stream_answered",
 ]

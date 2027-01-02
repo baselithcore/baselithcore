@@ -284,6 +284,8 @@ class TestCoverage:
             "cache",
             "queue",
             "vectorstore",
+            # An operator settles any tenant's call, and each row keeps its own.
+            "ledger",
             "docs",
             "doctor",
             "info",

@@ -1,4 +1,4 @@
-"""How a failed job's call and principal are captured for the dead-letter record.
+"""How a failed job's call and its caps are captured for the dead-letter record.
 
 Split from :mod:`baselith.core.task_queue.dead_letter` (module size cap): the
 redaction and the bounded JSON encoding of the arguments, and the sentinel that
@@ -19,8 +19,8 @@ __all__ = [
     "MAX_ARGS_CHARS",
     "UNAVAILABLE_ARGS",
     "encode_args",
-    "principal_json",
-    "principal_meta",
+    "record_json",
+    "record_meta",
     "redact_call",
 ]
 
@@ -70,38 +70,38 @@ def encode_args(value: Any) -> str:
     return encoded if len(encoded) <= MAX_ARGS_CHARS else UNAVAILABLE_ARGS
 
 
-#: Bound on the stored principal: identifiers and scope names, never a payload.
-_MAX_PRINCIPAL_CHARS = 8000
+#: Bound on a stored record: identifiers, scope and tool names, never a payload.
+_MAX_RECORD_CHARS = 8000
 
-#: What a record holds for a principal that was present and could not be stored: a
-#: delegation that holds nothing, never "no principal".
-_UNSTORABLE_PRINCIPAL = '{"scopes": []}'
+#: What is stored for a cap that was present and could not be: a principal that
+#: holds nothing, and no readable run policy (which locks the replay), never "none".
+_UNSTORABLE = '{"scopes": []}'
 
 
-def principal_json(meta: dict[str, Any]) -> str:
-    """The job's principal as stored in a record, or ``""`` when it had none.
+def record_json(meta: dict[str, Any], key: str) -> str:
+    """The cap ``key`` of a job's metadata as stored, or ``""`` when it had none.
 
-    Only the absence of the key means "no cap". A principal that is present and
-    cannot be encoded is stored as one that holds nothing.
+    The caps are its principal and its run policy. Only the absence of the key means
+    "no cap"; one that cannot be encoded is stored as one that allows nothing.
     """
-    if "principal" not in meta:
+    if key not in meta:
         return ""
     try:
-        encoded = json.dumps(meta["principal"], default=str)
-    except Exception:  # silent-ok: stored as a principal that holds nothing
-        return _UNSTORABLE_PRINCIPAL
-    return encoded if len(encoded) <= _MAX_PRINCIPAL_CHARS else _UNSTORABLE_PRINCIPAL
+        encoded = json.dumps(meta[key], default=str)
+    except Exception:  # silent-ok: stored as a cap that allows nothing
+        return _UNSTORABLE
+    return encoded if len(encoded) <= _MAX_RECORD_CHARS else _UNSTORABLE
 
 
-def principal_meta(stored: str) -> dict[str, Any]:
-    """``{"principal": ...}`` for a replayed job, empty when the record had none.
+def record_meta(key: str, stored: str) -> dict[str, Any]:
+    """``{key: ...}`` for a replayed job, empty when the record had none.
 
     A stored value that does not parse is passed on as the unreadable thing it is
-    (the worker then binds a principal that holds nothing), not dropped.
+    (the worker then binds a cap that allows nothing), not dropped.
     """
     if not stored:
         return {}
     try:
-        return {"principal": json.loads(stored)}
+        return {key: json.loads(stored)}
     except ValueError:
-        return {"principal": stored}
+        return {key: stored}

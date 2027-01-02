@@ -99,6 +99,35 @@ def test_unregister_withdraws_tools() -> None:
     assert server.unregister_tool("echo_text") is False
 
 
+def test_a_name_that_is_taken_is_refused() -> None:
+    """The first tool answers: its callers chose it, under its own category."""
+    server = MCPServer()
+    server.register_tool("echo_text", "first", {"type": "object"}, _echo)
+    first = server._tools["echo_text"]
+
+    with pytest.raises(ValueError, match="already registered"):
+        server.register_tool("echo_text", "second", {"type": "object"}, _echo)
+
+    assert server._tools["echo_text"] is first
+    assert server.unregister_tool("echo_text") is True
+    server.register_tool("echo_text", "second", {"type": "object"}, _echo)
+
+
+def test_a_plugin_neither_shadows_nor_withdraws_another_tool() -> None:
+    """Before, a plugin took over a built-in, and disabling it removed both."""
+    server = MCPServer()
+    server.register_tool("plan_task", "built-in", {"type": "object"}, _echo)
+    builtin = server._tools["plan_task"]
+    plugin = _Plugin("p", [_echo_tool("plan_task"), _echo_tool("own_tool")])
+
+    names = register_plugin_mcp_tools(server, plugin)
+
+    assert names == ["own_tool"], "its other tools are still registered"
+    assert server._tools["plan_task"] is builtin
+    unregister_plugin_mcp_tools(server, names)
+    assert server._tools["plan_task"] is builtin
+
+
 class _Lifecycle:
     def __init__(self) -> None:
         self.hooks: dict[tuple[str, str], list[Any]] = {}
@@ -113,7 +142,11 @@ class _Registry:
 
 
 def _hooks(server: MCPServer | None) -> tuple[PluginRuntimeHooks, _Lifecycle]:
-    app = SimpleNamespace(state=SimpleNamespace(), include_router=lambda *a, **k: None)
+    app = SimpleNamespace(
+        state=SimpleNamespace(),
+        router=SimpleNamespace(routes=[]),
+        include_router=lambda *a, **k: None,
+    )
     if server is not None:
         app.state.mcp_server = server
     lifecycle = _Lifecycle()

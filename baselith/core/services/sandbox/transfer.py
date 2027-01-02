@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 
 from baselith.core.observability.logging import get_logger
 
+from ._logs import host_failure
 from .bootstrap import (
     ARCHIVE_MISSING,
     BOOTSTRAP,
@@ -366,7 +367,7 @@ def run_with_files(
         logger.error("sandbox_file_transfer_failed", error=str(exc))
         return ExecutionResult(
             stdout="",
-            stderr=str(exc),
+            stderr=host_failure(exc),
             exit_code=1,
             execution_time=time.monotonic() - start,
         )

@@ -66,11 +66,15 @@ def _trim_target(budget: int) -> int:
 
 
 def _compact_entry(text: str) -> str:
-    """Collapse one history entry to a short head excerpt."""
-    head = text[:_COMPACT_HEAD_CHARS].rstrip()
-    if len(text) <= _COMPACT_HEAD_CHARS:
-        return text
-    return f"{_COMPACT_MARKER} {head}…"
+    """Collapse one history entry to a short head excerpt.
+
+    An untrusted envelope the excerpt ends in is closed again, so the turns
+    after it do not read as tool output.
+    """
+    from baselith.core.orchestration.tool_output import cut_enveloped
+
+    shorter = f"{_COMPACT_MARKER} {cut_enveloped(text, head=_COMPACT_HEAD_CHARS)}"
+    return shorter if len(shorter) < len(text) else text
 
 
 def compact_history(
@@ -249,8 +253,25 @@ def strip_thinking(history: list[Message], start: int = 0) -> list[Message]:
     return result
 
 
+def is_user_text(message: Message, text: str) -> bool:
+    """Whether ``text``, a text block of ``message``, is the user's own words.
+
+    Every text of a user turn is, except the summary of older turns
+    (:mod:`baselith.core.reasoning.history_summary`), which is sent as one, whole
+    or already shortened.
+    """
+    from baselith.core.reasoning.history_summary import SUMMARY_LABEL
+
+    return message.role == "user" and not text.startswith(
+        (SUMMARY_LABEL, _COMPACT_MARKER)
+    )
+
+
 def _compact_blocks(message: Message) -> tuple[Message, int]:
     """Return a copy of *message* with its long text collapsed, and the saving.
+
+    What the user wrote is left alone: an instruction given in an earlier turn
+    still holds, and an excerpt of it can lose the part that matters.
 
     Only two block kinds are touched. A ``ToolUseBlock`` carries the call the
     model made and the id its result is correlated by, so shortening it breaks
@@ -280,8 +301,8 @@ def _compact_blocks(message: Message) -> tuple[Message, int]:
     blocks = []
     for block in message.content:
         gained = 0
-        if isinstance(block, TextBlock) and is_framed(block.text):
-            pass  # the user's own words, sent mid-run: part of the task
+        if isinstance(block, TextBlock) and is_user_text(message, block.text):
+            pass
         elif isinstance(block, TextBlock):
             block, gained = _shorten(block, "text", block.text)
         elif isinstance(block, ToolResultBlock):
@@ -345,9 +366,10 @@ def compact_message_history(
     cannot be bounded by dropping turns: a provider rejects a conversation
     whose ``tool_use`` has no answering ``tool_result``, and the first user
     turn is the task itself. So no turn is ever removed — the *contents* of
-    older text and tool-result blocks are collapsed to head excerpts, which
-    shrinks the prompt while leaving every id and every pairing exactly where
-    the API expects them.
+    the assistant's older text and of older tool results are collapsed to head
+    excerpts, which shrinks the prompt while leaving every id and every pairing
+    exactly where the API expects them. The user's own text is never cut here,
+    in any turn (:func:`is_user_text`).
 
     Thinking blocks are the exception. Each one's signature binds every
     message before it, so rewriting an earlier turn invalidates every later
@@ -418,6 +440,7 @@ __all__ = [
     "compact_message_history",
     "compact_messages",
     "history_token_budget",
+    "is_user_text",
     "message_token_size",
     "strip_thinking",
 ]

@@ -15,6 +15,13 @@ from baselith.core.task_queue.status import get_task_tracker, update_job_progres
 logger = get_logger(__name__)
 
 
+def _reason(exc: Exception) -> str:
+    """What the job's owner reads: why the file was refused, or the kind of failure."""
+    from baselith.core.orchestration.run_failure import failure_text
+
+    return failure_text(exc, within="baselith.core.services.indexing")
+
+
 def ingest_document_task(
     file_path: str,
     collection: str = "default",
@@ -73,7 +80,7 @@ def ingest_document_task(
 
     except Exception as e:
         logger.error(f"[ingest] Document ingestion failed: {e}", exc_info=True)
-        get_task_tracker().mark_failed(job_id, str(e))
+        get_task_tracker().mark_failed(job_id, _reason(e))
         raise
 
 
@@ -139,7 +146,7 @@ def batch_ingest_task(
                     )
                 except Exception as e:
                     logger.warning(f"[batch_ingest] Failed to ingest {file_path}: {e}")
-                    failed.append({"file_path": file_path, "error": str(e)})
+                    failed.append({"file_path": file_path, "error": _reason(e)})
 
         result_data = {
             "total": total,
@@ -156,7 +163,7 @@ def batch_ingest_task(
 
     except Exception as e:
         logger.error(f"[batch_ingest] Batch ingestion failed: {e}", exc_info=True)
-        get_task_tracker().mark_failed(job_id, str(e))
+        get_task_tracker().mark_failed(job_id, _reason(e))
         raise
 
 
@@ -211,5 +218,5 @@ def reindex_collection_task(
 
     except Exception as e:
         logger.error(f"[reindex] Collection reindex failed: {e}", exc_info=True)
-        get_task_tracker().mark_failed(job_id, str(e))
+        get_task_tracker().mark_failed(job_id, _reason(e))
         raise

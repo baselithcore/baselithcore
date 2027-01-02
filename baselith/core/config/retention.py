@@ -84,10 +84,14 @@ class RetentionConfig(AliasedSettings):
 
     @property
     def horizons(self) -> dict[str, int]:
-        """Retention days per sweep, in the order the sweeper runs them."""
+        """Retention days per sweep, in the order the sweeper runs them.
+
+        The ledger before the runs: a destruction hold is looked up for a ledger
+        row through its run.
+        """
         return {
-            "checkpoints": self.checkpoint_days,
             "tool_ledger": self.tool_ledger_days,
+            "checkpoints": self.checkpoint_days,
             "webhook_deliveries": self.webhook_delivery_days,
             "a2a_tasks": self.a2a_task_days,
             "webhook_outbox": self.webhook_outbox_days,

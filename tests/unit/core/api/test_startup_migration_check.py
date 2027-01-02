@@ -16,6 +16,7 @@ import sqlalchemy
 from alembic.runtime import migration
 
 from baselith.core.api import _schema_check, startup_checks
+from baselith.core.api._schema_check import SchemaRevisionMismatchError
 from baselith.core.db.migration_config import migration_heads
 
 
@@ -88,3 +89,29 @@ async def test_up_to_date_database_is_recognised_outside_the_repo(
 
     assert any(f"DB migrations up to date ({head})" in line for line in seen)
     assert not any("Could not verify migration status" in w for w in warned)
+
+
+async def _check_against(revision: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    storage = _schema_check.get_storage_config()
+    monkeypatch.setattr(storage, "db_schema_check", "strict")
+    monkeypatch.setattr(
+        migration.MigrationContext,
+        "configure",
+        staticmethod(lambda _c: _Ctx(revision)),
+    )
+    await _schema_check.check_schema_revision(
+        is_production=True, postgres_reachable=True
+    )
+
+
+async def test_a_later_releases_revision_does_not_stop_older_code(
+    production_db: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _check_against("999_from_a_later_release", monkeypatch)
+
+
+async def test_an_unplaceable_revision_is_not_taken_for_a_rollback(
+    production_db: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(SchemaRevisionMismatchError, match="deadbeef1234"):
+        await _check_against("deadbeef1234", monkeypatch)

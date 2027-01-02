@@ -75,6 +75,9 @@ class ReActResult:
             service could be resolved, ``"llm_error"`` when a call raised);
             ``None`` otherwise. ``final_answer`` then holds a user-safe
             message, not a model answer.
+        history_shortened: Times the conversation was shortened because the
+            provider said it was too long.
+        user_text_cut: Whether something the user wrote was left out by that.
     """
 
     final_answer: str
@@ -82,6 +85,8 @@ class ReActResult:
     iterations_used: int = 0
     hit_limit: bool = False
     error: str | None = None
+    history_shortened: int = 0
+    user_text_cut: bool = False
 
     def format_trace(self) -> str:
         """A human-readable representation of the run, for logs and display."""
@@ -139,6 +144,14 @@ class ToolDefinition:
         concurrent: Whether a call may run while other calls of the same turn
             do. ``None`` (default) means only when the tool is ``read_only``
             (:mod:`baselith.core.reasoning.tool_ordering`).
+        idempotent: Repeating the same call is harmless (the other side
+            deduplicates it, or it sets a value instead of adding one). Only then
+            is a tool with effects retried automatically, and run again after a
+            call whose answer was lost
+            (:mod:`baselith.core.orchestration.tool_effects`).
+        required_scope: The scope (``"billing:write"``) an agent acting by
+            delegation must have been granted to run the tool. Nothing for a
+            caller that is not a delegation.
     """
 
     name: str
@@ -149,6 +162,8 @@ class ToolDefinition:
     searchable: bool = False
     finder: ToolFinder | None = None
     concurrent: bool | None = None
+    idempotent: bool = False
+    required_scope: str | None = None
     #: ``(fn, declared parameters as text, validator)``: the compiled argument
     #: validator and what it was built from (see ``react_schema``). Not part of
     #: the tool's identity, so never compared, shown or passed to ``__init__``.
@@ -177,7 +192,7 @@ class ToolDefinition:
         """
         if self.parameters is not None:
             return self.parameters
-        from baselith.core.reasoning.react_native import infer_tool_parameters
+        from baselith.core.reasoning.tool_parameters import infer_tool_parameters
 
         return infer_tool_parameters(self)
 
@@ -203,6 +218,11 @@ class ToolDefinition:
 
         return self.category == READ_ONLY
 
+    @property
+    def may_repeat(self) -> bool:
+        """Whether running the same call again on a guess is harmless."""
+        return self.idempotent or self.is_read_only
+
     def normalized_category(self) -> str:
         """The declared category, or the most restrictive one when unknown.
 
@@ -211,9 +231,12 @@ class ToolDefinition:
         policy matrix cannot resolve: an unrecognised value would otherwise
         raise deep inside the gate instead of simply being treated as unsafe.
         """
-        from baselith.core.orchestration.autonomy import ALL_CATEGORIES, DESTRUCTIVE
+        from baselith.core.orchestration.autonomy import ALL_CATEGORIES
 
-        return self.category if self.category in ALL_CATEGORIES else DESTRUCTIVE
+        # An unknown word is not a declaration either.
+        return (
+            self.category if self.category in ALL_CATEGORIES else UNDECLARED_DESTRUCTIVE
+        )
 
 
 async def suggested_tools(

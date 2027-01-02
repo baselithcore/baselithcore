@@ -19,8 +19,8 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from baselith.core.observability.logging import get_logger
-from baselith.core.plugins.init_scope import plugin_init_scope
 
+from ._initialize import initialize_plugin
 from .nursery import PluginTaskNursery
 
 if TYPE_CHECKING:
@@ -128,8 +128,7 @@ class HealthMixin:
 
             # 2. Re-initialize with config
             config = new_config if new_config is not None else old_config
-            with plugin_init_scope():
-                await plugin.initialize(config)
+            await initialize_plugin(plugin, config)
 
             # 3. Re-register components
             self.register_all_components(plugin)
@@ -153,8 +152,7 @@ class HealthMixin:
             logger.error(f"Failed to reload plugin '{plugin_name}': {e}")
             # Try to restore old state
             try:
-                with plugin_init_scope():
-                    await plugin.initialize(old_config)
+                await initialize_plugin(plugin, old_config)
                 self.register_all_components(plugin)
             except Exception:
                 logger.error(

@@ -81,17 +81,9 @@ def check_compliance_profile(app: Any) -> None:
     by itself — see :mod:`baselith.core.compliance.profile`. No-op unless
     ``BASELITH_COMPLIANCE_PROFILE`` names a profile.
     """
-    app.state.compliance_profile = None
-    try:
-        from baselith.core.compliance.profile import enforce_profile
+    from baselith.core.bootstrap.process import check_compliance_profile as check
 
-        app.state.compliance_profile = enforce_profile()
-    except Exception as exc:
-        # A strict-mode violation must stop startup; anything else is
-        # best-effort and must not block it.
-        if type(exc).__name__ == "ComplianceProfileError":
-            raise
-        logger.warning("Compliance profile check skipped: %s", exc)
+    app.state.compliance_profile = check()
 
 
 def register_consent_provider() -> None:

@@ -2,9 +2,9 @@
 
 A cancel for a run executing on another replica is published on
 ``control:run:<run_id>``. Every replica hears it; only the one that has the run
-registered acts, and it acts on that run alone. Failures are fail-closed for the
-caller (a message that reached nobody is reported as such) and fail-quiet for
-the listener (a malformed message never stops it).
+registered acts, on that run alone, and says so on ``control:ack:<id>``. Failures
+are fail-closed for the caller (a cancel nobody confirmed is reported as such) and
+fail-quiet for the listener (a malformed message never stops it).
 """
 
 from __future__ import annotations
@@ -14,8 +14,15 @@ import json
 
 import pytest
 
+from baselith.core.orchestration import run_control_channel
 from baselith.core.orchestration.run_control import get_run_control, reset_run_control
+from baselith.core.orchestration.run_control_channel import (
+    RUN_ACK_CHANNEL_PREFIX,
+    RUN_STOPS_CHANNEL,
+)
 from baselith.core.orchestration.run_events import (
+    EventType,
+    publish_run_event,
     reset_run_event_stream,
     set_run_event_broadcaster,
 )
@@ -31,7 +38,8 @@ pytestmark = [pytest.mark.unit]
 
 
 @pytest.fixture(autouse=True)
-def _clean():
+def _clean(monkeypatch):
+    monkeypatch.setattr(run_control_channel, "ACK_TIMEOUT_SECONDS", 0.3)
     reset_run_control()
     reset_run_event_stream()
     set_run_event_broadcaster(None)
@@ -115,11 +123,18 @@ async def test_a_published_cancel_stops_the_run_registered_here() -> None:
 
     channel, payload = fake.published[0]
     assert channel == f"{RUN_CONTROL_CHANNEL_PREFIX}run-1"
-    assert json.loads(payload) == {"op": "cancel", "reason": "from another replica"}
-    # One pattern subscription carries both channels.
+    message = json.loads(payload)
+    ack = message.pop("ack")
+    assert message == {"op": "cancel", "reason": "from another replica"}
+    channel, payload = fake.published[1]
+    assert channel == f"{RUN_ACK_CHANNEL_PREFIX}{ack}"
+    assert json.loads(payload) == {"outcome": "signalled"}
+    # One subscription carries every channel.
     assert set(fake.pubsubs[0].patterns) == {
         f"{RUN_EVENTS_CHANNEL_PREFIX}*",
         f"{RUN_CONTROL_CHANNEL_PREFIX}*",
+        RUN_STOPS_CHANNEL,
+        f"{RUN_ACK_CHANNEL_PREFIX}*",
     }
 
 
@@ -132,8 +147,8 @@ async def test_a_cancel_for_a_run_that_is_not_here_does_nothing() -> None:
         task = asyncio.ensure_future(_executor("run-here", ready))
         await ready.wait()
 
-        await bridge.publish_cancel("run-elsewhere")
-        await asyncio.sleep(0.2)  # let the listener consume it
+        # This process heard it, and hearing is not executing: no confirmation.
+        assert await bridge.publish_cancel("run-elsewhere") is False
         assert not task.cancelled() and not task.done()
         assert get_run_control().cancel_requested("run-here") is False
         task.cancel()
@@ -190,6 +205,37 @@ async def test_publish_reports_a_message_that_reached_nobody() -> None:
     assert (
         await RedisRunEventsBridge(subscriber=_FakeRedis()).publish_cancel("r") is False
     )
+
+
+async def test_a_run_that_had_already_ended_is_not_reported_as_cancelled() -> None:
+    fake = _FakeRedis()
+    bridge = RedisRunEventsBridge(publisher=fake, subscriber=fake)
+    await bridge.start()
+    manager = _Manager("run-3")
+    manager.checkpoint.status = "completed"
+    try:
+        get_run_control().attach(manager)
+        assert await bridge.publish_cancel("run-3") is False
+    finally:
+        await bridge.stop()
+
+
+async def test_stopping_sends_what_was_still_queued() -> None:
+    """A job's process leaves right after its run: the outcome must leave first."""
+
+    class _Slow(_FakeRedis):
+        async def publish(self, channel: str, payload: str) -> int:
+            await asyncio.sleep(0.05)
+            return await super().publish(channel, payload)
+
+    fake = _Slow()
+    bridge = RedisRunEventsBridge(publisher=fake, subscriber=fake)
+    await bridge.start()
+    publish_run_event("run-4", EventType.RESPONSE_FINAL, {"response": "done"})
+    await bridge.stop(drain_timeout=1.0)
+    assert [channel for channel, _ in fake.published] == [
+        f"{RUN_EVENTS_CHANNEL_PREFIX}run-4"
+    ]
 
 
 async def test_the_active_bridge_is_discoverable_while_started() -> None:

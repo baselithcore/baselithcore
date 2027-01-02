@@ -126,9 +126,10 @@ async def sweep_stale_runs(
             report.checked += 1
             if current - state.last_progress_at <= max_age_seconds:
                 continue
-            # A run that looks stale is judged again on its whole, fresh row
-            # (already in hand when the projection had to load it).
-            checkpoint = state.checkpoint or await store.load(run_id)
+            # A run that looks stale is judged again on its whole, fresh row. A
+            # copy the projection loaded is older than the resume pass, which
+            # claims what it tries to re-enter and so moves its version.
+            checkpoint = await store.load(run_id)
             if checkpoint is None or checkpoint.status != STATUS_RUNNING:
                 continue
             silence = current - last_progress_at(checkpoint)

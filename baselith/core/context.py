@@ -8,9 +8,13 @@ across asynchronous call stacks without passing it explicitly through every func
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
+import functools
+import inspect
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Iterator
+from typing import Any
 
 from baselith.core.config import get_app_config
 
@@ -240,10 +244,12 @@ def reset_user_context(token: contextvars.Token) -> None:
 
 # Global context variable for the plugin the current execution runs on behalf
 # of. Bound at framework chokepoints — the plugin-context HTTP middleware (a
-# request hitting a plugin's routes) and the orchestrator's handler dispatch
-# (an intent owned by a plugin) — never by the plugin itself, so downstream
-# seams (e.g. the central per-plugin LLM policy) can trust it. ``None`` means
-# "not attributable to a plugin" (core routes, background tasks, scripts).
+# request hitting a plugin's routes), the orchestrator's handler dispatch (an
+# intent owned by a plugin), plugin activation, the plugin's background tasks,
+# its event handlers and its tools called over MCP or by a workflow — never by
+# the plugin itself, so downstream seams (e.g. the central per-plugin LLM policy
+# and the declared-permission checks) can trust it. ``None`` means "not
+# attributable to a plugin" (core routes, core background work, scripts).
 _plugin_context: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "plugin_context", default=None
 )
@@ -252,10 +258,10 @@ _plugin_context: contextvars.ContextVar[str | None] = contextvars.ContextVar(
 def get_current_plugin() -> str | None:
     """Return the plugin the current context executes on behalf of, if any.
 
-    Bound by the plugin-context middleware (HTTP requests routed to a plugin)
-    and the orchestrator dispatch (intents owned by a plugin). Returns ``None``
-    when execution is not attributable to a plugin — core routes, background
-    tasks, scripts. Never raises: callers decide how to degrade.
+    Bound wherever the framework enters plugin code: a plugin's routes, intents,
+    ``initialize``, background tasks, event handlers and tools. Returns ``None``
+    when execution is not attributable to a plugin — core routes, core background
+    work, scripts. Never raises: callers decide how to degrade.
     """
     return _plugin_context.get()
 
@@ -281,6 +287,60 @@ def reset_plugin_context(token: contextvars.Token) -> None:
     """Restore the plugin context to the state before the matching
     :func:`set_plugin_context`."""
     _plugin_context.reset(token)
+
+
+@contextlib.contextmanager
+def plugin_scope(plugin_name: str | None) -> Iterator[None]:
+    """Bind ``plugin_name`` for a block; ``None`` or empty leaves what is bound.
+
+    Framework-internal, like :func:`set_plugin_context`: for the places the
+    framework itself enters plugin code.
+    """
+    if not plugin_name:
+        yield
+        return
+    token = set_plugin_context(plugin_name)
+    try:
+        yield
+    finally:
+        reset_plugin_context(token)
+
+
+def bound_to_plugin(fn: Callable[..., Any], plugin_name: str) -> Callable[..., Any]:
+    """``fn``, always run on behalf of ``plugin_name``.
+
+    For a plugin's callable the framework keeps and calls later, from a context
+    that is not the plugin's (an event handler, a tool called over MCP): without
+    it the plugin's declared permissions have nobody to be checked against.
+
+    Args:
+        fn: A function, a coroutine function, or a callable returning an
+            awaitable.
+        plugin_name: The plugin's manifest ``name``.
+
+    Returns:
+        A wrapper of the same kind (a coroutine function stays one).
+    """
+    if inspect.iscoroutinefunction(fn):
+
+        @functools.wraps(fn)
+        async def _async(*args: Any, **kwargs: Any) -> Any:
+            with plugin_scope(plugin_name):
+                return await fn(*args, **kwargs)
+
+        return _async
+
+    async def _finish(pending: Awaitable[Any]) -> Any:
+        with plugin_scope(plugin_name):
+            return await pending
+
+    @functools.wraps(fn)
+    def _sync(*args: Any, **kwargs: Any) -> Any:
+        with plugin_scope(plugin_name):
+            result = fn(*args, **kwargs)
+        return _finish(result) if inspect.isawaitable(result) else result
+
+    return _sync
 
 
 # Per-plugin tenancy modes. A plugin declares its mode in ``manifest.yaml``

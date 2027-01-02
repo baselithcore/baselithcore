@@ -232,10 +232,10 @@ class TestGateOrderIsPreserved:
         original = dispatch._gate
         snapshot = LoopBudget().snapshot()
 
-        async def gate(definition, call, context):
+        async def gate(definition, call, context, **kwargs):
             if definition.name == "second":
                 raise BudgetExceededError("tool budget exhausted", snapshot)
-            return await original(definition, call, context)
+            return await original(definition, call, context, **kwargs)
 
         dispatch._gate = gate
         try:

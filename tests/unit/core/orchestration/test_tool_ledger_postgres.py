@@ -158,10 +158,24 @@ class TestClaim:
         cursor = _cursor(fetchone=("k",))
         with (
             patch(f"{MODULE}.get_async_cursor", _cursor_ctx(cursor)),
-            patch(f"{MODULE}.get_current_tenant_id", return_value="from-context"),
+            patch(f"{MODULE}.get_tenant_or_default", return_value="from-context"),
         ):
             await PostgresToolLedger().begin("k", run_id="r", tool="t")
         assert cursor.execute.call_args.args[1][3] == "from-context"
+
+    async def test_a_run_outside_a_request_is_recorded_too(self):
+        """A script binds no tenant: raising left its effects with no ledger."""
+        from baselith.core.context import _tenant_context, tenant_is_bound
+
+        cursor = _cursor(fetchone=("k",))
+        token = _tenant_context.set(None)
+        try:
+            assert not tenant_is_bound()
+            with patch(f"{MODULE}.get_async_cursor", _cursor_ctx(cursor)):
+                await PostgresToolLedger().begin("k", run_id="r", tool="t")
+        finally:
+            _tenant_context.reset(token)
+        assert cursor.execute.call_args.args[1][3] == "default"
 
 
 class TestOutcomeRecording:

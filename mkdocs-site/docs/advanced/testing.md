@@ -191,6 +191,26 @@ async def test_registry_requires_initialized_plugin():
     assert len(registry) == 1
 ```
 
+To test what the host does with a plugin — which state it ends in, what its routes
+answer after a `disable` — use the `plugin_host` fixture (`tests/plugin_host.py`). It
+writes sample plugins to a temporary directory and boots the real application through
+its lifespan, with no external service:
+
+```python
+def test_a_disabled_plugin_stops_serving(plugin_host):
+    plugin_host.add("demo", config={"colour": "red"})
+    plugin_host.start()
+    assert plugin_host.get("/api/demo/ping").json()["config"]["colour"] == "red"
+
+    plugin_host.post("demo", "disable")
+    assert plugin_host.state("demo") == "disabled"
+    assert plugin_host.get("/api/demo/ping").status_code == 503
+```
+
+`add()` takes the plugin's source, manifest fields, configuration block and `.env`.
+`start()` takes environment variables, for example
+`start(BASELITH_PLUGIN_LOAD_GATES="enforce")`.
+
 ---
 
 ## Integration Tests
@@ -337,12 +357,18 @@ Postgres, Redis and Qdrant services the `integration_test` CI job provides — s
 | `dummy_service` | function | A minimal chat-service stand-in (`DummyService`) for handler tests |
 | `make_state` | function | Factory: `make_state(query)` returns an `AgentState` wrapping a `ChatRequest` |
 
+It also pins the environment before any settings are read: a model endpoint that does not
+answer, and `INDEX_BOOTSTRAP_ENABLED=false`, so an app started by a test does not write to the
+vector store named in your `.env`. A test of the start-up indexing builds its own
+`IndexBootstrapper`.
+
 **`tests/unit/conftest.py`** (unit tests only):
 
 | Fixture | Scope | What it does |
 | ------- | ----- | ------------ |
 | `mock_llm_service` | autouse | Patches `baselith.core.services.llm.get_llm_service` with a `MagicMock` whose `generate_response` is an `AsyncMock` — see [Mocking LLM Services](#mocking-llm-services) |
 | `reset_circuit_breakers` | autouse | Resets every global circuit breaker to `CLOSED` so a tripped breaker cannot leak into the next test |
+| `plugin_host` | function | Boots the real application with sample plugins — see [Plugin Tests](#plugin-tests) |
 
 When a component resolves collaborators through the DI container, register a
 fake instance directly (`baselith/core/di/container.py`):
@@ -399,6 +425,8 @@ pytest --cov-fail-under=80
     itself instead of stalling the job. Property-based tests (`hypothesis`)
     cover `baselith/core/resilience`; `tests/contracts/test_openapi_conformance.py`
     (schemathesis) validates live responses against the exported OpenAPI spec.
+    `tests/contracts/loop_contract/` runs every execution loop against the
+    [guarantees they share](../architecture/execution-loop-contract.md).
 
 ### Report
 
@@ -993,23 +1021,34 @@ act on in its own change.
 | `forward_compat` | does the suite pass on Python 3.13 and 3.14 against `uv.lock` (matrix, `fail-fast: false`) |
 | `fresh_resolve_tests` | does the suite pass on 3.12 against freshly resolved dependencies |
 | `restore_drill` | does a backup taken the Helm CronJob's way restore into an identical database — see [Nightly restore drill](runbooks.md#nightly-restore-drill-ci) |
-| `mutation_testing` | which mutants of the security code survive the unit tests (report-only) |
+| `mutation_testing` | whether more mutants of the security code survive the unit tests than the frozen number |
 
 `mutation_testing` runs `mutmut` (pinned in the job, `3.8.0`) over three
 modules: `baselith/core/observability/redaction.py`, `baselith/core/security/secrets.py` and
 `baselith/core/guardrails/input_guard.py`, against their own unit tests only. The
 scope, the test selection and the pytest flags (`--no-cov`, because the
 repository-wide coverage gate cannot pass on a three-module selection) live in
-`[tool.mutmut]` in `pyproject.toml`. The job is `continue-on-error` and uploads
+`[tool.mutmut]` in `pyproject.toml`. The job uploads
 a `mutation-report` artifact: the counts (`mutmut-cicd-stats.json`), the
 per-mutant status (`results.txt`) and every surviving mutant's diff
 (`survivors.diff`). A survivor is a change to security code that no test
-notices; the fix is the test that kills it. Run it locally the same way:
+notices; the fix is the test that kills it.
+
+`scripts/check_mutation_survivors.py` compares the survivors of each module with
+`scripts/mutation_survivors_baseline.json` and fails when a module has more. The
+numbers only go down: `--update-baseline` lowers them and refuses to raise one.
+A run that stopped early fails as well. Of the 33 frozen today, 8 change nothing
+observable (an unreachable branch, `"utf-8"` against `"UTF-8"`) and 25 only
+reword the classifier prompt, a log line or an error text. No test pins that
+wording on purpose: for the prompt it would copy the text without saying whether
+the model still understands it. Run it locally the same way:
 
 ```bash
 pip install mutmut==3.8.0
 mutmut run                      # writes ./mutants (gitignored)
 mutmut results                  # survivors and untested mutants
+mutmut results --all true > results.txt
+python scripts/check_mutation_survivors.py results.txt
 mutmut show <mutant-name>       # the diff of one mutant
 ```
 

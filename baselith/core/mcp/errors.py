@@ -64,6 +64,18 @@ class UnsupportedProtocolVersion(MCPProtocolError):
     code = -32022
 
 
+def internal_error_text(exc: BaseException) -> str:
+    """What a client is told about a failure that is not its own.
+
+    A refusal by the server's own gates in full, anything else by its kind (see
+    :func:`~baselith.core.orchestration.run_failure.failure_text`). The caller
+    logs the message.
+    """
+    from baselith.core.orchestration.run_failure import failure_text
+
+    return failure_text(exc)
+
+
 __all__ = [
     "HeaderMismatch",
     "InvalidParams",
@@ -71,4 +83,5 @@ __all__ = [
     "MissingRequiredClientCapability",
     "ResourceNotFound",
     "UnsupportedProtocolVersion",
+    "internal_error_text",
 ]

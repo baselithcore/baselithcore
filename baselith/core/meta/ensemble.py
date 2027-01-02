@@ -4,7 +4,7 @@ Persona Ensemble
 Manages a collection of personas for multi-perspective generation.
 """
 
-import asyncio
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
 from baselith.core.observability.logging import get_logger
@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from baselith.core.services.llm import LLMService
 
 from baselith.core.personas import Persona
+from baselith.core.utils.fanout import Halt, run_fanout
 
 from .types import DebateRole, Perspective
 
@@ -118,22 +119,28 @@ class PersonaEnsemble:
             context: Optional additional context
 
         Returns:
-            List of perspectives from each persona
+            The perspective of each persona that answered.
+
+        Raises:
+            Exception: No persona answered (the last failure), or one hit
+                something that pauses or ends the run.
         """
         ctx_str = str(context) if context else ""
 
         # Each persona's perspective is an independent LLM generation; fan them
         # out concurrently and preserve persona order in the returned list.
-        perspectives = await asyncio.gather(
-            *(
-                self._generate_single_perspective(
-                    persona, self.get_role(persona.name), query, ctx_str
-                )
-                for persona in self.personas
-            )
-        )
+        failures: list[Exception] = []
 
-        return list(perspectives)
+        def ask(persona: Persona) -> Callable[[Halt], Awaitable[Perspective | None]]:
+            return lambda _halt: self._generate_single_perspective(
+                persona, self.get_role(persona.name), query, ctx_str, failures
+            )
+
+        perspectives = await run_fanout([ask(persona) for persona in self.personas])
+        answered = [p for p in perspectives if p is not None]
+        if failures and not answered:
+            raise failures[-1]
+        return answered
 
     async def _generate_single_perspective(
         self,
@@ -141,8 +148,9 @@ class PersonaEnsemble:
         role: DebateRole,
         query: str,
         context: str,
-    ) -> Perspective:
-        """Generate a single persona's perspective."""
+        failures: list[Exception],
+    ) -> Perspective | None:
+        """One persona's perspective; ``None`` (see ``failures``) without one."""
         prompt = self._build_perspective_prompt(persona, role, query, context)
 
         content = ""
@@ -158,8 +166,13 @@ class PersonaEnsemble:
                 # Parse response for content and reasoning
                 content, reasoning = self._parse_perspective_response(response)
             except Exception as e:
+                from baselith.core.orchestration.run_failure import steers_run
+
+                if steers_run(e):
+                    raise
                 logger.error(f"Failed to generate perspective for {persona.name}: {e}")
-                content = f"[Error generating perspective: {e}]"
+                failures.append(e)
+                return None
         else:
             # Mock response for testing
             content = f"Perspective from {persona.name} on: {query}"

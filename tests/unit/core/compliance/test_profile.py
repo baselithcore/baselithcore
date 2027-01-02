@@ -110,6 +110,46 @@ class TestEnforcement:
         assert "not satisfied" in str(excinfo.value)
         assert excinfo.value.report.gaps
 
+    @pytest.mark.parametrize("name", ["ai_act_high_risk", "nonsense"])
+    def test_strict_mode_refuses_a_name_it_does_not_know(self, monkeypatch, name):
+        """Read as ``off``, a misspelled profile checked nothing at all."""
+        from baselith.core.bootstrap.process import check_compliance_profile
+
+        monkeypatch.setenv("BASELITH_COMPLIANCE_PROFILE", name)
+        assert enforce_profile().profile is ComplianceProfile.OFF  # not strict
+
+        monkeypatch.setenv("BASELITH_COMPLIANCE_PROFILE_STRICT", "true")
+        with pytest.raises(ComplianceProfileError, match=name):
+            check_compliance_profile()  # what both processes run at start-up
+
+    def test_strict_mode_reads_an_empty_name_as_no_profile(self, monkeypatch):
+        monkeypatch.setenv("BASELITH_COMPLIANCE_PROFILE", " ")
+        monkeypatch.setenv("BASELITH_COMPLIANCE_PROFILE_STRICT", "true")
+        assert enforce_profile().profile is ComplianceProfile.OFF
+
+    @pytest.mark.parametrize("name", ["ai-act-high-risk", "nonsense"])
+    def test_a_misspelled_strict_switch_stops_the_start(self, monkeypatch, name):
+        """``ture`` was read as "not strict": the gaps were only logged."""
+        from baselith.core.bootstrap.process import check_compliance_profile
+
+        monkeypatch.setenv("BASELITH_COMPLIANCE_PROFILE", name)
+        monkeypatch.setenv("BASELITH_COMPLIANCE_PROFILE_STRICT", "ture")
+        with pytest.raises(ComplianceProfileError) as refused:
+            check_compliance_profile()
+        for part in ("BASELITH_COMPLIANCE_PROFILE_STRICT", "'ture'", "true", "off"):
+            assert part in str(refused.value)
+
+    @pytest.mark.parametrize("value", ["", "  ", "off", "No", "0"])
+    def test_an_empty_or_false_strict_switch_only_warns(self, monkeypatch, value):
+        monkeypatch.setenv("BASELITH_COMPLIANCE_PROFILE_STRICT", value)
+        assert not enforce_profile(ComplianceProfile.AI_ACT_HIGH_RISK).satisfied
+
+    @pytest.mark.parametrize("name", ["", "off"])
+    def test_the_strict_switch_is_not_read_without_a_profile(self, monkeypatch, name):
+        monkeypatch.setenv("BASELITH_COMPLIANCE_PROFILE", name)
+        monkeypatch.setenv("BASELITH_COMPLIANCE_PROFILE_STRICT", "ture")
+        assert enforce_profile().profile is ComplianceProfile.OFF
+
     def test_strict_mode_is_silent_when_off_profile(self, monkeypatch):
         monkeypatch.setenv("BASELITH_COMPLIANCE_PROFILE_STRICT", "true")
         assert enforce_profile(ComplianceProfile.OFF).satisfied is True

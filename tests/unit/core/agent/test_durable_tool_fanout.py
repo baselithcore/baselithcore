@@ -21,6 +21,7 @@ from baselith.core.config.overrides import override_config
 from baselith.core.orchestration.checkpoint import Checkpoint, CheckpointManager
 from baselith.core.orchestration.checkpoint_memory import InMemoryCheckpointStore
 from baselith.core.orchestration.idempotency import InMemoryToolLedger
+from baselith.core.orchestration.limits import BudgetExceededError, LoopBudget
 from baselith.core.reasoning.react import ToolDefinition
 from baselith.core.services.llm.tool_calling import LLMResult, ToolCall
 from tests.unit.core.agent.test_agent import _mock_service
@@ -245,19 +246,11 @@ async def test_a_checkpoint_with_positional_steps_keeps_the_turn_sequential() ->
 async def test_a_hard_failure_cancels_the_calls_still_running() -> None:
     log: list[str] = []
 
-    class _FailingLedger(InMemoryToolLedger):
-        """The first claim fails the way an unreachable ledger does."""
-
-        failed = False
-
-        async def begin(self, key: str, *, run_id: str, tool: str) -> Any:
-            if not self.failed:
-                self.failed = True
-                await asyncio.sleep(0.01)
-                raise ConnectionError("ledger unreachable")
-            return await super().begin(key, run_id=run_id, tool=tool)
-
     async def look(q: str) -> str:
+        if q == "c":
+            # Run control raised from inside a call: the turn cannot go on.
+            await asyncio.sleep(0.01)
+            raise BudgetExceededError("max_tool_calls", LoopBudget().snapshot())
         try:
             await asyncio.sleep(0.5)
         except asyncio.CancelledError:
@@ -268,11 +261,11 @@ async def test_a_hard_failure_cancels_the_calls_still_running() -> None:
 
     agent = Agent(
         tools=[ToolDefinition(name="look", fn=look, description="d", concurrent=True)],
-        llm_service=_mock_service([_turn("x", "a", "b"), LLMResult(text="done")]),
-        tool_ledger=_FailingLedger(),
+        llm_service=_mock_service([_turn("a", "b", "c"), LLMResult(text="done")]),
+        tool_ledger=InMemoryToolLedger(),
     )
     manager = await _manager(InMemoryCheckpointStore())
-    with override_config(PARALLEL_ON), pytest.raises(ConnectionError):
+    with override_config(PARALLEL_ON), pytest.raises(BudgetExceededError):
         await agent.run("q", run_id="run-1", checkpoint=manager)
 
     assert sorted(log) == ["cancelled:a", "cancelled:b"]

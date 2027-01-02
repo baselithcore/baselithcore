@@ -71,15 +71,28 @@ class WireRouting:
         raise NotImplementedError
 
     def _governed(self) -> Any | None:
-        """The governed OpenAI-wire config for this plugin, or None."""
+        """The governed OpenAI-wire config for this plugin, or None.
+
+        Raises:
+            VoiceNotConfiguredError: A strict pin that this client cannot serve.
+        """
         if not self._plugin:
             return None
+        from baselith.core.services.llm.exceptions import PinnedProviderUnavailableError
         from baselith.core.services.llm.governed import resolve_governed_client_config
 
-        governed = resolve_governed_client_config(self._plugin, self._scope)
+        try:
+            governed = resolve_governed_client_config(self._plugin, self._scope)
+        except PinnedProviderUnavailableError as exc:
+            raise VoiceNotConfiguredError(str(exc)) from exc
         if governed is None:
             return None
         if not governed.speaks_openai:
+            if governed.strict:
+                raise VoiceNotConfiguredError(
+                    f"this plugin is pinned to {governed.provider!r} (strict), which "
+                    "has no OpenAI-compatible audio API"
+                )
             logger.warning(
                 "voice_policy_pin_ignored",
                 plugin=self._plugin,
@@ -129,13 +142,17 @@ class WireRouting:
     def capabilities(self) -> VoiceCapabilities:
         """What is configured right now; cheap, no network."""
         cfg = self._config()
-        governed = self._governed()
         provider = self.default_provider
+        try:
+            governed = (
+                self._governed()
+                if provider in (VoiceProvider.OPENAI, VoiceProvider.OPENAI_COMPATIBLE)
+                else None
+            )
+        except VoiceNotConfiguredError:
+            return VoiceCapabilities(False, False, None, None)
         stt = tts = None
-        if governed is not None and provider in (
-            VoiceProvider.OPENAI,
-            VoiceProvider.OPENAI_COMPATIBLE,
-        ):
+        if governed is not None:
             stt = tts = governed.provider
         else:
             compat = provider == VoiceProvider.OPENAI_COMPATIBLE or not self._openai_key

@@ -29,6 +29,13 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 
+def _reason(exc: Exception) -> str:
+    """What the client reads: a validation message in full, a provider's error by its kind."""
+    from baselith.core.orchestration.run_failure import failure_text
+
+    return failure_text(exc, within="baselith.core.services.vision")
+
+
 def register_vision_tools(
     server: MCPServer, service: VisionService | None = None
 ) -> None:
@@ -99,7 +106,7 @@ def register_vision_tools(
             }
         except Exception as e:
             logger.error("vision_tool_error", tool="analyze_image", error=str(e))
-            return {"status": "error", "error": str(e)}
+            return {"status": "error", "error": _reason(e)}
 
     @server.tool(
         name="extract_text_from_image",
@@ -142,7 +149,7 @@ def register_vision_tools(
             }
         except Exception as e:
             logger.error("vision_tool_error", tool="extract_text", error=str(e))
-            return {"status": "error", "error": str(e)}
+            return {"status": "error", "error": _reason(e)}
 
     @server.tool(
         name="analyze_screenshot",
@@ -196,7 +203,7 @@ def register_vision_tools(
             }
         except Exception as e:
             logger.error("vision_tool_error", tool="analyze_screenshot", error=str(e))
-            return {"status": "error", "error": str(e)}
+            return {"status": "error", "error": _reason(e)}
 
     @server.tool(
         name="analyze_diagram",
@@ -239,7 +246,7 @@ def register_vision_tools(
             }
         except Exception as e:
             logger.error("vision_tool_error", tool="analyze_diagram", error=str(e))
-            return {"status": "error", "error": str(e)}
+            return {"status": "error", "error": _reason(e)}
 
     @server.tool(
         name="compare_images",
@@ -305,7 +312,7 @@ def register_vision_tools(
             }
         except Exception as e:
             logger.error("vision_tool_error", tool="compare_images", error=str(e))
-            return {"status": "error", "error": str(e)}
+            return {"status": "error", "error": _reason(e)}
 
     @server.tool(
         name="find_ui_element",
@@ -372,6 +379,6 @@ Respond in JSON format with:
             }
         except Exception as e:
             logger.error("vision_tool_error", tool="find_ui_element", error=str(e))
-            return {"status": "error", "error": str(e)}
+            return {"status": "error", "error": _reason(e)}
 
     logger.info("vision_tools_registered", tool_count=6)

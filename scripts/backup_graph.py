@@ -2,11 +2,13 @@
 """
 Graph Database Backup Script
 
-Exports the entire FalkorDB graph to JSON for backup purposes.
-This allows rollback if migration fails.
+Exports the entire FalkorDB graph to JSON for backup purposes. The graph is the
+one GRAPH_DB_URL and GRAPH_DB_NAME name. The file appears under its final name
+only once it is complete, and any failure exits non-zero.
 """
 
 import json
+import os
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,6 +20,7 @@ from redis.commands.graph import Graph
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from baselith.core.config import get_storage_config
+from baselith.core.observability.redaction import redact_url_credentials
 
 _storage_config = get_storage_config()
 GRAPH_DB_URL = _storage_config.graph_db_url
@@ -32,19 +35,11 @@ def backup_graph(output_file: Path = None):
 
     output_file.parent.mkdir(parents=True, exist_ok=True)
 
-    print(f"🔄 Connecting to graph database: {GRAPH_DB_URL}")
-
-    # Parse Redis URL
-    if GRAPH_DB_URL.startswith("redis://"):
-        url_parts = GRAPH_DB_URL.replace("redis://", "").split(":")
-        host = url_parts[0]
-        port = int(url_parts[1]) if len(url_parts) > 1 else 6379
-    else:
-        host = "localhost"
-        port = 6379
+    print(f"🔄 Connecting to graph database: {redact_url_credentials(GRAPH_DB_URL)}")
 
     try:
-        r = redis.Redis(host=host, port=port, decode_responses=True)
+        # The URL carries the password, the database number and TLS.
+        r = redis.Redis.from_url(GRAPH_DB_URL, decode_responses=True)
         r.ping()
         print("✅ Connected to Redis")
     except Exception as e:
@@ -112,8 +107,13 @@ def backup_graph(output_file: Path = None):
 
     # Write to file
     print(f"💾 Writing backup to {output_file}")
-    with open(output_file, "w", encoding="utf-8") as f:
-        json.dump(backup_data, f, indent=2, ensure_ascii=False)
+    partial = output_file.with_name(f".{output_file.name}.partial")
+    try:
+        with open(partial, "w", encoding="utf-8") as f:
+            json.dump(backup_data, f, indent=2, ensure_ascii=False)
+        os.replace(partial, output_file)
+    finally:
+        partial.unlink(missing_ok=True)
 
     print(f"✅ Backup complete: {output_file}")
     print(f"   Nodes: {len(backup_data['nodes'])}")

@@ -309,7 +309,11 @@ class TestThroughTheGate:
             }
         )
         try:
-            await run_thought_code(_Sandbox(), "import shutil\nshutil.rmtree('/data')")
+            # The run pauses; it does not go on with a thought that says "denied".
+            with pytest.raises(ApprovalPendingError):
+                await run_thought_code(
+                    _Sandbox(), "import shutil\nshutil.rmtree('/data')"
+                )
         finally:
             ENFORCEMENT_CONTEXT.reset(gate)
 

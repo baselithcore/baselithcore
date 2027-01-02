@@ -408,7 +408,7 @@ class TestNodeRetry:
 
         result = await executor.execute(wf)
         assert result.status == ExecutionStatus.FAILED
-        assert "always down" in result.error
+        assert result.error == "RuntimeError"
 
 
 @pytest.mark.asyncio

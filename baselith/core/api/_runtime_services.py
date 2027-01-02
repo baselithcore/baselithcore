@@ -11,6 +11,7 @@ Current services:
   fan-out of run events over Redis pub/sub, so any replica can serve any
   run's SSE feed, plus a log of recent progress (24 h,
   ``BASELITH_RUN_EVENTS_LOG_TTL_SECONDS``) a reconnecting feed catches up from.
+  It also carries cancels and stops to the process that executes a run.
 * **Prompt sync** (``BASELITH_PROMPT_SYNC=postgres``) — durable prompt
   catalog: write-through Postgres backend + per-replica refresh loop, so
   runtime label promotion reaches every replica.
@@ -49,22 +50,15 @@ _BOOT_REPORT_BUDGET = 30.0
 
 async def _start_run_events_bridge(app: Any) -> None:
     """Start the cross-replica run-events bridge when it is configured."""
-    if os.environ.get("BASELITH_RUN_EVENTS_BRIDGE", "").strip().lower() != "redis":
+    # Asked here too: a deployment without the bridge must not load its module.
+    if not os.environ.get("BASELITH_RUN_EVENTS_BRIDGE", "").strip():
         return
     try:
-        from baselith.core.config.orchestration import get_orchestration_config
-        from baselith.core.orchestration.run_event_log import configured_log_ttl
         from baselith.core.orchestration.run_events_bridge import (
-            RedisRunEventsBridge,
+            start_configured_bridge,
         )
 
-        # The feeds read a run's checkpoint first: without a store nobody
-        # could read the log.
-        checkpointed = get_orchestration_config().checkpoint_enabled
-        app.state.run_events_bridge = RedisRunEventsBridge(
-            log_ttl_seconds=configured_log_ttl() if checkpointed else 0
-        )
-        await app.state.run_events_bridge.start()
+        app.state.run_events_bridge = await start_configured_bridge()
     except Exception as exc:
         logger.warning("run_events_bridge_start_failed: %s", exc)
 
@@ -288,30 +282,12 @@ async def stop_runtime_services(app: Any) -> None:
 async def drain_orchestrator() -> None:
     """Let the chat orchestrator finish its background memory writes.
 
-    Runs before the storage pools close: a write still in flight when the
-    Postgres/Redis pools go away fails with a closed-pool error and the turn's
-    memory is lost. Reads the module global rather than ``get_chat_service()``
-    so a process that never served a chat does not build one just to close it.
+    Runs before the storage pools close; the queue worker does the same at the end
+    of an agent job. See :func:`baselith.core.bootstrap.process.drain_orchestrator`.
     """
-    try:
-        from baselith.core.chat import service as chat_service_module
+    from baselith.core.bootstrap.process import drain_orchestrator as drain
 
-        chat_service = chat_service_module._chat_service
-        orchestrator = getattr(chat_service, "_agent", None)
-        aclose = getattr(orchestrator, "aclose", None)
-        if aclose is not None:
-            await aclose()
-    except Exception as exc:
-        logger.warning("orchestrator_drain_failed: %s", exc)
-    try:
-        from baselith.core.config.memory import get_user_memory_config
-
-        if get_user_memory_config().enabled:
-            from baselith.core.services.user_memory.background import drain_learning
-
-            await drain_learning(timeout=5.0)
-    except Exception as exc:
-        logger.warning("user_memory_drain_failed: %s", exc)
+    await drain()
 
 
 async def close_shared_clients() -> None:

@@ -36,6 +36,9 @@ class _Lifecycle:
 
 
 class _Registry:
+    def is_suppressed(self, name: str) -> bool:
+        return False
+
     def get_discovered_plugin(self, name: str) -> Any:
         meta = SimpleNamespace(plugin_dependencies={})
         return SimpleNamespace(metadata=meta, name=name, directory_name=name)
@@ -47,7 +50,7 @@ class _FailingHotReload:
         self.attempts = 0
         self.succeed = False
 
-    async def enable_plugin(self, name: str, _config: dict[str, Any]) -> bool:
+    async def activate_plugin(self, name: str, _config: dict[str, Any]) -> bool:
         self.attempts += 1
         if self.succeed:
             self._lifecycle.states[name] = PluginState.ACTIVE
@@ -58,7 +61,9 @@ def _hooks() -> tuple[PluginRuntimeHooks, _FailingHotReload]:
     lifecycle = _Lifecycle()
     hot = _FailingHotReload(lifecycle)
     hooks = PluginRuntimeHooks(
-        app=SimpleNamespace(state=SimpleNamespace()),  # type: ignore[arg-type]
+        app=SimpleNamespace(  # type: ignore[arg-type]
+            state=SimpleNamespace(), router=SimpleNamespace(routes=[])
+        ),
         plugin_registry=_Registry(),
         plugin_configs={},
         lifecycle_manager=lifecycle,
@@ -86,7 +91,7 @@ async def test_activation_raising_also_backs_off() -> None:
         hot.attempts += 1
         raise ImportError("broken plugin")
 
-    hot.enable_plugin = boom  # type: ignore[method-assign]
+    hot.activate_plugin = boom  # type: ignore[method-assign]
     with pytest.raises(ImportError):
         await hooks.activate_plugin_for_runtime("broken")
     with pytest.raises(PluginActivationBackoffError):

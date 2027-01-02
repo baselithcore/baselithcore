@@ -25,7 +25,7 @@ from baselith.core.config import get_processing_config
 from baselith.core.observability.logging import get_logger
 from baselith.core.security.http import create_hardened_async_client
 
-from ..models import DocumentItem, DocumentSourceError
+from ..models import DocumentItem, DocumentSourceError, SourceListing
 from ..utils import compute_remote_fingerprint
 from .notion_blocks import block_to_lines, normalise_id, page_title
 from .registry import register_source
@@ -89,6 +89,7 @@ class NotionDocumentSource:
         self._client = client
         self._owns_client = client is None
         self._last_request = 0.0
+        self.listing = SourceListing()
 
     # ------------------------------------------------------------------ HTTP
 
@@ -199,9 +200,10 @@ class NotionDocumentSource:
         title = page_title(page) or "Untitled"
         body = await self._page_markdown(page_id, children)
         content = f"# {title}\n\n{body}".strip()[:MAX_CHARS]
-        if len(body.strip()) < MIN_CHARS:
-            return None
         uid = f"notion:{page_id}"
+        if len(body.strip()) < MIN_CHARS:
+            self.listing.unread.add(uid)
+            return None
         return DocumentItem(
             uid=uid,
             content=content,
@@ -230,7 +232,10 @@ class NotionDocumentSource:
             except NotionAuthError:
                 raise
             except DocumentSourceError as exc:
+                # Deleted, no longer shared, or unreachable: Notion gives the
+                # same answer for the first two, so nothing is concluded.
                 logger.warning("[notion-source] skipping a page: %s", exc)
+                self.listing.mark_incomplete(str(exc))
             queue.extend(children)
             children.clear()
 
@@ -242,19 +247,38 @@ class NotionDocumentSource:
             yield page
 
     async def iter_items(self) -> AsyncIterator[DocumentItem]:
-        """Yield one document per readable page, up to ``max_pages``."""
+        """Yield one document per readable page, up to ``max_pages``.
+
+        A page that fails is skipped and leaves ``self.listing`` incomplete:
+        its sub-pages were not discovered. A rejected token still ends the run.
+        """
+        self.listing = SourceListing()
         emitted = 0
         children: deque[str] = deque()
         pages = self._roots_pages(children) if self._roots else self._searched_pages()
         async for page in pages:
             if emitted >= self._max_pages:
                 return
-            item = await self._item(page, children)
+            try:
+                item = await self._item(page, children)
+            except NotionAuthError:
+                raise
+            except DocumentSourceError as exc:
+                logger.warning("[notion-source] skipping a page: %s", exc)
+                self.listing.mark_incomplete(str(exc))
+                item = None
             if not self._roots:
                 children.clear()  # a search already lists every shared page
             if item is not None:
                 emitted += 1
                 yield item
+
+    def current_uid(self, document_id: str, metadata: dict[str, Any]) -> str | None:
+        """``document_id`` when this source stored it, else ``None``."""
+        ours = metadata.get("origin") == "notion" and (
+            document_id == f"notion:{metadata.get('page_id')}"
+        )
+        return document_id if ours else None
 
     async def close(self) -> None:
         """Close the HTTP client when this source built it."""
