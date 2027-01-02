@@ -321,16 +321,15 @@ jobs:
     # matching. Scope and test selection live in [tool.mutmut] in
     # pyproject.toml, so a local `mutmut run` is the same run.
     #
-    # Report-only: `continue-on-error`, and mutmut itself exits 0 with
-    # survivors. The surviving mutants, each with its diff, are the artifact —
-    # read them and add the test that kills them; there is no score to ratchet
-    # yet. mutmut is pinned here rather than in a dependency group: it is a
-    # nightly tool and nothing else imports it (zizmor in ci.yml is pinned the
-    # same way).
-    name: Mutation testing (security modules, report-only)
+    # The number of survivors may only go down: mutmut exits 0 with survivors,
+    # and scripts/check_mutation_survivors.py compares them with what is frozen.
+    # The surviving mutants, each with its diff, are the artifact: read them and
+    # add the test that kills the new one. mutmut is pinned here rather than in a
+    # dependency group: it is a nightly tool and nothing else imports it (zizmor
+    # in ci.yml is pinned the same way).
+    name: Mutation testing (security modules)
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    continue-on-error: true
     permissions:
       contents: read
     steps:
@@ -357,7 +356,8 @@ jobs:
           mkdir -p mutation-report
           mutmut export-cicd-stats
           cp mutants/mutmut-cicd-stats.json mutation-report/
-          mutmut results > mutation-report/results.txt || true
+          # `--all true`: the check below tells a full run from a broken one.
+          mutmut results --all true > mutation-report/results.txt || true
           : > mutation-report/survivors.diff
           # `|| true`: no survivors is the good outcome, not a failed grep.
           { grep -E ': survived$' mutation-report/results.txt || true; } \
@@ -384,3 +384,5 @@ jobs:
           path: mutation-report/
           if-no-files-found: ignore
           retention-days: 30
+      - name: Survivors may only go down
+        run: python scripts/check_mutation_survivors.py mutation-report/results.txt

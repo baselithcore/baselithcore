@@ -1,0 +1,8 @@
+{
+  "_comment": "Surviving mutants per security module, read by scripts/check_mutation_survivors.py in the nightly mutation job. Counts may only go down. What is frozen changes nothing observable (8) or only rewords a prompt, a log line or an error text (25). Lower with: python scripts/check_mutation_survivors.py <results> --update-baseline",
+  "modules": {
+    "baselith.core.guardrails.input_guard": 18,
+    "baselith.core.observability.redaction": 6,
+    "baselith.core.security.secrets": 9
+  }
+}

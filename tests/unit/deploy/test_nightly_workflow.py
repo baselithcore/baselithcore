@@ -94,10 +94,11 @@ def test_restore_script_stops_on_the_first_error_in_one_transaction() -> None:
     assert "--direct" in script
 
 
-def test_mutation_testing_is_report_only_and_pinned() -> None:
+def test_mutation_testing_fails_on_new_survivors_and_is_pinned() -> None:
     job = _jobs()["mutation_testing"]
-    assert job["continue-on-error"] is True
+    assert "continue-on-error" not in job, "a job that cannot fail checks nothing"
     runs = _runs(job)
+    assert "check_mutation_survivors.py" in runs
     assert re.search(r"mutmut==\d+\.\d+\.\d+", runs)
     uploads = [s for s in job["steps"] if "upload-artifact" in s.get("uses", "")]
     assert uploads and uploads[0].get("if") == "always()"
