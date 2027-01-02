@@ -394,7 +394,7 @@ def map_provider_exception(
 
         warnings.warn(
             _deprecation_message(
-                "map_provider_exception(redact=)", "1.12", "2.0", None
+                "map_provider_exception(redact=)", "1.11", "2.0", None
             ),
             DeprecationWarning,
             stacklevel=2,
