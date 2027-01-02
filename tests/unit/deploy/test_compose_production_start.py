@@ -63,6 +63,25 @@ def test_falkordb_keeps_its_data_on_a_volume(path: str) -> None:
         assert mounts.get(FALKORDB_DATA) in document["volumes"], path
 
 
+@pytest.mark.parametrize(
+    "path", sorted(p.name for p in REPO_ROOT.glob("*compose*.y*ml"))
+)
+def test_a_worker_and_its_api_are_on_the_same_run_control_channel(path: str) -> None:
+    """A run in the worker can be cancelled only if both processes are on it."""
+    services = yaml.safe_load((REPO_ROOT / path).read_text(encoding="utf-8"))[
+        "services"
+    ]
+    bundled = any("falkordb" in str(s.get("image", "")) for s in services.values())
+    if not (bundled and {"api", "worker"} <= services.keys()):
+        assert path not in ("compose.yaml", "compose.prod.yaml")
+        return  # an overlay on one of those, or a stack without a worker
+    for name in ("api", "worker"):
+        assert (
+            "BASELITH_RUN_EVENTS_BRIDGE=${BASELITH_RUN_EVENTS_BRIDGE-redis}"
+            in services[name]["environment"]
+        ), name
+
+
 @pytest.mark.parametrize("module", [init_templates, docker_runtime])
 def test_the_scaffolded_stacks_keep_their_data_too(module) -> None:
     source = Path(module.__file__).read_text(encoding="utf-8")

@@ -84,6 +84,14 @@ and two files both claiming in their own headers to be the production stack.
 | `compose.dev.yaml` | Live-reload overlay: mounts the working tree over the image. `-f compose.yaml -f compose.dev.yaml` |
 | `compose.sandbox.yaml` | Opt-in Docker-in-Docker overlay for sandboxed agent code. `-f compose.yaml -f compose.sandbox.yaml` |
 
+Both stacks set `BASELITH_RUN_EVENTS_BRIDGE=redis` on the API and on the worker, so a
+run executing in the worker can be followed,
+[cancelled](../core-modules/orchestration.md#cancelling-a-live-run) and
+[stopped](../core-modules/orchestration.md#stopping-everything-a-tenant-or-an-agent)
+through the API. Run events then cross the Redis of the stack. To turn it off, set the
+variable to an empty value in the shell or in `.env`; the service's `env_file` does not
+override it.
+
 The names are the Compose Specification's canonical ones: Compose looks for
 `compose.yaml` ahead of the legacy docker-compose spelling, so a bare
 `docker compose up` finds this stack with no `-f`. No file carries the obsolete
@@ -144,6 +152,8 @@ services:
       - LOG_JSON=true
       - HOST=0.0.0.0
       - PORT=8000
+      # Same value on the worker; "" in the shell or .env turns it off.
+      - BASELITH_RUN_EVENTS_BRIDGE=${BASELITH_RUN_EVENTS_BRIDGE-redis}
       - DOCKER_HOST=tcp://${SANDBOX_DOCKER_HOST:?SANDBOX_DOCKER_HOST must be set}
       - DOCKER_TLS_VERIFY=1
       - DOCKER_CERT_PATH=/certs/client

@@ -549,6 +549,13 @@ config:
   APP_ENV: production
   AUTH_REQUIRED: "true"
   SECURITY_HEADERS_ENABLED: "true"
+  # Run events, cancels and emergency stops cross from one pod to another over
+  # the cache Redis (CACHE_REDIS_URL). The chart starts two API replicas and may
+  # run workers: without this a run executing in another pod cannot be stopped
+  # (the request is refused with 409), and its live feed is empty. API and worker
+  # read the same ConfigMap, so it is on for both or for neither. Set it to ""
+  # for a deployment without Redis.
+  BASELITH_RUN_EVENTS_BRIDGE: redis
   # The update checker (baselith/core/plugin_updates) caches its last report, the
   # announced-versions set and verified release tarballs. Its default,
   # data/plugin_updates, sits in the read-only image tree, so every check would

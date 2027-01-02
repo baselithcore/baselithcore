@@ -30,6 +30,9 @@ services:
       - LOG_JSON=true
       - HOST=0.0.0.0
       - PORT=8000
+      # Run events, cancels and emergency stops cross between api and worker over
+      # the cache Redis. Same value on both; "" in the shell or .env turns it off.
+      - BASELITH_RUN_EVENTS_BRIDGE=${BASELITH_RUN_EVENTS_BRIDGE-redis}
       # The public URL (https://host, no trailing slash). In production the
       # api refuses to start with AUTH_REQUIRED=true and no JWT issuer/audience
       # (startup_checks: UnboundJWTConfigError); both are derived from this
@@ -308,6 +311,8 @@ services:
       - APP_ENV=production
       - ENVIRONMENT=production
       - LOG_JSON=true
+      # As on `api`: without it a run in this process cannot be cancelled.
+      - BASELITH_RUN_EVENTS_BRIDGE=${BASELITH_RUN_EVENTS_BRIDGE-redis}
       # The public URL (https://host, no trailing slash). In production the
       # api refuses to start with AUTH_REQUIRED=true and no JWT issuer/audience
       # (startup_checks: UnboundJWTConfigError); both are derived from this

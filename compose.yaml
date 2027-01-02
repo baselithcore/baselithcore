@@ -38,6 +38,9 @@ services:
     environment:
       - HOST=0.0.0.0
       - PORT=8000
+      # Run events, cancels and emergency stops cross between api and worker over
+      # the cache Redis. Same value on both; "" in the shell or .env turns it off.
+      - BASELITH_RUN_EVENTS_BRIDGE=${BASELITH_RUN_EVENTS_BRIDGE-redis}
     volumes:
       - ./documents:/app/documents:ro
       - ./data:/app/data
@@ -92,6 +95,9 @@ services:
     stop_grace_period: 120s
     command: python -m baselith.core.task_queue.worker
     env_file: configs/.env.production
+    environment:
+      # As on `api`: without it a run in this process cannot be cancelled.
+      - BASELITH_RUN_EVENTS_BRIDGE=${BASELITH_RUN_EVENTS_BRIDGE-redis}
     volumes:
       - ./documents:/app/documents:ro
       - ./data:/app/data
