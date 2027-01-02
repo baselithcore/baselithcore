@@ -122,6 +122,25 @@ class TestOpenAIImages:
         assert sent["n"] == 1
         assert sent["quality"] == "low"
 
+    async def test_the_default_model_is_one_the_vendor_still_serves(self) -> None:
+        """OpenAI shut down ``gpt-image-1``, the former default, on 2026-10-23."""
+        from baselith.core.services.llm.providers._openai_images import generate_image
+
+        client = MagicMock()
+        client.images.generate = AsyncMock(
+            return_value=SimpleNamespace(
+                data=[SimpleNamespace(b64_json=base64.b64encode(PNG).decode())]
+            )
+        )
+
+        drawn = await generate_image(client, "a lighthouse")
+        named = await generate_image(client, "a lighthouse", model="another-model")
+
+        default_call, named_call = client.images.generate.await_args_list
+        assert default_call.kwargs["model"] == "gpt-image-2.5-sunburst"
+        assert drawn.model == "gpt-image-2.5-sunburst"
+        assert named_call.kwargs["model"] == named.model == "another-model"
+
     async def test_no_quality_means_no_quality_key_in_the_request(self) -> None:
         """The accepted tiers differ per model; an unknown one is a 400."""
         mock_client = AsyncMock()

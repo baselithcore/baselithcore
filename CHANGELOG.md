@@ -712,6 +712,8 @@ pull-request-only, so the release job cannot commit here. Follows
 ## [Unreleased]
 
 ### Fixed
+- **Image generation works by default again.** OpenAI shut down `gpt-image-1`; the default is now
+  `gpt-image-2.5-sunburst`.
 - **Nothing a user typed leaves for Sentry or the worker log.** An event says where and what
   failed, without exception messages, log text, local variables or request data;
   `SENTRY_SEND_CONTENT=true` sends the text too, masked. The worker log names a job by its id and

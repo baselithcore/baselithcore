@@ -18,8 +18,10 @@ logger = get_logger(__name__)
 
 __all__ = ["DEFAULT_IMAGE_MODEL", "DEFAULT_IMAGE_SIZE", "generate_image"]
 
+# What the vendor names as the replacement of ``gpt-image-1``, which it shut down
+# on 2026-10-23 (https://developers.openai.com/api/docs/deprecations).
+DEFAULT_IMAGE_MODEL = "gpt-image-2.5-sunburst"
 # Landscape by default: every consumer so far wants a cover, not a square.
-DEFAULT_IMAGE_MODEL = "gpt-image-1"
 DEFAULT_IMAGE_SIZE = "1536x1024"
 
 
@@ -37,7 +39,7 @@ async def generate_image(
     Args:
         client: The initialised AsyncOpenAI client.
         prompt: The whole brief for the image.
-        model: Image model; ``gpt-image-1`` when None.
+        model: Image model; ``DEFAULT_IMAGE_MODEL`` when None.
         size: Provider size string; a landscape cover when None.
         quality: Quality tier (``low``/``medium``/``high`` for the GPT image
             models). Omitted from the request when None, because the accepted

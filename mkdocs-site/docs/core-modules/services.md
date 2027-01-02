@@ -277,7 +277,8 @@ Bytes, not a URL: a hosted image expires and every consumer would otherwise
 re-implement the download. A provider without image support raises
 `LLMProviderError` immediately — no network call, so a caller can treat "this
 deployment cannot draw" as a cheap, ordinary outcome. Implemented today by the
-OpenAI provider (`gpt-image-1` by default).
+OpenAI provider, with `gpt-image-2.5-sunburst` by default (OpenAI shut down
+`gpt-image-1`, the former default, on 2026-10-23). `model=` names any other.
 
 **The payload is decoded defensively, and the format is sniffed, not assumed.**
 Providers return base64 text, and two things go wrong there without raising.
