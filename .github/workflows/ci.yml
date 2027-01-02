@@ -360,6 +360,21 @@ jobs:
           }
           validate
           validate -f deploy/helm/baselithcore/values-production.yaml
+      - name: Test the alert rules on traffic
+        # The chart's rules and the compose stack's, on no, low and high traffic.
+        # The unit suite runs the same file only where promtool is installed.
+        env:
+          PROMETHEUS_IMAGE: prom/prometheus:v3.5.5@sha256:332c2f43e7e389d74d3893b55bb02fbbd684208e681eeb604641d5d769c0fe2a
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          cp -R deploy/prometheus/. "$work"
+          helm template release deploy/helm/baselithcore \
+            --set prometheusRule.enabled=true \
+            -s templates/prometheusrule.yaml | yq '.spec' > "$work/tests/helm-rules.yml"
+          chmod -R a+rX "$work"
+          docker run --rm -v "$work:/rules:ro" --entrypoint promtool \
+            "$PROMETHEUS_IMAGE" test rules /rules/tests/http-rules.test.yml
 
   docs_consistency:
     name: Docs ↔ Code Consistency
@@ -710,18 +725,15 @@ jobs:
           # Exceptions come from .trivyignore.yaml, the one accepted-risk
           # register, via scripts/audit_ignores.py — which drops an entry once
           # its `expired_at` passes, so an exception cannot outlive the argument
-          # that justified it. (The base install has no `mineru` or
-          # `huggingface` extra, so none of the registered CVEs is present
-          # here; the flags are passed for symmetry with the locked pass.)
+          # that justified it. (The base install has no
+          # `huggingface` extra, so its registered CVEs are not present here; the flags are passed for symmetry with the locked pass.)
           pip-audit --skip-editable $(python scripts/audit_ignores.py)
           # Second, blocking pass over the LOCKED set with every extra the
-          # images can install — all but `mineru`, which conflicts with
-          # `huggingface` and whose accepted CVEs are tracked in
-          # .trivyignore.yaml. The base install above never sees torch,
+          # images can install. The base install above never sees torch,
           # transformers, pypdf or playwright, so a CVE in an extra used to
           # surface only through Trivy. --no-deps: the export is fully pinned,
           # so nothing is resolved or installed.
-          uv export --frozen --all-extras --no-extra mineru --no-default-groups \
+          uv export --frozen --all-extras --no-default-groups \
             --no-emit-project --no-hashes --format requirements-txt \
             -o /tmp/lock-audit.txt
           pip-audit --no-deps -r /tmp/lock-audit.txt \
@@ -1106,21 +1118,23 @@ jobs:
             -r /tmp/requirements-test.txt
           # The project itself, without deps: they all came from the lock above.
           uv pip install --system --no-deps -e .
-          # Coverage XML on every run so PRs get a Codecov delta, not just main.
           pytest -n auto --cov=baselith/core --cov-report=xml:coverage.xml --cov-report=term -q
-      - name: Upload coverage reports to Codecov
+      - name: Check the bench budget
         if: matrix.python-version == '3.12'
-        # Reporting, not gating: the 85% floor is enforced by pytest in the
-        # step above. `fail_ci_if_error: false` covers Codecov's own API
-        # answers, not the action crashing on the network — a `read
-        # ECONNRESET` while fetching the uploader failed this job on PR #104
-        # after all 11349 tests had passed.
-        continue-on-error: true
-        uses: codecov/codecov-action@b9fd7d16f6d7d1b5d2bec1a2887e65ceed900238  # v4
+        # The `bench-budget` pre-push hook, for a push that skipped it. Here and
+        # not in `quality_gates`: it boots the app, so it needs its dependencies.
+        run: python scripts/check_bench_budget.py
+      - name: Upload the coverage report
+        # Reporting, not gating: pytest enforces the 85% floor above. Kept as an
+        # artifact, so it needs no token and no outside service, and a run that
+        # produced no report fails instead of looking uploaded.
+        if: matrix.python-version == '3.12'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
-          token: ${{ secrets.CODECOV_TOKEN }}
-          file: ./coverage.xml
-          fail_ci_if_error: false
+          name: coverage-report
+          path: coverage.xml
+          if-no-files-found: error
+          retention-days: 30
 
   integration_test:
     # The suite under tests/integration/ against REAL backends: the Postgres
@@ -1233,7 +1247,7 @@ jobs:
         # test creates for itself.
         run: python -m baselith.core.db.migrate
       - name: Run integration suite
-        # The five real-database modules outside tests/integration/ are
+        # The six real-database modules outside tests/integration/ are
         # named explicitly; they fail rather than skip under
         # BASELITH_TEST_INTEGRATION_STRICT. --no-cov: the coverage floor
         # belongs to python_test's full run.
@@ -1244,6 +1258,7 @@ jobs:
             tests/unit/core/orchestration/test_checkpoint_lease_clock.py \
             tests/unit/mcp/test_mcp_task_durability.py \
             tests/chaos/test_durable_process_kill.py \
+            tests/chaos/test_effect_process_kill.py \
             -m "not slow" --no-cov -q -rs
 
   # ============================================================
@@ -1464,6 +1479,52 @@ jobs:
   # ============================================================
   # 🚀 RELEASE
   # ============================================================
+  # ============================================================
+  # 🚦 MERGE GATE
+  # ============================================================
+  merge_gate:
+    # The one check a branch ruleset has to require. The plan skips jobs, and
+    # the matrix names change, so requiring the jobs one by one would either
+    # block a merge on a check that never ran or stop covering a new job. This
+    # one waits for all of them: a skip is fine, a failure or a cancellation is
+    # not. `always()` matters: without it a failed dependency would skip this
+    # job, and a required check accepts a skip.
+    name: Merge Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs:
+      - changes
+      - quality_gates
+      - zizmor
+      - helm_lint
+      - docs_consistency
+      - openapi_drift
+      - sdk
+      - evals
+      - red_team
+      - fairness
+      - uv_lock_check
+      - dependency_review
+      - gitleaks
+      - security_scan
+      - sbom
+      - trivy_scan
+      - package_smoke
+      - frontend_test
+      - python_test
+      - integration_test
+      - image_build
+    if: ${{ always() && github.event_name != 'push' }}
+    permissions: {}
+    steps:
+      - name: Every job passed or was not needed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$RESULTS" | jq -r 'to_entries[] | "\(.value.result)\t\(.key)"'
+          echo "$RESULTS" | jq -e 'all(.[]; .result == "success" or .result == "skipped")
+            and .changes.result == "success"' > /dev/null
+
   release:
     name: Semantic Release
     runs-on: ubuntu-latest

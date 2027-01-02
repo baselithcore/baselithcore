@@ -106,6 +106,7 @@ def test_executed_markdown_and_data_still_run_the_suite(path: str) -> None:
     ("path", "flag"),
     [
         ("deploy/helm/baselithcore/templates/deployment.yaml", "helm"),
+        ("deploy/prometheus/alert-rules.yml", "helm"),
         ("baselith/core/static/frontend/js/api.js", "frontend"),
         ("sdk/typescript/src/client.ts", "sdk"),
         (".github/workflows/codeql.yml", "workflows"),

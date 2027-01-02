@@ -2,9 +2,11 @@
 
 import time
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
+from baselith.core.services.vectorstore import splitters
 from baselith.core.services.vectorstore.splitters import (
     MarkdownHeaderSplitter,
     PythonCodeSplitter,
@@ -210,8 +212,6 @@ class TestPythonCodeSplitter:
         [
             pytest.param("(" * 5000 + ")" * 5000, id="nested-parentheses"),
             pytest.param("x = " + "[" * 5000 + "]" * 5000, id="nested-list"),
-            pytest.param("x = a" + ".b" * 100_000, id="attribute-chain"),
-            pytest.param("x = 1" + " + 1" * 100_000, id="operator-chain"),
             pytest.param("f" + "()" * 200_000, id="call-chain"),
             pytest.param("x = " + "-" * 200_000 + "1", id="unary-chain"),
             pytest.param("x = 1\x00\n", id="nul-byte"),
@@ -225,6 +225,31 @@ class TestPythonCodeSplitter:
         assert chunks
         assert all(c.metadata == {"kind": "fallback"} for c in chunks)
         assert splitter.split_text(source) == [c.text for c in chunks]
+
+    @pytest.mark.parametrize(
+        "source",
+        [
+            pytest.param("x = a" + ".b" * 100_000, id="attribute-chain"),
+            pytest.param("x = 1" + " + 1" * 100_000, id="operator-chain"),
+        ],
+    )
+    def test_a_chain_some_parsers_can_read_keeps_its_text(self, source):
+        """Whether these exhaust the parser depends on the Python and the stack."""
+        chunks = PythonCodeSplitter(chunk_overlap=0).split(source)
+
+        assert "".join("".join(c.text for c in chunks).split()) == "".join(
+            source.split()
+        )
+
+    @pytest.mark.parametrize(
+        "error", [SyntaxError, ValueError, RecursionError, MemoryError]
+    )
+    def test_every_way_the_parser_gives_up_is_split_as_text(self, monkeypatch, error):
+        monkeypatch.setattr(splitters.ast, "parse", Mock(side_effect=error("no")))
+        chunks = PythonCodeSplitter().split(PYTHON_SOURCE)
+
+        assert chunks
+        assert all(c.metadata == {"kind": "fallback"} for c in chunks)
 
     def test_the_parser_still_works_after_giving_up(self):
         splitter = PythonCodeSplitter()

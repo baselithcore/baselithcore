@@ -85,6 +85,9 @@ jobs:
       # minute per key: the run would measure 429s. Same value as
       # benchmarks/http_bench.py - the limiter still runs, it never refuses.
       RATE_LIMIT_USER_PER_MINUTE: "1000000000"
+      # A failed run answers 429, 503 or 500, and its stream ends with
+      # `event: error`, so a failure is one in Locust's report too.
+      CHAT_ERROR_STATUS_CODES: "true"
       # Chat goes through the real OpenAI provider path to the stub below.
       LLM_PROVIDER: openai
       LLM_API_KEY: perf-smoke-stub

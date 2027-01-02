@@ -3,7 +3,15 @@
 # The deterministic eval gates run on every PR (ci.yml). Judge scoring is
 # nondeterministic and needs provider credentials, so it runs here nightly:
 # a red run is a quality regression signal for maintainers, and never blocks
-# a merge. Skips green when no credentials are configured (forks).
+# a merge.
+#
+# The result is never green unless answers were judged:
+#   * repository variable JUDGE_EVALS_MODEL unset (every fork): the job is
+#     skipped and the run shows as skipped;
+#   * variable set but the OPENAI_API_KEY secret missing, the judge unreachable,
+#     or too few cases scored: the run fails.
+# The report artifact says which, with the model, the samples, the judge prompt
+# and the corpus hash (see scripts/run_judge_evals.py).
 name: Nightly Judge Evals
 
 on:
@@ -17,6 +25,7 @@ permissions:
 jobs:
   judge_evals:
     name: LLM-as-Judge Eval Run
+    if: vars.JUDGE_EVALS_MODEL != ''
     runs-on: ubuntu-latest
     # 45, not 30: the judge now scores each case k=3 times and takes the median
     # (see EVAL_JUDGE_SAMPLES below), so the wall clock is roughly 3x what this
@@ -44,8 +53,10 @@ jobs:
           uv pip install --system --no-deps -e .
       - name: Run judge evals
         env:
-          # Unset secrets leave these empty; the script then skips green.
+          # An unset secret leaves the key empty: the script then ends in
+          # NOT_CONFIGURED and the job fails.
           LLM_PROVIDER: openai
+          LLM_MODEL: ${{ vars.JUDGE_EVALS_MODEL }}
           LLM_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           # Judge scoring is nondeterministic: a single sample makes a case flip
           # verdict between nightly runs on noise alone, which is how a quality
@@ -63,5 +74,5 @@ jobs:
         with:
           name: judge-eval-report
           path: judge-report.json
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 30

@@ -165,6 +165,25 @@ def test_the_release_waits_on_every_gate(gate: str) -> None:
     assert "pull_request" not in str(jobs[gate].get("if", ""))
 
 
+#: What runs after the merge: nothing a pull request can wait for.
+_RELEASE_PATH = {
+    "release",
+    "build_dist",
+    "attest_dist",
+    "publish_pypi",
+    "release_image",
+}
+
+
+def test_the_merge_gate_waits_on_every_job_of_a_pull_request() -> None:
+    """A job added to the workflow and not here could fail without anyone knowing."""
+    jobs = _jobs("ci.yml")
+    gate = jobs["merge_gate"]
+    assert set(gate["needs"]) == set(jobs) - _RELEASE_PATH - {"merge_gate"}
+    # Skipped because a dependency failed, it would satisfy a required check.
+    assert "always()" in gate["if"]
+
+
 # ---------------------------------------------------------------------------
 # The tools that build the release are pinned by hash
 # ---------------------------------------------------------------------------

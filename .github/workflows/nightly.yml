@@ -178,8 +178,9 @@ jobs:
     # two are identical: every table's row count and content checksum,
     # columns, constraints, indexes, row-level-security flags and policies,
     # sequence positions. scripts/verify-backup.sh runs on the same dump, both
-    # levels. Postgres only: Qdrant snapshots and graph backups are not drilled
-    # here.
+    # levels. The last step repeats backup and restore with the Compose scripts,
+    # started the way cron starts them. Postgres only: Qdrant snapshots and
+    # graph backups are not drilled here.
     name: Backup restore drill (Postgres)
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -259,6 +260,57 @@ jobs:
         run: |
           python scripts/backup_restore_drill.py compare \
             --source drill_src --target drill_restored
+      - name: Compose backup and restore scripts, started the way cron does
+        # backup-db.sh and the compose mode of restore-db.sh, which the steps
+        # above never reach: a stack with non-default names, the documented cron
+        # line in an empty environment, then the restored database against the
+        # source.
+        env:
+          PGPORT: '55432'
+          PGUSER: shopkeeper
+          PGPASSWORD: drill-not-a-secret
+        run: |
+          stack="${RUNNER_TEMP}/baselith-compose-drill"
+          mkdir -p "${stack}/configs" "${stack}/backups"
+          cp -R scripts compose.prod.yaml "${stack}/"
+          cat > "${stack}/configs/.env.production" <<EOF
+          APP_BASE_URL=https://drill.invalid
+          SANDBOX_DOCKER_HOST=drill.invalid:2376
+          SANDBOX_CERTS_DIR=./certs
+          REDIS_PASSWORD=unused
+          QDRANT_API_KEY=unused
+          DB_PORT=${PGPORT}
+          DB_NAME=my-shop
+          DB_USER=${PGUSER}
+          DB_PASSWORD=${PGPASSWORD}
+          EOF
+          compose() {
+            docker compose --env-file "${stack}/configs/.env.production" \
+              -f "${stack}/compose.prod.yaml" "$@"
+          }
+          trap 'compose down -v' EXIT
+          compose up -d --wait postgres
+
+          APP_ENV=development DB_HOST=127.0.0.1 DB_PORT="${PGPORT}" DB_NAME=my-shop \
+            DB_USER="${PGUSER}" DB_PASSWORD="${PGPASSWORD}" \
+            python -m baselith.core.db.migrate
+          python scripts/backup_restore_drill.py seed --db my-shop
+
+          line=$(sed -n 's/^0 2 \* \* \* \(.*backup-db\.sh\).*/\1/p' mkdocs-site/docs/advanced/deployment.md)
+          test -n "${line}"
+          (cd / && env -i HOME="${HOME}" PATH=/usr/bin:/bin BACKUP_DIR="${stack}/backups" \
+            /bin/sh -c "${line/\/opt\/baselith/${stack}}")
+          dump=$(echo "${stack}"/backups/backup_*.sql.gz)
+          scripts/verify-backup.sh "${dump}" --drill
+
+          # Refused over the live database, accepted into an empty one.
+          if "${stack}/scripts/restore-db.sh" "${dump}"; then exit 1; fi
+          # shellcheck disable=SC2016
+          compose exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d postgres \
+            -c "ALTER DATABASE \"$POSTGRES_DB\" RENAME TO \"${POSTGRES_DB}_source\"" \
+            && createdb -U "$POSTGRES_USER" "$POSTGRES_DB"'
+          "${stack}/scripts/restore-db.sh" "${dump}"
+          python scripts/backup_restore_drill.py compare --source my-shop_source --target my-shop
 
   mutation_testing:
     # Mutation testing of the security-critical code: secret redaction
