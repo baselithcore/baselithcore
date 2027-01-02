@@ -712,6 +712,9 @@ pull-request-only, so the release job cannot commit here. Follows
 ## [Unreleased]
 
 ### Fixed
+- **A slow Redis connection no longer stops the platform from starting.** At startup Redis is asked for its
+  eviction policy. When it had answered and only the closing of that connection took more than two seconds, the
+  error ended the whole start.
 - **What a job measures reaches Prometheus.** Its counters died with its process, so the model alerts
   ignored every queued run.
 - **An unreachable trace collector no longer delays every job by 3 seconds**, and a job can no longer

@@ -43,6 +43,19 @@ def _field(reply: Mapping[Any, Any], name: str) -> str | None:
     return None
 
 
+async def close_probe(client: redis.Redis) -> None:
+    """Close the client of a startup probe, whatever the closing does.
+
+    Redis was asked and has answered, or has not: that is the whole finding. A
+    connection that takes too long to close says nothing more, and must neither
+    replace the answer nor stop the process from starting.
+    """
+    try:
+        await client.aclose()
+    except Exception as exc:
+        logger.debug("Redis probe connection not closed: %s", type(exc).__name__)
+
+
 async def evicting_policy(
     url: str,
     *,
@@ -78,7 +91,7 @@ async def evicting_policy(
         logger.debug("Redis eviction policy unreadable: %s", type(exc).__name__)
         return None
     finally:
-        await client.aclose()
+        await close_probe(client)
 
     if not isinstance(reply, Mapping):
         return None
@@ -107,4 +120,4 @@ def eviction_warning(policy: str) -> str:
     )
 
 
-__all__ = ["eviction_warning", "evicting_policy"]
+__all__ = ["close_probe", "eviction_warning", "evicting_policy"]

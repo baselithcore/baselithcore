@@ -13,7 +13,11 @@ from collections.abc import Callable
 import redis.asyncio as redis
 
 from baselith.core.api._probe_group import run_in_precedence
-from baselith.core.api._redis_posture import evicting_policy, eviction_warning
+from baselith.core.api._redis_posture import (
+    close_probe,
+    evicting_policy,
+    eviction_warning,
+)
 from baselith.core.api._regulatory_startup import (
     check_compliance_profile,
     register_consent_provider,
@@ -357,7 +361,7 @@ async def _ping_redis(url: str) -> None:
         async with asyncio.timeout(STARTUP_REDIS_PROBE_TIMEOUT_S):
             await client.ping()
     finally:
-        await client.aclose()
+        await close_probe(client)
 
 
 async def _check_postgres(is_production: bool, log_fn: Callable[..., None]) -> None:
