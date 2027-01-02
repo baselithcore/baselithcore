@@ -87,7 +87,8 @@ async def main():
 
 asyncio.run(main())
 sentry_sdk.flush()
-print("SENT" + json.dumps(sent, default=str))
+with open("sent.json", "w", encoding="utf-8") as out:
+    json.dump(sent, out, default=str)
 """
 
 
@@ -109,9 +110,11 @@ def _sent(tmp_path: Path, **env: str) -> list[tuple[str, dict[str, Any]]]:
         timeout=100,
         check=False,
     )
-    lines = [line for line in done.stdout.splitlines() if line.startswith("SENT")]
-    assert lines, done.stderr[-3000:]
-    return [(kind, payload) for kind, payload in json.loads(lines[-1][4:])]
+    # A file, not stdout: the logs go there too, and one written by another
+    # thread can land on the line that carries the result.
+    result = tmp_path / "sent.json"
+    assert done.returncode == 0 and result.exists(), done.stderr[-3000:]
+    return [(kind, payload) for kind, payload in json.loads(result.read_text("utf-8"))]
 
 
 def _marks(node: Any, path: str = "") -> list[str]:
