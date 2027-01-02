@@ -104,7 +104,7 @@ xlrd>=2.0.2
 # [ocr]
 pdf2image>=1.17.0
 # 13.0.0: fixes the 2026-10 advisory batch (12.x has no fix) — see the `ocr` extra in pyproject.toml
-Pillow==13.0.0
+Pillow==13.1.0
 pytesseract>=0.3.13
 # [computer_use]
 mss>=9.0.0
