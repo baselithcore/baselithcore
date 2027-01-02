@@ -167,7 +167,7 @@ ocr = [
   # CVE-2026-59205 (ImageCms heap corruption)
   # 13.0.0: the fix line for the 2026-10 batch (37 advisories, incl. CVE-2026-96636..96644
   # and GHSA-78g4-xqwv-q3g8, the bundled libopenjp2 heap overflow); 12.x has no fix.
-  "Pillow==13.0.0",
+  "Pillow==13.1.0",
   "pytesseract>=0.3.13",
 ]
 web = [
@@ -244,7 +244,7 @@ vertex = [
 computer_use = [
   "mss>=9.0.0",
   # 12.3.0: see the `ocr` extra above for the CVE list fixed in this release
-  "Pillow==13.0.0",
+  "Pillow==13.1.0",
   "pyautogui>=0.9.54",
 ]
 

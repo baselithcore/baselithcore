@@ -166,3 +166,18 @@ def test_a_source_archive_keeps_the_tests_a_plugin_was_signed_with() -> None:
     ]
     assert "/tests/" in rules
     assert not [r for r in rules if r.endswith("/") and not r.startswith("/")]
+
+
+def test_a_full_redis_evicts_before_the_container_is_killed() -> None:
+    """``maxmemory`` counts data only; the container limit counts everything.
+
+    With the two equal, the kernel ends the process before Redis evicts a key.
+    """
+    compose = yaml.safe_load((REPO_ROOT / "compose.yaml").read_text(encoding="utf-8"))
+    redis = compose["services"]["redis"]
+    args = next(a for a in redis["environment"] if a.startswith("REDIS_ARGS="))
+    maxmemory = re.search(r"--maxmemory (\d+)mb", args)
+    assert maxmemory is not None
+    limit = redis["deploy"]["resources"]["limits"]["memory"]
+    units = {"M": 1, "G": 1024}
+    assert int(limit[:-1]) * units[limit[-1]] >= 2 * int(maxmemory[1])
