@@ -23,6 +23,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from typing import Any
 
+from baselith.core.observability.agent_spans import classify_failures_with
 from baselith.core.orchestration.autonomy import ApprovalPendingError
 from baselith.core.orchestration.checkpoint_errors import CheckpointConflictError
 from baselith.core.orchestration.limits import BudgetExceededError
@@ -41,6 +42,7 @@ __all__ = [
     "failure_reason",
     "failure_text",
     "is_budget_error",
+    "is_interruption",
     "result_error_code",
     "steers_run",
 ]
@@ -187,6 +189,14 @@ def _written_in(exc: BaseException, package: str) -> bool:
     return raised_in == inside[0] or raised_in.startswith(inside[1])
 
 
+def is_interruption(exc: BaseException) -> bool:
+    """Whether ``exc`` pauses or stops the run on somebody's decision.
+
+    A run waiting for an approval or stopped by an administrator did not fail.
+    """
+    return isinstance(exc, ApprovalPendingError | RunStoppedError)
+
+
 def steers_run(exc: BaseException) -> bool:
     """Whether a handler must re-raise ``exc`` instead of reporting a failure.
 
@@ -219,3 +229,11 @@ def failure_reason(result: dict[str, Any]) -> str:
     detail = metadata.get("error") if isinstance(metadata, dict) else None
     text = str(detail or result.get("response") or "")[:_MAX_REASON_CHARS].strip()
     return f"{code}: {text}" if text else code
+
+
+def _span_code(exc: BaseException) -> str | None:
+    """The code an agent's span gets for ``exc``; ``None`` when nothing failed."""
+    return None if is_interruption(exc) else failure_code(exc)
+
+
+classify_failures_with(_span_code)

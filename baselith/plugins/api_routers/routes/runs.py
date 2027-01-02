@@ -1,7 +1,11 @@
 """
 Run state-history, live-event and control API.
 
-Operator surface over versioned checkpoint snapshots
+Operator surface over runs. ``GET /runs`` lists a tenant's runs and
+``GET /runs/{run_id}`` explains one: what it did, how long it took, what it cost and
+why it stopped (:mod:`baselith.plugins.api_routers.routes._run_report`).
+
+Over versioned checkpoint snapshots
 (:mod:`baselith.core.orchestration.checkpoint_history`): inspect a run's state history,
 fetch the full state at a version, and fork a run from any recorded version
 into a fresh run that executes nothing until it is resumed (rewind = fork at an
@@ -52,6 +56,15 @@ from baselith.core.orchestration.checkpoint_history import (
     get_state_history,
 )
 from baselith.core.orchestration.run_events import get_run_event_stream
+from baselith.plugins.api_routers.routes._run_report import (
+    RunPage,
+    RunReport,
+    RunStatus,
+    TenantQuery,
+    audit_fork,
+    run_page,
+    run_report,
+)
 from baselith.plugins.api_routers.routes._sse import heartbeat_seconds
 from baselith.plugins.api_routers.routes.admin import verify_credentials
 from baselith.plugins.api_routers.routes.chat import SSEResponse
@@ -122,6 +135,36 @@ def require_store() -> Any:
             "(set ORCHESTRATOR_CHECKPOINT_ENABLED=true).",
         )
     return store
+
+
+@router.get("", response_model=RunPage, responses=problem_responses(400, 401, 422, 503))
+async def list_all_runs(
+    tenant_id: TenantQuery = None,
+    status: RunStatus | None = None,
+    page: PageParams = Depends(page_params),
+) -> dict[str, Any]:
+    """A tenant's runs in any state, newest first (cursor-paginated).
+
+    A run written to between two pages moves to the front, so it can be missed by
+    the later page and never repeated in it.
+    """
+    return await run_page(require_store(), page, tenant_id=tenant_id, status=status)
+
+
+@router.get(
+    "/{run_id}",
+    response_model=RunReport,
+    responses=problem_responses(400, 401, 404, 422, 503),
+)
+async def explain(run_id: str, tenant_id: TenantQuery = None) -> dict[str, Any]:
+    """What a run did, how long it took, what it cost and why it stopped.
+
+    ``steps`` lists model turns, tool calls and refused calls in the order they
+    ended, each with its outcome, duration and error code. The question, the
+    answer, arguments, results and retrieved texts are never returned. **404** for
+    an unknown run and for another tenant's.
+    """
+    return await run_report(require_store(), run_id, tenant_id=tenant_id)
 
 
 @router.get(
@@ -274,7 +317,9 @@ async def cancel(
     response_model=RunForked,
     responses=problem_responses(401, 404, 422, 503),
 )
-async def fork(run_id: str, request: ForkRequest) -> dict[str, Any]:
+async def fork(
+    run_id: str, request: ForkRequest, principal: str = Depends(verify_credentials)
+) -> dict[str, Any]:
     """Fork a run from its state at a version into a fresh run, not started.
 
     The fork keeps the recorded steps up to that version, so resuming it
@@ -296,6 +341,9 @@ async def fork(run_id: str, request: ForkRequest) -> dict[str, Any]:
         run_id,
         request.version,
         forked.run_id,
+    )
+    await audit_fork(
+        principal, forked.run_id, run_id, request.version, forked.tenant_id
     )
     return {
         "source_run_id": run_id,

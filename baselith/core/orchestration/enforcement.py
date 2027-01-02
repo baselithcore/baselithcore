@@ -274,6 +274,7 @@ async def enforce_tool_invocation(
         if not gate_applies(required_scope):
             return None
         context = {}
+    from baselith.core.orchestration.step_record import report_refusal
     from baselith.core.orchestration.tool_audit import (
         RECORD_KEY,
         GateDigest,
@@ -364,7 +365,7 @@ async def enforce_tool_invocation(
             limiter = get_default_tool_rate_limiter()
         if limiter is not None:
             limiter.check(tool_name, category, tenant_id=context.get("tenant_id"))
-    except asyncio.CancelledError:
+    except asyncio.CancelledError as exc:
         # Given up on while a hook or a reviewer was deciding: never run.
         emit_tool_audit_detached(
             context,
@@ -374,6 +375,7 @@ async def enforce_tool_invocation(
             blocked="cancelled before a decision",
             outcome="refused",
             duration_ms=(time.perf_counter() - started) * 1000,
+            extra={"error_code": report_refusal(context, tool_name, category, exc)},
         )
         raise
     except Exception as exc:
@@ -389,6 +391,7 @@ async def enforce_tool_invocation(
             digests=digests,
             outcome="refused",
             duration_ms=(time.perf_counter() - started) * 1000,
+            extra={"error_code": report_refusal(context, tool_name, category, exc)},
         )
         raise
     obligations = obligation_details(outcome, matches=matches)

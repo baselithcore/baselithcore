@@ -547,6 +547,14 @@ the [ReAct executor](reasoning.md#concurrent-multi-tool-turns) already had:
   fail hard (not a tool error, which is an observation, but a failure of the
   runtime around it) cancels the others and the turn waits for them to stop.
 
+A call the agent turns down before it runs is recorded too, with no cost and a
+code that says why: `unknown_tool` (the model named a tool the agent does not
+have), `invalid_arguments` (the arguments do not match the tool's schema) or
+`destructive_not_allowed` (see [Safe defaults](#safe-defaults-for-a-standalone-run)).
+The model still receives the explanation as a failed `tool_result`; the code is
+what `GET /runs/{run_id}` and the `tool_result` run event show: see
+[Explaining a run](orchestration.md#explaining-a-run).
+
 ### Which calls overlap
 
 A model that asks for `write_file` and then `read_file` in one turn means them in that

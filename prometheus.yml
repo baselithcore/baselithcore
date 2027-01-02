@@ -18,15 +18,32 @@ scrape_configs:
       - targets: ['localhost:9090']
 
   # Baselith-Core-System Backend
-  # /metrics is admin-basic-auth-protected by default (METRICS_AUTH_REQUIRED).
-  # Either (a) uncomment basic_auth below and mount the admin password as a
-  # file into the Prometheus container, or (b) set METRICS_AUTH_REQUIRED=false
-  # on the api service when this network is trusted/private.
+  # /metrics wants basic auth by default (METRICS_AUTH_REQUIRED). This is the
+  # scrape-only credential, which opens no other route. The api reads it from
+  # METRICS_USERNAME (default `metrics`) and METRICS_PASSWORD in
+  # configs/.env.production; the file below is METRICS_PASSWORD as Compose sees it,
+  # in the shell or in .env. Set the same value in both, and add `api` (the Host
+  # of this scrape) to TRUSTED_HOSTS. Without auth the api ignores the credential.
   - job_name: 'baselith-core'
     static_configs:
       - targets: ['api:8000']
     metrics_path: /metrics
     scrape_interval: 10s
-    # basic_auth:
-    #   username: admin
-    #   password_file: /etc/prometheus/secrets/admin_password
+    basic_auth:
+      username: metrics
+      password_file: /etc/prometheus/secrets/metrics_password
+
+  # The queue worker. Each job counts in a process of its own, and nothing of it is
+  # in the api's /metrics. Same credential as above, from the same two variables.
+  - job_name: 'baselith-worker'
+    # By name, not as a fixed target: every worker of a scaled stack is read, and a
+    # stack without one has no target that looks down.
+    dns_sd_configs:
+      - names: ['worker']
+        type: A
+        port: 9091
+    metrics_path: /metrics
+    scrape_interval: 10s
+    basic_auth:
+      username: metrics
+      password_file: /etc/prometheus/secrets/metrics_password

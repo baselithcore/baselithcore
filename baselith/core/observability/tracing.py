@@ -17,6 +17,7 @@ from enum import Enum
 from typing import Any
 
 from baselith.core.observability.logging import get_logger
+from baselith.core.observability.logging._processors import bound_run_id
 from baselith.core.observability.span_exporters import (
     ConsoleExporter,
     InMemoryExporter,
@@ -26,6 +27,9 @@ from baselith.core.observability.span_exporters import (
 )
 
 logger = get_logger(__name__)
+
+#: On every span recorded while a run executes: how a run leads to its trace.
+RUN_ID_KEY = "baselith.run.id"
 
 
 def _coerce_attr(value: Any) -> Any:
@@ -147,25 +151,13 @@ class Span:
 
 
 # The span currently open in this task/thread, shared by **every** tracer.
-#
-# Two properties have to hold at once, and each one rules out the obvious
-# implementation of the other:
-#
-# * per task/thread — an instance attribute was shared by every concurrent
-#   request, so a child opened in one task took the span another task had just
-#   started as its parent, and unrelated traces merged;
-# * per process, *not* per tracer — a tracer-scoped ContextVar isolates the
-#   parent lookup by tracer name, and since every subsystem asks for its own
-#   name (``agent``, ``llm-service``, ``embedding-service``, ``prompt-registry``)
-#   nothing ever nested: every span became the root of its own single-span
-#   trace. Without the OTel SDK installed — which is the default deployment —
-#   that flattened the whole waterfall and made the agents map structurally
-#   unable to attribute an LLM call to the agent that made it, or to draw a
-#   single edge.
-#
-# One module-level ContextVar satisfies both: context still follows the task,
-# and parentage is a property of the call stack rather than of which tracer the
-# caller happened to reach for.
+# * Per task/thread: an instance attribute was shared by every concurrent
+#   request, so a child took the span another task had just started as its
+#   parent, and unrelated traces merged.
+# * Per process, *not* per tracer: every subsystem asks for its own tracer name
+#   (``agent``, ``llm-service``, ...), so with one ContextVar per tracer nothing
+#   ever nested. Without the OTel SDK, the default deployment, every span was
+#   the root of its own trace and no LLM call led back to its agent.
 _CURRENT_SPAN: ContextVar[Span | None] = ContextVar(
     "baselith.tracer.current", default=None
 )
@@ -259,6 +251,9 @@ class Tracer:
             context=context,
             attributes={"service.name": self._service_name},
         )
+        run_id = bound_run_id()
+        if run_id:
+            span.set_attribute(RUN_ID_KEY, run_id)
         if attributes:
             span.set_attributes(attributes)
 
@@ -375,6 +370,11 @@ class Tracer:
                     event["name"],
                     {k: _coerce_attr(v) for k, v in event["attributes"].items()},
                 )
+            if span.status is SpanStatus.ERROR:
+                from opentelemetry.trace import Status, StatusCode
+
+                text = span.attributes.get("status.description")
+                otel_span.set_status(Status(StatusCode.ERROR, text))
         except Exception:  # pragma: no cover - defensive
             logger.debug("Span %s not mirrored to OTel", span.name, exc_info=True)
 

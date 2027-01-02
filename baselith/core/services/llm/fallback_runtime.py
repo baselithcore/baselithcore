@@ -122,6 +122,9 @@ async def run_with_fallback(
             _provider: str = fb_provider, _model: str = fb_model
         ) -> tuple[str, int]:
             clone = _clone_service(service, _provider, _model)
+            sink = kwargs.get("usage_sink")
+            if isinstance(sink, list):
+                sink.clear()  # what the stage before reported is not this one's
             staged: tuple[str, int] = await clone._generate_with_retry(
                 prompt=prompt, model=_model, json_mode=json_mode, **kwargs
             )

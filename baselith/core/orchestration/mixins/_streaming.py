@@ -44,6 +44,7 @@ from typing import Any
 
 from baselith.core.api.events import EventType
 from baselith.core.auth.principal import AgentPrincipal, bound_stream
+from baselith.core.context import name_run
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.autonomy import ApprovalPendingError
 from baselith.core.orchestration.budget_context import (
@@ -337,9 +338,9 @@ async def stream_with_loop_controls(
         annotate_modality(context)
         # The checkpoint write overlaps memory recall instead of adding a
         # round trip ahead of the first token. A handler that does not read
-        # recalled memory (``consumes_memory_context = False``) skips the recall. Both outcomes are collected
-        # before either error is raised, so an opened checkpoint is always
-        # handed to the cleanup below (its lease released, its failure kept).
+        # recalled memory (``consumes_memory_context = False``) skips the recall.
+        # Both outcomes are collected before either error is raised, so an opened
+        # checkpoint is always handed to the cleanup below.
         outcomes: list[Any] = await asyncio.gather(
             _open_checkpoint(
                 orchestrator, query, context, intent, budget, run_id, resume
@@ -355,8 +356,12 @@ async def stream_with_loop_controls(
             raise opened
         manager = opened
         if manager is not None:
+            from baselith.core.orchestration.step_record import adopt_references
+
             context["checkpoint"] = manager
+            adopt_references(context, manager)
             run_id = manager.run_id
+            name_run(run_id)
             # Registered here, not inside the gathered open above: that runs in
             # a child task that is gone by now, and an operator's cancel must
             # land on the task that drives this stream.
@@ -376,7 +381,7 @@ async def stream_with_loop_controls(
         if isinstance(recalled, BaseException):
             raise recalled
         inject_capabilities(orchestrator, context, query=query)
-        with dispatch_attribution(orchestrator, intent):
+        with dispatch_attribution(orchestrator, intent, manager):
             bound = _bind(manager)
             pipeline.append(bound_stream(run_principal, handler.handle(query, context)))
             pipeline.append(guard_stream(pipeline[-1]))
@@ -385,9 +390,9 @@ async def stream_with_loop_controls(
                 if isinstance(chunk, str):
                     chunks.append(chunk)
                 yield chunk
-        completed = True
-        if manager is not None:
-            await _record_completion(manager, chunks, budget)
+            completed = True
+            if manager is not None:
+                await _record_completion(manager, chunks, budget)
     except BudgetExceededError as exc:
         context[RUN_ERROR_CODE_KEY] = BUDGET_EXCEEDED
         refusal = await handle_budget_exceeded(exc, intent, manager, run_id)

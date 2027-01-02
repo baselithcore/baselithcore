@@ -25,14 +25,26 @@ from collections.abc import Iterator
 from typing import Any
 
 from baselith.core.context import reset_plugin_context, set_plugin_context
-from baselith.core.observability.agent_spans import agent_span, current_agent_id
+from baselith.core.observability.agent_spans import (
+    RunningAgent,
+    current_traceparent,
+    link_trace,
+    open_agent_span,
+    running_agent,
+)
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.budget_context import get_active_budget
 from baselith.core.orchestration.run_control import check_stop, get_run_control
+from baselith.core.orchestration.run_failure import result_error_code
 
 logger = get_logger(__name__)
 
-__all__ = ["dispatch_attribution", "intent_owner"]
+__all__ = [
+    "dispatch_attribution",
+    "dispatch_span",
+    "intent_owner",
+    "settle_attribution",
+]
 
 
 def intent_owner(orchestrator: Any, intent: str) -> str | None:
@@ -60,8 +72,60 @@ def intent_owner(orchestrator: Any, intent: str) -> str | None:
     return owner or None
 
 
+def _continue_trace(manager: Any | None) -> None:
+    """Link a resumed run to the trace it left, and record the one it is in now.
+
+    The run's checkpoint carries it: the process that resumes a run knows
+    nothing else about the one that started it. Saved with the next step.
+    """
+    state = getattr(manager, "checkpoint", None)
+    if state is None:
+        return
+    link_trace(getattr(state, "traceparent", None))
+    state.traceparent = current_traceparent() or state.traceparent
+
+
+def settle_attribution(agent: RunningAgent, result: dict[str, Any]) -> None:
+    """Mark the dispatch's agent span failed when the result says the run did.
+
+    A handler that raises is recorded as the exception passes; one that reports
+    the failure in its result, and an answer the output guard withheld, leave the
+    span the same way. A cancelled run is an error to its caller, and not a
+    failure of the agent.
+    """
+    code = result_error_code(result)
+    if code is not None and not result.get("cancelled"):
+        agent.fail(code)
+
+
 @contextlib.contextmanager
-def dispatch_attribution(orchestrator: Any, intent: str) -> Iterator[str | None]:
+def dispatch_span(
+    orchestrator: Any, intent: str, manager: Any | None = None
+) -> Iterator[RunningAgent]:
+    """Open the agent span of one dispatch, for as long as its run can still fail.
+
+    Args:
+        orchestrator: The orchestrator performing the dispatch.
+        intent: Intent being dispatched.
+        manager: The run's checkpoint manager, when it has one.
+
+    Yields:
+        The agent; :func:`dispatch_attribution` makes it the current one.
+    """
+    owner = intent_owner(orchestrator, intent)
+    with open_agent_span(intent, plugin=owner, kind="handler") as agent:
+        _continue_trace(manager)
+        yield agent
+
+
+@contextlib.contextmanager
+def dispatch_attribution(
+    orchestrator: Any,
+    intent: str,
+    manager: Any | None = None,
+    *,
+    agent: RunningAgent | None = None,
+) -> Iterator[str | None]:
     """Bind the owning plugin and open the agent span for one intent dispatch.
 
     The agent's display name is the intent, which is what an operator recognises
@@ -72,21 +136,23 @@ def dispatch_attribution(orchestrator: Any, intent: str) -> Iterator[str | None]
     Args:
         orchestrator: The orchestrator performing the dispatch.
         intent: Intent being dispatched.
+        manager: The run's checkpoint manager, when it has one.
+        agent: From :func:`dispatch_span`; a span is opened here when omitted.
 
     Yields:
         The owning plugin's name, or ``None`` for a core-owned intent.
     """
     owner = intent_owner(orchestrator, intent)
-    token = set_plugin_context(owner) if owner else None
-    try:
+    with contextlib.ExitStack() as bound:
+        if owner:
+            bound.callback(reset_plugin_context, set_plugin_context(owner))
         budget = get_active_budget()
         if owner and budget is not None:
             budget.narrow_to_policy()  # the plugin's own caps, now that it is known
-        with agent_span(intent, plugin=owner, kind="handler"):
-            # The run has an agent now, and a stop may be about that agent.
-            get_run_control().name_agents(intent, owner, current_agent_id())
-            check_stop()
-            yield owner
-    finally:
-        if token is not None:
-            reset_plugin_context(token)
+        if agent is None:
+            agent = bound.enter_context(dispatch_span(orchestrator, intent, manager))
+        bound.enter_context(running_agent(agent))
+        # The run has an agent now, and a stop may be about that agent.
+        get_run_control().name_agents(intent, owner, agent.id)
+        check_stop()
+        yield owner

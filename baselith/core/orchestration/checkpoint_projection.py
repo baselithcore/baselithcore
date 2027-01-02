@@ -34,6 +34,7 @@ __all__ = [
     "RunState",
     "load_checkpoints",
     "project_run_states",
+    "started_by_orchestrator",
     "state_from_checkpoint",
     "state_from_row",
 ]
@@ -61,6 +62,7 @@ class RunState:
             (a store without ``run_states``); the sweeps then reuse it instead of
             loading the run a second time. ``None`` from a store that projects.
         resume_attempts: Times recovery re-entered it since its last step.
+        orchestrated: See :func:`started_by_orchestrator`.
     """
 
     run_id: str
@@ -73,6 +75,7 @@ class RunState:
     yielded: bool
     checkpoint: Any = field(default=None, compare=False, repr=False)
     resume_attempts: int = 0
+    orchestrated: bool = True
 
     @property
     def last_progress_at(self) -> float:
@@ -92,6 +95,21 @@ def _number(value: Any) -> float:
     )
 
 
+def started_by_orchestrator(checkpoint: Any) -> bool:
+    """Whether the orchestrator started this run, and so can take it up again.
+
+    Code that keeps its own work in the checkpoint store (a pipeline, a request
+    for a decision) writes a checkpoint with neither an intent nor inputs, and goes
+    on by itself. Its ``query`` is a label, not a question: re-entered here it would
+    be classified, answered as a chat message and closed with that answer. The
+    orchestrator records the inputs when the run opens and the intent once it is
+    known, so one of its own has at least one of them.
+    """
+    return bool(
+        getattr(checkpoint, "intent", None) or getattr(checkpoint, "inputs", None)
+    )
+
+
 def state_from_checkpoint(checkpoint: Any) -> RunState:
     """Project a loaded checkpoint (the fallback for stores without ``run_states``)."""
     plugin_data = getattr(checkpoint, "plugin_data", None) or {}
@@ -106,6 +124,7 @@ def state_from_checkpoint(checkpoint: Any) -> RunState:
         loop_progress_at=_number(plugin_data.get(_PROGRESS_KEY)),
         yielded=bool(plugin_data.get(YIELDED_KEY)),
         resume_attempts=int(getattr(checkpoint, "resume_attempts", 0) or 0),
+        orchestrated=started_by_orchestrator(checkpoint),
         checkpoint=checkpoint,
     )
 
@@ -130,6 +149,7 @@ def state_from_row(row: Mapping[str, Any], *, now: float | None = None) -> RunSt
         loop_progress_at=_number(row.get("loop_progress")),
         yielded=bool(row.get("yielded")),
         resume_attempts=int(row.get("resume_attempts") or 0),
+        orchestrated=bool(row.get("orchestrated", True)),
     )
 
 

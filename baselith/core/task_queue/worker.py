@@ -48,6 +48,7 @@ from baselith.core.auth.principal import (
 )
 from baselith.core.config import get_task_queue_config
 from baselith.core.context import (
+    get_current_tenant_id,
     reset_tenant_context,
     reset_user_context,
     set_tenant_context,
@@ -59,7 +60,7 @@ from baselith.core.task_queue.supervisor import (
     DEFAULT_STOP_TIMEOUT_S,
     WorkerSupervisor,
 )
-from baselith.core.task_queue.trace_context import consumer_span
+from baselith.core.task_queue.trace_context import consumer_span, job_log_context
 
 logger = get_logger(__name__)
 
@@ -132,10 +133,24 @@ class TenantAwareWorker(Worker):
     tasks.
     """
 
+    def execute_job(self, job: Any, queue: Any, *rest: Any) -> None:
+        """Run the job in its own process, then fold the metric files it left.
+
+        After it, however it ended: a killed process leaves its counts too.
+        """
+        try:
+            super().execute_job(job, queue, *rest)
+        finally:
+            from baselith.core.observability._multiproc_compact import (
+                compact_finished_jobs,
+            )
+
+            compact_finished_jobs()
+
     def perform_job(self, job: Any, queue: Any, *execution: Any) -> bool:
         """Wraps job execution with the context it was enqueued under.
 
-        Five things happen around ``super().perform_job`` (rq 3 adds ``execution``):
+        Six things happen around ``super().perform_job`` (rq 3 adds ``execution``):
 
         1. **Identity** — tenant, user, plugin and the plugin's pinned LLM
            policy are restored from the job's metadata; see :func:`_tenant_for`
@@ -144,14 +159,16 @@ class TenantAwareWorker(Worker):
         2. **Trace** — a ``CONSUMER`` span parented on the ``traceparent`` the
            enqueuer left in the metadata, so the job appears inside the trace
            that asked for it instead of starting an orphan.
-        3. **Usage** — every turn the job bills is collected and handed off to
+        3. **Log context** — tenant, job and run id are on every line logged
+           until the job ends, and on none after it.
+        4. **Usage** — every turn the job bills is collected and handed off to
            the outbox when it ends, whether it succeeded or raised; see
            :mod:`baselith.core.services.llm.usage_outbox`.
-        4. **Records** — the audit trail, the trace exporter and the log of this
+        5. **Records** — the audit trail, the trace exporter and the log of this
            process are opened before the job and written out after it: a work
            horse leaves by ``os._exit``, which flushes nothing. See
            :func:`baselith.core.bootstrap.worker.job_process`.
-        5. **Teardown** — every context token is released in ``finally``, in
+        6. **Teardown** — every context token is released in ``finally``, in
            reverse order, even when the job raises.
         """
         from baselith.core.bootstrap.worker import job_process
@@ -188,6 +205,7 @@ class TenantAwareWorker(Worker):
                 # After the tenant: this process's own policy for it, narrowed by
                 # the one the job was enqueued under.
                 with (
+                    job_log_context(job, get_current_tenant_id()),
                     RunPolicyScope(run_policy_from_meta(meta), lock=True),
                     job_process()
                     if getattr(self, "is_horse", False)
@@ -342,14 +360,17 @@ def start_worker(
     logger.info(f"Redis URL: {redact_url_credentials(redis_url)}")
 
     from baselith.core.bootstrap.worker import check_worker_start, prepare_worker
+    from baselith.core.task_queue.metrics_endpoint import serve_worker_metrics
 
     if workers == 1:
         prepare_worker()
+        serve_worker_metrics()
         build_worker(names, _connect(redis_url)).work(with_scheduler=with_scheduler)
         return
 
     # Here as well as in each child: a refused child would only be restarted.
     check_worker_start()
+    serve_worker_metrics()
 
     def _spawn() -> Process:
         return Process(

@@ -23,7 +23,9 @@ What counts:
 * once per call: an LLM span nested in another one leaves the count to the
   outer span, which sees the same exception if it propagates.
 
-``error_type`` is the exception's class name. Policy refusals
+``model`` is named by
+:func:`~baselith.core.observability.genai_semconv.metric_model_label`, like on the
+``gen_ai_client_*`` metrics, so the two join. ``error_type`` is the exception's class name. Policy refusals
 (``CostBudgetExceededError``, ``BudgetExceededError``,
 ``QuotaExceededError``) are counted too, under their own names, so a
 dashboard can tell a budget hit from a provider outage; the Helm alert
@@ -35,6 +37,12 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from baselith.core.observability.genai_semconv import (
+    GEN_AI_OPERATION_NAME,
+    GEN_AI_PROVIDER_NAME,
+    GEN_AI_REQUEST_MODEL,
+    metric_model_label,
+)
 from baselith.core.observability.logging import get_logger
 
 __all__ = ["LLM_OPERATIONS", "is_llm_call", "record_llm_call_error"]
@@ -45,8 +53,6 @@ logger = get_logger(__name__)
 LLM_OPERATIONS: frozenset[str] = frozenset(
     {"chat", "text_completion", "generate_content"}
 )
-_OPERATION_KEY = "gen_ai.operation.name"
-_MODEL_KEY = "gen_ai.request.model"
 
 
 def is_llm_call(attributes: Mapping[str, Any] | None) -> bool:
@@ -60,7 +66,7 @@ def is_llm_call(attributes: Mapping[str, Any] | None) -> bool:
     """
     if not attributes:
         return False
-    return attributes.get(_OPERATION_KEY) in LLM_OPERATIONS
+    return attributes.get(GEN_AI_OPERATION_NAME) in LLM_OPERATIONS
 
 
 def record_llm_call_error(
@@ -80,7 +86,9 @@ def record_llm_call_error(
     try:
         from baselith.core.observability.metrics import LLM_ERRORS_TOTAL
 
-        model = str(attributes.get(_MODEL_KEY) or "unknown")
+        model = metric_model_label(
+            attributes.get(GEN_AI_PROVIDER_NAME), attributes.get(GEN_AI_REQUEST_MODEL)
+        )
         LLM_ERRORS_TOTAL.labels(model, type(exc).__name__).inc()
     except Exception:  # metrics must never change the outcome of the call
         logger.debug("llm_error_metric_failed", exc_info=True)

@@ -48,7 +48,7 @@ from baselith.core.services.llm.stop_reasons import (
     is_paused,
 )
 from baselith.core.services.llm.tool_calling import LLMToolSpec, ToolChoice
-from baselith.core.services.llm.usage import Usage
+from baselith.core.services.llm.usage import Usage, reported_model
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from baselith.core.services.llm.providers.anthropic_provider import (
@@ -134,7 +134,11 @@ async def stream_messages(
                 break
             turn_blocks = list(response.content or [])
             blocks.extend(turn_blocks)
-            usage = usage.merge(Usage.from_anthropic(getattr(response, "usage", None)))
+            usage = usage.merge(
+                Usage.from_anthropic(
+                    getattr(response, "usage", None), model=reported_model(response)
+                )
+            )
             if not is_paused(getattr(response, "stop_reason", None)):
                 break
             paused = response

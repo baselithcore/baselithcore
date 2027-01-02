@@ -39,7 +39,7 @@ from baselith.core.services.llm.tool_calling import (
     ResponseFormat,
     ToolChoice,
 )
-from baselith.core.services.llm.usage import Usage
+from baselith.core.services.llm.usage import Usage, publish_usage
 
 # Kept under the historical private name: external call sites (and tests)
 # import it to know which kwargs the provider consumes itself.
@@ -239,17 +239,8 @@ class AnthropicProvider:
 
     @staticmethod
     def _record_usage(kwargs: dict[str, Any], usage: Usage) -> None:
-        """Publish exact usage to a caller-supplied sink, when there is one.
-
-        The legacy ``generate`` contract returns ``(text, total_tokens)``, from
-        which the orchestration layer used to re-derive the input/output split
-        by subtracting a tokenizer estimate — mispricing every call, since
-        output bills at up to 5x input. An opt-in list lets a caller receive
-        the metered record without changing that return type.
-        """
-        sink = kwargs.get("usage_sink")
-        if isinstance(sink, list):
-            sink.append(usage)
+        """Publish the call's usage to the caller's sink, when there is one."""
+        publish_usage(kwargs, usage)
 
     # Single retry owner is LLMService._generate_with_retry (rate-limit
     # aware). A provider-level blanket retry on Exception would multiply
@@ -311,7 +302,9 @@ class AnthropicProvider:
 
             if usage.is_empty:
                 usage = Usage.estimate(
-                    estimate_tokens(prompt, model), estimate_tokens(content, model)
+                    estimate_tokens(prompt, model),
+                    estimate_tokens(content, model),
+                    response_model=usage.response_model,
                 )
             self._record_usage(kwargs, usage)
             check_stop_reason(response, model=model, kwargs=kwargs)

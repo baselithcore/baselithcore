@@ -224,7 +224,7 @@ the pricing table is priced:
 
 | Value | Behaviour |
 | --- | --- |
-| `charge` *(default)* | Bills `UNKNOWN_PRICE`, so a missing entry stays visible in cost dashboards instead of silently billing $0. |
+| `charge` *(default)* | Bills `UNKNOWN_PRICE`, so a missing entry stays visible in cost dashboards instead of silently billing $0. An embedding model bills `UNKNOWN_EMBEDDING_PRICE`, the dearest embedding rate in the table. |
 | `zero` | Treats the call as free — a self-hosted model with no meaningful USD cost. |
 | `reject` | Raises `UnknownModelCostRejected` instead of billing anything. |
 

@@ -27,8 +27,11 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 from baselith.core.observability.logging import get_logger
+from baselith.core.services.llm.side_calls import metered_call
+from baselith.core.services.llm.usage import Usage, reported_model
 from baselith.core.services.vision._anthropic import output_limits
 from baselith.core.services.vision._keys import reveal_key
+from baselith.core.services.vision._usage import anthropic_usage, gemini_usage
 from baselith.core.services.vision.backends import (
     GEMINI_URL,
     anthropic_answer,
@@ -65,32 +68,36 @@ async def analyze_document_anthropic(
     ]
 
     client = service._get_http_client()
-    response = await client.post(
-        "https://api.anthropic.com/v1/messages",
-        headers={
-            "x-api-key": reveal_key(service._anthropic_key),
-            "anthropic-version": "2023-06-01",
-            "content-type": "application/json",
-        },
-        json={
-            "model": model,
-            **output_limits(model, _MAX_TOKENS),
-            "messages": [{"role": "user", "content": content}],
-        },
-        timeout=120.0,
-    )
-    response.raise_for_status()
-    data = response.json()
+    async with metered_call("anthropic", model) as call:
+        response = await client.post(
+            "https://api.anthropic.com/v1/messages",
+            headers={
+                "x-api-key": reveal_key(service._anthropic_key),
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json",
+            },
+            json={
+                "model": model,
+                **output_limits(model, _MAX_TOKENS),
+                "messages": [{"role": "user", "content": content}],
+            },
+            timeout=120.0,
+        )
+        response.raise_for_status()
+        data = response.json()
+        usage = anthropic_usage(data)
+        await call.book(usage)
 
-    return VisionResponse(
-        success=True,
-        content=anthropic_answer(data, model=model),
-        provider="anthropic",
-        model=model,
-        tokens_used=data.get("usage", {}).get("input_tokens", 0)
-        + data.get("usage", {}).get("output_tokens", 0),
-        raw_response=data,
-    )
+        return VisionResponse(
+            success=True,
+            content=anthropic_answer(data, model=model),
+            provider="anthropic",
+            model=model,
+            tokens_used=data.get("usage", {}).get("input_tokens", 0)
+            + data.get("usage", {}).get("output_tokens", 0),
+            response_model=usage.response_model,
+            raw_response=data,
+        )
 
 
 async def analyze_document_google(
@@ -133,26 +140,30 @@ async def analyze_audio_openai(
     model = service.openai_audio_model
 
     client = service._get_openai_client()
-    response = await client.chat.completions.create(
-        model=model,
-        messages=[
-            {
-                "role": "user",
-                "content": [{"type": "text", "text": prompt}, audio_part],
-            }
-        ],
-        # Current name of the cap: Chat Completions answers 400 to max_tokens.
-        max_completion_tokens=_MAX_TOKENS,
-    )
+    async with metered_call("openai", model) as call:
+        response = await client.chat.completions.create(
+            model=model,
+            messages=[
+                {
+                    "role": "user",
+                    "content": [{"type": "text", "text": prompt}, audio_part],
+                }
+            ],
+            # Current name of the cap: Chat Completions answers 400 to max_tokens.
+            max_completion_tokens=_MAX_TOKENS,
+        )
+        usage = Usage.from_openai(response.usage, model=reported_model(response))
+        await call.book(usage)
 
-    return VisionResponse(
-        success=True,
-        content=openai_answer(response, model=model),
-        provider="openai",
-        model=model,
-        tokens_used=response.usage.total_tokens if response.usage else 0,
-        raw_response=response.model_dump(),
-    )
+        return VisionResponse(
+            success=True,
+            content=openai_answer(response, model=model),
+            provider="openai",
+            model=model,
+            tokens_used=response.usage.total_tokens if response.usage else 0,
+            response_model=usage.response_model,
+            raw_response=response.model_dump(),
+        )
 
 
 async def analyze_audio_google(
@@ -186,26 +197,30 @@ async def _google_generate(
 
     model = service.models[VisionProvider.GOOGLE]
     client = service._get_http_client()
-    response = await client.post(
-        GEMINI_URL.format(model=model),
-        headers=gemini_headers(service._google_key),
-        json={
-            "contents": [{"parts": parts}],
-            "generationConfig": {"maxOutputTokens": _MAX_TOKENS},
-        },
-        timeout=120.0,
-    )
-    response.raise_for_status()
-    data = response.json()
+    async with metered_call("gemini", model) as call:
+        response = await client.post(
+            GEMINI_URL.format(model=model),
+            headers=gemini_headers(service._google_key),
+            json={
+                "contents": [{"parts": parts}],
+                "generationConfig": {"maxOutputTokens": _MAX_TOKENS},
+            },
+            timeout=120.0,
+        )
+        response.raise_for_status()
+        data = response.json()
+        usage = gemini_usage(data)
+        await call.book(usage)
 
-    return VisionResponse(
-        success=True,
-        content=gemini_answer(data, model=model),
-        provider="google",
-        model=model,
-        tokens_used=data.get("usageMetadata", {}).get("totalTokenCount", 0),
-        raw_response=data,
-    )
+        return VisionResponse(
+            success=True,
+            content=gemini_answer(data, model=model),
+            provider="google",
+            model=model,
+            tokens_used=data.get("usageMetadata", {}).get("totalTokenCount", 0),
+            response_model=usage.response_model,
+            raw_response=data,
+        )
 
 
 _DocumentBackend = Callable[

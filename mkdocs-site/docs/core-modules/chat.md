@@ -160,7 +160,8 @@ returns the id (`X-Baselith-Run-Id`), so the user who started it can
 [stop it, follow it](../api/rest.md#stop-or-follow-your-own-run) or
 [correct it](../api/rest.md#correct-a-run-while-it-works). It is a
 `ChatStream` too (`mode="fresh"`, `run_id=None` without a store), so `sources` is
-available either way.
+available either way. `POST /chat` names its run as well, in `run_id` and in the same
+header.
 
 `handle_chat_stream` delegates to `handle_chat_stream_async` and drains it
 through `baselith.core.utils.concurrency.drain_async_iterator`, so the guardrails, the

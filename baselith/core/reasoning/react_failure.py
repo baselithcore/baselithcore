@@ -19,7 +19,7 @@ model's reading of what failed are unchanged.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Any, Final
 
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.tool_effects import EffectState, effect_of_failure
@@ -38,6 +38,7 @@ logger = get_logger(__name__)
 __all__ = [
     "MAX_FAILURE_CHARS",
     "ToolObservation",
+    "admit_call",
     "control_flow_errors",
     "failure_fragment",
     "failure_observation",
@@ -103,6 +104,41 @@ def unknown_tool_message(name: str, tools: Mapping[str, ToolDefinition]) -> str:
         f"Error: unknown tool '{escape_untrusted_markers(name)}'. "
         f"Available tools: {list(tools)}"
     )
+
+
+def admit_call(
+    agent: Any, name: str, kwargs: dict[str, Any] | None
+) -> tuple[ToolDefinition | None, str]:
+    """The tool to gate, or ``None`` and what to tell the model instead.
+
+    Before the gate: a call the model got wrong must not consume an approval or a
+    budget entry. The run still records it, or its turn would look idle.
+
+    Args:
+        agent: The loop (its tools and the primitives of its gate context).
+        name: The tool as the model spelled it.
+        kwargs: The arguments to check, ``None`` when no schema applies to them.
+    """
+    from baselith.core.orchestration.step_record import note_rejected_call
+    from baselith.core.reasoning.react_tool_gate import (
+        build_gate_context,
+        invalid_arguments_message,
+    )
+
+    tool: ToolDefinition | None = agent._tools.get(name)
+    if tool is None:
+        note_rejected_call(build_gate_context(agent), name, "unknown_tool")
+        return None, unknown_tool_message(name, agent._tools)
+    invalid = None if kwargs is None else invalid_arguments_message(tool, kwargs)
+    if invalid is None:
+        return tool, ""
+    note_rejected_call(
+        build_gate_context(agent),
+        name,
+        "invalid_arguments",
+        category=tool.normalized_category(),
+    )
+    return None, invalid
 
 
 def lost_answer(tool: ToolDefinition, exc: BaseException) -> bool:

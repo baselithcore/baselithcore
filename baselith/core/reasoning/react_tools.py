@@ -36,10 +36,10 @@ from baselith.core.orchestration.tool_effects import (
 from baselith.core.orchestration.tool_output import escape_untrusted_markers
 from baselith.core.reasoning.react_failure import (
     ToolObservation,
+    admit_call,
     control_flow_errors,
     failure_observation,
     lost_answer,
-    unknown_tool_message,
 )
 from baselith.core.reasoning.react_ledger import ToolLedgerMixin, observation_is_error
 from baselith.core.reasoning.react_tool_gate import (
@@ -47,7 +47,6 @@ from baselith.core.reasoning.react_tool_gate import (
     build_gate_context,
     dispatch_post_hook,
     gate_denial,
-    invalid_arguments_message,
     note_tool_outcome,
     render_observation,
     shape_denial,
@@ -148,16 +147,10 @@ class ToolExecutionMixin(ToolLedgerMixin):
         runnable: list[tuple[int, ToolDefinition, dict[str, Any], dict[str, Any]]] = []
 
         for index, (name, arguments) in enumerate(calls):
-            tool = self._tools.get(name)
-            if tool is None:
-                observations[index] = unknown_tool_message(name, self._tools)
-                continue
             kwargs = dict(arguments)
-            # Reject malformed arguments before the gate: a call the model got
-            # wrong must not consume an approval or a budget entry.
-            invalid = invalid_arguments_message(tool, kwargs)
-            if invalid is not None:
-                observations[index] = invalid
+            tool, rejection = admit_call(self, name, kwargs)
+            if tool is None:
+                observations[index] = rejection
                 continue
             # Propagates ApprovalPendingError / BudgetExceededError, which must
             # abort the turn before any later tool in it executes.
@@ -366,14 +359,9 @@ class ToolExecutionMixin(ToolLedgerMixin):
                 typed object; off for the text loop, whose comma-split strings
                 are positional and describe nothing a schema can judge.
         """
-        tool = self._tools.get(name)
+        tool, rejection = admit_call(self, name, kwargs if validate_schema else None)
         if tool is None:
-            return unknown_tool_message(name, self._tools)
-
-        if validate_schema:
-            invalid = invalid_arguments_message(tool, kwargs)
-            if invalid is not None:
-                return invalid
+            return rejection
 
         record = ToolCallRecord()
         gated = await self._enforce_tool_gates(
@@ -427,9 +415,13 @@ class ToolExecutionMixin(ToolLedgerMixin):
                 return await coro
 
         async def _finish(
-            observation: str, ok: bool, effect: EffectState, raw: Any = None
+            observation: str,
+            ok: bool,
+            effect: EffectState,
+            raw: Any = None,
+            exc: BaseException | None = None,
         ) -> str:
-            note_outcome(ok, effect, raw)
+            note_outcome(ok, effect, exc or raw)
             await dispatch_post_hook(
                 self,
                 tool,
@@ -442,10 +434,9 @@ class ToolExecutionMixin(ToolLedgerMixin):
 
         async def _failed(observation: str, exc: BaseException) -> str:
             if not lost_answer(tool, exc):
-                return await _finish(observation, False, "failed")
-            return await _finish(
-                f"{observation}\n{OUTCOME_UNKNOWN_NOTE}", False, "unknown"
-            )
+                return await _finish(observation, False, "failed", exc=exc)
+            observation = f"{observation}\n{OUTCOME_UNKNOWN_NOTE}"
+            return await _finish(observation, False, "unknown", exc=exc)
 
         for attempt in range(retries + 1):
             try:

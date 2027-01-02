@@ -1556,6 +1556,36 @@ queue, and **run RQ's scheduler**.
 
 ---
 
+## Runs
+
+### `runs` - What happened in an agent run
+
+List the runs, explain one, or say where two part. The same answers as `GET /runs` and
+`GET /runs/{run_id}` ([Orchestration](../core-modules/orchestration.md#explaining-a-run)),
+read from the checkpoint store directly. The question, the answer, arguments and results
+are never printed. They need a store another process can read:
+`ORCHESTRATOR_CHECKPOINT_BACKEND` at `postgres` or `sqlite`, or at `auto` with Postgres on.
+
+```bash
+baselith runs list --status failed --limit 20
+baselith runs show chat-3fa9c1d2
+baselith runs compare chat-3fa9c1d2 7be1a04c
+baselith --format json runs show chat-3fa9c1d2
+```
+
+| Option of `list` | Meaning |
+|---|---|
+| `--tenant ID` | Only this tenant's runs (default: every tenant's) |
+| `--status STATUS` | `not_started`, `running`, `awaiting_approval`, `completed` or `failed` |
+| `--limit N` | Most runs to show (default 50, at most 500 on Postgres) |
+
+`show` prints why the run stopped, how long it took, what it cost, and every model turn,
+tool call and refused call with its outcome. `compare` prints the differences and the
+first step at which the two runs did something else: useful for a fork, or for the same
+question asked again. The exit code is `1` when a run does not exist.
+
+---
+
 ## Tool ledger
 
 ### `ledger` - Settle calls with no known outcome

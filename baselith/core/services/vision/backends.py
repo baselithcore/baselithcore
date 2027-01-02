@@ -11,7 +11,9 @@ reason before they are returned: a refusal raises
 :class:`~baselith.core.services.llm.errors.LLMRefusalError`, and an answer cut
 short by the output cap or the context window raises
 :class:`VisionTruncatedError` (carrying the partial text) instead of being
-returned as if complete. The Gemini key travels in the ``x-goog-api-key``
+returned as if complete. Every answer is booked before those checks
+(:mod:`baselith.core.services.llm.side_calls`): a refused or cut one was paid for
+too. The Gemini key travels in the ``x-goog-api-key``
 header, never in the URL.
 """
 
@@ -25,22 +27,26 @@ from baselith.core.config import get_vision_config
 from baselith.core.observability.logging import get_logger
 from baselith.core.services.llm.errors import LLMRefusalError
 from baselith.core.services.llm.exceptions import LLMProviderError
+from baselith.core.services.llm.providers._ollama_request import usage_from_ollama
 from baselith.core.services.llm.providers._openai_request import (
     apply_reasoning_defaults,
     refusal_of,
 )
+from baselith.core.services.llm.side_calls import metered_call
 from baselith.core.services.llm.stop_reasons import (
     STOP_MAX_TOKENS,
     STOP_REFUSAL,
     TRUNCATION_STOP_REASONS,
     raise_for_refusal,
 )
+from baselith.core.services.llm.usage import Usage, reported_model
 from baselith.core.services.vision._anthropic import (
     answer_text,
     joined_text,
     output_limits,
 )
 from baselith.core.services.vision._keys import reveal_key
+from baselith.core.services.vision._usage import anthropic_usage, gemini_usage
 from baselith.core.services.vision.models import (
     VisionProvider,
     VisionRequest,
@@ -232,20 +238,24 @@ async def analyze_openai(
     )
     if request.json_mode:
         kwargs["response_format"] = {"type": "json_object"}
-    response = await client.chat.completions.create(
-        model=model,
-        messages=[{"role": "user", "content": content}],
-        **kwargs,
-    )
+    async with metered_call("openai", model) as call:
+        response = await client.chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": content}],
+            **kwargs,
+        )
+        usage = Usage.from_openai(response.usage, model=reported_model(response))
+        await call.book(usage)
 
-    return VisionResponse(
-        success=True,
-        content=openai_answer(response, model=model),
-        provider="openai",
-        model=model,
-        tokens_used=response.usage.total_tokens if response.usage else 0,
-        raw_response=response.model_dump(),
-    )
+        return VisionResponse(
+            success=True,
+            content=openai_answer(response, model=model),
+            provider="openai",
+            model=model,
+            tokens_used=response.usage.total_tokens if response.usage else 0,
+            response_model=usage.response_model,
+            raw_response=response.model_dump(),
+        )
 
 
 async def analyze_anthropic(
@@ -264,32 +274,36 @@ async def analyze_anthropic(
     content.append({"type": "text", "text": prompt})
 
     client = service._get_http_client()
-    response = await client.post(
-        "https://api.anthropic.com/v1/messages",
-        headers={
-            "x-api-key": reveal_key(service._anthropic_key),
-            "anthropic-version": "2023-06-01",
-            "content-type": "application/json",
-        },
-        json={
-            "model": model,
-            **output_limits(model, request.max_tokens, request.effort),
-            "messages": [{"role": "user", "content": content}],
-        },
-        timeout=60.0,
-    )
-    response.raise_for_status()
-    data = response.json()
+    async with metered_call("anthropic", model) as call:
+        response = await client.post(
+            "https://api.anthropic.com/v1/messages",
+            headers={
+                "x-api-key": reveal_key(service._anthropic_key),
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json",
+            },
+            json={
+                "model": model,
+                **output_limits(model, request.max_tokens, request.effort),
+                "messages": [{"role": "user", "content": content}],
+            },
+            timeout=60.0,
+        )
+        response.raise_for_status()
+        data = response.json()
+        usage = anthropic_usage(data)
+        await call.book(usage)
 
-    return VisionResponse(
-        success=True,
-        content=anthropic_answer(data, model=model),
-        provider="anthropic",
-        model=model,
-        tokens_used=data.get("usage", {}).get("input_tokens", 0)
-        + data.get("usage", {}).get("output_tokens", 0),
-        raw_response=data,
-    )
+        return VisionResponse(
+            success=True,
+            content=anthropic_answer(data, model=model),
+            provider="anthropic",
+            model=model,
+            tokens_used=data.get("usage", {}).get("input_tokens", 0)
+            + data.get("usage", {}).get("output_tokens", 0),
+            response_model=usage.response_model,
+            raw_response=data,
+        )
 
 
 async def analyze_google(
@@ -315,29 +329,33 @@ async def analyze_google(
     parts.append({"text": prompt})
 
     client = service._get_http_client()
-    response = await client.post(
-        GEMINI_URL.format(model=model),
-        headers=gemini_headers(service._google_key),
-        json={
-            "contents": [{"parts": parts}],
-            "generationConfig": {
-                "maxOutputTokens": request.max_tokens,
-                "temperature": request.temperature,
+    async with metered_call("gemini", model) as call:
+        response = await client.post(
+            GEMINI_URL.format(model=model),
+            headers=gemini_headers(service._google_key),
+            json={
+                "contents": [{"parts": parts}],
+                "generationConfig": {
+                    "maxOutputTokens": request.max_tokens,
+                    "temperature": request.temperature,
+                },
             },
-        },
-        timeout=60.0,
-    )
-    response.raise_for_status()
-    data = response.json()
+            timeout=60.0,
+        )
+        response.raise_for_status()
+        data = response.json()
+        usage = gemini_usage(data)
+        await call.book(usage)
 
-    return VisionResponse(
-        success=True,
-        content=gemini_answer(data, model=model),
-        provider="google",
-        model=model,
-        tokens_used=data.get("usageMetadata", {}).get("totalTokenCount", 0),
-        raw_response=data,
-    )
+        return VisionResponse(
+            success=True,
+            content=gemini_answer(data, model=model),
+            provider="google",
+            model=model,
+            tokens_used=data.get("usageMetadata", {}).get("totalTokenCount", 0),
+            response_model=usage.response_model,
+            raw_response=data,
+        )
 
 
 async def analyze_ollama(
@@ -360,22 +378,26 @@ async def analyze_ollama(
     if request.json_mode:
         payload["format"] = "json"
     client = service._get_http_client()
-    response = await client.post(
-        f"{ollama_url}/api/generate",
-        json=payload,
-        timeout=180.0,
-    )
-    response.raise_for_status()
-    data = response.json()
+    async with metered_call("ollama", model) as call:
+        response = await client.post(
+            f"{ollama_url}/api/generate",
+            json=payload,
+            timeout=180.0,
+        )
+        response.raise_for_status()
+        data = response.json()
+        usage = usage_from_ollama(data)
+        await call.book(usage)
 
-    return VisionResponse(
-        success=True,
-        content=data.get("response", ""),
-        provider="ollama",
-        model=model,
-        tokens_used=data.get("eval_count", 0),
-        raw_response=data,
-    )
+        return VisionResponse(
+            success=True,
+            content=data.get("response", ""),
+            provider="ollama",
+            model=model,
+            tokens_used=data.get("eval_count", 0),
+            response_model=usage.response_model,
+            raw_response=data,
+        )
 
 
 __all__ = [

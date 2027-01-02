@@ -49,8 +49,13 @@ Run events are typed. In Python each frame is a subclass of `RunEvent`
 properties, so `match event: case ToolCallEvent(tool_name=name)` works. In
 TypeScript `isKnownRunEvent(event)` narrows to `KnownRunEvent`, a union
 discriminated on `type`. An event type the SDK does not know stays a plain
-`RunEvent`, so a newer server does not break an older client. The frames on the
-wire are unchanged.
+`RunEvent`, so a newer server does not break an older client, and it never ends the
+stream. `schema_version` is the version of the event format (in Python `1` when the
+server does not send it, in TypeScript `undefined`); see
+[what raises it](../core-modules/orchestration.md#versions-of-the-event-format).
+`missed_events` (in Python a property of every event, `0` as a rule; in TypeScript
+`data.missed_events`) says that the server lost that many events of the run just
+before this one and cannot send them again: read `get_run_history` if they matter.
 
 The runs (own runs included) and approvals routers are mounted only with
 `ORCHESTRATOR_CHECKPOINT_ENABLED`, webhooks only with `WEBHOOKS_ENABLED`; a

@@ -137,6 +137,7 @@ async def _emit_decision_audit(
 
         details: dict[str, Any] = {
             "approver_id": principal.id,
+            "run_id": run_id,
             "auth_method": principal.auth_method,
             "approved": approved,
             "tool_name": pending.get("tool_name"),

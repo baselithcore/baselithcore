@@ -101,6 +101,8 @@ export interface RunEventFields {
   data: Record<string, unknown>;
   agent_id?: string;
   timestamp?: string;
+  /** Version of the event format; a server that does not send it speaks version 1. */
+  schema_version?: number;
 }
 
 /**
@@ -117,6 +119,12 @@ export type RunEventData = {
     cursor?: number;
     /** The result came from the checkpoint instead of a new call. */
     replayed?: boolean;
+    /** How the call went, such as `success` or `failure`. */
+    outcome?: string;
+    /** Absent from a replayed result. */
+    duration_ms?: number;
+    /** Why the call did not succeed: a code, never the error's text. */
+    error_code?: string;
   };
   /** The agent read a message sent with `messageRun`. The text is never sent. */
   user_message: { message_id?: string };
@@ -133,7 +141,12 @@ export type RunEventData = {
 export type KnownRunEvent = {
   [K in keyof RunEventData]: Omit<RunEventFields, 'type' | 'data'> & {
     type: K;
-    data: RunEventData[K] & { run_id?: string; replayed_from_checkpoint?: boolean };
+    data: RunEventData[K] & {
+      run_id?: string;
+      replayed_from_checkpoint?: boolean;
+      /** Events of the run the server lost just before this one. */
+      missed_events?: number;
+    };
   };
 }[keyof RunEventData];
 

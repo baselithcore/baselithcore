@@ -42,7 +42,7 @@ from baselith.core.services.llm.tool_calling import (
     ToolCall,
     ToolChoice,
 )
-from baselith.core.services.llm.usage import Usage
+from baselith.core.services.llm.usage import CallUsage, Usage, reported_usage
 
 if TYPE_CHECKING:
     from baselith.core.services.llm.service import LLMService
@@ -315,7 +315,7 @@ async def generate_fallback(
 
     # Owned by the caller when it passed one: a refusal raises out of this
     # function, and the turn still has to be accounted for.
-    usage_sink = [] if usage_sink is None else usage_sink
+    usage_sink = CallUsage() if usage_sink is None else usage_sink
     content, tokens_used, served_by, served_model = await _call(
         service, prompt, model, want_json, extra, usage_sink
     )
@@ -327,8 +327,7 @@ async def generate_fallback(
     if result is None:
         result = parse_fallback(content, has_tools=bool(tools))
     result.tokens_used = tokens_used
-    if usage_sink:
-        result.usage = usage_sink[-1]
+    result.usage = reported_usage(usage_sink) or result.usage
     return result, served_by, served_model
 
 
@@ -352,8 +351,8 @@ async def _reask(
         "llm_coerced_reply_unparseable_reasking",
         extra={"model": model, "reply_chars": len(rejected or "")},
     )
-    first = usage_sink[-1] if usage_sink else None
-    second: list[Usage] = []
+    first = reported_usage(usage_sink)
+    second = CallUsage()
     try:
         content, more, _served, _model = await _call(
             service,

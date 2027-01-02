@@ -297,6 +297,11 @@ When an event is emitted, the current `tenant_id` **and** the emitting `user_id`
 from the calling context are captured. Both are restored within the handler's
 execution environment (for `async` and `sync` handlers alike).
 
+A `sync` handler runs in a worker thread, in a copy of the caller's context. So
+its spans stay in the trace of the emitter and its log lines carry the same
+`run_id`, as those of an `async` handler do. What a handler sets in its own
+context ends with it.
+
 This ensures that:
 
 - Database queries inside handlers automatically target the correct tenant.

@@ -157,9 +157,13 @@
           "mappings": [],
           "thresholds": {
             "mode": "absolute",
-            "steps": [{ "color": "green", "value": null }]
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 0.01 },
+              { "color": "red", "value": 0.05 }
+            ]
           },
-          "unit": "short"
+          "unit": "percentunit"
         },
         "overrides": []
       },
@@ -176,12 +180,13 @@
       "targets": [
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "expr": "sum(agent_active_sessions{job=\"baselith-core\"})",
-          "legendFormat": "Active Sessions",
+          "expr": "(sum(rate(mas_chat_request_errors_total{job=\"baselith-core\", reason!~\"input_blocked|invalid_request|conflict|budget_exceeded\"}[5m])) or vector(0)) / clamp_min(sum(rate(mas_chat_requests_total{job=\"baselith-core\"}[5m])), 1e-9)",
+          "legendFormat": "Failed chats",
           "refId": "A"
         }
       ],
-      "title": "Active Sessions",
+      "title": "Failed Chats",
+      "description": "Share of chats that failed. They answer HTTP 200, so the error rate beside it does not count them. Refused requests and budget caps are left out, as in the chat alert.",
       "type": "stat"
     },
     {
@@ -239,18 +244,19 @@
       "targets": [
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "expr": "histogram_quantile(0.95, sum(rate(agent_task_duration_seconds_bucket{job=\"baselith-core\"}[5m])) by (le, agent_type))",
-          "legendFormat": "{{agent_type}} p95",
+          "expr": "histogram_quantile(0.95, sum(rate(mas_chat_request_latency_seconds_bucket{job=\"baselith-core\"}[5m])) by (le, route))",
+          "legendFormat": "{{route}} p95",
           "refId": "A"
         },
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "expr": "histogram_quantile(0.50, sum(rate(agent_task_duration_seconds_bucket{job=\"baselith-core\"}[5m])) by (le, agent_type))",
-          "legendFormat": "{{agent_type}} p50",
+          "expr": "histogram_quantile(0.50, sum(rate(mas_chat_request_latency_seconds_bucket{job=\"baselith-core\"}[5m])) by (le, route))",
+          "legendFormat": "{{route}} p50",
           "refId": "B"
         }
       ],
-      "title": "Agent Task Duration",
+      "title": "Chat Duration",
+      "description": "Time to a complete answer, by chat route (a stream is timed to its last chunk). The highest bucket is 10 s: a slower quantile reads as 10 s.",
       "type": "timeseries"
     },
     {
@@ -400,12 +406,13 @@
       "targets": [
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "expr": "sum(rate(memory_operations_total{job=\"baselith-core\"}[5m])) by (operation)",
-          "legendFormat": "{{operation}}",
+          "expr": "sum(rate(mas_memory_writes_dropped_total{job=\"baselith-core\"}[5m]))",
+          "legendFormat": "dropped",
           "refId": "A"
         }
       ],
-      "title": "Memory Operations",
+      "title": "Memory Writes Dropped",
+      "description": "Turns that were answered but not stored in memory, because the background backlog was full. Anything above 0 is lost memory.",
       "type": "timeseries"
     },
     {
@@ -449,12 +456,13 @@
       "targets": [
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "expr": "circuit_breaker_state{job=\"baselith-core\"}",
-          "legendFormat": "{{service}}",
+          "expr": "max by (breaker) (baselith_circuit_breaker_state{job=\"baselith-core\"})",
+          "legendFormat": "{{breaker}}",
           "refId": "A"
         }
       ],
       "title": "Circuit Breaker State",
+      "description": "Worst state across the instances. Read in the process at scrape time, so it is absent with PROMETHEUS_MULTIPROC_DIR (several web workers).",
       "type": "stat"
     },
     {
@@ -504,18 +512,19 @@
       "targets": [
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "expr": "sum(rate(rate_limiter_rejected_total{job=\"baselith-core\"}[5m])) by (endpoint)",
-          "legendFormat": "{{endpoint}} rejected",
+          "expr": "sum(rate(http_requests_total{job=\"baselith-core\", status=\"429\"}[5m])) by (route)",
+          "legendFormat": "{{route}}",
           "refId": "A"
         },
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "expr": "sum(rate(rate_limiter_allowed_total{job=\"baselith-core\"}[5m])) by (endpoint)",
-          "legendFormat": "{{endpoint}} allowed",
+          "expr": "sum(rate(mas_tool_rate_limited_total{job=\"baselith-core\"}[5m])) by (tool_name)",
+          "legendFormat": "tool {{tool_name}}",
           "refId": "B"
         }
       ],
-      "title": "Rate Limiter",
+      "title": "Rate Limited",
+      "description": "Requests answered 429, by route, and tool calls refused by the tool rate limiter.",
       "type": "timeseries"
     },
     {
@@ -585,15 +594,9 @@
         },
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "expr": "histogram_quantile(0.95, sum(rate(llm_request_duration_seconds_bucket{job=\"baselith-core\"}[5m])) by (le))",
+          "expr": "histogram_quantile(0.95, sum(rate(gen_ai_client_operation_duration_seconds_bucket{job=\"baselith-core\", gen_ai_operation_name!=\"embeddings\"}[5m])) by (le))",
           "legendFormat": "LLM p95",
           "refId": "C"
-        },
-        {
-          "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "expr": "histogram_quantile(0.95, sum(rate(vectorstore_query_duration_seconds_bucket{job=\"baselith-core\"}[5m])) by (le))",
-          "legendFormat": "VectorStore p95",
-          "refId": "D"
         }
       ],
       "title": "Latency Trends",

@@ -230,6 +230,11 @@ Snapshots of one family have been priced apart (`gpt-4o-2024-05-13` charged
 twice the input rate of `gpt-4o-2024-08-06`), so pricing any dated id as its
 alias could under-estimate where a budget gate cannot see it.
 
+**OpenAI embedding and image rows.** `text-embedding-3-small`, `text-embedding-3-large`
+and `text-embedding-ada-002` have an input rate only. The `gpt-image-*` rows carry
+the text-input, cached and image-output rates: an image given as *input* to an edit
+costs more than text and would be under-estimated, which `generate_image` never sends.
+
 **Gemini rows.** The table prices the current Gemini text models at their
 Standard-tier list rates (USD per 1M tokens; the output rate already includes
 thinking tokens), read from Google's pricing page on 2026-12-20 and read again
@@ -307,7 +312,12 @@ cache_write_tokens=0, batch=False) -> float`. A negative token count raises
   `claude-haiku-5-5`. The other Anthropic rows were last verified on
   2026-09-13, and `gpt-5` is covered by no pass. The comment beside the constant in
   `pricing.py` lists the coverage of each pass.
+- `known_context_window(model_id)` (`baselith.core.models.context_windows`) — the context
+  window the vendor publishes, in tokens, or `None` for a model the table does not
+  list. Ids resolve as the pricing rows do. Nothing is assumed for a new model.
 - `UNKNOWN_PRICE` — a deliberately high fallback so missing entries are visible.
+- `UNKNOWN_EMBEDDING_PRICE` — the same fallback for an embedding model: the dearest
+  embedding row, because `UNKNOWN_PRICE` is about a thousand times what embeddings cost.
 - `LOCAL_PROVIDERS` / `LOCAL_PRICE` / `qualified_model_id(provider, model)` —
   self-hosted inference is capacity-bound, not price-bound, so any
   `ollama/<model>` or `vllm/<model>` id prices at **zero without needing a
@@ -561,7 +571,8 @@ can only switch provider before the first chunk reaches the caller): declare ord
 `LLM_FALLBACK_CHAIN=provider:model,…` (empty disables it). Stages are cached
 `LLMService` clones with per-provider credentials; open circuit breakers are
 skipped; budget/deadline errors are fatal. The serving provider is recorded on
-the span (`gen_ai.baselith.serving_provider`) and in GenAI metrics.
+the span (`gen_ai.baselith.serving_provider`, `gen_ai.baselith.serving_model`) and in
+GenAI metrics; `gen_ai.response.model` is what that provider says answered.
 
 The runtime supplies the bounds from config: `stage_timeout_seconds` from
 `LLM_FALLBACK_STAGE_TIMEOUT` (unset ⇒ the stages share the total, as above) and

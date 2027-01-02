@@ -242,9 +242,11 @@ def _setup_tracing(
 
     processors: list[Any] = []
     if endpoint is not None:
-        from opentelemetry.sdk.trace.export import BatchSpanProcessor
+        from baselith.core.observability._span_drops import build_batch_processor
 
-        processors.append(BatchSpanProcessor(build_span_exporter(endpoint, protocol)))
+        processors.append(
+            build_batch_processor(build_span_exporter(endpoint, protocol))
+        )
 
     if console_export:
         from opentelemetry.sdk.trace.export import (

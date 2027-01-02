@@ -70,7 +70,7 @@ from baselith.core.services.llm.tool_calling import (
     ResponseFormat,
     ToolChoice,
 )
-from baselith.core.services.llm.usage import Usage
+from baselith.core.services.llm.usage import CallUsage, Usage, reported_usage
 
 if TYPE_CHECKING:
     from baselith.core.services.llm.service import LLMService
@@ -249,7 +249,7 @@ async def generate_structured(
         started = time.perf_counter()
         # Held by this frame so a refusal raised out of the coercion path
         # still carries the provider's metered usage to the accounting below.
-        fallback_usage: list[Usage] = []
+        fallback_usage = CallUsage()
         # Who ends up answering. Overwritten by whichever path runs: both the
         # native call and the coercion fallback go through LLM_FALLBACK_CHAIN,
         # so a fallback stage may serve either.
@@ -292,7 +292,7 @@ async def generate_structured(
                 )
                 result = cast("LLMResult", native_result)
                 span.set_attribute("gen_ai.baselith.serving_provider", serving_provider)
-                span.set_attribute("gen_ai.response.model", serving_model)
+                span.set_attribute("gen_ai.baselith.serving_model", serving_model)
             else:
                 (
                     result,
@@ -313,7 +313,7 @@ async def generate_structured(
                     effort=effort,
                 )
                 span.set_attribute("gen_ai.baselith.serving_provider", serving_provider)
-                span.set_attribute("gen_ai.response.model", serving_model)
+                span.set_attribute("gen_ai.baselith.serving_model", serving_model)
         except LLMRefusalError:
             # A refusal is generated output: the provider ran the model and
             # billed for it. Account for the turn before the error propagates,
@@ -327,7 +327,7 @@ async def generate_structured(
                 model=billing_model,
                 result=LLMResult(
                     stop_reason=STOP_REFUSAL,
-                    usage=fallback_usage[-1] if fallback_usage else Usage(),
+                    usage=reported_usage(fallback_usage) or Usage(),
                     native=use_native,
                 ),
                 input_tokens=input_tokens,

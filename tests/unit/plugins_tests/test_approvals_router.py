@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import FastAPI
@@ -32,8 +32,10 @@ def client(store, monkeypatch):
     return TestClient(app)
 
 
-async def _paused_run(store, run_id="run-1", tenant=None):
-    checkpoint = Checkpoint(run_id=run_id, tenant_id=tenant, query="wipe the table")
+async def _paused_run(store, run_id="run-1", tenant=None, intent="test_intent"):
+    checkpoint = Checkpoint(
+        run_id=run_id, tenant_id=tenant, query="wipe the table", intent=intent
+    )
     checkpoint.status = STATUS_AWAITING_APPROVAL
     checkpoint.pending_approval = {"tool": "wipe", "category": "destructive"}
     await store.save(checkpoint)
@@ -301,6 +303,23 @@ class TestResume:
         resp = client.post("/approvals/run-1/resume")
         assert resp.status_code == 500
         assert "postgres" not in resp.text
+
+    def test_a_run_of_another_feature_is_not_handed_to_the_chat(
+        self, client, store, monkeypatch
+    ):
+        import anyio
+
+        import baselith.core.chat as chat_module
+
+        anyio.run(lambda: _paused_run(store, intent=None))
+        chat = MagicMock(agent=AsyncMock())
+        monkeypatch.setattr(chat_module, "chat_service", chat)
+
+        resp = client.post("/approvals/run-1/resume")
+
+        assert resp.status_code == 409
+        assert resp.json()["detail"]["code"] == "run_not_orchestrated"
+        chat.agent.process.assert_not_awaited()
 
     def test_resume_404_for_unknown_run(self, client):
         resp = client.post("/approvals/nope/resume")

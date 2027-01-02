@@ -277,6 +277,28 @@ describe('run events', () => {
     ]);
   });
 
+  it('reads the format version and the events lost before one, or their absence', async () => {
+    const { client } = recording([
+      () =>
+        sse([
+          'event: tool_call\ndata: {"type":"tool_call","data":{"missed_events":3},"schema_version":2}\n\n',
+          'event: brand_new\ndata: {"type":"brand_new","schema_version":2}\n\n',
+          'event: final\ndata: {"type":"final","data":{}}\n\n',
+        ]),
+    ]);
+    const seen = [];
+    for await (const ev of client.streamRunEvents('r1')) {
+      const missed: number | undefined = isKnownRunEvent(ev) ? ev.data.missed_events : undefined;
+      const version: number | undefined = ev.schema_version;
+      seen.push([ev.type, version, missed]);
+    }
+    expect(seen).toEqual([
+      ['tool_call', 2, 3],
+      ['brand_new', 2, undefined],
+      ['final', undefined, undefined],
+    ]);
+  });
+
   it('yields event: error as a terminal run event', async () => {
     const { client } = recording([
       () => sse(['id: x\nevent: error\ndata: {"type": "error", "content": "boom"}\n\n']),

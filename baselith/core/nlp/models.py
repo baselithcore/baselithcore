@@ -23,6 +23,8 @@ if TYPE_CHECKING:
         SentenceTransformer,
     )
 
+    from baselith.core.services.inference._metering import MeteredEmbedding
+
 from baselith.core.cache import RedisTTLCache, TTLCache, create_redis_client
 from baselith.core.cache.redis_vector import RedisVectorCache
 from baselith.core.cache.single_flight import LayeredSingleFlight, build_single_flight
@@ -32,7 +34,17 @@ from baselith.core.config import (
     get_vectorstore_config,
 )
 from baselith.core.nlp import _remote  # TEI-backed stand-ins when BASELITH_*_URL is set
-from baselith.core.nlp._model_meta import _count_tokens_sync, _model_name
+from baselith.core.nlp._hosted import (
+    HOSTED_EMBEDDING_SYSTEM,
+    inference,
+    new_metered_embedding,
+    record_hosted_usage,
+)
+from baselith.core.nlp._model_meta import (
+    _count_tokens_sync,
+    _model_name,
+    supports_batch,
+)
 from baselith.core.nlp._named_cache import NamedModelCache
 from baselith.core.nlp.roles import (
     DOCUMENT,
@@ -143,14 +155,6 @@ def _require_sentence_transformers() -> None:
         )
 
 
-def _supports_batch_get(cache: Any) -> bool:
-    return callable(getattr(type(cache), "get_many", None))
-
-
-def _supports_batch_set(cache: Any) -> bool:
-    return callable(getattr(type(cache), "set_many", None))
-
-
 class CachedEmbedder:
     """
     Wrapper around SentenceTransformer with caching capabilities.
@@ -189,6 +193,9 @@ class CachedEmbedder:
         #: Resolved once: every cache key is scoped by it, so two models of the
         #: same width cannot answer for each other (see :func:`baselith.core.nlp.roles.cache_key`).
         self._model_id = _model_name(model)
+        billed_as = getattr(model, "billed_as", None)
+        #: The pricing id when the model is a paid API; a local one costs nothing.
+        self._billed_as = billed_as if isinstance(billed_as, str) else None
 
         if self._cache is None:
             try:
@@ -213,13 +220,10 @@ class CachedEmbedder:
         # well as per text) so a popular query is encoded once instead of once
         # per concurrent caller.
         #
-        # The cross-worker layer is offered only when the resolved cache is a
-        # RedisTTLCache — i.e. genuinely shared between pods, so a worker that
-        # loses the lock can read the winner's embedding back out of it. Note
-        # this is decided on the *resolved* cache, not on `cache_backend`: if
-        # the Redis client above failed to build we fell back to a local
-        # TTLCache, and a distributed lock over a process-local store would
-        # only add latency before recomputing anyway.
+        # The cross-worker layer needs a cache shared between pods, out of which
+        # a worker that loses the lock reads the winner's embedding. Decided on
+        # the *resolved* cache: when the Redis client above failed to build, a
+        # lock over the local TTLCache would only add latency.
         resolved = self._cache
         shared = isinstance(resolved, RedisTTLCache)
         self._single_flight: LayeredSingleFlight[Any] = build_single_flight(
@@ -270,34 +274,47 @@ class CachedEmbedder:
         model_name = _model_name(self.model)
         inputs = 1 if isinstance(sentences, str) else len(list(sentences))
         encoded_texts: list[str] = []
+        metered = new_metered_embedding(self._billed_as)
+        provider = EMBEDDING_SYSTEM if metered is None else HOSTED_EMBEDDING_SYSTEM
         started = time.perf_counter()
         with get_tracer("embedding-service").start_span(
             f"{EMBEDDING_OPERATION} {model_name}",
             attributes={
                 "gen_ai.operation.name": EMBEDDING_OPERATION,
-                **provider_attributes(EMBEDDING_SYSTEM),
+                **provider_attributes(provider),
                 "gen_ai.request.model": model_name,
                 "gen_ai.baselith.input_count": inputs,
             },
         ) as span:
             try:
-                return await self._encode(sentences, encoded_texts, role, **kwargs)
+                vectors = await self._encode(
+                    sentences, encoded_texts, role, metered, **kwargs
+                )
+                if metered is not None:
+                    metered.settle()
+                return vectors
             finally:
                 elapsed = time.perf_counter() - started
-                tokens = await _count_input_tokens(self.model, encoded_texts)
+                tokens = (
+                    await _count_input_tokens(self.model, encoded_texts)
+                    if metered is None
+                    else record_hosted_usage(span, metered, elapsed)
+                )
                 span.set_attribute("gen_ai.baselith.encoded_count", len(encoded_texts))
                 span.set_attribute(
                     "gen_ai.baselith.cache_hits", max(inputs - len(encoded_texts), 0)
                 )
                 if tokens is not None:
                     span.set_attribute("gen_ai.usage.input_tokens", tokens)
-                _record_embedding_metrics(model_name, tokens, elapsed)
+                if metered is None:
+                    _record_embedding_metrics(model_name, tokens, elapsed)
 
     async def _encode(
         self,
         sentences: str | list[str],
         encoded_texts: list[str],
         role: str,
+        metered: MeteredEmbedding | None = None,
         **kwargs: Any,
     ) -> list[float] | np.ndarray | list[np.ndarray]:
         """Cache lookup + model inference for :meth:`encode`.
@@ -309,19 +326,24 @@ class CachedEmbedder:
                 real inference rather than to the cache hits.
             role: Query or document side (picks the model method and the
                 cache scope, see :func:`baselith.core.nlp.roles.cache_key`).
+            metered: Checks and books the texts sent to a paid API.
             **kwargs: Passed through to ``SentenceTransformer.encode``.
 
         Returns:
             Embedding(s) as numpy array(s).
         """
         model_encode = model_encoder(self.model, role)
+        _infer = inference(model_encode, metered, kwargs)
+
         # Passthrough if cache disabled (`is None`: an empty TTLCache is falsy)
         if self._cache is None:
             encoded_texts.extend(
                 [sentences] if isinstance(sentences, str) else list(sentences)
             )
-            # Blocking encode offloaded to the dedicated inference pool.
-            return await run_inference(lambda: model_encode(sentences, **kwargs))
+            if metered is not None:
+                await metered.check()
+            passthrough: np.ndarray | list[np.ndarray] = await _infer(sentences)
+            return passthrough
 
         is_single = isinstance(sentences, str)
         inputs: list[str] = [sentences] if is_single else list(sentences)  # type: ignore[list-item]
@@ -335,43 +357,35 @@ class CachedEmbedder:
         missing_indices: list[int] = []
         missing_texts: list[str] = []
 
-        if _supports_batch_get(self._cache):
+        if supports_batch(self._cache, "get_many"):
             cached_values = await self._cache.get_many(hashes)
-            for idx, cached_val in enumerate(cached_values):
-                if cached_val is not None:
-                    results[idx] = cached_val
-                else:
-                    missing_indices.append(idx)
-                    missing_texts.append(inputs[idx])
         else:
-            for idx, h in enumerate(hashes):
-                cached_val = await self._cache.get(h)
-                if cached_val is not None:
-                    results[idx] = cached_val
-                else:
-                    missing_indices.append(idx)
-                    missing_texts.append(inputs[idx])
+            cached_values = [await self._cache.get(h) for h in hashes]
+        for idx, cached_val in enumerate(cached_values):
+            if cached_val is not None:
+                results[idx] = cached_val
+            else:
+                missing_indices.append(idx)
+                missing_texts.append(inputs[idx])
 
         # 3. Compute missing
+        if metered is not None and missing_texts:
+            await metered.check()
         if len(missing_texts) == 1:
-            # Single-text miss (the stampede-prone shape: many concurrent
-            # requests embedding the same query). Coalesce via single-flight
-            # so only the first caller runs the model; the batch path below
-            # is left alone to preserve model-level batching.
+            # Single-text miss, the stampede-prone shape: single-flight lets only
+            # the first caller run the model. The batch path below is left
+            # alone to preserve model-level batching.
             real_idx = missing_indices[0]
 
             async def _encode_and_fill() -> Any:
                 encoded_texts.extend(missing_texts)
-                emb = (
-                    await run_inference(lambda: model_encode(missing_texts, **kwargs))
-                )[0]
+                emb = (await _infer(missing_texts))[0]
                 await self._store_embeddings([(hashes[real_idx], emb)])
                 return emb
 
             async def _recheck_shared() -> Any:
-                # How a worker that lost the cross-worker lock obtains the
-                # winner's result: the winner published it to this same shared
-                # cache in _encode_and_fill. Ignored on the in-process path.
+                # A worker that lost the cross-worker lock reads what the winner
+                # published in _encode_and_fill. Ignored on the in-process path.
                 assert self._cache is not None
                 return await self._cache.get(hashes[real_idx])
 
@@ -380,10 +394,7 @@ class CachedEmbedder:
             )
         elif missing_texts:
             encoded_texts.extend(missing_texts)
-            # Blocking model call on the dedicated inference pool.
-            embeddings = await run_inference(
-                lambda: model_encode(missing_texts, **kwargs)
-            )
+            embeddings = await _infer(missing_texts)
 
             # 4. Update cache
             cache_updates: list[tuple[str, Any]] = []
@@ -413,7 +424,7 @@ class CachedEmbedder:
         """Write computed embeddings to the cache (batch API when available)."""
         if not cache_updates or self._cache is None:
             return
-        if _supports_batch_set(self._cache):
+        if supports_batch(self._cache, "set_many"):
             await self._cache.set_many(cache_updates)
         else:
             for key, value in cache_updates:

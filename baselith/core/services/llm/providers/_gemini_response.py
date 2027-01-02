@@ -17,7 +17,7 @@ from typing import Any
 
 from baselith.core.observability.logging import get_logger
 from baselith.core.services.llm.stop_reasons import STOP_MAX_TOKENS, STOP_REFUSAL
-from baselith.core.services.llm.usage import Usage
+from baselith.core.services.llm.usage import Usage, reported_model
 
 __all__ = ["usage_from_gemini", "warn_abnormal_finish"]
 
@@ -59,8 +59,9 @@ def usage_from_gemini(response: Any) -> Usage:
         cached prompt tokens. Empty when the response carried no metadata.
     """
     raw = getattr(response, "usage_metadata", None)
+    model = reported_model(response, "model_version")
     if raw is None:
-        return Usage()
+        return Usage(response_model=model)
     prompt = _count(getattr(raw, "prompt_token_count", 0))
     cached = min(_count(getattr(raw, "cached_content_token_count", 0)), prompt)
     return Usage(
@@ -70,6 +71,7 @@ def usage_from_gemini(response: Any) -> Usage:
         output_tokens=_count(getattr(raw, "candidates_token_count", 0))
         + _count(getattr(raw, "thoughts_token_count", 0)),
         cache_read_tokens=cached,
+        response_model=model,
     )
 
 

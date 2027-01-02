@@ -46,7 +46,7 @@ from baselith.core.services.llm.tool_calling import (
     ToolCall,
     ToolChoice,
 )
-from baselith.core.services.llm.usage import Usage
+from baselith.core.services.llm.usage import Usage, publish_model, reported_model
 
 if TYPE_CHECKING:
     from baselith.core.services.llm.providers.anthropic_provider import (
@@ -190,7 +190,9 @@ async def stream_structured(
                         arguments=dict(block.input or {}),
                     )
                 )
-        usage = Usage.from_anthropic(getattr(final, "usage", None))
+        usage = Usage.from_anthropic(
+            getattr(final, "usage", None), model=reported_model(final)
+        )
         provider._record_usage(kwargs, usage)
         # The stop reason and its details are *reported*, not acted on: the
         # refusal/truncation policy runs once, in ``stream_events``, which is
@@ -237,6 +239,7 @@ def _merge_prompt_and_output(prompt_usage: Usage, final_usage: Usage) -> Usage:
         cache_write_tokens=max(
             prompt_usage.cache_write_tokens, final_usage.cache_write_tokens
         ),
+        response_model=prompt_usage.response_model,
     )
 
 
@@ -282,12 +285,13 @@ async def stream_text(
                 ctype = getattr(chunk, "type", "")
                 if ctype == "message_start":
                     # Exact prompt-side usage, cache buckets included.
-                    started = Usage.from_anthropic(
-                        getattr(getattr(chunk, "message", None), "usage", None)
+                    message = getattr(chunk, "message", None)
+                    prompt_usage = Usage.from_anthropic(
+                        getattr(message, "usage", None), model=reported_model(message)
                     )
-                    if not started.is_empty:
-                        prompt_usage = started
-                        prompt_tokens = started.prompt_tokens
+                    publish_model(kwargs, message)
+                    if not prompt_usage.is_empty:
+                        prompt_tokens = prompt_usage.prompt_tokens
                 elif ctype == "message_delta":
                     final_usage = Usage.from_anthropic(getattr(chunk, "usage", None))
                     if final_usage.output_tokens:

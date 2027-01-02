@@ -552,6 +552,10 @@ or times out — the loop fails open either way. Full flow, and the four
 values the setting takes:
 [Orchestration › Choosing the ledger](orchestration.md#choosing-the-ledger-orchestrator_tool_ledger).
 
+A call the loop turns down before the gate (`unknown_tool`, `invalid_arguments`) consumes
+no approval and no budget. The run records it with that code, so a turn made only of such
+calls does not look idle in [the report of the run](orchestration.md#explaining-a-run).
+
 ### Bounded history & deadlines
 
 Both loop variants bound their resource use on long runs:

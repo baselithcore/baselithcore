@@ -280,6 +280,11 @@ deployment cannot draw" as a cheap, ordinary outcome. Implemented today by the
 OpenAI provider, with `gpt-image-2.5-sunburst` by default (OpenAI shut down
 `gpt-image-1`, the former default, on 2026-10-23). `model=` names any other.
 
+An image is paid for like text: the tenant's budget is checked before the call, and
+its tokens then count in the run's budget, the tenant's spend and the usage
+reports (`image.usage`). A model that reports no usage is logged as
+`llm_call_not_metered_by_provider` and books nothing.
+
 **The payload is decoded defensively, and the format is sniffed, not assumed.**
 Providers return base64 text, and two things go wrong there without raising.
 `base64.b64decode` silently drops characters outside the alphabet, so a
@@ -295,13 +300,14 @@ quoting their head — an HTML error page from a proxy reads as
 plausible-looking corruption. `media_type` therefore describes the bytes, and
 a consumer can use it to name the file it writes.
 
-`quality` is the cost lever: the GPT image models take `low`/`medium`/`high`
-(and default to the priciest tier when unset), while other models accept
-different values (`dall-e-3`: `standard`/`hd`) — so when `quality` is `None`
+`quality` is the cost lever: the GPT image models take `low`/`medium`/`high`,
+Sunburst and Flare also `xhigh`/`max`, and the vendor picks a tier (`auto`) when it is
+unset. Accepted values differ per model, so when `quality` is `None`
 the provider omits the key entirely rather than guessing a tier the API would
 reject. Size follows the same passthrough philosophy: the string goes to the
-provider verbatim (`gpt-image-2` accepts any `WIDTHxHEIGHT` divisible by 16
-within a 1:3–3:1 ratio; earlier models only their fixed sizes).
+provider verbatim (Sunburst and Flare take `1024x1024`, `1536x1024`, `1024x1536`,
+`auto`, or a `WIDTHxHEIGHT` whose edges are multiples of 16, up to 3840,
+within a 1:3 to 3:1 ratio).
 
 **Routing.** `generate()` uses a provider's native tool API only when the
 `enable_native_tools` flag is on **and** the provider advertises
@@ -417,8 +423,17 @@ own chain. The cache is keyed by `(provider, model, endpoints)`: two bases that
 resolve the same `provider:model` to different servers (a gateway of the
 deployment's own, the vendor's host) each get a stage that dials theirs, so
 where a call goes never depends on which base asked first. The span records `gen_ai.baselith.serving_provider` and
-`gen_ai.response.model`, and GenAI metrics are attributed to the provider that
+`gen_ai.baselith.serving_model`, and GenAI metrics are attributed to the provider that
 actually served the call.
+
+**Requested and answered model.** An alias can be served by a dated snapshot, and
+a gateway can route to something else. The id the provider returned is kept next
+to the requested one: `LLMResult.response_model`, `Usage.response_model`,
+`UsageReport.response_model` and the span attribute `gen_ai.response.model`, on
+streamed calls too. It is empty when the provider does not say: the in-process
+Hugging Face model never does, and a message-API stream cut before its end has
+not said yet. Costs are still booked under the requested model (or the fallback
+stage that answered), because that is the id the price table knows.
 
 **What never falls through.** Budget and deadline errors, because the request
 is out of money or time. A refusal, because the model ran and was billed. And
@@ -1606,7 +1621,9 @@ generation paths enforce it through the seam in
 `baselith/core/quotas/cost_enforcement.py` — plain generation (`_generation.py`),
 streaming (`_streaming.py`), stream events (`stream_events.py`), the
 [message API](messages.md) (`message_runtime.py`) and structured output
-(`structured.py`):
+(`structured.py`). [Vision](#vision-basic-usage), `generate_image` and
+[hosted embeddings](../advanced/inference-services.md#what-a-hosted-embedder-costs)
+go through the same gate and the same booking:
 
 - **Pre-call gate** — `enforce_tenant_cost_budget(model=...)` runs before any
   provider spend (at stream start for streaming); a tenant over its
@@ -1674,8 +1691,10 @@ dashboard — subscribes to the usage seam instead:
 from baselith.core.services.llm import UsageReport, register_usage_sink, unregister_usage_sink
 
 def my_ledger(report: UsageReport) -> None:
-    report.model      # the model that answered ("ollama/<tag>" when local)
+    report.model      # the model it is priced as ("ollama/<tag>" when local)
+    report.response_model  # the id the provider returned, None when it did not say
     report.usage      # Usage: input, output, cache_read, cache_write tokens
+    report.usage.embedding  # True for an embedding call (its own unknown-model rate)
     report.batch      # True when billed at the batch rate
     report.requests   # calls it stands for (a batch job's metered entries)
     report.tenant_id  # tenant bound when the turn ran, None outside one
@@ -2817,6 +2836,7 @@ response = await vision.analyze(
 )
 print(response.content)        # model's answer (str)
 print(response.tokens_used)
+print(response.response_model)  # the model the provider says answered, or None
 
 # Convenience wrappers (each takes an ImageContent, returns str)
 description = await vision.describe_image(image)
@@ -2829,6 +2849,13 @@ service adds head-room on top of it. For a short answer where latency matters, s
 `effort="low"`; models without an effort setting ignore it. A refused or cut-short
 answer raises a typed error (see *Reading the answer* below); a complete Anthropic
 answer that carries no text raises `ValueError` naming the `stop_reason`.
+
+**What it costs.** Every image, document and audio call counts in the run's
+[`LoopBudget`](orchestration.md#loopbudget-iteration-cost-token-cap), in the tenant's spend and in
+the usage reports, like a text call. A tenant over its budget is refused before the
+call. The call is booked before the answer is read, so a refused or cut-short answer,
+which the provider bills, is booked too. A run that goes over its budget raises
+`BudgetExceededError`.
 
 ### Screenshot Analysis
 

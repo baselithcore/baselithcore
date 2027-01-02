@@ -38,6 +38,7 @@ __all__ = [
     "GEN_AI_USAGE_INPUT_TOKENS",
     "GEN_AI_USAGE_OUTPUT_TOKENS",
     "METRIC_LABEL_PROVIDER_NAME",
+    "metric_model_label",
     "provider_attributes",
 ]
 
@@ -68,6 +69,28 @@ GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS_DEPRECATED: Final = (
 #: Prometheus label carrying ``gen_ai.provider.name`` on the ``gen_ai_client_*``
 #: metrics (dots become underscores in the Prometheus exposition).
 METRIC_LABEL_PROVIDER_NAME: Final = "gen_ai_provider_name"
+
+
+def metric_model_label(provider: str | None, model: str | None) -> str:
+    """The name a model goes by on every Prometheus metric.
+
+    A local provider's model carries its prefix (``ollama/llama3.2``), so a
+    self-hosted model is never read as a hosted one of the same name. The error
+    counter and the usage metrics both take the label from here: a ratio of the
+    two joins on it.
+
+    Args:
+        provider: ``gen_ai.provider.name`` of the call, or the configured name.
+        model: The model id, qualified or not.
+
+    Returns:
+        str: The label value; ``unknown`` when the model is not known.
+    """
+    if not model:
+        return "unknown"
+    from baselith.core.models.pricing import qualified_model_id
+
+    return qualified_model_id(provider, model)
 
 
 def provider_attributes(provider: str) -> dict[str, str]:

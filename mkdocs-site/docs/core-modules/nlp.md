@@ -162,7 +162,11 @@ Each embedding call runs inside an OpenTelemetry GenAI span
 (`gen_ai.operation.name=embeddings`). The provider is reported as
 `gen_ai.provider.name`, the current semantic-conventions key; the deprecated
 `gen_ai.system` is still emitted with the same value for one deprecation
-window. See
+window. With a hosted, paid embedder the provider is `openai` and the span also
+carries the tokens billed and the model that answered. Only the texts the cache did
+not have are sent and billed: a full cache hit costs nothing and is not refused to
+a tenant that is over budget, and callers that wait on the same text share one charge.
+See [Inference Services](../advanced/inference-services.md#what-a-hosted-embedder-costs) and
 [Observability › GenAI semantic conventions](observability-module.md#genai-semantic-conventions-genai_semconvpy).
 
 ### Query and document sides

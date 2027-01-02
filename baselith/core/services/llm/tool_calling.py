@@ -194,6 +194,11 @@ class LLMResult:
             self.tokens_used = self.usage.total
 
     @property
+    def response_model(self) -> str | None:
+        """The model the provider says answered; ``None`` when it does not say."""
+        return self.usage.response_model
+
+    @property
     def has_tool_calls(self) -> bool:
         """True when the model requested at least one tool call."""
         return bool(self.tool_calls)

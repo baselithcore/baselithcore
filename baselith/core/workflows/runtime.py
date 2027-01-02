@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from baselith.core.config.workflows import WorkflowsConfig, get_workflows_config
+from baselith.core.context import run_scope
 from baselith.core.observability.logging import get_logger
 
 from .builder import NodeType, WorkflowDefinition
@@ -308,6 +309,7 @@ class WorkflowRuntime:
         try:
             # Every call its nodes make is recorded under this run.
             bound.enter_context(hook_run_scope(record.run_id))
+            bound.enter_context(run_scope(record.run_id))
             bound.enter_context(RunPolicyScope())
             # The run's dollar/token/wall-clock caps (see run_budget): every LLM
             # call of its nodes is charged here, or to an enclosing run's budget.

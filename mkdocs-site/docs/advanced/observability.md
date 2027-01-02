@@ -444,6 +444,10 @@ for the registered circuit breakers, and
 routed event bridges. They are not served under `PROMETHEUS_MULTIPROC_DIR`; see
 [Observability › Runtime state gauges](../core-modules/observability-module.md#runtime-state-gauges).
 
+The state of the task queue is exported as `baselith_queue_*`, in every mode. What the
+**jobs** count is not on this endpoint but on the worker's own. Both are in
+[Task Queue › Worker Monitoring](../core-modules/task-queue.md#the-queue-on-the-apis-metrics).
+
 ### HTTP RED metrics (automatic)
 
 Every HTTP request is instrumented automatically by
@@ -712,6 +716,9 @@ async def process_user_data(user_id: str):
         logger.info("Process complete")
 ```
 
+Blocks can be nested. When an inner block binds a key the outer one already bound, the
+outer value is back once the inner block ends.
+
 ### JSON Output
 
 Logs are emitted in structured JSON format:
@@ -859,10 +866,12 @@ deployment-level alerts. Its two LLM alerts read only series the code emits:
 refusals excluded) by those failures plus
 `gen_ai_client_operation_duration_seconds_count`, and
 `BaselithcoreLlmServedByFallback` divides `mas_llm_fallback_served_total` by
-that `_count`; embedding calls are excluded from both. A test
-(`tests/unit/test_alert_rule_metrics.py`) fails the build when any rule, in the
-chart or in `deploy/prometheus/`, names a metric the code does not register and
-emit.
+that `_count`; embedding calls are excluded from both.
+
+`python scripts/check_metric_names.py` fails when a rule, in the chart or in
+`deploy/prometheus/`, or a panel in `grafana/dashboards/` names a metric the code
+does not register and emit. It reads the metrics from the source, so a new one
+needs no entry anywhere; `--list` prints the names a query can use.
 
 The Helm chart's `PrometheusRule` also ships an update-notice group built on
 `baselith_update_available`: `BaselithcoreUpdateAvailable` (info, `for: 1h`) and
@@ -881,9 +890,10 @@ error-budget burn-rate alerts (Google SRE multi-window, multi-burn-rate):
 |---|---|---|
 | Availability | 99.9% non-5xx | 0.1% of requests |
 | Latency | 99% served < 1s | 1% of requests |
+| Chat | under 5% of chats fail | see [below](#chats-that-fail) |
 
 Recording rules expose the SLIs (`slo:http_error_ratio:rate5m/30m/1h/6h`,
-`slo:http_latency_slow_ratio:rate5m/1h`). Alerts:
+`slo:http_latency_slow_ratio:rate5m/1h`, `slo:chat_failure_ratio:rate5m/1h`). Alerts:
 
 - `ErrorBudgetBurnFast` (critical/page) — >14.4× burn over 5m **and** 1h
   (30-day budget gone in ~2 days).
@@ -897,9 +907,25 @@ no minimum on the traffic itself, so an outage that only a few requests meet sti
 pages. With no traffic both ratios are 0.
 
 Validate after edits with `promtool check rules deploy/prometheus/slo-rules.yml`.
-`deploy/prometheus/tests/http-rules.test.yml` runs these rules and the Helm
-chart's over idle, low and high traffic; its header has the command, and
-`tests/unit/test_prometheus_rules.py` runs it wherever `promtool` is installed.
+The files in `deploy/prometheus/tests/` run these rules and the Helm chart's over
+idle, low and high traffic; the header of `http-rules.test.yml` has the command, and
+`tests/unit/test_prometheus_rules.py` runs them wherever `promtool` is installed.
+
+#### Chats that fail
+
+A chat whose model is down answers HTTP 200 with `error: true` in the body, so the
+availability SLI stays at 100% through the whole outage. Its own alert reads
+`mas_chat_request_errors_total` over `mas_chat_requests_total`:
+
+| Alert | Condition | For | Severity |
+|---|---|---|---|
+| `ChatFailureRatioHigh` (compose) | more than 5% of chats failed over 5m **and** 1h, and more than two in the hour | 2m | critical |
+| `BaselithcoreChatFailureRatio` (Helm) | more than `prometheusRule.thresholds.chatFailureRatio` (0.05) over 10m | 15m | critical |
+
+Both hold on a quiet service: one failed chat fires neither. Blocked prompts,
+invalid requests, a run that is still going and budget caps are not counted as
+failures (the `reason` label tells them apart). Start from that label:
+`provider_unavailable` is the model or another service, `run_failed` is the run.
 
 The shipped rules (`deploy/prometheus/alert-rules.yml`, group
 `baselith-core-alerts`):
@@ -939,6 +965,38 @@ groups:
           summary: "High API Latency on {{ $labels.instance }}"
 ```
 
+### Queue, pool and recovery
+
+What no request shows: a queue that has stopped, callers waiting for a connection, a
+dependency cut off, work that was given up. Group `baselith-core-runtime` of
+`deploy/prometheus/alert-rules.yml` and group `<release>-runtime` of the chart are the
+same seven rules. All are warnings.
+
+| Alert (the chart adds `Baselithcore`) | Condition | For |
+|---|---|---|
+| `QueueStalled` | the next job has waited more than 600 s (`prometheusRule.thresholds.queueStalledSeconds`) and no job was taken for 10 minutes | 5m |
+| `QueueStatsUnavailable` | the API cannot read the queue's Redis, so the alert above is blind | 10m |
+| `DbPoolWaiting` | callers queued for a database connection | 5m |
+| `CircuitBreakerOpen` | a breaker that keeps opening: each trial call fails | 10m |
+| `WebhookOutboxDead` | webhook events that will not be sent again | 10m |
+| `RunEventsBridgeDown` | Redis does not answer the run-events bridge: cancels and events of runs in other processes may not arrive | 5m |
+| `RunResumeExhausted` | crash recovery closed a run as failed, after as many attempts as allowed | at once |
+
+- A long queue that moves does not fire `QueueStalled`, and neither does an empty one.
+  With a single worker whose jobs run for longer than ten minutes the queue stands still
+  while it works: raise the threshold above the longest job.
+- A breaker that opened once does not fire, whether it recovered or nobody called again.
+- `DbPoolWaiting` and `CircuitBreakerOpen` read gauges that
+  [do not exist with `PROMETHEUS_MULTIPROC_DIR`](../core-modules/observability-module.md#runtime-state-gauges).
+  An API with several processes per pod (`WEB_CONCURRENCY` above 1) never fires them;
+  scale with replicas instead to keep them. The worker's jobs do not report them either.
+- `baselith_telemetry_spans_dropped_total` has no alert: lost spans cost a trace, not
+  work. A rise of `{reason="export_failed"}` or `{reason="flush_timeout"}` is a collector
+  to look at.
+
+Each rule is tested firing and not firing in
+`deploy/prometheus/tests/runtime-rules.test.yml`.
+
 ### Alerting on answer quality
 
 Online evaluation ([Evaluation › Online evaluation](../core-modules/evaluation.md#online-evaluation))
@@ -968,7 +1026,7 @@ on-call tool that does not go through Alertmanager.
 The **Agentic Metrics** dashboard (`grafana/dashboards/agentic-metrics.json`)
 has an *Online Evaluation Quality* row: the 15-minute mean check score per
 intent (`mas_eval_online_score`) and a state timeline of
-`mas_eval_online_degraded`.
+`mas_eval_online_degraded`. Its *Failed Chats* stat is the chat failure ratio above.
 
 ### Notification Integration
 
@@ -1016,7 +1074,9 @@ SENTRY_PROFILES_SAMPLE_RATE=0.0   # off by default; raise per investigation
     `baselith/plugins/api_routers/metrics.py`); there is no separate `METRICS_PORT`. Access
     it on the same host/port as the backend.
 
-    **Auth** — the endpoint requires admin basic auth by default. Either give
+    **Auth** — the endpoint requires basic auth by default: the scrape-only
+    `METRICS_USERNAME`/`METRICS_PASSWORD` pair, or the admin one. Both Compose
+    stacks scrape with the first ([setup](deployment.md#prometheus-metrics)). Either give
     the scraper credentials (Helm: `serviceMonitor.basicAuth.secretName`;
     plain Prometheus: `basic_auth` in the scrape config) or set
     `METRICS_AUTH_REQUIRED=false` when the endpoint is only reachable from

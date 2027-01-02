@@ -26,7 +26,12 @@ from baselith.core.services.llm._telemetry import (
 )
 from baselith.core.services.llm.cost_control import estimate_tokens_async
 from baselith.core.services.llm.errors import LLMRefusalError
-from baselith.core.services.llm.usage import Usage, billed_usage
+from baselith.core.services.llm.usage import (
+    CallUsage,
+    Usage,
+    billed_usage,
+    reported_usage,
+)
 from baselith.core.services.llm.usage_sinks import finish_ledger_write
 
 if TYPE_CHECKING:
@@ -37,7 +42,7 @@ logger = get_logger(__name__)
 __all__ = ["StreamMeter", "StreamUsageSink"]
 
 
-class StreamUsageSink(list[Usage]):
+class StreamUsageSink(CallUsage):
     """Where providers report a stream's usage, and the stage being asked.
 
     To a provider it is the plain ``usage_sink`` list. Whoever opens the stream
@@ -107,7 +112,7 @@ class StreamMeter:
         self._answering = True
         if self._span is not None and (provider, model) != (self.provider, self.model):
             self._span.set_attribute("gen_ai.baselith.served_by", provider)
-            self._span.set_attribute("gen_ai.response.model", model)
+            self._span.set_attribute("gen_ai.baselith.serving_model", model)
         self.provider, self.model = provider, model
 
     def add(self, text: str, total: int | None = None) -> int:
@@ -175,7 +180,7 @@ class StreamMeter:
 
     async def _book(self) -> None:
         billed = billed_usage(
-            self.usage[-1] if self.usage else None,
+            reported_usage(self.usage),
             fallback_input=self._prompt_tokens,
             fallback_total=self._total,
         )
@@ -187,13 +192,16 @@ class StreamMeter:
     async def _book_partial(self) -> None:
         from baselith.core.orchestration.limits import BudgetExceededError
 
-        billed = self.usage[-1] if self.usage else Usage()
+        billed = reported_usage(self.usage) or Usage()
+        named = billed.response_model
         if billed.estimated or billed.is_empty:
             output = await estimate_tokens_async("".join(self._received), self.model)
             # What the provider counted beyond the text is prompt: a system
             # prompt is in its figure and not in the estimate of the prompt.
             billed = Usage.estimate(
-                max(self._prompt_tokens, self._total - output), output
+                max(self._prompt_tokens, self._total - output),
+                output,
+                response_model=named,
             )
         await self._record(billed)
         try:

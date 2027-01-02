@@ -374,7 +374,10 @@ jobs:
             -s templates/prometheusrule.yaml | yq '.spec' > "$work/tests/helm-rules.yml"
           chmod -R a+rX "$work"
           docker run --rm -v "$work:/rules:ro" --entrypoint promtool \
-            "$PROMETHEUS_IMAGE" test rules /rules/tests/http-rules.test.yml
+            "$PROMETHEUS_IMAGE" test rules \
+            /rules/tests/http-rules.test.yml \
+            /rules/tests/chat-rules.test.yml \
+            /rules/tests/runtime-rules.test.yml
 
   docs_consistency:
     name: Docs ↔ Code Consistency

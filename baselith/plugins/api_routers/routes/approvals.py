@@ -41,7 +41,10 @@ from baselith.core.orchestration.checkpoint_approvals import (
 )
 from baselith.core.orchestration.checkpoint_errors import CheckpointConflictError
 from baselith.core.orchestration.checkpoint_factory import get_default_checkpoint_store
-from baselith.core.orchestration.checkpoint_projection import load_checkpoints
+from baselith.core.orchestration.checkpoint_projection import (
+    load_checkpoints,
+    started_by_orchestrator,
+)
 from baselith.plugins.api_routers.routes.admin import verify_credentials
 from baselith.plugins.api_routers.schemas import (
     ApprovalRecorded,
@@ -330,12 +333,20 @@ async def resume(run_id: str) -> dict[str, Any]:
     The request inputs the run started with (strategy, tool names, history,
     attachment references…) are restored from the checkpoint by the
     orchestrator, exactly as on a crash-recovery resume. A run another
-    executor is still running (live lease) answers **409** and is untouched.
+    executor is still running (live lease) answers **409** and is untouched, and
+    so is one the orchestrator did not start (``run_not_orchestrated``): the
+    feature that keeps it in this store reads the decision and goes on by itself.
     """
     store = _require_store()
     checkpoint = await store.load(run_id)
     if checkpoint is None:
         raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
+    if not started_by_orchestrator(checkpoint):
+        raise _conflict(
+            "run_not_orchestrated",
+            f"Run '{run_id}' was not started by the orchestrator; whatever "
+            "started it goes on once a decision is recorded.",
+        )
 
     from baselith.core.chat import chat_service
     from baselith.core.context import reset_tenant_context, set_tenant_context

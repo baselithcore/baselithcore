@@ -10,6 +10,7 @@ baselith/core/observability/
 │                 #   _processors.py: structlog processors + trace/request context stamped on every record
 │                 #   _sinks.py: add_log_sink — extra JSON sinks behind the listener (loaded on first use)
 │                 #   _url_filter.py: masks the URLs httpx / httpcore log
+│                 #   _forked.py: logging in a job's process; no line is being written while a worker forks
 ├── url_masking.py # mask_url, mask_urls_in_text: URLs made safe for a log line or an identity
 ├── tracing.py    # Tracer API (homegrown spans bridged into the OTel SDK)
 ├── span_exporters.py # Where homegrown spans go (console / memory / OTel bridge)
@@ -22,7 +23,7 @@ baselith/core/observability/
 ├── otel_swap.py             # Swappable span pipeline: re-setup after shutdown
 ├── otel_instrumentation.py  # what gets instrumented, and the propagators
 ├── openinference.py  # Opt-in OpenInference attributes on LLM spans (Phoenix/Arize)
-├── agent_spans.py    # Agent-attributed spans (OTel GenAI: invoke_agent / execute_tool)
+├── agent_spans.py    # Agent-attributed spans (OTel GenAI: invoke_agent / execute_tool), run steps, trace links
 ├── genai_semconv.py  # OTel GenAI attribute names, one place (+ deprecation aliases)
 ├── telemetry.py  # Thread-safe event counters + Prometheus export
 ├── metrics.py    # Prometheus metrics definitions
@@ -35,6 +36,9 @@ baselith/core/observability/
 ├── health.py     # CachedHealthCheck — TTL-cached health aggregation
 ├── sentry.py     # Sentry integration (the SDK is imported only when a DSN is set)
 ├── _multiproc.py # PROMETHEUS_MULTIPROC_DIR housekeeping: create, clear at start, reap dead workers' gauges
+├── _multiproc_compact.py # a queue worker folds the metric files of its finished jobs into one set
+├── _scrape_credential.py # METRICS_USERNAME / METRICS_PASSWORD, compared for the API's and the worker's /metrics
+├── _span_drops.py # counts the spans that never reached the collector
 └── setup.py      # Logging/observability bootstrap
 ```
 
@@ -171,6 +175,15 @@ followed for eight links. An exception of your own raised from a driver error
 is treated the same way: its message is not exported either. Logs are not affected: the message
 is logged as before, through [log masking](#log-masking).
 
+### Model provider errors on a span
+
+A provider's SDK puts the body of the response in its exception, and a server may
+quote the prompt or a header in it. The framework's own LLM errors name the failure
+without that text, but a stack trace prints the SDK's error under them. So when an
+error of `anthropic`, `openai`, `google`, `ollama`, `huggingface_hub` or `botocore` is
+in the chain, the span says what failed (the class, and the HTTP status when there is
+one), `error.type` holds the class name, and no exception event is exported.
+
 ### The OTel backbone (`otel.py`)
 
 `setup_telemetry()` installs, **idempotently**:
@@ -210,7 +223,9 @@ is logged as before, through [log masking](#log-masking).
   replaces that default rather than adding to it. The per-message ASGI
   `receive`/`send` sub-spans are dropped too — they triple span volume and
   carry nothing a reader wants; set `BASELITH_OTEL_ASGI_SUB_SPANS=true` to
-  keep them when debugging ASGI streaming itself.
+  keep them when debugging ASGI streaming itself. The URL on an HTTPX span is
+  masked like the one in the logs (see
+  [URLs on spans](#urls-on-spans)).
 - The **W3C TraceContext + Baggage** composite propagator for cross-service
   context propagation.
 
@@ -337,7 +352,8 @@ writes on a `chat {model}` span:
 | `gen_ai.operation.name` | string | `chat` (`embeddings` on embedding spans) |
 | `gen_ai.provider.name` | string | Well-known value where one exists — see below |
 | `gen_ai.request.model` | string | Model requested |
-| `gen_ai.response.model` | string | Model that actually served the call (failover) |
+| `gen_ai.response.model` | string | The model id as the provider returned it (`gpt-4o-2024-08-06` for a request to `gpt-4o`); absent when the provider does not say |
+| `gen_ai.baselith.serving_model` | string | The configured model of the stage that answered, which a fallback chain can change; costs are booked under it |
 | `gen_ai.request.temperature` / `gen_ai.request.max_tokens` | double / int | When set |
 | `gen_ai.usage.input_tokens` | int | **All** prompt tokens, cache reads and cache writes included |
 | `gen_ai.usage.output_tokens` | int | Completion tokens |
@@ -350,7 +366,11 @@ Provider values: `anthropic`, `openai`, `gcp.gemini` (Gemini API),
 through `LLM_ANTHROPIC_BACKEND=bedrock|vertex`, because the spec names the
 endpoint reached rather than the model vendor. Providers with no well-known
 value (`ollama`, `vllm`, `huggingface`, `sentence_transformers` for local
-embeddings) report their lowercase name, which the spec allows.
+embeddings) report their lowercase name, which the spec allows. Embeddings
+bought from an OpenAI-compatible API report `openai`.
+
+Vision and image generation calls run in a span of the same shape: a vision call
+is `chat {model}`, an image is `generate_content {model}`.
 
 `gen_ai.usage.input_tokens` on the span is the spec total. The internal
 `Usage` record keeps *fresh* input separately, and pricing, `LoopBudget`, the
@@ -474,6 +494,33 @@ with agent_span("researcher", plugin="my_plugin", kind="handler"):
 | `baselith.agent.kind` | Producing seam: `handler`, `swarm`, `crew`, `workflow`, `tool` |
 | `baselith.agent.parent` | The enclosing agent's id |
 | `baselith.plugin` | Owning plugin |
+| `baselith.run.id` | The run, on every span opened while one is bound: agent, step, tool and model spans |
+| `baselith.run.error_code` | Why the run, or the step, failed (below) |
+| `baselith.step.category` | Category the [checkpoint step](orchestration.md#durable-checkpointing-resume) was recorded under |
+| `baselith.step.scope` | The unit of work the step belongs to, such as `tot:b2e5ff103b77:0` |
+| `baselith.step.cursor` | Position of the step in this pass of the run |
+
+**Span names are few.** Two different questions give the same names, so a backend
+can group by them. A unit of work is identified by a hash of what it works on, and
+that hash is in `baselith.step.scope`, not in the name. A checkpoint step is
+`execute_tool <tool>` only when it is a tool call; a model turn, a thought or a crew
+task is `step <name>`, with `baselith.agent.kind` set to `step`, so it does not count
+as a tool. A swarm agent whose name a model made up is `invoke_agent dynamic`, and
+its name is in `gen_ai.agent.name`.
+
+**A failed run marks its agent span.** The status is `ERROR`, and
+`baselith.run.error_code` and the status text hold one of the codes
+`budget_exceeded`, `provider_unavailable`, `input_blocked`, `invalid_request` and
+`run_failed`, or the code the handler returned. It makes no difference whether the
+handler raised or returned the failure, and the span stays open until the run is
+recorded, so an answer the output guard withheld or a final save that failed is on
+it too. Agent and `step` spans carry no message and no stack trace: the log has
+them, with the same `trace_id` and `run_id`. A run that pauses for an approval, is
+cancelled or is handed over by a draining process did not fail, and its span says so.
+
+**A resumed run links to the trace it left.** The checkpoint keeps the `traceparent`
+of the last attempt. The next one runs in its own trace, minutes or days later, and
+its agent span carries a span link to the earlier one.
 
 **The parent is not the span parent.** It comes from a context variable holding
 the currently executing agent. Span parentage records whichever span happens to
@@ -493,14 +540,14 @@ free rather than calling the helpers itself:
 - the orchestrator's flow-handler dispatch, covering every registered intent
   handler including the streaming path;
 - swarm sub-agent execution, which is where real agent-to-agent edges appear;
-- tool steps in `CheckpointManager.run_step`, giving agent-to-tool edges;
+- steps in `CheckpointManager.run_step`, giving agent-to-tool edges for the tool calls;
 - `publish_run_event`, so an `AgentEvent`'s `agent_id` finally names the agent
   that produced the step instead of always reading `system`.
 
 Recording is best-effort throughout. A tracer that cannot start yields `None`
 and the work proceeds, because a failure to record telemetry must never fail the
-work being recorded. Errors raised by the body propagate untouched; the tracer
-marks the span failed on the way past.
+work being recorded. Errors raised by the body propagate untouched; the span is
+marked failed on the way past.
 
 `baselith.plugin` doubles as the primary key any per-plugin span attribution
 should read, so setting it here means a reader does not have to infer ownership
@@ -518,6 +565,8 @@ and the request id when the request context is bound:
 | `span_id` | 16 lowercase hex digits |
 | `trace_flags` | `01` when the trace was sampled, `00` when it was not |
 | `request_id` | The request's `X-Request-ID` |
+| `run_id` | The run being executed, when there is one; the same value as `baselith.run.id` on its spans |
+| `tenant_id`, `job_id` | On every line of a [background job](task-queue.md#what-a-job-logs) |
 
 `trace_flags` tells a reader whether there is a waterfall to open: a line from
 an unsampled request still groups by its `trace_id`, but no backend kept the
@@ -627,16 +676,18 @@ OTel Gen AI semantic conventions (`gen_ai_client_*`). All are defined in
 | --------------------------------- | --------- | -------------------------------- |
 | `mas_chat_requests_total`         | Counter   | Chat requests received           |
 | `mas_chat_request_latency_seconds`| Histogram | Chat request latency             |
+| `mas_chat_request_errors_total`   | Counter   | Chats that failed or were refused, by `route` and `reason`. They answer HTTP 200, so no HTTP metric counts them. `provider_unavailable`: the model, or another service the answer needed, did not answer. `run_failed`: anything else that broke. `budget_exceeded`: a cap was reached. `input_blocked`, `invalid_request`, `conflict`: the request was refused. The [chat alert](../advanced/observability.md#chats-that-fail) counts the first two |
 | `gen_ai_client_operation_duration_seconds` | Histogram | Duration of an LLM (or embedding) call that returned, by `gen_ai_provider_name`, `gen_ai_request_model`, `gen_ai_operation_name`; its `_count` is the number of successful calls (a cache hit records nothing) |
 | `gen_ai_client_token_usage`       | Histogram | Tokens per call, by `gen_ai_token_type` (`input`, `output`, `cache_read`, `cache_write`) |
 | `gen_ai_client_cost_usd_total`    | Counter   | Estimated USD cost per provider, model and tenant |
-| `mas_llm_errors_total`            | Counter   | LLM calls that ended in an exception after any fallback chain, by `model` and `error_type` (the exception class; budget and quota refusals appear under their own names) |
+| `mas_llm_errors_total`            | Counter   | LLM, vision and image calls that ended in an exception after any fallback chain, by `model` (the same label as `gen_ai_request_model`) and `error_type` (the exception class; budget and quota refusals appear under their own names) |
 | `mas_llm_fallback_served_total`   | Counter   | Calls answered by a fallback stage |
 | `mas_indexed_documents_current`   | Gauge     | Documents currently indexed      |
 | `mas_memory_writes_dropped_total` | Counter   | Post-response memory writes dropped because the background backlog (1024) was full |
 | `mas_usage_sink_failures_total`   | Counter   | Billed-turn reports a registered usage sink failed to accept, labelled `sink` (a lost ledger write) |
 | `mas_privacy_retention_sweeps_total` | Counter | Retention sweeps by `outcome`: `ok`, `failed` (a provider raised, expired data may remain) or `error` (the sweep itself raised); alert on anything but `ok` |
 | `mas_recovery_resume_exhausted_total` | Counter | Runs crash recovery closed as failed because they were resumed as often as allowed without completing a step; each one probably took a process down every time, so alert on any increase |
+| `baselith_telemetry_spans_dropped_total` | Counter | Spans recorded and never delivered to the OTLP collector, by `reason`. `queue_full`: they end faster than they are sent (`OTEL_BSP_MAX_QUEUE_SIZE`). `export_failed`: the collector refused the batch, or did not answer within the retries. `flush_timeout`: a job's process left before they did |
 
 This is a representative subset — see `metrics.py` for the full set
 (indexing runs, feedback, guardrails, online evaluation, HTTP RED, etc.).
@@ -650,6 +701,22 @@ or tool span is not an LLM call). The LLM error ratio is therefore
 which is what the Helm chart's `BaselithcoreLlmErrorRatio` alert evaluates.
 `BaselithcoreLlmServedByFallback` divides `mas_llm_fallback_served_total` by
 the same `_count`.
+
+One function, `metric_model_label` in `genai_semconv.py`, names the model for
+`mas_llm_errors_total` and for the `gen_ai_*` metrics, so the two join on it. A
+self-hosted model carries its provider (`ollama/llama3.2`, `vllm/qwen3-8b`), a
+hosted one is its plain id:
+
+```promql
+sum by (model) (rate(mas_llm_errors_total[5m]))
+/
+sum by (model) (
+  label_replace(
+    rate(gen_ai_client_operation_duration_seconds_count{gen_ai_operation_name!="embeddings"}[5m]),
+    "model", "$1", "gen_ai_request_model", "(.*)"
+  )
+)
+```
 
 ### Deprecated metrics (registered, never emitted)
 
@@ -684,7 +751,14 @@ named the way `prometheus_client` names them, such as `counter_12.db` or
 longer run (called by the lifespan of each starting worker), and counters and
 histograms of dead workers are deliberately kept. `http_requests_in_progress`
 uses `multiprocess_mode="livesum"`. The [runtime state gauges](#runtime-state-gauges)
-are not part of this mode. Operator-facing detail:
+are not part of this mode.
+
+A queue worker uses the same files for a different reason: every job counts in a process
+of its own. There the files of finished processes would pile up, so after each job
+`_multiproc_compact.py` folds them into one set, under a lock that readers share, and a
+scrape never sees a count twice or not at all. The worker serves the result itself; see
+[Task Queue › What the jobs count](task-queue.md#what-the-jobs-count-the-workers-own-metrics).
+Operator-facing detail:
 [Observability › Metrics](../advanced/observability.md).
 
 ### Guardrail metrics
@@ -699,6 +773,19 @@ Emitted from the orchestrator guard pipeline
 | `mas_guardrail_redactions_total` | Counter | `layer` | Redactions applied to outbound responses, by layer |
 | `mas_guardrail_latency_seconds` | Histogram | `layer` | Wall-clock cost of each guardrail layer per invocation |
 | `mas_tool_rate_limited_total` | Counter | `tool_name` | Tool invocations refused by the sliding-window rate limiter |
+
+Emitted for every tool call that goes through the orchestration controls
+(`baselith/core/observability/tool_metrics.py`):
+
+| Metric | Type | Labels | Description |
+| ------ | ---- | ------ | ----------- |
+| `mas_tool_calls_total` | Counter | `tool`, `category`, `outcome` | Tool calls by how they ended: `success`, `failure`, `refused`, `unknown` |
+| `mas_tool_call_duration_seconds` | Histogram | `tool` | How long the calls that were made took |
+
+`tool` (and `tool_name` above) holds the first 100 tool names a process sees, then `other`:
+MCP servers and plugins bring as many names as they like. A name the model made up is
+`unknown`. Which run made a call is in the [run report](orchestration.md#explaining-a-run),
+not in a label.
 
 `layer` is one of `input_regex` / `input_moderation` / `output_pii` /
 `output_moderation`. `reason` values are low-cardinality category slugs
@@ -784,6 +871,22 @@ is served under `PROMETHEUS_MULTIPROC_DIR` too.
     that landed on one worker would report that worker's pool alone, and the
     value would change with whichever worker answered, so the series are left
     out rather than served misleadingly.
+
+### Run-events bridge metrics
+
+Set by the [Redis bridge of the run events](orchestration.md#cross-replica-delivery-the-redis-bridge)
+as it works, so they are exported in multiprocess mode too. A process without the
+bridge has no labelled series.
+
+| Metric | Labels | Meaning |
+| --- | --- | --- |
+| `baselith_run_events_bridge_outbox_events` | — | Events waiting to be sent to Redis, at most 2048 per process (summed over the live workers) |
+| `baselith_run_events_bridge_dropped_total` | `reason` | Events the bridge did not carry. `outbox_full`: progress dropped because Redis was too slow. `outcome_displaced`: an outcome delivered in this process only. `shutdown`: still waiting when the process stopped. `malformed`: received and refused |
+| `baselith_run_events_bridge_connected` | `direction` | `publish`: `1` while Redis answers, checked every five seconds and at each send. `listen`: `1` while the subscription is open. Over several workers, `0` if any live one is at `0` |
+
+A Redis that is stalled but keeps its connections open turns `publish` to `0` and
+leaves `listen` at `1`: alert on `publish`, or on a rise of
+`dropped_total{reason="outbox_full"}`.
 
 ### Update-notice metric
 
@@ -1136,7 +1239,30 @@ means a harmless segment such as `tenant42` or `2024-11-05` is digested too.
 A message with no `://` is returned as it is, without running the expression.
 A URL match stops at whitespace, quotes and angle brackets, so a segment that
 is already masked (`<h:...>`) ends it: masking is idempotent, and masking a
-masked message changes nothing.
+masked message changes nothing. An apostrophe is legal in a URL, so it ends the
+match only when no more of the URL follows it.
+
+### URLs on spans
+
+The HTTPX instrumentation records the whole URL of each outbound call. Hooks
+(`baselith/core/observability/_span_urls.py`) pass `http.url` and `url.full`
+through `mask_url` before the span is exported or read in the process, for sync
+and async clients and for each hop of a redirect. If you capture headers with
+`OTEL_INSTRUMENTATION_HTTP_CAPTURE_HEADERS_CLIENT_*`, the URLs in `Location`,
+`Referer` and the others are masked too. A span and a log line show the same
+masked URL for the same call.
+
+An exception that leaves a framework span is recorded with its message, and an
+HTTP client's error quotes the URL (`… for url 'https://…?key=…'`). When a URL in
+the message, or in one of its causes, is not plainly safe, the span carries the
+message with the URL masked and no stack trace, which would print the original.
+
+The FastAPI server span gets the same treatment: the path and the query of an
+incoming request are masked in `http.url`, `http.target`, `url.path` and
+`url.query`. `http.route` keeps the template (`/runs/{run_id}`), so group and search
+by that, or by `baselith.run.id`, not by the raw path.
+
+What the hooks do not cover: a client instrumentation you install yourself.
 
 ### The `httpx` and `httpcore` log filter
 

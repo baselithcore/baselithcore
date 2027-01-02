@@ -87,18 +87,19 @@ def current_tool_call() -> ToolCallRecord | None:
 def note_outcome(ok: bool, effect: EffectState, raw: Any = None) -> None:
     """Tell the running call's record how it ended, when the value does not say.
 
-    A loop that reads only text calls a tool's answer a success; a failure the
-    tool itself noted before is kept.
+    A failure the tool itself noted before is kept.
 
     Args:
         ok: Whether the caller counts the call as a success.
         effect: What it knows about the effect.
         raw: The tool's own return value, which may report a failure in a shape
-            the loop does not read.
+            the loop does not read, or the exception the tool raised.
     """
     record = _CURRENT.get()
     if record is None:
         return
+    if isinstance(raw, BaseException):
+        record.note_error(raw)
     if effect == "unknown":
         record.note("unknown")
         return
@@ -219,7 +220,6 @@ class ToolCallRecord:
         self._category = category
         self._args = args
         self._fields = fields
-        # Named once: the two records of a call must agree on both.
         self._details = {
             "call_id": uuid.uuid4().hex,
             "run_id": audited_run_id(context) or uuid.uuid4().hex,
@@ -257,6 +257,13 @@ class ToolCallRecord:
             self._outcome = outcome
         self._details.update(details)
 
+    def note_error(self, exc: BaseException) -> None:
+        """Name what ended the call by type and code, never by its message."""
+        from baselith.core.orchestration.step_record import call_error_code
+
+        self._details.setdefault("error_type", type(exc).__name__)
+        self._details.setdefault("error_code", call_error_code(exc))
+
     async def run(
         self,
         call: Callable[[], Awaitable[_T]],
@@ -290,7 +297,7 @@ class ToolCallRecord:
             outcome = self._outcome
             if outcome not in ("failure", "unknown"):
                 outcome = outcome_of_error(exc, self._category, idempotent=idempotent)
-            self._details.setdefault("error_type", type(exc).__name__)
+            self.note_error(exc)
             if not isinstance(exc, Exception):
                 # Cancelled, or the process is going down: awaiting here could
                 # be interrupted again before the record is written.
@@ -341,18 +348,29 @@ class ToolCallRecord:
         *,
         blocked: str | None = None,
     ) -> tuple[Mapping[str, Any], dict[str, Any]] | None:
+        from baselith.core.orchestration.step_record import report_ended_call
+
         context = self._context
         if context is None:
             return None
         self._context = None
         started = self._started
         elapsed = 0.0 if started is None else (time.perf_counter() - started) * 1000
+        extra = report_ended_call(
+            context,
+            self.tool_name,
+            self._category,
+            outcome,
+            duration_ms=elapsed,
+            details={**self._details, **details},
+            replayed=bool(details.get("replayed")),
+        )
         return context, {
             **self._fields,
             "outcome": outcome,
             "blocked": blocked,
             "duration_ms": elapsed,
-            "extra": {**self._details, **details},
+            "extra": extra,
         }
 
     async def _dispatch_post(

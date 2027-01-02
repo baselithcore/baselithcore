@@ -192,6 +192,8 @@ class VisionResponse:
     model: str
     tokens_used: int = 0
     raw_response: dict[str, Any] = field(default_factory=dict)
+    #: The model the provider says answered; ``None`` when it does not say.
+    response_model: str | None = None
 
     @property
     def as_json(self) -> dict[str, Any] | None:

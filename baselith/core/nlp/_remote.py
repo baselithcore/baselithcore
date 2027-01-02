@@ -112,9 +112,13 @@ class RemoteEmbeddingModel:
     """``SentenceTransformer``-shaped embedder backed by the core EmbeddingService."""
 
     def __init__(self) -> None:
+        from baselith.core.services.inference._metering import billed_model
+
         cfg = get_embedding_config()
         self.model_name = cfg.model
         self._dim = cfg.dim
+        #: The pricing id when the server is a paid API, else ``None``.
+        self.billed_as = billed_model(cfg)
         #: Same shape as ``SentenceTransformer.prompts``; the cache keys on it.
         self.prompts = {"query": cfg.query_prefix, "document": cfg.document_prefix}
 

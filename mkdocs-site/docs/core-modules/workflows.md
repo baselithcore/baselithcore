@@ -762,6 +762,10 @@ code it calls.
 | **Context propagation** | Each node reads upstream output via `context.get_last_output()`; non-condition/parallel nodes follow the first outgoing edge |
 | **Run budget**          | A catalog run (`WorkflowRuntime`: workflows API, trigger, scheduler, MCP tool) is charged against its own `LoopBudget` from `run_budget()` in `runtime_executor.py`. That budget enforces the orchestrator's default dollar, token and wall-clock caps on the run's LLM calls. A run started inside an orchestrated request charges that request's budget instead. See [Workflow Catalog › Run budget](workflow-catalog.md#run-budget) |
 
+A workflow started from the catalog names its run for everything it calls: the spans
+and the log lines of its nodes carry the `run_id`. It has no agent span of its own, so
+a resumed workflow has no link to its previous trace.
+
 ### Durable execution (checkpoint replay)
 
 `execute(..., checkpoint=...)` takes an optional

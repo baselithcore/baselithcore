@@ -287,8 +287,12 @@ class SQLiteCheckpointStore(SQLiteLeaseOps):
         tenant_id: str | None = None,
         status: str | None = None,
         limit: int = 50,
+        before: tuple[float, str] | None = None,
     ) -> list[dict[str, Any]]:
-        """Recent run summaries, newest first (the run-explorer read path)."""
+        """Recent run summaries, newest first (the run-explorer read path).
+
+        ``before`` is the ``(updated_at, run_id)`` the previous page ended on.
+        """
 
         def _query() -> list[dict[str, Any]]:
             sql = "SELECT data FROM checkpoints"
@@ -302,9 +306,12 @@ class SQLiteCheckpointStore(SQLiteLeaseOps):
             if status is not None:
                 clauses.append("status = ?")
                 params.append(status)
+            if before is not None:
+                clauses.append("(updated_at, run_id) < (?, ?)")
+                params.extend(before)
             if clauses:
                 sql += " WHERE " + " AND ".join(clauses)
-            sql += " ORDER BY updated_at DESC"
+            sql += " ORDER BY updated_at DESC, run_id DESC"
             if limit:
                 sql += " LIMIT ?"
                 params.append(max(0, limit))

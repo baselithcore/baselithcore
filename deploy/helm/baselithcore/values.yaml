@@ -388,6 +388,15 @@ worker:
   # rollout and node drain.
   terminationGracePeriodSeconds: 120
 
+  # The worker's own /metrics, with everything its jobs count: LLM calls and cost,
+  # tool failures, guardrails. Without it none of that reaches Prometheus for work
+  # done in the queue. Takes effect with serviceMonitor.enabled, which also renders a
+  # PodMonitor for it, with the same labels, interval and basicAuth. The worker
+  # accepts METRICS_USERNAME / METRICS_PASSWORD only, never the admin credential.
+  metrics:
+    enabled: true
+    port: 9091
+
   # maxSurge 0: a queue consumer gains nothing from an extra pod during a roll,
   # and surging doubles a multi-GB footprint on the node for the length of the
   # rollout. Take one down, bring one up.
@@ -563,6 +572,11 @@ config:
   # read the same ConfigMap, so it is on for both or for neither. Set it to ""
   # for a deployment without Redis.
   BASELITH_RUN_EVENTS_BRIDGE: redis
+  # How long a finished run and its tool calls are kept (days). GET /runs/{run_id}
+  # explains a run for as long. A daily sweep of the API pods deletes older ones,
+  # except those under a destruction hold. "0" keeps them for ever.
+  RETENTION_CHECKPOINT_DAYS: "90"
+  RETENTION_TOOL_LEDGER_DAYS: "90"
   # The update checker (baselith/core/plugin_updates) caches its last report, the
   # announced-versions set and verified release tarballs. Its default,
   # data/plugin_updates, sits in the read-only image tree, so every check would
@@ -879,6 +893,9 @@ prometheusRule:
     # Measured on the RED HTTP counter, which is also the availability SLI in
     # deploy/prometheus/slo-rules.yml, so the two cannot disagree.
     httpErrorRatio: 0.05
+    # Chats that failed, over all chats. They answer HTTP 200, so the ratio above
+    # does not see them.
+    chatFailureRatio: 0.05
     llmErrorRatio: 0.10
     # Fraction of LLM calls answered by a fallback stage rather than the
     # configured primary. Deliberately low: unlike an error ratio this one
@@ -895,6 +912,10 @@ prometheusRule:
     # Auth failures, rate-limit rejections and oversized requests share one
     # counter, so this is a spike detector, not a policy.
     securityEventsPerSecond: 1
+    # How long the next job may wait, with no job taken meanwhile, before the queue
+    # counts as stopped. Above the longest job when one worker runs them all: its
+    # queue does not move while it works.
+    queueStalledSeconds: 600
     volumeUsedRatio: 0.85
     containerRestarts: 3
     # Longer than the daily schedule plus one missed run, so a single skipped

@@ -23,6 +23,7 @@ import httpx
 import pytest
 
 from tests.unit.core.services.llm.provider_conformance_wire import (
+    ANSWERED_BY,
     INPUT_TOKENS,
     OUTPUT_TOKENS,
     Chat,
@@ -133,7 +134,12 @@ def _gemini(world: World, _: pytest.MonkeyPatch) -> Any:
         usage = SimpleNamespace(
             prompt_token_count=INPUT_TOKENS, candidates_token_count=answered
         )
-        return SimpleNamespace(text=text, function_calls=[], usage_metadata=usage)
+        return SimpleNamespace(
+            text=text,
+            function_calls=[],
+            usage_metadata=usage,
+            model_version=ANSWERED_BY,
+        )
 
     def receive(contents: str, config: dict[str, Any]) -> None:
         sent = Sent(

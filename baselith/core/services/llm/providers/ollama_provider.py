@@ -36,6 +36,7 @@ from baselith.core.services.llm.tool_calling import (
     ToolCall,
     ToolChoice,
 )
+from baselith.core.services.llm.usage import publish_model, publish_usage
 
 logger = get_logger(__name__)
 
@@ -170,10 +171,7 @@ class OllamaProvider:
 
     def _record_usage(self, kwargs: dict[str, Any], response: Any) -> None:
         """Publish the reply's token counts to the caller's sink, if any."""
-        sink = kwargs.get("usage_sink")
-        usage = usage_from_ollama(response)
-        if isinstance(sink, list) and not usage.is_empty:
-            sink.append(usage)
+        publish_usage(kwargs, usage_from_ollama(response))
 
     def _failure(self, exc: Exception, action: str = "") -> LLMProviderError:
         """*exc* in the shared error classes, naming the server that was called."""
@@ -388,6 +386,7 @@ class OllamaProvider:
                     if content:
                         tokens += estimate_tokens(content)
                         yield content, tokens
+                    publish_model(kwargs, chunk)
                     usage = usage_from_ollama(chunk)
                     if not usage.is_empty:  # only the last chunk has counts
                         self._record_usage(kwargs, chunk)

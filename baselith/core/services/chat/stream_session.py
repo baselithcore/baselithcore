@@ -125,6 +125,13 @@ async def open_chat_stream(
 
         if not service.config.streaming_enabled:
             response = await service.handle_chat_async(req, run_id=run_id)
+            if response.error:
+                # Counted as a request on this route too, above.
+                service._record_metric(
+                    "chat_request_errors_total",
+                    route="stream",
+                    failure=response.error_code,
+                )
 
             async def _single_response() -> AsyncIterator[str]:
                 yield response.answer
@@ -158,7 +165,11 @@ async def open_chat_stream(
                 value=time.perf_counter() - start,
             )
             if context.get(RUN_ERROR_CODE_KEY):
-                service._record_metric("chat_request_errors_total", route="stream")
+                service._record_metric(
+                    "chat_request_errors_total",
+                    route="stream",
+                    failure=context[RUN_ERROR_CODE_KEY],
+                )
 
         def _answered() -> bool:
             return stream_answered(context)
@@ -214,11 +225,11 @@ async def open_chat_stream(
             context=context,
         )
 
-    except CheckpointLeaseHeldError:
-        service._record_metric("chat_request_errors_total", route="stream")
+    except CheckpointLeaseHeldError as exc:
+        service._record_metric("chat_request_errors_total", route="stream", failure=exc)
         raise
-    except Exception:
-        service._record_metric("chat_request_errors_total", route="stream")
+    except Exception as exc:
+        service._record_metric("chat_request_errors_total", route="stream", failure=exc)
         service._record_metric(
             "chat_request_latency",
             route="stream",

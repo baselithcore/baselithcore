@@ -41,7 +41,7 @@ def _service(
     monkeypatch.setattr(
         service,
         "_record_metric",
-        lambda name, route="", value=None: metrics.append((name, route)),
+        lambda name, route="", value=None, failure=None: metrics.append((name, route)),
     )
     return service, cache, metrics
 

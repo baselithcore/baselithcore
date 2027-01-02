@@ -271,6 +271,14 @@ repos:
         language: system
         pass_filenames: false
         files: ^(baselith/core/config/|baselith/plugins/|\.env\.example|configs/\.env\.base|mkdocs-site/docs/getting-started/configuration\.md)
+      # An alert or a panel on a metric nobody exports stays empty, and reads as
+      # "no problem". The names are read from the code, not from a list.
+      - id: metric-names
+        name: metric-names
+        entry: python scripts/check_metric_names.py
+        language: system
+        pass_filenames: false
+        files: ^(baselith/.*\.py|deploy/prometheus/[^/]+\.yml|deploy/helm/baselithcore/templates/prometheusrule\.yaml|grafana/dashboards/.*\.json|scripts/check_metric_names\.py)$
       # Docs ↔ code: paths, links, env vars and CLI commands the docs claim must
       # exist. Import and route verification (needs the app importable) runs in
       # the CI job `docs_consistency`.

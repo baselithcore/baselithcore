@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from baselith.core.services.llm.usage import Usage
+from baselith.core.services.llm.usage import Usage, reported_model
 
 __all__ = ["chat_messages", "chat_options", "usage_from_ollama"]
 
@@ -42,7 +42,7 @@ def chat_options(kwargs: dict[str, Any]) -> dict[str, Any]:
 
 
 def usage_from_ollama(response: Any) -> Usage:
-    """The token counts a reply carries, or an empty record.
+    """The token counts a reply carries and its model; no counts when unmetered.
 
     Ollama omits ``prompt_eval_count`` for a prompt it served from its cache.
     Such a reply is not a full record, so it counts as unmetered.
@@ -55,6 +55,10 @@ def usage_from_ollama(response: Any) -> Usage:
             else getattr(response, name, None)
         )
         if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-            return Usage()
+            return Usage(response_model=reported_model(response))
         counts.append(value)
-    return Usage(input_tokens=counts[0], output_tokens=counts[1])
+    return Usage(
+        input_tokens=counts[0],
+        output_tokens=counts[1],
+        response_model=reported_model(response),
+    )

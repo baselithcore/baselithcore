@@ -1065,7 +1065,9 @@ trims. Set `RETENTION_CHECKPOINT_DAYS`, `RETENTION_TOOL_LEDGER_DAYS`,
 to you (keep the ledger's above the task queue's redelivery window); a daily sweep
 deletes only terminal rows, in batches of `RETENTION_DELETE_BATCH_ROWS` (5,000), each
 batch its own short transaction, so the sweep never holds a long lock or outlives
-`DB_STATEMENT_TIMEOUT_MS`. Runs that are `running` or `awaiting_approval` are never
+`DB_STATEMENT_TIMEOUT_MS`. `configs/.env.production` and the Helm values set the first two
+to `90` days; the rest stays at `0` until you decide. The sweep runs in the `api`
+process, so a deployment of workers alone has none. Runs that are `running` or `awaiting_approval` are never
 deleted. Plan for the first sweep on a database that has grown for a year: it deletes
 a lot in one cycle (autovacuum then has the dead rows to reclaim). See
 [Privacy › runtime-state retention](../core-modules/privacy.md#runtime-state-retention-retention_days).
@@ -2030,15 +2032,53 @@ scrape_configs:
       - targets: ['api:8000']
     metrics_path: /metrics
     scrape_interval: 10s
-    # basic_auth:
-    #   username: admin
-    #   password_file: /etc/prometheus/secrets/admin_password
+    basic_auth:
+      username: metrics
+      password_file: /etc/prometheus/secrets/metrics_password
+
+  - job_name: 'baselith-worker'
+    dns_sd_configs:
+      - names: ['worker']
+        type: A
+        port: 9091
+    # metrics_path, scrape_interval and basic_auth as above
 ```
 
-`GET /metrics` requires admin basic auth by default (`METRICS_AUTH_REQUIRED=true`).
-Either uncomment `basic_auth` and mount the admin password as a file into the
-Prometheus container, or set `METRICS_AUTH_REQUIRED=false` on the `api` service
-when the scrape network is private (for example, restricted by a NetworkPolicy).
+The second target is the queue worker: what its jobs count (LLM calls, cost, tool
+failures) is only there. Both Compose files set `TASK_QUEUE_METRICS_PORT=9091` and
+`PROMETHEUS_MULTIPROC_DIR` on `worker` and publish no port. It accepts the same
+credential, and no other ([why](../core-modules/task-queue.md#what-the-jobs-count-the-workers-own-metrics)).
+It is found by name, so `docker compose up --scale worker=N` has all `N` scraped, and a
+stack without a worker has no target that looks down. A worker that stops leaves the
+target list instead of firing `TargetDown`: `QueueStalled` is the alert for that.
+
+`compose.yaml` runs the same Prometheus, with the same files, under
+`--profile observability`, on `http://localhost:9090`.
+
+`GET /metrics` requires basic auth by default (`METRICS_AUTH_REQUIRED=true`). Both
+stacks scrape with the scrape-only credential, which opens no other route. Set in
+`configs/.env.production`:
+
+```env title="configs/.env.production"
+METRICS_PASSWORD=<a long random value>
+TRUSTED_HOSTS=["api.example.com","api"]   # your own hosts, plus `api`
+```
+
+- Compose writes `METRICS_PASSWORD` to the file Prometheus reads, and takes it from
+  the shell, from `.env` or from `--env-file`. Starting the stack with
+  `docker compose --env-file configs/.env.production …` needs it in one place only;
+  otherwise repeat the same value in `.env`.
+- `api` is the `Host` of the scrape. Without it in `TRUSTED_HOSTS` the answer is 400.
+- Leave `METRICS_USERNAME` unset, or change `username` in `prometheus.yml` with it.
+
+Check **Status › Target health** in the Prometheus UI: `baselith-core` is `UP`. With
+no password set the stack starts all the same, the target answers 401, then 429
+once the failed attempts reach the lockout, and no alert on the API can fire.
+With `METRICS_AUTH_REQUIRED=false`, for a private scrape network, the credential is
+ignored.
+
+The password file is a Compose `configs` entry with inline `content`, which needs
+Docker Compose 2.23.1 or later.
 
 ### Grafana Dashboards
 

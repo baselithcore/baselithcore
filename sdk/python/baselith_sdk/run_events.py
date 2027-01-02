@@ -72,12 +72,31 @@ class ToolCallEvent(RunEvent):
 
 
 class ToolResultEvent(ToolCallEvent):
-    """``tool_result``: the step finished. The result itself is never sent."""
+    """``tool_result``: a call ended, or was refused. The result is never sent.
+
+    A refused call, and one made outside a step, has no ``tool_call`` before it
+    and no ``cursor``.
+    """
 
     @property
     def replayed(self) -> bool:
         """Whether the result came from the checkpoint instead of a new call."""
         return bool(self.data.get("replayed"))
+
+    @property
+    def outcome(self) -> str | None:
+        """``success``, ``failure``, ``refused`` or ``unknown``."""
+        return self.data.get("outcome")
+
+    @property
+    def duration_ms(self) -> float | None:
+        """How long the call took."""
+        return self.data.get("duration_ms")
+
+    @property
+    def error_code(self) -> str | None:
+        """Why it did not succeed, from a closed list."""
+        return self.data.get("error_code")
 
 
 class UserMessageEvent(RunEvent):

@@ -27,6 +27,7 @@ from baselith.core.orchestration.handlers.rag import (
     StandardRagHandler,
     _history_of,
     build_rag_sources,
+    note_retrieved,
     rag_system_prompt,
     user_memories_of,
 )
@@ -127,6 +128,7 @@ class StandardRagStreamHandler:
         # A failed retrieval raises: the stream's loop records the run as failed
         # and writes the one failure line every stream uses.
         results, context_text, sources = await self._retrieve(query, context)
+        note_retrieved(context, results)
 
         if not results:
             yield RAG_NOT_FOUND_MESSAGE

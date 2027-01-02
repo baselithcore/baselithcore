@@ -47,7 +47,12 @@ from baselith.core.services.llm.fallback_runtime import maybe_run_with_fallback
 from baselith.core.services.llm.model_capabilities import configured_max_tokens
 from baselith.core.services.llm.rate_limit import acquire_llm_call_slot
 from baselith.core.services.llm.thinking import resolve_effort
-from baselith.core.services.llm.usage import Usage, billed_usage
+from baselith.core.services.llm.usage import (
+    CallUsage,
+    Usage,
+    billed_usage,
+    reported_usage,
+)
 from baselith.core.services.llm.usage_sinks import finish_ledger_write
 
 if TYPE_CHECKING:
@@ -316,7 +321,7 @@ async def generate_response(
             # here; the ``(text, total)`` return type cannot carry it, and
             # re-deriving output as "total minus an estimated prompt"
             # misprices every call (output bills at up to 5x input).
-            provider_usage: list[Usage] = []
+            provider_usage = CallUsage()
             extra_kwargs["usage_sink"] = provider_usage
             started = time.perf_counter()
             try:
@@ -342,7 +347,7 @@ async def generate_response(
                     service,
                     span,
                     model=qualified_model_id(service.config.provider, resolved_model),
-                    usage=provider_usage[-1] if provider_usage else Usage(),
+                    usage=reported_usage(provider_usage) or Usage(),
                     input_tokens=input_tokens,
                     started=started,
                 )
@@ -359,7 +364,7 @@ async def generate_response(
             # so it used to bill at UNKNOWN_PRICE's punitive 100 $/M — spend
             # that never happened, large enough to abort the next run.
             billing_model = qualified_model_id(serving_provider, serving_model)
-            metered = provider_usage[-1] if provider_usage else None
+            metered = reported_usage(provider_usage)
             billed = billed_usage(
                 metered,
                 fallback_input=input_tokens,
@@ -369,13 +374,13 @@ async def generate_response(
                 # The caller asked to cost this call: hand back the provider's
                 # record, or an explicitly-flagged estimate when it reported
                 # nothing, so the caller can tell the two apart.
-                usage_sink.append(metered if metered is not None else billed)
+                usage_sink.append(
+                    billed if metered is None or metered.is_empty else metered
+                )
             set_usage_span_attributes(span, billed)
             span.set_attribute("gen_ai.baselith.response_length", len(content))
             span.set_attribute("gen_ai.baselith.serving_provider", serving_provider)
-            # semconv: the model that answered, which is the primary's only
-            # when no fallback stage ran.
-            span.set_attribute("gen_ai.response.model", serving_model)
+            span.set_attribute("gen_ai.baselith.serving_model", serving_model)
 
             # Opt-in OpenInference enrichment (Phoenix/Arize-style backends)
             # on the same span; content capture is a second opt-in.

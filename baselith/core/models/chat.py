@@ -157,6 +157,8 @@ class ChatResponse(BaseModel):
     Agent response model.
     Contains the answer, metadata, and optional sources.
 
+    ``run_id`` names the run that produced it; a refused request has none.
+
     A run paused for human approval is an outcome of its own, not an answer:
     ``awaiting_approval`` is true, ``run_id`` names the run to decide and
     resume (``/approvals/{run_id}``), ``pending_approval`` carries the gated

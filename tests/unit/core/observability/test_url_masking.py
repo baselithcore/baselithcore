@@ -153,3 +153,19 @@ def test_every_url_in_a_text_is_masked() -> None:
     out = mask_urls_in_text(text)
     assert SECRET_SEGMENT not in out and "token=t" not in out
     assert out.endswith(" ok") and out.startswith("POST https://a.example/s/<h:")
+
+
+def test_an_apostrophe_inside_a_url_does_not_end_it() -> None:
+    """It is legal there, and ``httpx`` leaves it as it is."""
+    text = 'HTTP Request: GET https://h.example/a\'CAPABILITYSECRET/x "HTTP/1.1 200"'
+    masked = mask_urls_in_text(text)
+    assert "CAPABILITYSECRET" not in masked
+    assert masked.endswith('/x "HTTP/1.1 200"') and mask_urls_in_text(masked) == masked
+
+
+def test_the_apostrophes_around_a_url_are_not_part_of_it() -> None:
+    for text in (
+        "for url 'https://h.example/docs' failed",
+        "{'u': 'https://h.example'}",
+    ):
+        assert mask_urls_in_text(text) == text

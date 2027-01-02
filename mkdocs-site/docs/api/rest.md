@@ -153,8 +153,8 @@ was traced — see
 MCP browser client learns its session id from the `initialize` response),
 `Deprecation` / `Link` (the [deprecated-path signal](#api-versioning)), and
 `RateLimit-Limit` / `RateLimit-Remaining` / `RateLimit-Reset` (the
-[429 field set](#rate-limiting)), and `X-Baselith-Run-Id` (the run behind a
-streamed answer, see [below](#stop-or-follow-your-own-run)).
+[429 field set](#rate-limiting)), and `X-Baselith-Run-Id` (the run behind an
+answer, see [below](#stop-or-follow-your-own-run)).
 
 A preflight answer stays cacheable in the browser for **7200 seconds**. The
 framework default is Starlette's 600s, at which a dashboard making
@@ -316,6 +316,7 @@ GET /v1/webhooks/deliveries?limit=50&cursor=eyJvZmZzZXQiOjUwfQ
 | `GET /compliance/systems`, `/pending-registration` | `systems` | |
 | `GET /compliance/automated-decisions` | `activities` | `in_scope` counts the whole registry |
 | `GET /prompts` | `prompts` | sorted by name; `total` counts every prompt |
+| `GET /runs` | `runs` | newest first; keyset cursor on `(updated_at, run_id)` |
 | `GET /runs/{run_id}/history` | `history` | |
 | `GET /approvals` | `pending` | newest first; keyset cursor on `(updated_at, run_id)` |
 
@@ -332,7 +333,9 @@ a fuller backlog logs `approvals_listing_window_full`.
 
 `POST /approvals/{run_id}/resume` answers `409` while another replica holds
 the run's lease (the run is still executing there); retry once the lease
-expires. A resumed run gets back its persisted inputs (strategy, tool names,
+expires. It also answers `409`, with code `run_not_orchestrated`, for a run that the
+orchestrator did not start: what started it goes on by itself once the decision is
+recorded. A resumed run gets back its persisted inputs (strategy, tool names,
 history) and budget counters.
 
 `POST /approvals/{run_id}/decision` takes `approved` (required) plus
@@ -503,7 +506,7 @@ curl -X POST http://localhost:8000/chat \
   "metadata": {},
   "sources": [],
   "awaiting_approval": false,
-  "run_id": null,
+  "run_id": "chat-5f0c…",
   "pending_approval": null,
   "error": false,
   "error_code": null
@@ -814,7 +817,9 @@ who started a run attach to it, stop it and correct it, with the credentials the
 with (`ORCHESTRATOR_CHECKPOINT_ENABLED=true`, the default). The admin `/runs`
 routes are unchanged.
 
-`POST /chat/stream` names its run in the `X-Baselith-Run-Id` response header:
+`POST /chat` and `POST /chat/stream` name their run in the `X-Baselith-Run-Id` response
+header; the body of `POST /chat` has it in `run_id` too. An operator explains it with
+[`GET /runs/{run_id}`](../core-modules/orchestration.md#explaining-a-run).
 
 ```bash
 curl -N -i -X POST http://localhost:8000/v1/chat/stream \
@@ -1429,7 +1434,7 @@ omits it leaves these routers unmounted (the table rows marked "mounted by
 | `POST`/`GET /webhooks`, `DELETE /webhooks/{endpoint_id}`, `GET /webhooks/deliveries`, `POST /webhooks/deliveries/{delivery_id}/replay` — [Webhooks › Management API](../core-modules/webhooks.md#management-api) | API key / Bearer (`require_user`) + `webhooks:read` / `webhooks:write` scope | `WEBHOOKS_ENABLED=true` |
 | `GET /privacy/providers`, `POST /privacy/export`, `POST /privacy/erase`, `POST /privacy/retention/sweep` (`202`) — [Privacy › Admin API](../core-modules/privacy.md#admin-api) | API key / Bearer (`require_user`) + `privacy:manage` scope | `PRIVACY_ENABLED=true` |
 | `/compliance/*` — systems, summary, pending registration, automated decisions, profile, audit — [Compliance › Admin API](../core-modules/compliance.md#admin-api) | API key / Bearer (`require_user`) + `compliance:manage` scope, on a credential of the platform tenant (`default`): the registers are deployment-wide, so one bound to another tenant gets `403` whatever its scopes | `COMPLIANCE_ENABLED=true` |
-| `GET /runs/{run_id}/history`, `GET /runs/{run_id}/history/{version}`, `GET /runs/{run_id}/events` (SSE), `POST /runs/{run_id}/fork`, `POST /runs/{run_id}/cancel` — [Orchestration › Durable checkpointing](../core-modules/orchestration.md#durable-checkpointing-resume) | HTTP Basic (`verify_credentials`) | `ORCHESTRATOR_CHECKPOINT_ENABLED=true` (default) |
+| `GET /runs`, `GET /runs/{run_id}`, `GET /runs/{run_id}/history`, `GET /runs/{run_id}/history/{version}`, `GET /runs/{run_id}/events` (SSE), `POST /runs/{run_id}/fork`, `POST /runs/{run_id}/cancel` — [Orchestration › Durable checkpointing](../core-modules/orchestration.md#durable-checkpointing-resume) | HTTP Basic (`verify_credentials`) | `ORCHESTRATOR_CHECKPOINT_ENABLED=true` (default) |
 | `GET /agent/runs/{run_id}/events` (SSE), `POST /agent/runs/{run_id}/cancel`, `POST /agent/runs/{run_id}/messages` — [Stop or follow your own run](#stop-or-follow-your-own-run), [Correct a run while it works](#correct-a-run-while-it-works) | API key / Bearer (`require_user`), scope `chat:read` / `chat:write`, only for a run the caller started | `ORCHESTRATOR_CHECKPOINT_ENABLED=true` (default) |
 | `POST`/`GET /run-stops`, `DELETE /run-stops/{stop_id}` — [Stop runs without their ids](#stop-runs-without-their-ids) | API key / Bearer with the `admin` role (`require_admin`); beyond the caller's own tenant, only on a credential of the platform tenant (`default`) | none; answers `409` `stop_channel_off` without `BASELITH_RUN_EVENTS_BRIDGE=redis` |
 | `GET /approvals`, `POST /approvals/{run_id}/decision`, `POST /approvals/{run_id}/resume` — [Orchestration › Durable approvals](../core-modules/orchestration.md#durable-human-in-the-loop-approvals-pause-decide-resume) | HTTP Basic (`verify_credentials`) | `ORCHESTRATOR_CHECKPOINT_ENABLED=true` (default) |

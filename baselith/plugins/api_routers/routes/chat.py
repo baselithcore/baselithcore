@@ -236,6 +236,8 @@ async def chat(
     problem = failed_run_problem(result, request, run_id)
     if problem is not None:
         return problem
+    # Not ``run_id``: a key reused for another question ran under an id of its own.
+    response.headers.update(run_id_header(result.run_id))
     for key, value in _apply_transparency(result, get_transparency_service()).items():
         response.headers[key] = value
     return result

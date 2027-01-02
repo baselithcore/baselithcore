@@ -40,7 +40,10 @@ from baselith.core.orchestration.checkpoint_errors import (
     CheckpointLeaseHeldError,
 )
 from baselith.core.orchestration.checkpoint_lease import lease_is_live, was_yielded
-from baselith.core.orchestration.checkpoint_projection import RunState
+from baselith.core.orchestration.checkpoint_projection import (
+    RunState,
+    started_by_orchestrator,
+)
 from baselith.core.orchestration.recovery_attempts import (
     ResumeClaim,
     claim_for_resume,
@@ -200,6 +203,9 @@ def resume_eligible(
     """Whether the projection says this run may be re-entered right now."""
     if state is None or state.status != STATUS_RUNNING:
         return False
+    # Somebody else's work, kept in the same store: whoever started it goes on.
+    if not state.orchestrated:
+        return False
     # A live lease means some worker is executing this run right now,
     # however long its current LLM or tool call has been silent.
     if state.lease_live(now):
@@ -250,6 +256,7 @@ async def resume_one(
         checkpoint is None
         or checkpoint.status != STATUS_RUNNING
         or lease_is_live(checkpoint)
+        or not started_by_orchestrator(checkpoint)
     ):
         return "skipped", None
     is_workflow = (checkpoint.intent or "").startswith(_workflow_intent_prefix())

@@ -51,7 +51,7 @@ from baselith.core.services.llm.exceptions import LLMProviderError
 from baselith.core.services.llm.providers._openai_responses_input import carrier_payload
 from baselith.core.services.llm.stop_reasons import STOP_MAX_TOKENS, STOP_REFUSAL
 from baselith.core.services.llm.tool_calling import LLMResult, ToolCall
-from baselith.core.services.llm.usage import Usage
+from baselith.core.services.llm.usage import Usage, reported_model
 
 logger = get_logger(__name__)
 
@@ -130,11 +130,13 @@ def output_items(response: Any) -> list[dict[str, Any]]:
     return items
 
 
-def usage_from_response(raw: Any) -> Usage:
+def usage_from_response(raw: Any, *, model: str | None = None) -> Usage:
     """Split a Responses ``usage`` object into billing buckets.
 
     Args:
-        raw: ``response.usage``, or ``None``.
+        raw: ``response.usage``, or ``None``. The images API reports the same
+            fields.
+        model: The model the response names.
 
     Returns:
         Usage: Uncached input, cached input as a cache read, and every output
@@ -143,7 +145,7 @@ def usage_from_response(raw: Any) -> Usage:
         bills it is not documented, and an assumed premium would misprice.
     """
     if raw is None:
-        return Usage()
+        return Usage(response_model=model)
     input_tokens = _int(_get(raw, "input_tokens"))
     cached = min(
         _int(_get(_get(raw, "input_tokens_details"), "cached_tokens")), input_tokens
@@ -152,6 +154,7 @@ def usage_from_response(raw: Any) -> Usage:
         input_tokens=input_tokens - cached,
         output_tokens=_int(_get(raw, "output_tokens")),
         cache_read_tokens=cached,
+        response_model=model,
     )
 
 
@@ -289,7 +292,7 @@ def result_from_response(
     if refusal is not None:
         details = {"explanation": refusal}
 
-    usage = usage_from_response(_get(response, "usage"))
+    usage = usage_from_response(_get(response, "usage"), model=reported_model(response))
     tokens_used = (
         usage.total
         or _int(_get(_get(response, "usage"), "total_tokens"))

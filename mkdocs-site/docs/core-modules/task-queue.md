@@ -58,8 +58,10 @@ baselith/core/task_queue/
 ├── dead_letter.py  # DeadLetterQueue, DeadLetterRecord, get_dead_letter_queue, dead_letter_handler, job_killed_handler
 ├── job_death.py    # JobKilledError: how a killed job ended, and what to queue after it
 ├── job_loop.py     # run_in_job_loop, job_loop: the event loop a job runs its async code on
-├── trace_context.py # W3C traceparent propagation across the queue boundary
+├── trace_context.py # W3C traceparent propagation across the queue boundary, and the log context of a job
 ├── cron.py         # CronExpression — pure-stdlib 5-field cron parser
+├── metrics_endpoint.py # /metrics of a worker: what its jobs counted
+├── queue_stats.py  # depth, age, workers and dead letters, read when the API is scraped
 ├── worker.py       # TenantAwareWorker, start_worker: the worker process
 ├── supervisor.py   # WorkerSupervisor: several workers under one process
 └── jobs/           # Job definitions (incl. agent_run.py — async agent runs)
@@ -558,7 +560,7 @@ traces and audit records were lost. The worker now does that setup, split across
 | When | What |
 |---|---|
 | Once, before the first job | Logging at the configured level and format, with secrets masked. The configuration checks. Error tracking. The code of the enabled plugins and of the jobs is imported, so every job inherits it |
-| Around every job, in its process | The durable audit trail and the trace exporter are opened, and written out when the job ends (at most 3 s; a job's process leaves without the usual exit hooks). Spans carry the worker as the instance, not the short-lived process |
+| Around every job, in its process | The durable audit trail and the trace exporter are opened, and written out when the job ends (at most 3 s, and [0.5 s while the collector is down](#when-the-trace-collector-is-down); a job's process leaves without the usual exit hooks). Spans carry the worker as the instance, not the short-lived process |
 | In an agent run, before the run | The plugins are started, as the API starts them (`PLUGIN_AUTO_LOAD` applies). One that fails to start is logged, and the run goes on without it |
 | In an agent run, after the run | Pending memory writes, the plugins' background tasks and the plugins are stopped, in at most 15 s |
 
@@ -595,6 +597,25 @@ sweep (retention, erasure requests, crash recovery).
 
 The cost, measured locally with the nine bundled plugins: about 0.75 s more once at worker
 start, and no import left for the jobs.
+
+### When the trace collector is down
+
+The process of a job waits for its spans to leave, and a collector that does not answer
+used to cost every job three seconds. The worker now remembers how the last flush went
+(`baselith/core/bootstrap/_job_flush.py`):
+
+- The first job waits up to 3 s. While the collector stays down, each one after it waits
+  **0.5 s at most**, except for one job a minute that waits 3 s again. That one is how a
+  collector that is back but slow is found.
+- Every job still tries to send. The first flush that ends puts the full time back:
+  nothing has to be restarted, and no job skips the flush.
+- The audit trail is written first and always has the full time.
+- Spans that did not leave are counted in
+  `baselith_telemetry_spans_dropped_total{reason="flush_timeout"}`, and in the
+  `job_flush_incomplete` line of the log.
+
+Each worker process remembers for itself, so with `--concurrency N` each of the `N` has its
+own first wait.
 
 ### Usage a job bills
 
@@ -654,21 +675,80 @@ monitor.retry_failed_job(job_id)           # bool
 `QueueInfo` fields: `name`, `job_count`, `started_job_count`,
 `deferred_job_count`, `finished_job_count`, `failed_job_count`.
 
-### Prometheus example
+### The queue on the API's `/metrics`
 
-```python
-import prometheus_client as prom
-from baselith.core.task_queue.monitor import get_worker_monitor
+A queue nobody serves makes no noise: the API goes on accepting work and answers 202.
+The worker cannot report it, since the worker is what is missing. So the API does
+(`baselith/core/task_queue/queue_stats.py`), reading Redis when Prometheus scrapes it:
 
-monitor = get_worker_monitor()
-queue_depth = prom.Gauge("queue_depth", "Jobs in queue", ["queue"])
-queue_failed = prom.Gauge("queue_failed", "Failed jobs", ["queue"])
+| Series | Labels | Meaning |
+| --- | --- | --- |
+| `baselith_queue_stats_up` | | `1` when Redis answered, `0` when it did not |
+| `baselith_queue_depth` | `queue` | Jobs waiting to be taken. Delayed and running jobs are not in it |
+| `baselith_queue_oldest_job_age_seconds` | `queue` | How long the next job to be taken has waited, `0` when the queue is empty |
+| `baselith_queue_workers` | `queue` | Workers registered for the queue. A killed one disappears when RQ's heartbeat expires, up to eight minutes later |
+| `baselith_queue_dead_letter_jobs` | | Jobs in the dead-letter queue, within its retention |
 
-def update_metrics() -> None:
-    for q in monitor.get_all_queues():
-        queue_depth.labels(queue=q.name).set(q.job_count)
-        queue_failed.labels(queue=q.name).set(q.failed_job_count)
+- One read for all of them, in one script, and at most one every five seconds however
+  many scrapes arrive. Each replica reads for itself and reports the same numbers:
+  aggregate with `max`, not `sum`.
+- While Redis does not answer, `baselith_queue_stats_up` is `0` and the other series are
+  absent: an old value would read as a healthy queue. The rest of `/metrics` is served as
+  usual, at most two seconds later.
+- The queues are those of `TASK_QUEUE_QUEUES`, read in the **API's** environment.
+- A deployment with no `TASK_QUEUE_REDIS_URL` or `QUEUE_REDIS_URL`, whose API never
+  enqueued anything, has none of these series.
+
+The alerts on them are in
+[Observability › Queue, pool and recovery](../advanced/observability.md#queue-pool-and-recovery).
+
+### What the jobs count: the worker's own `/metrics`
+
+LLM calls, cost, tool failures, guardrails: what a job counts is counted in the job's
+process, which ends with it, and the API's `/metrics` knows nothing of it. Two variables
+make the worker serve it:
+
+```env
+TASK_QUEUE_METRICS_PORT=9091
+PROMETHEUS_MULTIPROC_DIR=/tmp/prometheus
 ```
+
+`GET /metrics` on that port then returns the sum over all the jobs since the worker
+started. The Compose files and the Helm chart set both (see
+[Deployment › Prometheus Metrics](../advanced/deployment.md#prometheus-metrics)); started
+by hand, a worker opens no port.
+
+**Why an endpoint in the worker.** The process you start, the worker or the supervisor of
+several, outlives every job, so it can answer for them (`metrics_endpoint.py`). Jobs leave
+their counts in files, as the workers of a multi-process API do. A push gateway would be
+one more service to run, and would keep the numbers of workers that are gone. Sending the
+counts to the API through Redis would lose them with Redis, and would mix two processes
+in one target.
+
+- **Credential.** The rule of the API's endpoint: `METRICS_USERNAME` / `METRICS_PASSWORD`,
+  unless `METRICS_AUTH_REQUIRED=false`. The admin credential is **not** accepted here:
+  the lockout that protects it lives in the API. With no password every scrape is
+  refused, and the log says so (`worker_metrics_locked`). The port is bound on every
+  interface, because the scraper is another host: do not publish it.
+- **It never stops a worker.** A port that is taken or a missing
+  `PROMETHEUS_MULTIPROC_DIR` is logged as an error (`worker_metrics_not_served`), and jobs
+  are served all the same.
+- **The files do not pile up.** When a job ends, the worker adds its files to one set and
+  deletes them, so the directory keeps the size of the processes that run. A killed job
+  keeps what it had counted. The directory is cleared when the worker starts, which reads
+  as a counter reset. Use one directory per worker: two containers must not share it.
+- **Not there:** exemplars, the `process_*` series, and the gauges read from live state
+  (database pool, circuit breakers).
+- **One case can count twice.** A worker killed with SIGKILL in the instant between writing
+  the new sum and deleting the files it came from leaves both. The next start clears them.
+
+Measured on a laptop, folding the files costs about 9 ms per job, after the job.
+
+### Custom metrics
+
+A metric a job defines with `prometheus_client` is served with the others, as long as its
+module is imported by the worker or the job. Give a `Gauge` a `multiprocess_mode`: the
+default keeps one series per process.
 
 ---
 
@@ -781,6 +861,24 @@ or a malformed carrier degrades to "no span" — never a failed job. See
 [Observability](../advanced/observability.md) for the collector/exporter side
 of the same trace.
 
+### What a job logs
+
+`TenantAwareWorker` also binds a log context around `perform_job`
+(`job_log_context`), so each line the job writes can be found by what it was doing:
+
+| Field | Value |
+| --- | --- |
+| `tenant_id` | The tenant the job runs as |
+| `job_id` | The RQ job id |
+| `run_id` | The agent run, for `run_agent_task` jobs only |
+
+The fields are on the lines of every logger, a plugin's or a library's included, on
+the console and in the [OTLP log export](observability-module.md#log-export-over-otlp-otel_logspy),
+with telemetry on or off. The lines written while the job's process flushes its
+telemetry and exits have them too. The context is isolated: neither these fields nor
+what the job bound itself with `bind_context` or structlog reaches the next job, also
+when the job raised.
+
 ## Who a job runs as
 
 A job runs in another process, long after the request that enqueued it. The
@@ -846,6 +944,7 @@ QUEUE_REDIS_URL=redis://localhost:6379/2
 | `socket_timeout`            | `TASK_QUEUE_SOCKET_TIMEOUT` | `10.0` | Per-command read deadline (s) on the enqueue-side pool, so a Redis that accepts and stops answering cannot hang an enqueue while it holds a pooled connection. Not applied to the worker: its blocking dequeue opens its own connection, which a read deadline would cut short — never hand `get_queue_redis_connection()` to a `Worker` |
 | `socket_connect_timeout`    | `TASK_QUEUE_SOCKET_CONNECT_TIMEOUT` | `2.0` | TCP connect deadline (s) for a new task-queue connection |
 | `max_queue_depth`           | `TASK_QUEUE_MAX_QUEUE_DEPTH` | `0` (off) | Refuse an enqueue (503) while the queue holds this many waiting jobs — [admission control](#admission-control-task_queue_max_queue_depth-task_queue_max_tenant_inflight) |
+| `metrics_port`              | `TASK_QUEUE_METRICS_PORT` | `0` (off) | Port of the worker's own [`/metrics`](#what-the-jobs-count-the-workers-own-metrics). Needs `PROMETHEUS_MULTIPROC_DIR` |
 | `max_tenant_inflight`       | `TASK_QUEUE_MAX_TENANT_INFLIGHT` | `0` (off) | Refuse an enqueue (429) while the tenant has this many jobs queued or running |
 | `dlq_retention_seconds`     | `TASK_QUEUE_DLQ_RETENTION_SECONDS` | `604800` | DLQ record TTL (s); `0` keeps records forever |
 | `dlq_replay_allowed_modules` | `TASK_QUEUE_DLQ_REPLAY_ALLOWED_MODULES` | `["core.", "plugins."]` | Module prefixes a dead-lettered job may be replayed from; empty refuses every replay |

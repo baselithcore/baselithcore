@@ -712,8 +712,29 @@ pull-request-only, so the release job cannot commit here. Follows
 ## [Unreleased]
 
 ### Fixed
+- **A slow Redis connection no longer stops the platform from starting.** At startup Redis is asked for its
+  eviction policy. When it had answered and only the closing of that connection took more than two seconds, the
+  error ended the whole start.
+- **What a job measures reaches Prometheus.** Its counters died with its process, so the model alerts
+  ignored every queued run.
+- **An unreachable trace collector no longer delays every job by 3 seconds**, and a job can no longer
+  hang because it was forked while a log line was being written.
+- **Crash recovery no longer answers another feature's run as a chat question.** A checkpoint that a
+  plugin keeps for its own pipeline was re-entered after a restart, answered from its label and closed
+  with that answer. `POST /approvals/{run_id}/resume` now answers 409 for it.
 - **Image generation works by default again.** OpenAI shut down `gpt-image-1`; the default is now
   `gpt-image-2.5-sunburst`.
+- **A failed chat is visible to the alerts.** It answers HTTP 200, so no HTTP alert saw it:
+  `ChatFailureRatioHigh` (Helm: `BaselithcoreChatFailureRatio`) reads the chats themselves.
+- **No credential of a URL reaches a span**, for outgoing and incoming requests, redirects and
+  recorded exceptions; and a model provider's response body no longer does through a stack trace.
+- **Span names are stable.** They contained a hash of the question; a step that is not a tool is
+  `step <name>`. A failed run marks its agent span with an error code, and event handlers and human
+  callbacks keep the caller's trace.
+- **The dashboards and alerts read metrics that exist**, and `compose.yaml` mounts the alert rules
+  and scrapes with `METRICS_PASSWORD`.
+- **The run-events bridge holds at most 2048 waiting events.** With Redis stalled it grew without
+  end. Outcomes are kept, and `missed_events` tells a client what was lost.
 - **Nothing a user typed leaves for Sentry or the worker log.** An event says where and what
   failed, without exception messages, log text, local variables or request data;
   `SENTRY_SEND_CONTENT=true` sends the text too, masked. The worker log names a job by its id and
@@ -849,6 +870,23 @@ pull-request-only, so the release job cannot commit here. Follows
   bake into an image.
 
 ### Added
+- **The queue worker serves `/metrics`** on `TASK_QUEUE_METRICS_PORT`, with queue depth, oldest job,
+  dead letters, live workers and lost spans, and seven alerts: a stalled queue, unreadable queue
+  figures, a waiting connection pool, an open breaker, dead webhooks, runs given up and a run-events
+  bridge without Redis.
+- **A run is explained from its id**: `GET /runs` lists a tenant's runs and `GET /runs/{run_id}` tells
+  the steps, outcomes, durations, cost and why it stopped, without any content. `baselith runs list`,
+  `show` and `compare` do the same from a shell, and `POST /chat` names its run in `run_id` and in
+  `X-Baselith-Run-Id`.
+- **The run id is on spans, log lines, audit events and events**; a resumed run links to its previous
+  trace, a fork is audited as `run.fork`, and the log lines of a job carry its tenant and id.
+- **Metrics per tool**: `mas_tool_calls_total` and `mas_tool_call_duration_seconds`; and for the
+  run-events bridge: waiting events, drops and connection.
+- **The model that answered** (`response_model`) on LLM results and usage reports, and
+  `known_context_window()` for the published window of a model.
+- **Run events carry `schema_version`**, and a replica passes on event types it does not know.
+- **`scripts/check_metric_names.py`** fails on an alert or a panel that reads a metric the code does
+  not export.
 - `baselith ledger list|resolve`, `ToolDefinition(idempotent=True)`, `process_role()`,
   `SHARED_SCOPE`, `SENTRY_SEND_CONTENT`, `CHAT_ERROR_STATUS_CODES`, `CHAT_HISTORY_MAX_MESSAGE_CHARS`,
   `BASELITH_PLUGIN_LOAD_GATES`, `BASELITH_PLUGIN_INIT_TIMEOUT` and
@@ -893,6 +931,13 @@ pull-request-only, so the release job cannot commit here. Follows
 - **Supply chain**: CycloneDX SBOM and Trivy scan jobs in CI.
 
 ### Changed
+- **Vision, image and hosted-embedding calls count** in the run budget, the tenant's spend and the
+  usage reports. An embedding model without a price is charged the dearest listed embedding rate.
+- **The production templates keep finished runs and tool-ledger rows for 90 days.** The defaults in
+  the code still keep them for good.
+- **`tool_result` events carry `outcome`, `duration_ms` and `error_code`**, also for refused and
+  failed calls.
+- **`mas_llm_errors_total` uses the model label of the `gen_ai_*` metrics.**
 
 - `PDF_OCR_BACKEND` is `auto` by default: MinerU when it is installed, Tesseract otherwise. The
   `mineru` extra is gone, because its 3.x line needs a `transformers` with known vulnerabilities.

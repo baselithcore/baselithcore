@@ -62,6 +62,9 @@ way. When **no callback** is registered, every request is auto-rejected
     short, latency-critical tasks queued behind a human. Width:
     `ORCHESTRATOR_HITL_CALLBACK_THREADS`, default `8`.
 
+    The callback runs in a copy of the caller's context, so its spans and log lines
+    stay in the trace of the run that asked.
+
     A callback that outlives its timeout cannot be cancelled: its thread runs to
     completion and the result is discarded, while the caller is released on time.
     That is why the pool is sized for humans and separate from everything else.

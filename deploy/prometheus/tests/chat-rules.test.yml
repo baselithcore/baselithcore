@@ -1,0 +1,228 @@
+---
+# promtool unit tests of the chat failure alerts of the compose rules and of the Helm
+# chart, on the same traffic. Run like `http-rules.test.yml`, whose header has the
+# command (`helm-rules.yml` is rendered, not committed).
+#
+# Every check names all the alerts firing at that moment; an empty list is silence.
+rule_files:
+  - ../alert-rules.yml
+  - ../slo-rules.yml
+  - helm-rules.yml
+
+evaluation_interval: 30s
+
+tests:
+  - name: no chats
+    interval: 30s
+    input_series:
+      - series: 'http_requests_total{namespace="default",job="baselith-core",method="POST",route="/chat",status="200"}'
+        values: '7x480'
+      - series: 'mas_chat_requests_total{namespace="default",job="baselith-core",route="async_sync"}'
+        values: '7x480'
+      - series: 'mas_chat_request_errors_total{namespace="default",job="baselith-core",route="async_sync",reason="provider_unavailable"}'
+        values: '2x480'
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 10m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 2h
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 4h
+        exp_samples: []
+
+  - name: 0.1 chats/s, all answered
+    interval: 30s
+    input_series:
+      - series: 'http_requests_total{namespace="default",job="baselith-core",method="POST",route="/chat",status="200"}'
+        values: '0+3x480'
+      - series: 'mas_chat_requests_total{namespace="default",job="baselith-core",route="async_sync"}'
+        values: '0+3x480'
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 10m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 2h
+        exp_samples: []
+
+  # Every response is a 200: only the chat alerts can see it, and they end with it.
+  - name: 0.1 chats/s, the provider down from 1h to 2h
+    interval: 30s
+    input_series:
+      - series: 'http_requests_total{namespace="default",job="baselith-core",method="POST",route="/chat",status="200"}'
+        values: '0+3x480'
+      - series: 'mas_chat_requests_total{namespace="default",job="baselith-core",route="async_sync"}'
+        values: '0+3x480'
+      - series: 'mas_chat_request_errors_total{namespace="default",job="baselith-core",route="async_sync",reason="provider_unavailable"}'
+        values: '0x120 0+3x119 357x240'
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 59m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 70m
+        exp_samples:
+          - labels: '{alertname="ChatFailureRatioHigh"}'
+            value: 1
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 90m
+        exp_samples:
+          - labels: '{alertname="BaselithcoreChatFailureRatio"}'
+            value: 1
+          - labels: '{alertname="ChatFailureRatioHigh"}'
+            value: 1
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 119m
+        exp_samples:
+          - labels: '{alertname="BaselithcoreChatFailureRatio"}'
+            value: 1
+          - labels: '{alertname="ChatFailureRatioHigh"}'
+            value: 1
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 150m
+        exp_samples: []
+
+  # The first failure is the birth of its series, which `increase` cannot count.
+  - name: one chat every 3 minutes, the provider down from 1h on
+    interval: 30s
+    input_series:
+      - series: 'http_requests_total{namespace="default",job="baselith-core",method="POST",route="/chat",status="200"}'
+        values: '0x5 1x5 2x5 3x5 4x5 5x5 6x5 7x5 8x5 9x5 10x5 11x5 12x5 13x5 14x5 15x5 16x5 17x5 18x5 19x5 20x5 21x5 22x5 23x5 24x5 25x5 26x5 27x5 28x5 29x5 30x5 31x5 32x5 33x5 34x5 35x5 36x5 37x5 38x5 39x5 40x5 41x5 42x5 43x5 44x5 45x5 46x5 47x5 48x5 49x5 50x5 51x5 52x5 53x5 54x5 55x5 56x5 57x5 58x5 59x5'
+      - series: 'mas_chat_requests_total{namespace="default",job="baselith-core",route="async_sync"}'
+        values: '0x5 1x5 2x5 3x5 4x5 5x5 6x5 7x5 8x5 9x5 10x5 11x5 12x5 13x5 14x5 15x5 16x5 17x5 18x5 19x5 20x5 21x5 22x5 23x5 24x5 25x5 26x5 27x5 28x5 29x5 30x5 31x5 32x5 33x5 34x5 35x5 36x5 37x5 38x5 39x5 40x5 41x5 42x5 43x5 44x5 45x5 46x5 47x5 48x5 49x5 50x5 51x5 52x5 53x5 54x5 55x5 56x5 57x5 58x5 59x5'
+      - series: 'mas_chat_request_errors_total{namespace="default",job="baselith-core",route="async_sync",reason="provider_unavailable"}'
+        values: '_x120 1x5 2x5 3x5 4x5 5x5 6x5 7x5 8x5 9x5 10x5 11x5 12x5 13x5 14x5 15x5 16x5 17x5 18x5 19x5 20x5 21x5 22x5 23x5 24x5 25x5 26x5 27x5 28x5 29x5 30x5 31x5 32x5 33x5 34x5 35x5 36x5 37x5 38x5 39x5 40x5'
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 59m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 90m
+        exp_samples:
+          - labels: '{alertname="BaselithcoreChatFailureRatio"}'
+            value: 1
+          - labels: '{alertname="ChatFailureRatioHigh"}'
+            value: 1
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 2h
+        exp_samples:
+          - labels: '{alertname="BaselithcoreChatFailureRatio"}'
+            value: 1
+          - labels: '{alertname="ChatFailureRatioHigh"}'
+            value: 1
+
+  # The failure is every chat of the last minutes, and still one chat.
+  - name: one chat every 15 minutes and a single failure at 1h
+    interval: 30s
+    input_series:
+      - series: 'http_requests_total{namespace="default",job="baselith-core",method="POST",route="/chat",status="200"}'
+        values: '0x29 1x29 2x29 3x29 4x29 5x29 6x29 7x29 8x29 9x29 10x29 11x29 12x29 13x29'
+      - series: 'mas_chat_requests_total{namespace="default",job="baselith-core",route="async_sync"}'
+        values: '0x29 1x29 2x29 3x29 4x29 5x29 6x29 7x29 8x29 9x29 10x29 11x29 12x29 13x29'
+      - series: 'mas_chat_request_errors_total{namespace="default",job="baselith-core",route="async_sync",reason="provider_unavailable"}'
+        values: '0x119 1x300'
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 61m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 63m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 65m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 70m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 80m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 120m
+        exp_samples: []
+
+  - name: 0.1 chats/s and a single failure at 1h
+    interval: 30s
+    input_series:
+      - series: 'http_requests_total{namespace="default",job="baselith-core",method="POST",route="/chat",status="200"}'
+        values: '0+3x480'
+      - series: 'mas_chat_requests_total{namespace="default",job="baselith-core",route="async_sync"}'
+        values: '0+3x480'
+      - series: 'mas_chat_request_errors_total{namespace="default",job="baselith-core",route="async_sync",reason="provider_unavailable"}'
+        values: '0x119 1x300'
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 61m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 63m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 65m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 70m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 80m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 120m
+        exp_samples: []
+
+  # A client that sends blocked prompts must not page anybody.
+  - name: 0.1 chats/s, half of them refused or over a cap
+    interval: 30s
+    input_series:
+      - series: 'http_requests_total{namespace="default",job="baselith-core",method="POST",route="/chat",status="200"}'
+        values: '0+2x480'
+      - series: 'mas_chat_requests_total{namespace="default",job="baselith-core",route="async_sync"}'
+        values: '0+4x480'
+      - series: 'mas_chat_request_errors_total{namespace="default",job="baselith-core",route="async_sync",reason="input_blocked"}'
+        values: '0+1x480'
+      - series: 'mas_chat_request_errors_total{namespace="default",job="baselith-core",route="stream",reason="budget_exceeded"}'
+        values: '0+1x480'
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 30m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 2h
+        exp_samples: []
+
+  - name: 10 chats/s, 1% of them failing
+    interval: 30s
+    input_series:
+      - series: 'http_requests_total{namespace="default",job="baselith-core",method="POST",route="/chat",status="200"}'
+        values: '0+300x480'
+      - series: 'mas_chat_requests_total{namespace="default",job="baselith-core",route="async_sync"}'
+        values: '0+300x480'
+      - series: 'mas_chat_request_errors_total{namespace="default",job="baselith-core",route="async_sync",reason="run_failed"}'
+        values: '0+3x480'
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 30m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 2h
+        exp_samples: []
+
+  - name: 10 chats/s, 10% of the streamed ones failing
+    interval: 30s
+    input_series:
+      - series: 'http_requests_total{namespace="default",job="baselith-core",method="POST",route="/chat",status="200"}'
+        values: '0+300x480'
+      - series: 'mas_chat_requests_total{namespace="default",job="baselith-core",route="stream"}'
+        values: '0+300x480'
+      - series: 'mas_chat_request_errors_total{namespace="default",job="baselith-core",route="stream",reason="run_failed"}'
+        values: '0+30x480'
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 30m
+        exp_samples:
+          - labels: '{alertname="BaselithcoreChatFailureRatio"}'
+            value: 1
+          - labels: '{alertname="ChatFailureRatioHigh"}'
+            value: 1

@@ -25,7 +25,7 @@ from baselith.core.services.llm.stop_reasons import (
     MAX_PAUSE_TURN_CONTINUATIONS,
     is_paused,
 )
-from baselith.core.services.llm.usage import Usage
+from baselith.core.services.llm.usage import Usage, reported_model
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from baselith.core.services.llm.providers.anthropic_provider import (
@@ -130,7 +130,11 @@ async def create_with_continuation(
             return paused_response, blocks, usage
         turn_blocks = list(response.content or [])
         blocks.extend(turn_blocks)
-        usage = usage.merge(Usage.from_anthropic(getattr(response, "usage", None)))
+        usage = usage.merge(
+            Usage.from_anthropic(
+                getattr(response, "usage", None), model=reported_model(response)
+            )
+        )
         if not is_paused(getattr(response, "stop_reason", None)):
             return response, blocks, usage
         # Held so a failed continuation can still answer with the paused

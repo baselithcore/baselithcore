@@ -80,10 +80,24 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            {{- if include "baselithcore.workerMetrics" . }}
+            # Each job counts in a process of its own; the files are how the
+            # process that serves /metrics gets to know.
+            - name: TASK_QUEUE_METRICS_PORT
+              value: {{ .Values.worker.metrics.port | quote }}
+            - name: PROMETHEUS_MULTIPROC_DIR
+              value: /tmp/prometheus
+            {{- end }}
             {{- include "baselithcore.inferenceEnv" . | trim | nindent 12 }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
+          {{- if include "baselithcore.workerMetrics" . }}
+          ports:
+            - name: metrics
+              containerPort: {{ .Values.worker.metrics.port }}
+              protocol: TCP
+          {{- end }}
           resources:
             {{- toYaml .Values.worker.resources | nindent 12 }}
           {{- with .Values.worker.livenessProbe }}
@@ -96,11 +110,15 @@ spec:
           livenessProbe:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-          {{- if or .Values.tmpVolumes.enabled .Values.extraVolumeMounts .Values.plugins.config }}
+          {{- if or .Values.tmpVolumes.enabled (include "baselithcore.workerMetrics" .) .Values.extraVolumeMounts .Values.plugins.config }}
           volumeMounts:
             {{- if .Values.tmpVolumes.enabled }}
             - name: tmp
               mountPath: /tmp
+            {{- end }}
+            {{- if include "baselithcore.workerMetrics" . }}
+            - name: prometheus-multiproc
+              mountPath: /tmp/prometheus
             {{- end }}
             {{- if .Values.plugins.config }}
             {{- include "baselithcore.pluginsConfigVolumeMount" . | nindent 12 }}
@@ -109,12 +127,17 @@ spec:
             {{- toYaml . | nindent 12 }}
             {{- end }}
           {{- end }}
-      {{- if or .Values.tmpVolumes.enabled .Values.extraVolumes .Values.plugins.config }}
+      {{- if or .Values.tmpVolumes.enabled (include "baselithcore.workerMetrics" .) .Values.extraVolumes .Values.plugins.config }}
       volumes:
         {{- if .Values.tmpVolumes.enabled }}
         - name: tmp
           emptyDir:
             sizeLimit: {{ .Values.tmpVolumes.sizeLimit }}
+        {{- end }}
+        {{- if include "baselithcore.workerMetrics" . }}
+        - name: prometheus-multiproc
+          emptyDir:
+            sizeLimit: 64Mi
         {{- end }}
         {{- if .Values.plugins.config }}
         {{- include "baselithcore.pluginsConfigVolume" . | nindent 8 }}

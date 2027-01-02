@@ -1,11 +1,32 @@
-"""Who and whose an audit event is, when its call site did not say.
+"""Who and whose an audit event is, and in which run, when its call site did not say.
 
 Split from :mod:`baselith.core.observability.audit` (module size cap).
 """
 
 from __future__ import annotations
 
-__all__ = ["attributed"]
+from typing import Any
+
+__all__ = ["attributed", "correlated"]
+
+
+def correlated(details: dict[str, Any] | None) -> dict[str, Any] | None:
+    """``details`` with the run and the trace the event was raised in.
+
+    What the call site stated is kept. An event raised outside any run or trace
+    gets neither.
+    """
+    from baselith.core.context import get_current_run_id
+    from baselith.core.observability.logging._processors import current_trace_context
+
+    found: dict[str, Any] = {}
+    run_id = get_current_run_id()
+    if run_id:
+        found["run_id"] = run_id
+    trace = current_trace_context()
+    if trace is not None:
+        found["trace_id"] = trace[0]
+    return {**found, **(details or {})} if found else details
 
 
 def attributed(

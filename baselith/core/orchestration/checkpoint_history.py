@@ -44,8 +44,12 @@ async def list_runs(
     tenant_id: str | None = None,
     status: str | None = None,
     limit: int = 50,
+    before: tuple[float, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Recent run summaries, newest first, in **any** state.
+
+    ``before`` is the ``(updated_at, run_id)`` of the last row of the previous
+    page. Only passed on when given: an older store may not take it.
 
     Duck-typed like the history helpers: a store without ``list_runs`` degrades
     to its resumable ids loaded individually, so protocol-only stores still
@@ -53,8 +57,9 @@ async def list_runs(
     """
     lister = getattr(store, "list_runs", None)
     if lister is not None:
+        keyset = {} if before is None else {"before": before}
         rows: list[dict[str, Any]] = await lister(
-            tenant_id=tenant_id, status=status, limit=limit
+            tenant_id=tenant_id, status=status, limit=limit, **keyset
         )
         return rows
 
@@ -68,7 +73,9 @@ async def list_runs(
         if status is not None and checkpoint.status != status:
             continue
         out.append(summarize_run(checkpoint.to_dict()))
-    out.sort(key=lambda r: r["updated_at"], reverse=True)
+    out.sort(key=lambda r: (r["updated_at"], r["run_id"]), reverse=True)
+    if before is not None:
+        out = [r for r in out if (r["updated_at"], r["run_id"]) < before]
     return out[: max(0, limit)] if limit else out
 
 
@@ -137,6 +144,9 @@ async def fork_run(
         plugin_data=snapshot.plugin_data,
         steps=snapshot.steps,
         inputs=snapshot.inputs,
+        # What the run met before the fork point belongs to the fork too.
+        notes=snapshot.notes,
+        forked_from={"run_id": run_id, "version": version},
     )
     await store.save(fork)
     logger.info(

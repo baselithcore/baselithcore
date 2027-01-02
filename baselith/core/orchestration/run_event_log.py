@@ -14,7 +14,8 @@ never stands after an event it was not sent.
 
 **What is kept.** Progress only. The answer, the text of an error and streamed
 chunks never enter the log: an event that ends or pauses a run is kept as a bare
-marker (its id and type), because a client may name it in ``Last-Event-ID``. The
+marker (its id, its type and ``missed_events``), because a client may name it in
+``Last-Event-ID``. The
 outcome itself is always read from the checkpoint. A log expires
 ``BASELITH_RUN_EVENTS_LOG_TTL_SECONDS`` after the run's last event (24 hours by
 default, ``0`` keeps no log) and holds about the last
@@ -29,9 +30,10 @@ from __future__ import annotations
 import os
 from typing import Any, Final, NamedTuple
 
-from baselith.core.api.events import AgentEvent, EventType
+from baselith.core.api.events import AgentEvent, EventType, decode_event
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.run_events import TERMINAL_EVENT_TYPES
+from baselith.core.orchestration.run_events_outbox import MISSED_EVENTS
 
 logger = get_logger(__name__)
 
@@ -79,9 +81,15 @@ def _stored_form(event: AgentEvent) -> AgentEvent | None:
         return None
     if event.type not in TERMINAL_EVENT_TYPES:
         return event
-    return event.model_copy(
-        update={"content": None, "data": {"run_id": event.data.get("run_id")}}
-    )
+    kept = {"run_id": event.data.get("run_id"), **_missed(event)}
+    return event.model_copy(update={"content": None, "data": kept})
+
+
+def _missed(event: AgentEvent) -> dict[str, Any]:
+    """The note that events were lost before ``event``, if it carries one."""
+    if MISSED_EVENTS not in event.data:
+        return {}
+    return {MISSED_EVENTS: event.data[MISSED_EVENTS]}
 
 
 class RunEventLog:
@@ -136,7 +144,7 @@ class RunEventLog:
             if position == after:
                 continue
             try:
-                event = AgentEvent.model_validate_json(fields[_FIELD])
+                event = decode_event(fields[_FIELD])
             except (KeyError, ValueError) as exc:
                 logger.warning(
                     "run_event_log_malformed_entry run=%s error=%s", run_id, exc
@@ -218,12 +226,14 @@ class RunReplay:
         """``outcome``, rebuilt from the checkpoint, under its original id.
 
         The id lets a client that reconnects after a pause name the exact place
-        it left. An outcome the log has no marker for keeps the id it has.
+        it left. An outcome the log has no marker for keeps the id it has. The
+        marker's ``missed_events`` comes along.
         """
         marker = self._marker
         if marker is None or marker.type is not outcome.type:
             return outcome
-        return outcome.model_copy(update={"id": marker.id})
+        data = {**outcome.data, **_missed(marker)}
+        return outcome.model_copy(update={"id": marker.id, "data": data})
 
 
 __all__ = [

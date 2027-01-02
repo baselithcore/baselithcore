@@ -100,6 +100,10 @@ services:
     environment:
       # As on `api`: without it a run in this process cannot be cancelled.
       - BASELITH_RUN_EVENTS_BRIDGE=${BASELITH_RUN_EVENTS_BRIDGE-redis}
+      # What the jobs count, for Prometheus alone: the port is not published, and it
+      # asks for METRICS_PASSWORD. See the baselith-worker job in prometheus.yml.
+      - TASK_QUEUE_METRICS_PORT=9091
+      - PROMETHEUS_MULTIPROC_DIR=/tmp/prometheus
     volumes:
       - ./documents:/app/documents:ro
       - ./data:/app/data
@@ -311,9 +315,14 @@ services:
     container_name: prometheus
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/prometheus/alert-rules.yml:/etc/prometheus/alert-rules.yml:ro
+      - ./deploy/prometheus/slo-rules.yml:/etc/prometheus/slo-rules.yml:ro
       # The storage path below was set without a volume, so every restart
       # started the TSDB empty — the one thing a metrics store must not do.
       - prometheus_data:/prometheus
+    configs:
+      - source: metrics_password
+        target: /etc/prometheus/secrets/metrics_password
     # Loopback-only: the query API exposes every metric series, and the admin
     # endpoints are unauthenticated by design in Prometheus.
     ports:
@@ -345,6 +354,12 @@ services:
     depends_on:
       - prometheus
     restart: unless-stopped
+
+# The password Prometheus scrapes /metrics with (see prometheus.yml). Empty when
+# METRICS_PASSWORD is not set here: the stack starts, the target stays down.
+configs:
+  metrics_password:
+    content: ${METRICS_PASSWORD:-}
 
 volumes:
   postgres_data:

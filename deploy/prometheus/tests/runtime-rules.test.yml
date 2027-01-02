@@ -1,0 +1,207 @@
+# promtool unit tests of the `runtime` rule group: the queue, the database pool, the
+# circuit breakers, the webhook outbox and crash recovery. Each alert has the case it
+# is for and the one it must leave alone. They cover the plain rules and the chart's
+# together, so the same numbers must raise both.
+#
+# Run like `http-rules.test.yml`, whose header has the commands.
+rule_files:
+  - ../alert-rules.yml
+  - helm-rules.yml
+
+evaluation_interval: 30s
+
+tests:
+  # The worker dies at 0: every minute one more job, and the first one waits.
+  - name: a queue nobody takes from
+    interval: 30s
+    input_series:
+      - series: 'baselith_queue_stats_up{namespace="default",instance="api:8000"}'
+        values: '1x60'
+      - series: 'baselith_queue_depth{namespace="default",instance="api:8000",queue="default"}'
+        values: '1+1x60'
+      - series: 'baselith_queue_oldest_job_age_seconds{namespace="default",instance="api:8000",queue="default"}'
+        values: '0+30x60'
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 10m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 20m
+        exp_samples:
+          - labels: '{alertname="QueueStalled"}'
+            value: 1
+          - labels: '{alertname="BaselithcoreQueueStalled"}'
+            value: 1
+
+  # A thousand jobs queued at once: the head has waited for long, and each time it is
+  # another job. The queue is slow, not stopped.
+  - name: a long queue that is being worked through
+    interval: 30s
+    input_series:
+      - series: 'baselith_queue_stats_up{namespace="default",instance="api:8000"}'
+        values: '1x120'
+      - series: 'baselith_queue_depth{namespace="default",instance="api:8000",queue="default"}'
+        values: '1000-5x120'
+      - series: 'baselith_queue_oldest_job_age_seconds{namespace="default",instance="api:8000",queue="default"}'
+        values: '0+30x120'
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 20m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 55m
+        exp_samples: []
+
+  - name: an idle queue
+    interval: 30s
+    input_series:
+      - series: 'baselith_queue_stats_up{namespace="default",instance="api:8000"}'
+        values: '1x120'
+      - series: 'baselith_queue_depth{namespace="default",instance="api:8000",queue="default"}'
+        values: '0x120'
+      - series: 'baselith_queue_oldest_job_age_seconds{namespace="default",instance="api:8000",queue="default"}'
+        values: '0x120'
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 55m
+        exp_samples: []
+
+  # Down for good from 10m, after a restart that took two minutes at 2m.
+  - name: the queue's Redis goes away
+    interval: 30s
+    input_series:
+      - series: 'baselith_queue_stats_up{namespace="default",instance="api:8000"}'
+        values: '1x3 0x3 1x11 0x60'
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 3m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 9m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 25m
+        exp_samples:
+          - labels: '{alertname="QueueStatsUnavailable"}'
+            value: 1
+          - labels: '{alertname="BaselithcoreQueueStatsUnavailable"}'
+            value: 1
+
+  - name: a saturated pool, and one that was busy for two minutes
+    interval: 30s
+    input_series:
+      - series: 'baselith_db_pool_waiting{namespace="default",instance="api:8000",pool="primary_async"}'
+        values: '0x9 4x50'
+      - series: 'baselith_db_pool_waiting{namespace="default",instance="api:8000",pool="replica"}'
+        values: '0x9 4x3 0x46'
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 8m
+        exp_samples: []
+      - expr: count by (alertname, pool) (ALERTS{alertstate="firing"})
+        eval_time: 15m
+        exp_samples:
+          - labels: '{alertname="DbPoolWaiting",pool="primary_async"}'
+            value: 1
+          - labels: '{alertname="BaselithcoreDbPoolWaiting",pool="primary_async"}'
+            value: 1
+
+  # `provider` opens, tries again every 90 seconds, and opens again. `vectorstore`
+  # opened once; `smtp` opened once and has not been called since.
+  - name: a breaker that keeps opening, and two that do not
+    interval: 30s
+    input_series:
+      - series: 'baselith_circuit_breaker_state{namespace="default",instance="api:8000",breaker="provider"}'
+        values: '0x3 2 2 1 2 2 1 2 2 1 2 2 1 2 2 1 2 2 1 2 2 1 2 2 1 2 2 1 2 2 1 2 2 1 2 2 1 2 2 1'
+      - series: 'baselith_circuit_breaker_state{namespace="default",instance="api:8000",breaker="vectorstore"}'
+        values: '0x3 2 2 0x50'
+      - series: 'baselith_circuit_breaker_state{namespace="default",instance="api:8000",breaker="smtp"}'
+        values: '0x3 2 2 1x50'
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 6m
+        exp_samples: []
+      - expr: count by (alertname, breaker) (ALERTS{alertstate="firing"})
+        eval_time: 15m
+        exp_samples:
+          - labels: '{alertname="CircuitBreakerOpen",breaker="provider"}'
+            value: 1
+          - labels: '{alertname="BaselithcoreCircuitBreakerOpen",breaker="provider"}'
+            value: 1
+
+  # A backlog is not a loss: only the entries nobody will send again count.
+  - name: webhook events given up at 20m
+    interval: 30s
+    input_series:
+      - series: 'baselith_webhook_outbox_rows{namespace="default",instance="api:8000",state="pending"}'
+        values: '50x120'
+      - series: 'baselith_webhook_outbox_rows{namespace="default",instance="api:8000",state="dead"}'
+        values: '0x39 2x80'
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 19m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 35m
+        exp_samples:
+          - labels: '{alertname="WebhookOutboxDead"}'
+            value: 1
+          - labels: '{alertname="BaselithcoreWebhookOutboxDead"}'
+            value: 1
+
+  # `api-1` loses Redis from 20m to 40m. `api-2` loses it for two minutes. On `api-3`
+  # only the subscription is closed, which the bridge reopens by itself.
+  - name: the run-events bridge cannot publish
+    interval: 30s
+    input_series:
+      - series: 'baselith_run_events_bridge_connected{namespace="default",instance="api-1",direction="publish"}'
+        values: '1x39 0x39 1x40'
+      - series: 'baselith_run_events_bridge_connected{namespace="default",instance="api-2",direction="publish"}'
+        values: '1x39 0x3 1x80'
+      - series: 'baselith_run_events_bridge_connected{namespace="default",instance="api-3",direction="listen"}'
+        values: '0x120'
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 23m
+        exp_samples: []
+      - expr: count by (alertname, instance) (ALERTS{alertstate="firing"})
+        eval_time: 30m
+        exp_samples:
+          - labels: '{alertname="RunEventsBridgeDown",instance="api-1"}'
+            value: 1
+          - labels: '{alertname="BaselithcoreRunEventsBridgeDown",instance="api-1"}'
+            value: 1
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 45m
+        exp_samples: []
+
+  # `api-1` counts one at 20m. `api-2` starts at 20m and its first scrape reads 1.
+  # `api-3` never did.
+  - name: recovery gives up on a run
+    interval: 30s
+    input_series:
+      - series: 'mas_recovery_resume_exhausted_total{namespace="default",instance="api-1"}'
+        values: '0x39 1x260'
+      - series: 'mas_recovery_resume_exhausted_total{namespace="default",instance="api-2"}'
+        values: '_x40 1x260'
+      - series: 'mas_recovery_resume_exhausted_total{namespace="default",instance="api-3"}'
+        values: '0x300'
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 19m
+        exp_samples: []
+      - expr: count by (alertname, instance) (ALERTS{alertstate="firing"})
+        eval_time: 30m
+        exp_samples:
+          - labels: '{alertname="RunResumeExhausted",instance="api-1"}'
+            value: 1
+          - labels: '{alertname="RunResumeExhausted",instance="api-2"}'
+            value: 1
+          - labels: '{alertname="BaselithcoreRunResumeExhausted",instance="api-1"}'
+            value: 1
+          - labels: '{alertname="BaselithcoreRunResumeExhausted",instance="api-2"}'
+            value: 1
+      # An hour after the last one it is over.
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 2h
+        exp_samples: []

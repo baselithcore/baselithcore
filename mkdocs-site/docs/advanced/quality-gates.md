@@ -99,7 +99,7 @@ clean `git push` accepted.
 | `Python Tests` | minutes, every supported Python | the suite with psycopg mocked and no service containers, on every supported Python (3.12 only on pull requests into `develop`), with the coverage gate. The 3.12 run also checks the bench budget and keeps `coverage.xml` as the `coverage-report` artifact |
 | `Integration Tests` | Postgres (pgvector), Redis, Qdrant | `tests/integration/` against real backends on Python 3.12, after `python -m baselith.core.db.migrate`: the Postgres stores, row-level security, pgvector, the Redis event stream, the Qdrant provider and the migration upgrade path. A skip fails the job |
 | `Frontend JS Tests` | node | the shipped SSE client |
-| `Helm Chart` | kubeconform, network | the chart renders to valid Kubernetes objects. A schema that cannot be downloaded is retried; an invalid object fails at once. Then `promtool` runs the HTTP alert rules on no, low and high traffic |
+| `Helm Chart` | kubeconform, network | the chart renders to valid Kubernetes objects. A schema that cannot be downloaded is retried; an invalid object fails at once. Then `promtool` runs the alert rules on no, low and high traffic |
 | `Workflow Lint (zizmor)` | — | the workflow definitions themselves |
 | `Merge Gate` (pull requests and merge queue) | every job above | nothing of its own: it fails when one of them failed or was cancelled. It is the single check to require in a branch ruleset |
 | `Docs sync` (pull requests only) | the merge base | a changed `baselith/core/` module touched its docs page. Its commit-time half is the `docs-sync` **commit-msg** hook, which is also where the `[docs-sync: skip]` opt-out is read |

@@ -26,7 +26,7 @@ from typing import Any
 
 from baselith.core.resilience.dependency_timeout import restart_dependency_timeout
 from baselith.core.services.llm.providers._unsupported import report_unsupported
-from baselith.core.services.llm.usage import Usage
+from baselith.core.services.llm.usage import Usage, reported_model
 
 __all__ = [
     "RESERVED_KWARGS",
@@ -158,7 +158,7 @@ def extract_usage(response: Any) -> tuple[Usage, int]:
 
     Returns:
         tuple: the metered :class:`Usage` (empty when the server sent no
-        per-bucket counts) and ``usage.total_tokens`` (0 when absent).
+        per-bucket counts, with the model the response names) and ``usage.total_tokens`` (0 when absent).
     """
     if isinstance(response, dict):
         raw = response.get("usage")
@@ -166,9 +166,12 @@ def extract_usage(response: Any) -> tuple[Usage, int]:
             raw = _usage_view(raw)
     else:
         raw = getattr(response, "usage", None)
+    model = reported_model(response)
     if raw is None:
-        return Usage(), 0
-    return Usage.from_openai(raw), _coerce_int(getattr(raw, "total_tokens", 0))
+        return Usage(response_model=model), 0
+    return Usage.from_openai(raw, model=model), _coerce_int(
+        getattr(raw, "total_tokens", 0)
+    )
 
 
 def prompt_messages(prompt: str, system: str = "") -> list[dict[str, str]]:

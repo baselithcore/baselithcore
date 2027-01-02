@@ -164,9 +164,11 @@ class OrchestrationConfig(BaseSettings):
     context_window_tokens: int = Field(
         default=200_000,
         ge=0,
-        description="Assumed model context window, used as the denominator of "
+        description="Model context window, used as the denominator of "
         "LoopBudget.token_pressure() when no token cap is set so context "
-        "auto-tuning still has a signal. 0 disables that fallback.",
+        "auto-tuning still has a signal. Left unset, the published window of "
+        "the configured model is used when it is known. 0 disables that "
+        "fallback.",
     )
     tool_ledger: Literal["auto", "postgres", "memory", "off"] = Field(
         default="auto",

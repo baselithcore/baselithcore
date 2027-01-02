@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from baselith.core.middleware.cost_control import cost_controller
+from baselith.core.observability.genai_semconv import metric_model_label
 from baselith.core.observability.logging import get_logger
 
 logger = get_logger(__name__)
@@ -221,6 +222,7 @@ def record_genai_metrics(
     ``batch`` applies the batch API's 50% discount to the cost counter for
     the same reason: one price per call, in every ledger that reports it.
     """
+    model = metric_model_label(provider, model)
     try:
         from baselith.core.observability.metrics import (
             GEN_AI_OPERATION_DURATION,

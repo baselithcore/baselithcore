@@ -85,8 +85,11 @@ class ToolRateLimiter:
                     from baselith.core.observability.metrics import (
                         TOOL_RATE_LIMITED_TOTAL,
                     )
+                    from baselith.core.observability.tool_metrics import tool_label
 
-                    TOOL_RATE_LIMITED_TOTAL.labels(tool_name=tool_name).inc()
+                    TOOL_RATE_LIMITED_TOTAL.labels(
+                        tool_name=tool_label(tool_name)
+                    ).inc()
                 # A failed metric emit must never block the limit decision below.
                 except Exception:  # pragma: no cover - silent-ok: metric is advisory
                     pass

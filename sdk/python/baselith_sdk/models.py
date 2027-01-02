@@ -147,6 +147,8 @@ class RunEvent(BaseModel):
     ``id`` is the SSE ``id:`` (the ``AgentEvent`` id); ``type`` is the SSE
     ``event:`` name (``run_started``, ``thought``, ``tool_call``,
     ``tool_result``, ``memory``, ``human``, ``chunk``, ``final``, ``error``).
+    ``schema_version`` is the version of the event format; a server that does not
+    send it speaks version 1.
     """
 
     type: str
@@ -155,8 +157,17 @@ class RunEvent(BaseModel):
     data: dict[str, Any] = Field(default_factory=dict)
     agent_id: str | None = None
     timestamp: str | None = None
+    schema_version: int = 1
 
     model_config = ConfigDict(extra="allow")
+
+    @property
+    def missed_events(self) -> int:
+        """Events of the run the server lost just before this one (usually 0).
+
+        They cannot be asked for again; the run's history has its steps.
+        """
+        return self.data.get("missed_events") or 0
 
     @property
     def is_terminal(self) -> bool:

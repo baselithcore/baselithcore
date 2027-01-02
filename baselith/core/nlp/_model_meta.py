@@ -43,4 +43,9 @@ def _count_tokens_sync(model: Any, texts: list[str]) -> int | None:
         return None
 
 
-__all__ = ["_count_tokens_sync", "_model_name"]
+def supports_batch(cache: Any, method: str) -> bool:
+    """Whether *cache* has the batch *method* (a mock instance does not count)."""
+    return callable(getattr(type(cache), method, None))
+
+
+__all__ = ["_count_tokens_sync", "_model_name", "supports_batch"]

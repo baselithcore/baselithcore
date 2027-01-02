@@ -106,7 +106,9 @@ def test_resume_result_encodes_like_jsonable_encoder(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     store = InMemoryCheckpointStore()
-    anyio.run(store.save, Checkpoint(run_id="run-1", tenant_id=None, query="q"))
+    anyio.run(
+        store.save, Checkpoint(run_id="run-1", tenant_id=None, query="q", intent="i")
+    )
     monkeypatch.setattr(approvals_module, "get_default_checkpoint_store", lambda: store)
     result = _exotic()
     agent = SimpleNamespace(process=AsyncMock(return_value=result))

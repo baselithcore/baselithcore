@@ -73,3 +73,101 @@ groups:
         annotations:
           summary: "The online quality monitor is failing"
           description: "Scores are not reaching the quality monitor (stage=fleet: the shared Redis windows), so a degradation would go unannounced."
+
+  # What the processes say about themselves and about the queue. Same rules as the
+  # `-runtime` group of the Helm chart: change the two together.
+  - name: baselith-core-runtime
+    rules:
+      # A depth that never falls is a queue nobody takes from: a long queue that is
+      # being worked through falls between two scrapes, however fast it fills. Read
+      # from Redis by the API, so it fires with every worker gone.
+      - alert: QueueStalled
+        expr: |
+          max by (queue) (baselith_queue_oldest_job_age_seconds) > 600
+          and
+          max by (queue) (resets(baselith_queue_depth[10m])) == 0
+        for: 5m
+        labels:
+          severity: warning
+          component: queue
+        annotations:
+          summary: "Queue {{ $labels.queue }} has stopped"
+          description: "Jobs are waiting and none was taken for ten minutes. Look at baselith_queue_workers for the queue: 0 is a worker that is gone, more is one that hangs or a single long job in front of the others. The API keeps accepting work meanwhile."
+
+      # The alert above has nothing to read while Redis is away: silence then means
+      # blind, not well. A deployment without a queue has no such series.
+      - alert: QueueStatsUnavailable
+        expr: |
+          max(baselith_queue_stats_up) == 0
+        for: 10m
+        labels:
+          severity: warning
+          component: queue
+        annotations:
+          summary: "The state of the task queue cannot be read"
+          description: "The API cannot reach the queue's Redis (QUEUE_REDIS_URL), so nothing says whether the queue moves, and enqueuing fails too."
+
+      # A moment of waiting is what a pool is for; five minutes of it is not.
+      - alert: DbPoolWaiting
+        expr: |
+          max by (instance, pool) (baselith_db_pool_waiting) > 0
+        for: 5m
+        labels:
+          severity: warning
+          component: database
+        annotations:
+          summary: "Requests are waiting for a database connection on {{ $labels.instance }}"
+          description: "The {{ $labels.pool }} pool has had a queue for five minutes; once it reaches DB_POOL_MAX_WAITING requests are refused. Look for slow queries before raising DB_POOL_MAX_SIZE, which takes from PostgreSQL's max_connections."
+
+      # A breaker reads half-open between two trials, hence the maximum over a
+      # window; `for` is twice the window, so a breaker that opened once and
+      # recovered, or that nobody has called since, does not fire.
+      - alert: CircuitBreakerOpen
+        expr: |
+          max by (instance, breaker) (max_over_time(baselith_circuit_breaker_state[5m])) == 2
+        for: 10m
+        labels:
+          severity: warning
+          component: resilience
+        annotations:
+          summary: "Circuit breaker {{ $labels.breaker }} keeps opening on {{ $labels.instance }}"
+          description: "Every trial call to this dependency has failed for ten minutes, so calls to it are refused without being tried. The breaker's name says which dependency."
+
+      # Every relay counts the same table, hence `max`.
+      - alert: WebhookOutboxDead
+        expr: |
+          max(baselith_webhook_outbox_rows{state="dead"}) > 0
+        for: 10m
+        labels:
+          severity: warning
+          component: webhooks
+        annotations:
+          summary: "Webhook events were given up"
+          description: "Events exhausted their attempts and will not be sent again by themselves. Read the error kept with each entry, fix the receiver, and replay or delete them: the alert ends when none is left."
+
+      # Unset until the bridge first publishes, so a deployment without one is silent.
+      - alert: RunEventsBridgeDown
+        expr: |
+          min by (instance) (baselith_run_events_bridge_connected{direction="publish"}) == 0
+        for: 5m
+        labels:
+          severity: warning
+          component: orchestration
+        annotations:
+          summary: "Runs on {{ $labels.instance }} are cut off from the other processes"
+          description: "Redis does not answer the run-events bridge, so a cancel, an emergency stop or an event of a run in another process may not arrive. Runs go on, and their outcomes are kept until it answers."
+
+      # Recovery runs as a process starts, so the first scrape can already read 1,
+      # and `increase` cannot count the birth of a series. The second half does.
+      - alert: RunResumeExhausted
+        expr: |
+          increase(mas_recovery_resume_exhausted_total[1h]) > 0
+          or
+          (mas_recovery_resume_exhausted_total > 0 unless mas_recovery_resume_exhausted_total offset 1h)
+        for: 0m
+        labels:
+          severity: warning
+          component: orchestration
+        annotations:
+          summary: "Crash recovery gave up on a run on {{ $labels.instance }}"
+          description: "A run was resumed as often as allowed without completing a step, and was closed as failed. It probably took the process down each time: find it in the log as resume_attempts_exhausted before running it again."

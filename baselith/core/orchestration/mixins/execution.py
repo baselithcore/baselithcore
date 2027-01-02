@@ -6,7 +6,7 @@ import time
 from collections.abc import AsyncGenerator
 from typing import TYPE_CHECKING, Any, Optional
 
-from baselith.core.context import set_plugin_context
+from baselith.core.context import name_run, run_scope, set_plugin_context
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.autonomy import ApprovalPendingError
 from baselith.core.orchestration.checkpoint_errors import CheckpointConflictError
@@ -22,7 +22,9 @@ from baselith.core.orchestration.limits import (
 )
 from baselith.core.orchestration.mixins._agent_attribution import (
     dispatch_attribution,
+    dispatch_span,
     intent_owner,
+    settle_attribution,
 )
 from baselith.core.orchestration.mixins._context_assembly import (
     annotate_modality,
@@ -177,7 +179,7 @@ class ExecutionMixin:
         # returns a structured result instead of entering the loop. The async
         # variant layers content moderation (when configured) on top of the
         # regex guard.
-        with RunPolicyScope():
+        with RunPolicyScope(), run_scope(run_id):
             blocked = await guard_input_async(query)
             if blocked is not None:
                 return blocked
@@ -258,6 +260,7 @@ class ExecutionMixin:
         manager = await init_checkpoint(
             store, query, context, intent, budget, run_id, resume
         )
+        name_run(manager.run_id)
         manager.start_heartbeat()
         # This task executes the run from here on: an operator's cancel lands
         # on it (released by ``end_attempt``).
@@ -374,61 +377,67 @@ class ExecutionMixin:
             return await record_failed_result(missing, checkpoint_mgr, events_run_id)
 
         # Execute handler — bound to its owning plugin so downstream seams
-        # (e.g. the central per-plugin LLM policy) attribute the work to it,
-        # and wrapped in an agent span so the trace stream records which agent
-        # ran and under which parent.
+        # (e.g. the central per-plugin LLM policy) attribute the work to it.
         try:
-            # The run's checkpoint is also ambient while the handler runs, so a
-            # crew, group chat or ToT search it starts records its units.
-            with dispatch_attribution(self, intent), bind_checkpoint(checkpoint_mgr):
-                result = await handler.handle(query, context)
-            result["intent"] = intent
-            result["budget"] = budget.snapshot().__dict__
+            # Open until the run is recorded: the guard and the save can fail it.
+            with dispatch_span(self, intent, checkpoint_mgr) as agent:
+                # The run's checkpoint is also ambient while the handler runs, so a
+                # crew, group chat or ToT search it starts records its units.
+                with (
+                    dispatch_attribution(self, intent, agent=agent),
+                    bind_checkpoint(checkpoint_mgr),
+                ):
+                    result = await handler.handle(query, context)
+                result["intent"] = intent
+                result["budget"] = budget.snapshot().__dict__
 
-            # Guard the answer before it is stored or published: memory, replays
-            # and /runs history keep it, /runs events RESPONSE_FINAL carries it.
-            from baselith.core.orchestration.guard_pipeline import guard_output_async
-
-            result = await guard_output_async(result)
-            result[_OUTPUT_GUARDED_KEY] = True
-
-            # 3. Save Interaction to Memory — in the background. The exchange
-            #    is one EPISODIC item owned by the caller; with a persistent
-            #    provider that is an embedding + vector upsert, which awaiting
-            #    here would add AFTER the answer is already computed.
-            failed = bool(result.get("error"))
-            if self.memory_manager and not failed:
-                self._schedule_memory_write(
-                    query, result.get("response", ""), intent, context
+                # Guard the answer before it is stored or published: memory, replays
+                # and /runs history keep it, /runs events RESPONSE_FINAL carries it.
+                from baselith.core.orchestration.guard_pipeline import (
+                    guard_output_async,
                 )
 
-            # Stage the completion event: process() emits it after the output
-            # guard, so it carries the text the user received (_flow_events).
-            if _HAS_EVENT_BUS:
-                context[FLOW_EVENT_KEY] = build_flow_completed(
-                    intent=intent,
-                    query=query,
-                    response=result.get("response", ""),
-                    context=context,
-                    start_time=start_time,
-                    run_id=events_run_id,
-                    budget=budget,
-                    success=not failed,
+                result = await guard_output_async(result)
+                result[_OUTPUT_GUARDED_KEY] = True
+
+                # 3. Save Interaction to Memory — in the background: an embedding
+                #    and a vector upsert would otherwise delay a finished answer.
+                failed = bool(result.get("error"))
+                if self.memory_manager and not failed:
+                    self._schedule_memory_write(
+                        query, result.get("response", ""), intent, context
+                    )
+
+                # Stage the completion event: process() emits it after the output
+                # guard, so it carries the text the user received (_flow_events).
+                if _HAS_EVENT_BUS:
+                    context[FLOW_EVENT_KEY] = build_flow_completed(
+                        intent=intent,
+                        query=query,
+                        response=result.get("response", ""),
+                        context=context,
+                        start_time=start_time,
+                        run_id=events_run_id,
+                        budget=budget,
+                        success=not failed,
+                    )
+                if failed:
+                    settle_attribution(agent, result)
+                    return await record_failed_result(
+                        result, checkpoint_mgr, events_run_id
+                    )
+
+                # Persist final budget + mark the checkpoint completed.
+                if checkpoint_mgr is not None:
+                    checkpoint_mgr.update_budget(budget.snapshot())
+                    await checkpoint_mgr.complete(result.get("response"))
+                result.setdefault("run_id", events_run_id)
+                publish_run_event(
+                    events_run_id,
+                    EventType.RESPONSE_FINAL,
+                    {"intent": intent, "response": result.get("response", "")},
                 )
-            if failed:
-                return await record_failed_result(result, checkpoint_mgr, events_run_id)
-
-            # Persist final budget + mark the checkpoint completed.
-            if checkpoint_mgr is not None:
-                checkpoint_mgr.update_budget(budget.snapshot())
-                await checkpoint_mgr.complete(result.get("response"))
-
-            publish_run_event(
-                events_run_id,
-                EventType.RESPONSE_FINAL,
-                {"intent": intent, "response": result.get("response", "")},
-            )
-            return result
+                return result
         except ApprovalPendingError as e:
             return await handle_approval_pause(
                 e, intent, checkpoint_mgr, events_run_id, budget
@@ -483,7 +492,7 @@ class ExecutionMixin:
         from baselith.core.orchestration.mixins._streaming import run_stream
         from baselith.core.orchestration.run_policy_scope import RunPolicyScope
 
-        with RunPolicyScope():
+        with RunPolicyScope(), run_scope(run_id):
             async with aclosing(
                 run_stream(self, query, context, intent, run_id, resume)
             ) as stream:

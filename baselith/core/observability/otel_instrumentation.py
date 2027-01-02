@@ -51,20 +51,27 @@ def instrument_libraries(
     app: Any = None,
 ) -> None:
     """Best-effort auto-instrumentation for common libraries."""
+    # Without the hooks a span carries the whole URL, credentials included.
     if enable_fastapi:
+        from baselith.core.observability._span_urls import mask_server_span
+
         _try_instrument(
             "opentelemetry.instrumentation.fastapi",
             "FastAPIInstrumentor",
             "FastAPI",
             excluded_urls=_fastapi_excluded_urls(),
             exclude_spans=_fastapi_exclude_spans(),
+            server_request_hook=mask_server_span,
         )
         _instrument_app(app)
     if enable_httpx:
+        from baselith.core.observability._span_urls import httpx_hooks
+
         _try_instrument(
             "opentelemetry.instrumentation.httpx",
             "HTTPXClientInstrumentor",
             "HTTPX",
+            **httpx_hooks(),
         )
     if enable_redis:
         _try_instrument(
@@ -162,7 +169,9 @@ def _instrument_app(app: Any) -> None:
 
         if getattr(app, "_is_instrumented_by_opentelemetry", False):
             return
-        kwargs: dict[str, Any] = {}
+        from baselith.core.observability._span_urls import mask_server_span
+
+        kwargs: dict[str, Any] = {"server_request_hook": mask_server_span}
         excluded = _fastapi_excluded_urls()
         if excluded is not None:
             kwargs["excluded_urls"] = excluded
