@@ -29,6 +29,7 @@ from baselith.core.models.pricing import (
     is_priced,
     qualified_model_id,
 )
+from baselith.core.services.llm.usage import Usage, publish_usage
 
 pytestmark = [pytest.mark.unit]
 
@@ -165,8 +166,12 @@ class TestTurnIsBilledToWhoeverAnswered:
             def start_span(self, *_args, **_kwargs):
                 return _Span()
 
+        async def _answer(**kwargs):
+            publish_usage(kwargs, Usage(4, 6, response_model="qwen2.5:7b-q4"))
+            return "local", 10
+
         clone = AsyncMock()
-        clone._generate_with_retry = AsyncMock(return_value=("local", 10))
+        clone._generate_with_retry = _answer
         with (
             patch.object(
                 service,
@@ -182,4 +187,6 @@ class TestTurnIsBilledToWhoeverAnswered:
             await service.generate_response("hello")
 
         assert recorded["gen_ai.baselith.serving_provider"] == "ollama"
-        assert recorded["gen_ai.response.model"] == "qwen2.5:7b-instruct"
+        # Who was asked, and who the server says answered.
+        assert recorded["gen_ai.baselith.serving_model"] == "qwen2.5:7b-instruct"
+        assert recorded["gen_ai.response.model"] == "qwen2.5:7b-q4"

@@ -70,6 +70,29 @@ inference that already exists on someone's own GPUs:
 size is refused on the first call, before it reaches a collection. Changing
 the embedding model means re-indexing — vectors of two models do not compare.
 
+### What a hosted embedder costs
+
+With `BASELITH_EMBEDDING_API=openai` and a URL on a public host, embedding is taken for a
+paid API. The texts embedded then count in the run's budget, the tenant's spend and
+the usage reports, under the tokens the server reports or an estimate when it
+reports none. Text taken from a cache is never charged. TEI, a server on this machine
+or an internal host, and the in-process model are yours: they cost nothing and are not
+booked.
+
+An embedding model without a row in the price table is charged at the dearest embedding
+rate the table has (0.13 USD per million tokens), not at the much higher rate of an
+unknown text model, and is logged once as `unknown_model_cost`. A server of your own
+behind a public DNS name looks like such a model. To pay nothing for it, use its internal
+host name, or set `BASELITH_UNKNOWN_MODEL_COST_POLICY=zero`, which applies to every model
+without a price.
+
+A call already sent is booked when the API answers, even if the request that made it was
+cancelled meanwhile: the API bills it all the same.
+
+A plugin that embeds through the blocking bridge is counted in the run's budget and in
+the usage reports, not in the tenant's spend: that ledger lives on the application's
+event loop.
+
 ## RerankService
 
 ```python

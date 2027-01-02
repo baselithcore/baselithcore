@@ -83,6 +83,23 @@ When Prometheus triggers a **HighErrorRate** alert (HTTP 5xx > 5%, and more than
 3. If an external provider is down, the Circuit Breaker should open automatically and fail fast. Monitor the logs for `Circuit <name>: CLOSED -> OPEN` (or `Circuit <name>: HALF_OPEN -> OPEN` when a probe fails) warnings.
 4. Scale up the `api` or `worker` services if the load is overwhelming the components.
 
+### Handling Chat Failure Alerts
+
+When Prometheus triggers **ChatFailureRatioHigh** (or **BaselithcoreChatFailureRatio** from the
+Helm chart), chats are answered HTTP 200 with `error: true`. No HTTP alert fires with it.
+
+1. Split the failures by reason:
+
+   ```promql
+   sum by (reason) (rate(mas_chat_request_errors_total[5m]))
+   ```
+
+2. `provider_unavailable`: the model provider, or another service the answer needs, does not
+   answer. Check `mas_llm_errors_total` by `model` and `error_type`, the provider's status page and
+   the credential. Configure a fallback chain if there is none.
+3. `run_failed`: the provider answers and the run breaks. Search the `api` and `worker` logs for
+   the `run_id` of a failed chat (it is in the response body).
+
 ### Handling API Latency Alerts
 
 When Prometheus triggers a **HighApiLatency** alert (P95 > 2s):

@@ -264,3 +264,28 @@ def test_unset_scrape_password_accepts_no_scrape_login(
     monkeypatch.delenv("ADMIN_PASS_HASHED", raising=False)
     resp = TestClient(_build_app()).get("/metrics", auth=("metrics", ""))
     assert resp.status_code == 401
+
+
+@pytest.mark.parametrize("multiprocess_mode", [False, True])
+def test_the_state_of_the_queue_is_served_beside_the_process_metrics(
+    monkeypatch, tmp_path, multiprocess_mode
+):
+    """The API tells how the queue is: a stopped worker cannot."""
+    from baselith.core.task_queue import queue_stats
+    from baselith.plugins.api_routers import metrics as metrics_module
+
+    if multiprocess_mode:
+        monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", str(tmp_path))
+    else:
+        monkeypatch.delenv("PROMETHEUS_MULTIPROC_DIR", raising=False)
+    monkeypatch.setattr(queue_stats, "_queue_in_use", lambda _config: True)
+    monkeypatch.setattr(
+        queue_stats, "_snapshot", lambda _config: queue_stats._Snapshot(0.0, {}, 7)
+    )
+
+    body = metrics_module._render_metrics("text/plain")[0].decode()
+
+    assert "baselith_queue_stats_up 1.0" in body
+    assert "baselith_queue_dead_letter_jobs 7.0" in body
+    # The process's own are there too, unless they are in the (empty) directory.
+    assert ("python_info" in body) is not multiprocess_mode

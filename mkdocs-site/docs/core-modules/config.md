@@ -767,6 +767,9 @@ ORCHESTRATOR_CREW_HANDOFF=raw                     # 'raw' | 'protected' | 'stric
 # default; replay is unchanged either way (steps are keyed by content, not by when
 # they ran), so a run recorded under one setting resumes under the other.
 ORCHESTRATOR_DURABLE_PARALLEL=false
+# The model's context window, which tells how full a run without a token cap is.
+# Unset: the published window of the configured model, or 200000 when unknown.
+# ORCHESTRATOR_CONTEXT_WINDOW_TOKENS=200000
 # Within one model turn, overlap only read-only calls and tools declared
 # concurrent=True; a call that can change something runs alone, in order.
 # false overlaps every call of the turn.

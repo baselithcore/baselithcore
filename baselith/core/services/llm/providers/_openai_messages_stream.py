@@ -41,6 +41,7 @@ from baselith.core.services.llm.messages import Message, render_as_prompt
 from baselith.core.services.llm.providers._openai_mapping import result_from_completion
 from baselith.core.services.llm.providers._openai_messages import build_request
 from baselith.core.services.llm.tool_calling import LLMToolSpec
+from baselith.core.services.llm.usage import publish_usage, reported_model
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from baselith.core.services.llm.reasoning_text import ReasoningStreamFilter
@@ -147,6 +148,7 @@ async def stream_messages(
     calls = _ToolCallAccumulator()
     finish_reason: str | None = None
     usage: Any = None
+    answered_by: str | None = None
     started = False  # a non-blank character has been emitted
 
     def _emit(text: str) -> str:
@@ -165,6 +167,7 @@ async def stream_messages(
         )
         async for chunk in stream:
             restart_dependency_timeout()
+            answered_by = answered_by or reported_model(chunk)
             chunk_usage = getattr(chunk, "usage", None)
             if chunk_usage is not None:
                 usage = chunk_usage
@@ -209,11 +212,10 @@ async def stream_messages(
     completion = SimpleNamespace(
         choices=[SimpleNamespace(message=message, finish_reason=finish_reason)],
         usage=usage,
+        model=answered_by,
     )
     result = result_from_completion(
         completion, fallback_prompt=render_as_prompt(messages)
     )
-    provider_sink = kwargs.get("usage_sink")
-    if isinstance(provider_sink, list):
-        provider_sink.append(result.usage)
+    publish_usage(kwargs, result.usage)
     yield StreamEnd(result)

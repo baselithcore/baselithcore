@@ -53,3 +53,7 @@ class DependencyError(ChatServiceError):
     """
 
     pass
+
+
+class InputBlockedError(ChatServiceError):
+    """The input guard refused the query: the request failed, not the service."""

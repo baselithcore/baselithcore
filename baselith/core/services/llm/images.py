@@ -16,12 +16,13 @@ from __future__ import annotations
 import base64
 import binascii
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
 from baselith.core.observability.logging import get_logger
 from baselith.core.services.llm.exceptions import LLMProviderError
 from baselith.core.services.llm.rate_limit import acquire_llm_call_slot
+from baselith.core.services.llm.usage import Usage
 from baselith.core.utils.images import sniff_image_type
 
 logger = get_logger(__name__)
@@ -50,12 +51,15 @@ class GeneratedImage:
         revised_prompt: The prompt the provider actually used, when it
             rewrites one. Worth keeping: it explains an image that does not
             match the brief.
+        usage: What the provider reports the call used. Carries the model it
+            says answered, when it says.
     """
 
     data: bytes
     media_type: str
     model: str
     revised_prompt: str | None = None
+    usage: Usage = field(default_factory=Usage)
 
 
 def decode_image_payload(payload: str) -> tuple[bytes, str]:

@@ -16,6 +16,8 @@ from typing import Any
 import httpx
 
 INPUT_TOKENS, OUTPUT_TOKENS = 11, 7
+#: The model every server says it answered with.
+ANSWERED_BY = "the-model-that-answered"
 
 
 @dataclass
@@ -110,7 +112,7 @@ class Chat:
     def _chunk(self, **choice: Any) -> dict[str, Any]:
         head = {"id": "c1", "object": "chat.completion.chunk", "created": 0}
         choices = [{"index": 0, "finish_reason": None, **choice}] if choice else []
-        return {**head, "model": "m", "choices": choices}
+        return {**head, "model": ANSWERED_BY, "choices": choices}
 
     def stream(self, world: World) -> Iterator[bytes]:
         yield _sse(self._chunk(delta={"role": "assistant", "content": ""}))
@@ -128,7 +130,7 @@ class Chat:
             "id": "c1",
             "object": "chat.completion",
             "created": 0,
-            "model": "m",
+            "model": ANSWERED_BY,
             "choices": [{"index": 0, "finish_reason": "stop", "message": message}],
             "usage": self.usage,
         }
@@ -171,7 +173,7 @@ class Responses(Chat):
             "id": "r1",
             "object": "response",
             "created_at": 0,
-            "model": "m",
+            "model": ANSWERED_BY,
             "status": "completed",
             "parallel_tool_calls": True,
             "tool_choice": "auto",
@@ -226,7 +228,7 @@ class Messages(Chat):
             "id": "m1",
             "type": "message",
             "role": "assistant",
-            "model": "m",
+            "model": ANSWERED_BY,
             "content": [],
             "stop_reason": None,
             "stop_sequence": None,
@@ -267,7 +269,11 @@ class Ollama(Chat):
 
     def _line(self, done: bool = False, **message: Any) -> dict[str, Any]:
         said = {"role": "assistant", "content": "", **message}
-        line = {"model": "m", "created_at": "2026-01-01T00:00:00Z", "message": said}
+        line = {
+            "model": ANSWERED_BY,
+            "created_at": "2026-01-01T00:00:00Z",
+            "message": said,
+        }
         counts = {"prompt_eval_count": INPUT_TOKENS, "eval_count": OUTPUT_TOKENS}
         ending = {"done_reason": "stop", **counts} if done else {}
         return {**line, "done": done, **ending}

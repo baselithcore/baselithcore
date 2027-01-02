@@ -12,10 +12,15 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from collections.abc import Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from typing import Any, TypeVar
 
 from baselith.core.observability.logging import get_logger
+from baselith.core.services.inference._metering import (
+    MeteredEmbedding,
+    billed_model,
+    usage_is_collected,
+)
 from baselith.core.services.inference.embedding import EmbeddingService
 from baselith.core.services.inference.rerank import RerankService
 from baselith.core.services.inference.vectorstore import (
@@ -125,23 +130,30 @@ class SyncInference:
 
         return get_embedding_config().model
 
-    def embed_documents(self, texts: list[str]) -> list[list[float]]:
-        async def go() -> list[list[float]]:
-            return await (await self._embedding_service()).embed_documents(texts)
+    def _embed[V](self, call: Callable[[EmbeddingService], Awaitable[V]]) -> V:
+        """Run one embedding call; a paid API is booked by the calling thread."""
 
-        return self.run(go())
+        async def go() -> V:
+            return await call(await self._embedding_service())
+
+        from baselith.core.config.inference import get_embedding_config
+
+        billed_as = billed_model(get_embedding_config())
+        if billed_as is None or usage_is_collected():
+            return self.run(go())
+        metered = MeteredEmbedding(billed_as)
+        vectors = metered.run_blocking(lambda: self.run(go()))
+        metered.settle()
+        return vectors
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        return self._embed(lambda service: service.embed_documents(texts))
 
     def embed_query(self, text: str) -> list[float]:
-        async def go() -> list[float]:
-            return await (await self._embedding_service()).embed_query(text)
-
-        return self.run(go())
+        return self._embed(lambda service: service.embed_query(text))
 
     def embed_queries(self, texts: list[str]) -> list[list[float]]:
-        async def go() -> list[list[float]]:
-            return await (await self._embedding_service()).embed_queries(texts)
-
-        return self.run(go())
+        return self._embed(lambda service: service.embed_queries(texts))
 
     def rerank(
         self, query: str, texts: list[str], top_k: int

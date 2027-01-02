@@ -56,7 +56,7 @@ from baselith.core.services.llm.tool_calling import (
     ResponseFormat,
     ToolChoice,
 )
-from baselith.core.services.llm.usage import Usage
+from baselith.core.services.llm.usage import Usage, publish_model, publish_usage
 
 logger = get_logger(__name__)
 
@@ -269,16 +269,8 @@ class OpenAIProvider:
 
     @staticmethod
     def _record_usage(kwargs: dict[str, Any], usage: Usage) -> None:
-        """Publish exact usage to a caller-supplied sink, when there is one.
-
-        The ``(text, total_tokens)`` return type cannot carry the input/output
-        split, and re-deriving it downstream from a tokenizer estimate
-        misprices every call. An opt-in list lets a caller receive the metered
-        record without changing that contract.
-        """
-        sink = kwargs.get("usage_sink")
-        if isinstance(sink, list) and not usage.is_empty:
-            sink.append(usage)
+        """Publish the call's usage to the caller's sink, when there is one."""
+        publish_usage(kwargs, usage)
 
     @get_circuit_breaker("openai_provider")
     async def generate_structured(
@@ -477,6 +469,7 @@ class OpenAIProvider:
                     if content:
                         tokens += estimate_tokens(content)
                         yield content, tokens
+                    publish_model(kwargs, chunk)
                     metered, total = extract_usage(chunk)
                     if total > 0:  # only the terminal chunk carries a count
                         tokens = total

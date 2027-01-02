@@ -274,7 +274,7 @@ async def _audit(
             resource=run_id,
             action="message",
             tenant_id=tenant_id,
-            details=details,
+            details={"run_id": run_id, **details},
             success=success,
         )
     except Exception:  # pragma: no cover - observability must not lose a message

@@ -29,6 +29,14 @@ light up on the same data the in-house dashboard reads:
 ``baselith.plugin``
     The owning plugin, which is also the primary key the trace store's plugin
     attribution reads.
+``baselith.step.scope`` / ``baselith.step.category``
+    Where in the run a checkpoint step was made (:func:`step_span`). The scope
+    hashes the question, so it is an attribute and never part of a span's name.
+``baselith.run.error_code``
+    Why an agent failed, from the closed set of
+    :mod:`baselith.core.orchestration.run_failure`. It is also the span's status
+    text: an exception may quote a provider, a prompt or a credential, and its
+    message stays in the log. A pause for approval and a stop are not failures.
 
 Nothing here is domain-specific and nothing imports a plugin: it is span
 plumbing over :mod:`baselith.core.observability.tracing`. Attribution is best-effort by
@@ -41,10 +49,18 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
-from collections.abc import Iterator
-from typing import Any
+from collections.abc import Callable, Iterator
+from typing import Any, NamedTuple
 
-from baselith.core.observability.tracing import Span, get_tracer
+from baselith.core.observability.logging import current_trace_context, get_logger
+from baselith.core.observability.tracing import (
+    RUN_ID_KEY,
+    Span,
+    SpanStatus,
+    get_tracer,
+)
+
+logger = get_logger(__name__)
 
 __all__ = [
     "AGENT_ID_KEY",
@@ -53,11 +69,22 @@ __all__ = [
     "AGENT_PARENT_KEY",
     "OPERATION_KEY",
     "PLUGIN_KEY",
+    "RUN_ERROR_CODE_KEY",
+    "RUN_ID_KEY",
+    "STEP_CATEGORY_KEY",
+    "STEP_SCOPE_KEY",
     "TOOL_NAME_KEY",
+    "RunningAgent",
     "agent_id_for",
     "agent_span",
     "current_agent_id",
     "current_agent_name",
+    "current_traceparent",
+    "link_trace",
+    "open_agent_span",
+    "classify_failures_with",
+    "running_agent",
+    "step_span",
     "tool_span",
 ]
 
@@ -71,6 +98,9 @@ TOOL_NAME_KEY = "gen_ai.tool.name"
 AGENT_KIND_KEY = "baselith.agent.kind"
 AGENT_PARENT_KEY = "baselith.agent.parent"
 PLUGIN_KEY = "baselith.plugin"
+RUN_ERROR_CODE_KEY = "baselith.run.error_code"
+STEP_CATEGORY_KEY = "baselith.step.category"
+STEP_SCOPE_KEY = "baselith.step.scope"
 
 _INVOKE_AGENT = "invoke_agent"
 _EXECUTE_TOOL = "execute_tool"
@@ -79,11 +109,50 @@ _EXECUTE_TOOL = "execute_tool"
 # is deliberately generic: these spans are framework plumbing, not a service.
 _TRACER = "agent"
 
-# The agent currently executing, as ``(agent_id, agent_name)``. A context
-# variable rather than a thread local: agent work is async, and a contextvar is
-# the only carrier that follows an ``await`` into a task without leaking across
-# concurrent sibling tasks.
-_CURRENT: contextvars.ContextVar[tuple[str, str] | None] = contextvars.ContextVar(
+
+class RunningAgent(NamedTuple):
+    """An agent whose span is open. ``span`` is ``None`` without telemetry."""
+
+    id: str
+    name: str
+    span: Span | None
+
+    def fail(self, code: str) -> None:
+        """Mark the span failed, for a failure that was returned and not raised.
+
+        Args:
+            code: A code of :mod:`baselith.core.orchestration.run_failure`.
+        """
+        if self.span is not None:
+            self.span.set_attribute(RUN_ERROR_CODE_KEY, code)
+            self.span.set_status(SpanStatus.ERROR, code)
+
+
+def _unclassified(_exc: BaseException) -> str | None:
+    """The code of any failure until :func:`classify_failures_with` was called."""
+    return "run_failed"
+
+
+_classify: Callable[[BaseException], str | None] = _unclassified
+
+
+def classify_failures_with(classify: Callable[[BaseException], str | None]) -> None:
+    """Set what names the failures recorded on agent and step spans.
+
+    The layer that runs agents knows its errors, and this one must not import it.
+
+    Args:
+        classify: The closed code of an exception, or ``None`` when it pauses or
+            stops the run and is not a failure.
+    """
+    global _classify
+    _classify = classify
+
+
+# A context variable rather than a thread local: agent work is async, and a
+# contextvar is the only carrier that follows an ``await`` into a task without
+# leaking across concurrent sibling tasks.
+_CURRENT: contextvars.ContextVar[RunningAgent | None] = contextvars.ContextVar(
     "baselith_current_agent", default=None
 )
 
@@ -109,13 +178,13 @@ def agent_id_for(name: str, plugin: str | None = None) -> str:
 def current_agent_id() -> str | None:
     """Return the executing agent's id, or ``None`` outside any agent."""
     current = _CURRENT.get()
-    return current[0] if current else None
+    return current.id if current else None
 
 
 def current_agent_name() -> str | None:
     """Return the executing agent's display name, or ``None`` outside any."""
     current = _CURRENT.get()
-    return current[1] if current else None
+    return current.name if current else None
 
 
 def _attributes(
@@ -152,12 +221,13 @@ def agent_span(
     kind: str = "handler",
     agent_id: str | None = None,
     attributes: dict[str, Any] | None = None,
+    label: str | None = None,
 ) -> Iterator[Span | None]:
     """Record one agent invocation, and make it the current agent while it runs.
 
     The span is named ``invoke_agent <name>`` to match the GenAI convention of
     prefixing the span name with the operation. An exception propagates
-    untouched after the span is marked failed.
+    untouched after the span is marked failed with its closed code.
 
     Args:
         name: Agent display name (an intent, a sub-agent role, a crew member).
@@ -165,26 +235,63 @@ def agent_span(
         kind: Producing seam — ``handler``, ``swarm``, ``crew``, ``workflow``.
         agent_id: Explicit id; derived from *name* and *plugin* when omitted.
         attributes: Extra span attributes to merge in.
+        label: Used in the span's name instead of *name*, for an agent whose
+            name a model made up: span names must stay few.
 
     Yields:
         The span, or ``None`` when telemetry could not be started. Callers must
         tolerate ``None``: recording must never be load-bearing.
     """
-    resolved_id = agent_id or agent_id_for(name, plugin)
-    parent = current_agent_id()
-    token = _CURRENT.set((resolved_id, name))
-    try:
-        bag = _attributes(
-            operation=_INVOKE_AGENT,
-            name=name,
-            agent_id=resolved_id,
-            kind=kind,
+    with (
+        open_agent_span(
+            name,
             plugin=plugin,
-            parent=parent,
-            extra=attributes,
-        )
-        with _span(f"{_INVOKE_AGENT} {name}", bag) as span:
-            yield span
+            kind=kind,
+            agent_id=agent_id,
+            attributes=attributes,
+            label=label,
+        ) as agent,
+        running_agent(agent),
+    ):
+        yield agent.span
+
+
+@contextlib.contextmanager
+def open_agent_span(
+    name: str,
+    *,
+    plugin: str | None = None,
+    kind: str = "handler",
+    agent_id: str | None = None,
+    attributes: dict[str, Any] | None = None,
+    label: str | None = None,
+) -> Iterator[RunningAgent]:
+    """Open an agent's span without making it the current agent.
+
+    For a caller whose work outlasts the agent's own: the orchestrator guards and
+    saves the answer after the handler returned, and can still fail the run there.
+    Arguments as for :func:`agent_span`.
+    """
+    resolved_id = agent_id or agent_id_for(name, plugin)
+    bag = _attributes(
+        operation=_INVOKE_AGENT,
+        name=name,
+        agent_id=resolved_id,
+        kind=kind,
+        plugin=plugin,
+        parent=current_agent_id(),
+        extra=attributes,
+    )
+    with _span(f"{_INVOKE_AGENT} {label or name}", bag, coded=True) as span:
+        yield RunningAgent(resolved_id, name, span)
+
+
+@contextlib.contextmanager
+def running_agent(agent: RunningAgent) -> Iterator[None]:
+    """Make *agent* the current one for the block."""
+    token = _CURRENT.set(agent)
+    try:
+        yield
     finally:
         _CURRENT.reset(token)
 
@@ -210,11 +317,10 @@ def tool_span(
     Yields:
         The span, or ``None`` when telemetry could not be started.
     """
-    current = _CURRENT.get()
-    agent_id, agent_name = current if current else ("core:unattributed", "unattributed")
+    agent_id = current_agent_id() or "core:unattributed"
     bag = _attributes(
         operation=_EXECUTE_TOOL,
-        name=agent_name,
+        name=current_agent_name() or "unattributed",
         agent_id=agent_id,
         kind="tool",
         plugin=plugin,
@@ -226,7 +332,86 @@ def tool_span(
 
 
 @contextlib.contextmanager
-def _span(span_name: str, attributes: dict[str, Any]) -> Iterator[Span | None]:
+def step_span(
+    name: str, *, scope: str, category: str, is_tool: bool, cursor: int, run_id: str
+) -> Iterator[Span | None]:
+    """Record one executed checkpoint step: a tool call, or a step of the run.
+
+    What is not a tool (a model turn, a thought, a crew task) is a ``step``: shown
+    as a tool it would be counted as one.
+
+    Args:
+        name: The step's name, without its scope.
+        scope: The path of the unit of work it belongs to, empty outside one.
+        category: The category the step was recorded under.
+        is_tool: Whether it is a tool call.
+        cursor: Its position in this pass of the run.
+        run_id: The run, also for a checkpoint used outside the orchestrator.
+
+    Yields:
+        The span, or ``None`` when telemetry could not be started.
+    """
+    details: dict[str, Any] = {
+        RUN_ID_KEY: run_id,
+        "baselith.step.cursor": cursor,
+        STEP_CATEGORY_KEY: category,
+    }
+    if scope:
+        details[STEP_SCOPE_KEY] = scope
+    if is_tool:
+        with tool_span(name, attributes=details) as span:
+            yield span
+        return
+    details[AGENT_KIND_KEY] = "step"
+    agent = _CURRENT.get()
+    if agent is not None:
+        details |= {AGENT_ID_KEY: agent.id, AGENT_NAME_KEY: agent.name}
+    with _span(f"step {name}", details, coded=True) as span:
+        yield span
+
+
+def current_traceparent() -> str | None:
+    """The W3C ``traceparent`` of the active span, or ``None`` outside one."""
+    active = current_trace_context()
+    if active is None:
+        return None
+    trace_id, span_id, sampled = active
+    return f"00-{trace_id}-{span_id}-{'01' if sampled else '00'}"
+
+
+def link_trace(previous: str | None) -> None:
+    """Link the active span to the trace *previous* names, unless it is its own.
+
+    Args:
+        previous: A ``traceparent``; one that cannot be read links nothing.
+    """
+    if not previous:
+        return
+    try:
+        from opentelemetry import trace
+        from opentelemetry.trace.propagation.tracecontext import (
+            TraceContextTextMapPropagator,
+        )
+
+        carried = TraceContextTextMapPropagator().extract({"traceparent": previous})
+        target = trace.get_current_span(carried).get_span_context()
+        active = trace.get_current_span()
+        if target.is_valid and target.trace_id != active.get_span_context().trace_id:
+            active.add_link(target)
+    except Exception:  # telemetry must not stop the run from resuming
+        logger.debug("trace_link_not_recorded", exc_info=True)
+
+
+def _record_failure(span: Span, exc: Exception, code: str) -> None:
+    """Put the closed *code* of *exc* on *span*, and never its message."""
+    span.set_attributes({"error.type": type(exc).__name__, RUN_ERROR_CODE_KEY: code})
+    span.set_status(SpanStatus.ERROR, code)
+
+
+@contextlib.contextmanager
+def _span(
+    span_name: str, attributes: dict[str, Any], *, coded: bool = False
+) -> Iterator[Span | None]:
     """Open a tracer span, degrading to a no-op yield when tracing is unusable.
 
     Two failure modes are swallowed here, and only here: the tracer refusing to
@@ -236,7 +421,9 @@ def _span(span_name: str, attributes: dict[str, Any]) -> Iterator[Span | None]:
 
     Errors raised by the *body* are not swallowed. They propagate, and the
     tracer's own ``start_span`` marks the span failed and records the exception
-    event on the way past, so this wrapper does not duplicate that.
+    event on the way past. It is not shown two kinds of them: an interruption of
+    the run, which is not an error, and with *coded* (an agent or a step) any
+    other, which is recorded here by its code.
     """
     try:
         manager = get_tracer(_TRACER).start_span(span_name, attributes=attributes)
@@ -248,8 +435,13 @@ def _span(span_name: str, attributes: dict[str, Any]) -> Iterator[Span | None]:
     failure: BaseException | None = None
     try:
         yield span
-    except BaseException as exc:
-        failure = exc
+    except Exception as exc:
+        code = _classify(exc)
+        if code is not None:
+            if coded:
+                _record_failure(span, exc, code)
+            else:
+                failure = exc
         raise
     finally:
         # Closing is best-effort: an exporter that throws on flush must not

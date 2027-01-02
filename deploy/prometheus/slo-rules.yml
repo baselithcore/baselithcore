@@ -4,6 +4,8 @@
 #   - Availability SLO: 99.9% of HTTP requests succeed (non-5xx).
 #       => error budget = 0.1% of requests.
 #   - Latency SLO:      99%   of requests served < 1s.
+#   - Chat:             under 5% of chats fail. Measured apart because a chat
+#       that fails answers HTTP 200 (the body says `error: true`).
 #
 # Alerting uses Google SRE multi-window, multi-burn-rate alerts: a fast window
 # pair pages on rapid budget burn, a slow window pair opens a ticket on gradual
@@ -125,3 +127,34 @@ groups:
         annotations:
           summary: "P99 API latency above 4s"
           description: "99th percentile request latency exceeded 4s for 5 minutes."
+
+  # A chat whose model is down answers 200, so the ratios above stay at 0 through
+  # the whole outage. The excluded reasons are about the request (a blocked prompt,
+  # a run that is still going) or a cap somebody set, not about the service.
+  - name: baselith-chat-slo
+    rules:
+      - record: slo:chat_failure_ratio:rate5m
+        expr: |
+          (sum(rate(mas_chat_request_errors_total{reason!~"input_blocked|invalid_request|conflict|budget_exceeded"}[5m])) or vector(0))
+          / clamp_min(sum(rate(mas_chat_requests_total[5m])), 1e-9)
+      - record: slo:chat_failure_ratio:rate1h
+        expr: |
+          (sum(rate(mas_chat_request_errors_total{reason!~"input_blocked|invalid_request|conflict|budget_exceeded"}[1h])) or vector(0))
+          / clamp_min(sum(rate(mas_chat_requests_total[1h])), 1e-9)
+
+      # The short window ends the alert soon after the recovery; the long one, with
+      # its count, keeps one failed chat on a quiet service from starting it.
+      - alert: ChatFailureRatioHigh
+        expr: |
+          slo:chat_failure_ratio:rate5m > 0.05
+          and
+          slo:chat_failure_ratio:rate1h > 0.05
+          and
+          sum(increase(mas_chat_request_errors_total{reason!~"input_blocked|invalid_request|conflict|budget_exceeded"}[1h])) > 2
+        for: 2m
+        labels:
+          severity: critical
+          slo: chat
+        annotations:
+          summary: "More than 5% of chats are failing"
+          description: "Chats answer HTTP 200 with `error: true`, so no HTTP alert fires. The `reason` label of mas_chat_request_errors_total says whether the model is unreachable (provider_unavailable) or the run broke (run_failed)."

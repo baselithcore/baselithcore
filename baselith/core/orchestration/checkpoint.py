@@ -39,10 +39,9 @@ from __future__ import annotations
 
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
-from baselith.core.observability.agent_spans import tool_span
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.call_keys import (
     CallOccurrences,
@@ -55,7 +54,11 @@ from baselith.core.orchestration.checkpoint_errors import (
 )
 from baselith.core.orchestration.checkpoint_gates import ApprovalGateMixin
 from baselith.core.orchestration.checkpoint_lease import LeaseHolder
-from baselith.core.orchestration.checkpoint_scope import ScopeHost, executing_step
+from baselith.core.orchestration.checkpoint_scope import (
+    ScopeHost,
+    executing_step,
+    step_span,
+)
 
 if TYPE_CHECKING:  # re-exported below through the module __getattr__ shim
     from baselith.core.orchestration.checkpoint_approvals import (
@@ -110,6 +113,9 @@ class Checkpoint:
         answer: Final answer when completed.
         error: Failure reason when failed.
         steps: Idempotency map ``step_key -> {tool_name, args, result, at}``.
+        notes: What the run met besides its steps: refused and failed calls, and
+            references to what it read (:mod:`baselith.core.orchestration.step_record`).
+        forked_from: ``{run_id, version}`` of the state a fork was made from.
         pending_approval: Human-in-the-loop pause payload when status is
             ``awaiting_approval``: the tool/category awaiting review plus, once
             recorded, the reviewer's ``decision``.
@@ -121,6 +127,7 @@ class Checkpoint:
             stored version still equals this one.
         resume_attempts: Times crash recovery re-entered the run since its
             last completed step (see :mod:`baselith.core.orchestration.recovery_attempts`).
+        traceparent: The trace it last executed in; a resume links to it.
         created_at / updated_at: Unix timestamps.
     """
 
@@ -142,6 +149,9 @@ class Checkpoint:
     lease_expires_at: float | None = None
     version: int = 0
     resume_attempts: int = 0
+    traceparent: str | None = None
+    notes: dict[str, Any] = field(default_factory=dict)
+    forked_from: dict[str, Any] | None = None
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
 
@@ -169,6 +179,9 @@ class Checkpoint:
             "owner": self.owner,
             "lease_expires_at": self.lease_expires_at,
             "resume_attempts": self.resume_attempts,
+            "traceparent": self.traceparent,
+            "notes": self.notes,
+            "forked_from": self.forked_from,
         }
 
     def head_dict(self) -> dict[str, Any]:
@@ -188,28 +201,7 @@ class Checkpoint:
         return cls(**kwargs)
 
 
-_CHECKPOINT_FIELDS = {
-    "run_id",
-    "tenant_id",
-    "query",
-    "intent",
-    "status",
-    "step",
-    "budget",
-    "trajectory",
-    "plugin_data",
-    "answer",
-    "error",
-    "steps",
-    "pending_approval",
-    "inputs",
-    "owner",
-    "lease_expires_at",
-    "version",
-    "resume_attempts",
-    "created_at",
-    "updated_at",
-}
+_CHECKPOINT_FIELDS = frozenset(f.name for f in fields(Checkpoint))
 
 
 @runtime_checkable
@@ -355,6 +347,7 @@ class CheckpointManager(ApprovalGateMixin, LeaseHolder, ScopeHost):
             The tool result (freshly computed or replayed).
         """
         from baselith.core.orchestration.run_events import EventType, publish_run_event
+        from baselith.core.orchestration.step_record import watch_step
 
         cursor = self._cursor
         self._cursor += 1
@@ -385,17 +378,20 @@ class CheckpointManager(ApprovalGateMixin, LeaseHolder, ScopeHost):
             return await fn()
         # Fence the side effect: an attempt that lost its lease must not run it.
         await self.ensure_lease()
-        # The tool span attributes the call to whichever agent is running, so a
-        # topology view can draw agent-to-tool edges. Replayed steps get no
-        # span: nothing executed, and a zero-duration bar would misreport the
-        # run's real cost.
+        # The span attributes the call to whichever agent is running. Replayed
+        # steps get none: nothing executed, and a zero-duration bar would
+        # misreport the run's real cost.
         with (
-            tool_span(tool_name, attributes={"baselith.step.cursor": cursor}),
+            watch_step(self, step_meta) as watch,
+            step_span(tool_name, category=category, cursor=cursor, run_id=self.run_id),
             executing_step(self, key),
         ):
             result = await fn()
+        ended = watch.returned(result)
         publish_run_event(
-            self.run_id, EventType.TOOL_RESULT, {**step_meta, "replayed": False}
+            self.run_id,
+            EventType.TOOL_RESULT,
+            {**step_meta, "replayed": False, **ended},
         )
         if self.finished:
             # Work the handler left running: recording it would reopen the run.
@@ -413,6 +409,8 @@ class CheckpointManager(ApprovalGateMixin, LeaseHolder, ScopeHost):
             "tool": tool_name,
             "args": stored_args,
             "category": category,
+            "at": entry["at"],
+            **ended,
         }
         self.checkpoint.steps[key] = entry
         self.checkpoint.trajectory.append(trajectory_entry)

@@ -257,6 +257,10 @@ the deployment actually runs on Postgres that nothing trims.
 
 What a [destruction hold](#destruction-holds) covers stays too, whatever its age.
 
+The defaults above are those of the code. The production templates
+(`configs/.env.production` and the Helm values) set `RETENTION_CHECKPOINT_DAYS` and
+`RETENTION_TOOL_LEDGER_DAYS` to `90`. Set `0` there to keep everything.
+
 Terminal states are named positively in each statement, so a state added later
 is kept until someone decides it is finished. The same `RetentionScheduler`
 (`baselith.core.privacy.scheduler`) runs both sweeps once a day: it starts when

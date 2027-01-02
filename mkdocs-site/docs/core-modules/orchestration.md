@@ -69,8 +69,11 @@ baselith/core/orchestration/
 ├── recovery_attempts.py     # How often a run is re-entered without progress, and how it is closed
 ├── run_events.py            # Structured per-run_id AgentEvent stream (stream_run_events)
 ├── run_events_bridge.py     # Redis bridge fanning run events (and cancels, user messages) out across replicas
+├── run_events_outbox.py     # The events waiting for a slow Redis: bounded, outcomes kept
 ├── run_event_log.py         # Expiring Redis log of a run's progress + the catch-up of a reconnecting feed
 ├── run_control.py           # Registry of the runs executing in this process + the operator cancel signal
+├── run_report.py            # GET /runs/{run_id}: what a run did, read from its checkpoint; compares two
+├── step_record.py           # Outcome, duration and code of each step; refused calls; what the run read
 ├── run_cancel.py            # POST /runs/{run_id}/cancel: the decision over checkpoint and registry
 ├── run_control_channel.py   # The bridge's control side: a request to another process, and its answer
 ├── run_stops.py             # POST /run-stops: what must not run, for everybody, a tenant or an agent
@@ -1285,6 +1288,11 @@ if budget.token_pressure() > 0.8:
     context["recent_history"] = memory_manager.get_context(max_tokens=1000)
 ```
 
+With the token cap disabled, the signal is the assembled context measured against the
+context window of the configured model. That is the window its vendor publishes
+(`baselith.core.models.context_windows`); for a model whose window is not known, 200,000
+tokens are assumed. `ORCHESTRATOR_CONTEXT_WINDOW_TOKENS` overrides both.
+
 **Where the budget went: recall vs reasoning.** `context_tokens` records the
 size of the context block assembled for the request — recalled memories plus
 recent history — and `context_share()` reports it as a fraction of the tokens
@@ -1344,6 +1352,9 @@ follows the model that actually **served** the turn, which is not always the one
 the caller asked for: with `LLM_FALLBACK_CHAIN` configured, another provider's
 model may answer, and billing that at the primary's rate moves the budget on
 spend the deployment never made.
+
+Vision calls, generated images and hosted embeddings made during the request are
+charged to the same budget and can stop the run like a text call.
 
 A **self-hosted** model never aborts a request on an unknown price: its id is
 namespaced by provider (`ollama/llama3.2`) and priced at zero. That is a
@@ -1814,7 +1825,7 @@ async def handle(self, query, context):
 
 | Component | Role |
 |-----------|------|
-| `Checkpoint` | JSON-serializable run snapshot (`to_dict`/`from_dict`); `inputs`, `owner`, `lease_expires_at` carry the request inputs and the lease; `resume_attempts` counts the recovery sweep's resumptions since the last completed step |
+| `Checkpoint` | JSON-serializable run snapshot (`to_dict`/`from_dict`); `inputs`, `owner`, `lease_expires_at` carry the request inputs and the lease; `resume_attempts` counts the recovery sweep's resumptions since the last completed step; `traceparent` is the trace of the last attempt, which the next one [links to](observability-module.md#agent-attribution-agent_spanspy) (`null` without telemetry, absent from a state written by an earlier release, which resumes as before) |
 | `CheckpointStore` | Protocol: `save` / `load` / `delete` / `list_resumable`; `save` is compare-and-swap on `version`. Optional: `save_step`, the lease trio `claim` / `renew_lease` / `release_lease`, and the counted claim `claim_resume` / `cancel_resume` |
 | `CheckpointConflictError` / `CheckpointLeaseHeldError` | A stale write was refused / a run is owned by another live executor (`checkpoint_errors`) |
 | `InMemoryCheckpointStore` | In-process store for single-process use and tests (`checkpoint_memory`); copies state in and out; optional `max_entries` retained-run bound (`None` = unbounded, the constructor default) |
@@ -2907,15 +2918,80 @@ property is preserved. `ORCHESTRATOR_CHECKPOINT_HISTORY_LIMIT` (default 200,
 The `api_routers` plugin mounts the operator-facing **`/runs` API** alongside
 `/approvals` (admin Basic Auth):
 
+- `GET /runs` and `GET /runs/{run_id}` — the runs, and what happened in one (see
+  [Explaining a run](#explaining-a-run)). These two do not need the history.
 - `GET /runs/{run_id}/history` — version-ascending snapshot summaries.
 - `GET /runs/{run_id}/history/{version}` — full state at that version.
 - `POST /runs/{run_id}/fork` — `{"version": N, "new_run_id": ...?}` → fork
   the run from that state. The fork answers `status: not_started` and waits:
-  resume it via the orchestrator or `POST /approvals/{run_id}/resume`.
+  resume it via the orchestrator or `POST /approvals/{run_id}/resume`. It keeps
+  where it came from (`forked_from`), and the audit trail who made it (`run.fork`).
 - `GET /runs/{run_id}/events` — SSE stream of the run's structured events,
   attachable at any time (see below).
 - `POST /runs/{run_id}/cancel` — stop a run (see
   [Cancelling a live run](#cancelling-a-live-run)).
+
+### Explaining a run
+
+`GET /runs/{run_id}` says what a run did, how long it took, what it cost and why it
+stopped. It reads the checkpoint, so it works with the default settings and with every
+store. Admin Basic Auth, like the routes above.
+
+```json
+{
+  "run_id": "chat-3fa9c1d2", "tenant_id": "acme", "intent": "support",
+  "status": "failed",
+  "error_code": "provider_unavailable", "error_detail": "APIStatusError (HTTP 503)",
+  "duration_ms": 8120.4,
+  "usage": {"iterations": 3, "tool_calls": 2, "tokens": 5310, "cost_usd": 0.021, "context_tokens": 1800},
+  "steps": [
+    {"tool": "llm_turn", "outcome": "success", "error_code": null, "duration_ms": 2100.0, "recorded": true},
+    {"tool": "send_email", "category": "external_side_effect", "outcome": "refused",
+     "error_code": "approval_denied", "duration_ms": 0.4, "recorded": false}
+  ],
+  "references": {"documents": [{"id": "doc-1", "score": 0.82}]}
+}
+```
+
+(Shortened: a step also has `scope` and `at`, a run also `waiting_for`, `forked_from`,
+`started_at`, `updated_at`, `ended_at`, `calls_dropped`, `resume_attempts` and `version`.)
+
+- **`steps`** are the model turns, tool calls and refused calls, in the order they ended.
+  `recorded: true` marks what a resume replays. A refused call, and one that raised, is
+  listed with `false`: a resume would make it again. The first 200 of those are kept per
+  run, and `calls_dropped` counts the rest.
+- **`outcome`** is `success`, `failure`, `refused` or `unknown` (the answer was lost, so
+  the call may have taken effect), the same words as in the
+  [audit trail](audit-trail.md#tool-invocations-toolinvoke-toolblocked).
+- **`references`** names the `documents`, `memories` and `user_memories` the run was
+  given: ids and scores, at most 50 of each.
+- **No content.** The question, the answer, arguments, results and retrieved texts are not
+  in the report. `error_detail` is the framework's own wording or the type of the error;
+  it is `null` when the recorded text could quote the request.
+- **`duration_ms`** of the run goes from its start to its last write, so it includes the
+  time it waited for an approval.
+
+Every code comes from a closed list:
+
+| Where | `error_code` |
+| --- | --- |
+| The run | `budget_exceeded`, `cancelled`, `checkpoint_conflict`, `input_blocked`, `interrupted_by_shutdown`, `invalid_request`, `provider_unavailable`, `resume_attempts_exhausted`, `resume_unfinished`, `run_failed`, `stale` |
+| A step that did not succeed | `budget_exceeded`, `cancelled`, `outcome_unknown`, `provider_unavailable` (model turns only), `step_failed`, `timeout`, `tool_failed` |
+| A refused call | `approval_denied`, `budget_exceeded`, `cancelled`, `contract_violation`, `delegation_scope`, `destructive_not_allowed`, `hook_denied`, `invalid_arguments`, `not_made`, `plugin_permission`, `rate_limited`, `refused`, `run_policy`, `run_stopped`, `unknown_tool` |
+
+`GET /runs` lists runs in any state, newest first, with `status`, `limit` and `cursor`.
+Both routes read one tenant: the one in `tenant_id`, otherwise the request's own. The run
+of another tenant answers the same `404` as an unknown id. A run recorded by an earlier
+release has `null` for the outcome and duration of its steps.
+
+`baselith runs list | show | compare` gives the same answers
+[on the command line](../api/cli.md#runs). `compare_runs(left, right)`
+(`baselith.core.orchestration.run_report`) says where two runs part: the first step that
+differs, and whether in the tool, the arguments, the outcome or the length. It compares
+questions, arguments and answers and returns none of them.
+
+A report lasts as long as its checkpoint:
+see [retention](privacy.md#runtime-state-retention-retention_days).
 
 ### Structured run-event streaming (astream-events equivalent)
 
@@ -2924,7 +3000,9 @@ event stream tells it what the agent is *doing*. `baselith/core/orchestration/ru
 fans out `AgentEvent`s (`baselith/core/api/events.py`) per `run_id`: `run_started`,
 `user_message` (an agent read [what its user added](#a-message-from-the-user); the
 message id, not the text), `tool_call` / `tool_result` (emitted by `CheckpointManager.run_step`,
-including replays flagged `replayed: true`), `final`, `error`, and `human`
+including replays flagged `replayed: true`; a `tool_result` of a call that ran says how it
+ended, with `outcome`, `duration_ms` and `error_code`. A refused call, a failed one and one
+made outside a step send a `tool_result` too, without `cursor`), `final`, `error`, and `human`
 (durable approval pause). `final` carries the answer after the output guard
 (PII redaction, harmful-content filter, opt-in moderation): `process()` guards
 a handler's answer once, before it writes it to memory, records it in the
@@ -2996,7 +3074,8 @@ or failure of a run that went on is not replayed, because a client stops reading
 at such a frame; its id is still a valid place to resume from, and the outcome
 rebuilt from the checkpoint carries it instead of the `synthetic:` one. The feed
 reads the log again whenever an event arrives and on every quiet interval, so what
-the live channel dropped is recovered in order.
+the live channel dropped is recovered in order. What never reached Redis is not in
+the log: the next event then carries [`missed_events`](#cross-replica-delivery-the-redis-bridge).
 Without the bridge there is no log: the feed starts at the moment of attachment,
 and `GET /runs/{run_id}/history` (cursor-paginated) is the record of what came
 before.
@@ -3010,6 +3089,48 @@ as before; a cancellation of the consuming generator itself still propagates.
 
 Payload safety: tool events carry names/category/cursor, never tool arguments
 or results.
+
+#### Versions of the event format
+
+Every event carries `schema_version` (`EVENT_SCHEMA_VERSION` in
+`baselith/core/api/events.py`, now `1`). An event without it was written by a
+release that predates the field and is read as version 1.
+
+While a deployment rolls, two releases share one Redis, so a replica can receive
+an event of a type it does not know. It passes the event on, live and from the
+log, in its place and under its own `id`. This holds for replicas of this release
+or later: an earlier one drops the event with a warning. The rules:
+
+- **An unknown type never ends a stream**, whatever it is called. The feed stays
+  open until a known outcome arrives or the checkpoint says how the run ended.
+- **Nothing else may be wrong with it.** The other fields are validated as for any
+  event; the type is at most 64 characters (lower-case letters, digits, `_`, `.`,
+  `-`), the `id` at most 128 printable ones without spaces, and the whole event at
+  most 64 KiB. Anything else is refused, logged and counted as `malformed`. A known
+  type is validated as before, whatever its version.
+- **The operator's feed shows it whole; the user's feed shows its envelope**
+  (`type`, `id`, `timestamp`, `schema_version`, `run_id`). A replica cannot tell what
+  a user may read in a payload it does not know, so `content` and the rest of `data`
+  are left out.
+
+Code that subscribes to the stream in process gets a `ForwardedEvent`, a subclass of
+`AgentEvent` whose `type` equals no `EventType`. The [SDKs](../api/sdk.md) give a
+plain `RunEvent`.
+
+| The change | `schema_version` |
+| --- | --- |
+| A new event type that does not end the stream | stays |
+| A new key in `data`, which a reader may ignore | stays |
+| A new optional field next to `data` | stays, but a replica that does not know it drops it from events of a known type: prefer a key in `data` |
+| A field, a key or a type removed or renamed | goes up |
+| A field or a key that changes type, unit or meaning | goes up |
+| A new type that ends or pauses a run, or a type that starts or stops doing so | goes up |
+
+A higher version does not make older readers cope: they still read a known type by
+the rules they know and refuse it when it does not fit. Ship such a change in two
+releases, first one that reads both forms, then one that writes the new one. A
+client that finds a `schema_version` above the one it was written for should rely
+only on `type`, `id` and the fields it checks, and read the run's state for the rest.
 
 #### Cross-replica delivery: the Redis bridge
 
@@ -3026,6 +3147,15 @@ chart and the Compose stacks) starts `RedisRunEventsBridge`
   `publish_run_event` is serialized and published to the Redis channel
   `events:run:<run_id>` by one background task per process, in the order they were
   published and up to 64 per round trip.
+- **Limit** — events wait for a slow or blocked Redis in an outbox of 2048
+  (`baselith/core/orchestration/run_events_outbox.py`). Past that the oldest progress
+  event is dropped, and the run's next event carries `missed_events: <how many>` in
+  its `data`, where the gap is; the log keeps the note, and an outcome rebuilt from
+  the checkpoint has it too. Such events never reached Redis, so `Last-Event-ID`
+  cannot bring them back: `GET /runs/{run_id}/history` has the run's steps. `final`,
+  `error` and `human` are not dropped. If the outbox holds nothing else, the oldest
+  is delivered to this process's followers at once, and followers on other replicas
+  read the outcome from the checkpoint on their next quiet interval.
 - **Log** — just before it is published, the event is appended to the Redis stream
   `run:events:<run_id>` (`baselith/core/orchestration/run_event_log.py`), which is
   what a feed [catches up](#structured-run-event-streaming-astream-events-equivalent)
@@ -3058,7 +3188,15 @@ chart and the Compose stacks) starts `RedisRunEventsBridge`
   replica's subscribers still see it; the listener reconnects with a 2 s
   backoff; and a bridge that fails to start degrades the deployment to
   per-process fan-out with a warning. The log is a convenience with an expiry;
-  the checkpoint trajectory is the durable record.
+  the checkpoint trajectory is the durable record. An event whose publish failed is
+  not marked for followers on other replicas: `missed_events` counts only what the
+  outbox dropped. A Redis that was stalled, not down, may still publish a batch that
+  timed out here, so the same `id` can arrive twice in process; the HTTP feed removes
+  the copy when a log is kept.
+- **Metrics** — `baselith_run_events_bridge_outbox_events`,
+  `baselith_run_events_bridge_dropped_total{reason}` and
+  `baselith_run_events_bridge_connected{direction}`
+  ([Observability](observability-module.md#run-events-bridge-metrics)).
 
 Without the flag (the default outside those deployments), fan-out stays per-process —
 correct for a single replica without workers, and zero Redis traffic.
@@ -4397,7 +4535,8 @@ emails in ten seconds fit a generous per-run cap and are still an incident.
 autonomy categories that touch the world (`destructive` /
 `external_side_effect`), so read-heavy loops pay nothing. A refused call
 raises `ToolRateLimitExceededError` and increments the
-`mas_tool_rate_limited_total{tool_name}` metric.
+`mas_tool_rate_limited_total{tool_name}` metric. The label holds the first 100 tool
+names of a process and `other` for the rest.
 
 Off by default; the config-resolved default limiter engages with:
 

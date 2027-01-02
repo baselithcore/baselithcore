@@ -15,6 +15,9 @@ a sampling decision and a trace viewer all treat the two halves as one trace:
 * the worker wraps execution in :func:`consumer_span`, a ``CONSUMER`` span
   parented on the carrier and annotated with OTel messaging attributes.
 
+:func:`job_log_context` does the same for the log: every line written while the
+job runs names its tenant, the job and its run, with tracing on or off.
+
 Everything here is best-effort. A missing OTel SDK, a broken tracer or a
 malformed carrier degrades to "no span" — never to a failed job.
 """
@@ -25,7 +28,8 @@ from collections.abc import Iterator, MutableMapping
 from contextlib import contextmanager
 from typing import Any
 
-from baselith.core.observability.logging import get_logger
+from baselith.core.context import run_scope
+from baselith.core.observability.logging import get_logger, isolated_context
 
 logger = get_logger(__name__)
 
@@ -173,11 +177,41 @@ def consumer_span(job: Any, queue_name: str) -> Iterator[Any]:
         yield span
 
 
+#: The job whose whole work is one agent run, under an id derived from its own.
+_AGENT_RUN_JOB = "baselith.core.task_queue.jobs.agent_run.run_agent_task"
+
+
+def _job_run_id(job: Any) -> str | None:
+    """The run an agent job executes, or ``None`` for any other job."""
+    if getattr(job, "func_name", None) != _AGENT_RUN_JOB:
+        return None
+    from baselith.core.task_queue.jobs.agent_run import agent_job_run_id
+
+    return agent_job_run_id(str(job.id))
+
+
+@contextmanager
+def job_log_context(job: Any, tenant_id: str) -> Iterator[None]:
+    """Name the tenant, the job and its run on every line logged in the block.
+
+    Plugins' and libraries' loggers included. Nothing of it, nor of what the job
+    adds to the log context itself, is left for the next job of this process.
+
+    Args:
+        job: The RQ job about to run.
+        tenant_id: The tenant it runs as.
+    """
+    fields = {"tenant_id": tenant_id, "job_id": str(getattr(job, "id", ""))}
+    with isolated_context(**fields), run_scope(_job_run_id(job)):
+        yield
+
+
 __all__ = [
     "INSTRUMENTATION_NAME",
     "TRACE_CARRIER_KEYS",
     "consumer_span",
     "extract_trace_context",
     "inject_trace_context",
+    "job_log_context",
     "job_span_attributes",
 ]

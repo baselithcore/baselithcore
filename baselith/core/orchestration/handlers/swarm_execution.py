@@ -166,7 +166,9 @@ class SubtaskExecutionMixin:
         try:
             # The agent span records this sub-agent under the flow handler that
             # spawned it, the one place a real agent-to-agent edge is observable.
-            with agent_span(agent.name, kind="swarm"):
+            # A model names the agents it makes up, so their spans share one name.
+            label = "dynamic" if str(assigned).startswith("dynamic_") else None
+            with agent_span(agent.name, kind="swarm", label=label):
                 result = await self._execute_with_agent(task_def, agent, context)
         except Exception as exc:
             finish(success=False, result=str(exc))

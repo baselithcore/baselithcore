@@ -3,7 +3,10 @@
 apiVersion: 1
 
 datasources:
+  # The dashboards name their datasource by this uid; without it Grafana makes one
+  # up and every panel reports a datasource that does not exist.
   - name: Prometheus
+    uid: prometheus
     type: prometheus
     access: proxy
     url: http://prometheus:9090

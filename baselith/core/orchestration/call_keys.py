@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Any
 
 __all__ = [
@@ -49,6 +50,8 @@ __all__ = [
     "call_step_key",
     "canonical_arguments",
     "derive_call_key",
+    "is_tool_step",
+    "split_scoped_name",
     "step_key",
 ]
 
@@ -56,6 +59,33 @@ __all__ = [
 #: digest from the positional scheme it replaced, so a new key can never equal
 #: a legacy one by construction, and names the scheme in checkpoint step keys.
 KEY_SCHEME_VERSION = "v2"
+
+#: The path of a checkpoint scope in front of a step's name: one or more
+#: ``<unit>:<identity hash>[:<occurrence>]/`` (``checkpoint_scope``).
+_SCOPE_PATH = re.compile(r"(?:[^/]+:[0-9a-f]{12}(?::\d+)?/)+")
+
+
+def split_scoped_name(name: str) -> tuple[str, str]:
+    """``(scope, name)`` of a recorded step; ``("", name)`` outside a scope.
+
+    The scope hashes what the unit works on, a user's question included. It
+    belongs in the key and never in a name that is counted or grouped by.
+    """
+    match = _SCOPE_PATH.match(name)
+    if match is None:
+        return "", name
+    return match.group()[:-1], name[match.end() :]
+
+
+def is_tool_step(category: str) -> bool:
+    """Whether a step recorded under ``category`` is a tool call.
+
+    A tool is what the autonomy policy has a category for; a model turn, a thought
+    or a crew task is recorded under a category of its own.
+    """
+    from baselith.core.orchestration.autonomy import ALL_CATEGORIES
+
+    return category == "tool" or category in ALL_CATEGORIES
 
 
 def canonical_arguments(args: Any) -> str:

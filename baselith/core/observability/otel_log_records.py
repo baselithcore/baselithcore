@@ -23,7 +23,10 @@ import copy
 import logging
 from typing import Any, Final
 
-from baselith.core.observability.logging._processors import CORRELATION_ATTRS
+from baselith.core.observability.logging._processors import (
+    CORRELATION_ATTRS,
+    LOG_CONTEXT_ATTR,
+)
 
 #: Event-dict keys that the data model carries elsewhere (body, severity,
 #: timestamp, scope name, trace context), so they are not attributes.
@@ -86,6 +89,10 @@ def to_otel_shape(record: logging.LogRecord) -> logging.LogRecord:
     """A copy of ``record`` shaped for the OTel log data model (see module doc)."""
     clone = copy.copy(record)
     fields = vars(clone)
+    if not isinstance(record.msg, dict):
+        # A foreign line has no event dict: the context it was made in is here.
+        for key, value in (fields.get(LOG_CONTEXT_ATTR) or {}).items():
+            fields.setdefault(key, _coerce(value))
     for name in _PLUMBING_ATTRS:
         fields.pop(name, None)
     if fields.get("request_id") == "-":  # the setup module's "no request" filler

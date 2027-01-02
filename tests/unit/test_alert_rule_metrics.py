@@ -3,157 +3,39 @@
 An alert on a series nothing produces never fires, and nothing says so: in
 PromQL an absent series is an empty vector, which compares as "not firing".
 Two shipped Helm alerts (LLM error ratio, LLM served by fallback) divided by
-``mas_llm_requests_total`` — registered, incremented nowhere — for exactly
-that reason. ``promtool`` is not part of the toolchain and could not catch it
-anyway, so this is a static gate over the rendered chart and the compose rule
-files: each metric name in an ``expr`` must map to a collector registered
-under ``baselith/`` whose constant is ``.inc``/``.observe``/``.set``/``.labels``
-called somewhere. Series from kube-state-metrics, the kubelet and the client
-library's process collector are the only exemption.
+``mas_llm_requests_total`` (registered, incremented nowhere) for exactly that
+reason. ``scripts/check_metric_names.py`` is the gate, over the rule files, the
+chart template and the dashboards as they are written; these tests run the same
+comparison on the *rendered* chart, and pin what the LLM alerts divide by.
 """
 
 from __future__ import annotations
 
-import ast
-import re
 from functools import cache
 from pathlib import Path
 
 import pytest
 import yaml
 
+from scripts.check_metric_names import (
+    EXTERNAL_PREFIXES,
+    PROMETHEUS_SERIES,
+    Metric,
+    is_emitted,
+    metric_names,
+    read_sources,
+    registered_metrics,
+)
 from tests.unit.helm import REPO_ROOT, documents, render
 
-BASELITH = REPO_ROOT / "baselith"
 COMPOSE_RULE_FILES = sorted((REPO_ROOT / "deploy" / "prometheus").glob("*.yml"))
 
-#: Series produced outside this codebase: kube-state-metrics, the kubelet, and
-#: prometheus_client's default process collector. The last one is only on the
-#: default registry: a multi-worker deployment (PROMETHEUS_MULTIPROC_DIR) serves
-#: the multiprocess registry, which has no ``process_*`` series, so the compose
-#: CPU/memory alerts are silent there — a known gap, not one this gate judges.
-EXTERNAL_PREFIXES = ("kube_", "kubelet_", "process_")
-#: Series Prometheus synthesises itself for every scrape target.
-PROMETHEUS_SERIES = {"up", "scrape_duration_seconds", "scrape_samples_scraped"}
-_COLLECTOR_KINDS = {"Counter", "Gauge", "Histogram", "Summary"}
-_PROMQL_WORDS = {
-    "and",
-    "or",
-    "unless",
-    "bool",
-    "offset",
-    "by",
-    "without",
-    "on",
-    "ignoring",
-    "group_left",
-    "group_right",
-    "inf",
-    "nan",
-}
-_MODIFIER = re.compile(
-    r"\b(?:by|without|on|ignoring|group_left|group_right)\s*\([^)]*\)"
-)
-_IDENT = re.compile(r"(?<![A-Za-z0-9_.:])[A-Za-z_:][A-Za-z0-9_:]*")
-
-
-def metric_names(expr: str) -> set[str]:
-    """The metric names a PromQL expression selects."""
-    expr = re.sub(r'"(?:[^"\\]|\\.)*"', '""', expr)
-    expr = re.sub(r"\{[^}]*\}", " ", expr)  # label matchers
-    expr = re.sub(r"\[[^\]]*\]", " ", expr)  # range selectors
-    expr = _MODIFIER.sub(" ", expr)  # grouping label lists
-    names: set[str] = set()
-    for match in _IDENT.finditer(expr):
-        token = match.group(0)
-        if expr[match.end() :].lstrip().startswith("("):
-            continue  # a function call
-        if token.lower() not in _PROMQL_WORDS:
-            names.add(token)
-    return names
-
-
-def _collector_call(node: ast.AST) -> tuple[str, str] | None:
-    """(kind, metric name) of the collector a module-level value builds."""
-    for sub in ast.walk(node):
-        if not isinstance(sub, ast.Call) or not sub.args:
-            continue
-        func = sub.func
-        kind = func.id if isinstance(func, ast.Name) else getattr(func, "attr", "")
-        first = sub.args[0]
-        if (
-            kind in _COLLECTOR_KINDS
-            and isinstance(first, ast.Constant)
-            and isinstance(first.value, str)
-        ):
-            return kind, first.value
-    return None
-
-
-def _exposed(kind: str, name: str) -> set[str]:
-    """The series names prometheus_client exposes for one collector."""
-    if kind == "Counter":
-        return {name.removesuffix("_total") + "_total"}
-    if kind in {"Histogram", "Summary"}:
-        suffixes = ("_count", "_sum") + (("_bucket",) if kind == "Histogram" else ())
-        return {name + suffix for suffix in suffixes}
-    return {name}
+_sources = cache(read_sources)
 
 
 @cache
-def _sources() -> dict[Path, str]:
-    return {
-        path: path.read_text(encoding="utf-8")
-        for path in BASELITH.rglob("*.py")
-        if "__pycache__" not in path.parts
-    }
-
-
-def _module_level(body: list[ast.stmt]) -> list[ast.stmt]:
-    """Statements that run at import, including those inside ``try``/``if``.
-
-    A collector guarded by ``try: from prometheus_client import Counter`` is
-    still a module-level singleton; function and class bodies are not.
-    """
-    out: list[ast.stmt] = []
-    for node in body:
-        out.append(node)
-        if isinstance(node, ast.Try):
-            for block in (node.body, node.orelse, node.finalbody):
-                out.extend(_module_level(block))
-            for handler in node.handlers:
-                out.extend(_module_level(handler.body))
-        elif isinstance(node, ast.If):
-            out.extend(_module_level(node.body))
-            out.extend(_module_level(node.orelse))
-    return out
-
-
-@cache
-def registered_series() -> dict[str, str]:
-    """Exposed series name -> the constant its collector is bound to."""
-    series: dict[str, str] = {}
-    for source in _sources().values():
-        if not any(kind + "(" in source for kind in _COLLECTOR_KINDS):
-            continue
-        for node in _module_level(ast.parse(source).body):
-            if not isinstance(node, ast.Assign | ast.AnnAssign) or node.value is None:
-                continue
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            names = [t.id for t in targets if isinstance(t, ast.Name)]
-            found = _collector_call(node.value)
-            if found and names:
-                for exposed in _exposed(*found):
-                    series[exposed] = names[0]
-    return series
-
-
-def is_emitted(constant: str) -> bool:
-    """Whether any module records a value through ``constant``."""
-    call = re.compile(
-        rf"\b{re.escape(constant)}\s*\.\s*(?:labels|inc|dec|set|observe)\s*\("
-    )
-    return any(call.search(source) for source in _sources().values())
+def _registered() -> dict[str, Metric]:
+    return registered_metrics(_sources())
 
 
 def _helm_exprs() -> dict[str, str]:
@@ -187,7 +69,7 @@ def _compose_exprs(path: Path) -> dict[str, str]:
 
 
 def _dead_references(exprs: dict[str, str]) -> list[str]:
-    registered = registered_series()
+    registered = _registered()
     recorded = {name for name in exprs if ":" in name}  # recording-rule outputs
     problems = []
     for rule, expr in exprs.items():
@@ -198,11 +80,11 @@ def _dead_references(exprs: dict[str, str]) -> list[str]:
                 or name in recorded
             ):
                 continue
-            constant = registered.get(name)
-            if constant is None:
+            metric = registered.get(name)
+            if metric is None:
                 problems.append(f"{rule}: {name} is registered nowhere under baselith/")
-            elif not is_emitted(constant):
-                problems.append(f"{rule}: {name} ({constant}) is never emitted")
+            elif not is_emitted(metric, _sources()):
+                problems.append(f"{rule}: {name} ({metric.binding}) is never emitted")
     return problems
 
 
@@ -254,16 +136,17 @@ class TestTheGateItself:
 
     def test_a_registered_but_never_emitted_metric_is_reported(self) -> None:
         # The audited case: registered in a deprecation table, never emitted.
-        assert "mas_llm_requests_total" not in registered_series()
+        assert "mas_llm_requests_total" not in _registered()
         assert _dead_references({"Old": "rate(mas_llm_requests_total[5m])"})
 
     def test_the_series_the_shipped_alerts_need_resolve(self) -> None:
-        registered = registered_series()
-        assert registered["mas_llm_errors_total"] == "LLM_ERRORS_TOTAL"
+        registered = _registered()
+        assert registered["mas_llm_errors_total"].binding == "LLM_ERRORS_TOTAL"
         assert (
-            registered["gen_ai_client_operation_duration_seconds_count"]
+            registered["gen_ai_client_operation_duration_seconds_count"].binding
             == "GEN_AI_OPERATION_DURATION"
         )
-        assert registered["security_events_total"] == "SECURITY_EVENTS"
-        assert is_emitted("LLM_ERRORS_TOTAL")
-        assert not is_emitted("NO_SUCH_COLLECTOR")
+        assert registered["security_events_total"].binding == "SECURITY_EVENTS"
+        assert is_emitted(registered["mas_llm_errors_total"], _sources())
+        unused = Metric("x", "Gauge", Path("x.py"), "NO_SUCH_COLLECTOR")
+        assert not is_emitted(unused, _sources())

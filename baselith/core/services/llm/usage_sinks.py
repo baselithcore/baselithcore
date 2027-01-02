@@ -77,6 +77,11 @@ class UsageReport:
     requests: int = 1
     tenant_id: str | None = None
 
+    @property
+    def response_model(self) -> str | None:
+        """The model the provider says answered; ``None`` when it does not say."""
+        return self.usage.response_model
+
 
 UsageSink = Callable[[UsageReport], "Awaitable[None] | None"]
 _usage_sinks: list[UsageSink] = []

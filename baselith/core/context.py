@@ -289,6 +289,35 @@ def reset_plugin_context(token: contextvars.Token) -> None:
     _plugin_context.reset(token)
 
 
+# The run being executed: spans and log lines read it.
+_run_context: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "run_id", default=None
+)
+
+
+def get_current_run_id() -> str | None:
+    """The id of the run being executed, or ``None`` outside one."""
+    return _run_context.get()
+
+
+def name_run(run_id: str | None) -> None:
+    """Set the run id of the enclosing :func:`run_scope`, for an id drawn inside it."""
+    if run_id:
+        _run_context.set(run_id)
+
+
+@contextlib.contextmanager
+def run_scope(run_id: str | None = None) -> Iterator[None]:
+    """Name the run executed inside the block; ``None`` leaves it to :func:`name_run`."""
+    token = _run_context.set(run_id or _run_context.get())
+    try:
+        yield
+    finally:
+        # A stream may be closed from another context: the binding died with it.
+        with contextlib.suppress(ValueError):
+            _run_context.reset(token)
+
+
 @contextlib.contextmanager
 def plugin_scope(plugin_name: str | None) -> Iterator[None]:
     """Bind ``plugin_name`` for a block; ``None`` or empty leaves what is bound.

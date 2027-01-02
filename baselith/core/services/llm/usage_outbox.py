@@ -85,6 +85,8 @@ class OutboxRecord:
     tenant_id: str | None = None
     user_id: str | None = None
     plugin: str | None = None
+    response_model: str | None = None
+    embedding: bool = False
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), separators=(",", ":"))
@@ -126,6 +128,8 @@ class OutboxRecord:
             tenant_id=text("tenant_id"),
             user_id=text("user_id"),
             plugin=text("plugin"),
+            response_model=text("response_model"),
+            embedding=data.get("embedding") is True,
         )
 
     def to_report(self) -> UsageReport:
@@ -137,6 +141,8 @@ class OutboxRecord:
                 cache_read_tokens=self.cache_read_tokens,
                 cache_write_tokens=self.cache_write_tokens,
                 estimated=self.estimated,
+                response_model=self.response_model,
+                embedding=self.embedding,
             ),
             batch=self.batch,
             requests=self.requests,
@@ -164,6 +170,8 @@ def _record(report: UsageReport) -> OutboxRecord:
         tenant_id=report.tenant_id,
         user_id=get_current_user_id() or None,
         plugin=get_current_plugin() or None,
+        response_model=usage.response_model,
+        embedding=usage.embedding,
     )
 
 

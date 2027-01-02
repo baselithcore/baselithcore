@@ -193,18 +193,27 @@ WHERE run_id = %s AND owner = %s
 # newest fifty (5,000 runs of 63 kB: 165,182 buffers, against 1,705 this way).
 _RUN_LIST_SELECT = (
     "SELECT data - 'steps' - 'trajectory' - 'plugin_data' - 'answer' "
-    "- 'inputs' AS data, "
+    "- 'inputs' - 'notes' AS data, "
+    "EXTRACT(EPOCH FROM updated_at)::float8 AS listed_at, "
     "CASE WHEN jsonb_typeof(data->'trajectory') = 'array' "
     "THEN jsonb_array_length(data->'trajectory') ELSE 0 END AS trajectory_length "
     "FROM ("
 )
-_RUN_LIST_PAGE = "SELECT data, updated_at FROM agent_checkpoints"
+_RUN_LIST_PAGE = "SELECT data, updated_at, run_id FROM agent_checkpoints"
+_RUN_LIST_ORDER = " ORDER BY updated_at DESC, run_id DESC"
 
 
 def _run_list_query(
-    tenant_id: str | None, status: str | None, limit: int
+    tenant_id: str | None,
+    status: str | None,
+    limit: int,
+    before: tuple[float, str] | None = None,
 ) -> tuple[str, list[Any]]:
-    """Build the run-listing statement with only the filters actually given."""
+    """Build the run-listing statement with only the filters actually given.
+
+    The keyset is on the column, the order's own clock, and not on the stamp in
+    the document: the two are written by different machines.
+    """
     where: list[str] = []
     params: list[Any] = []
     if tenant_id is not None:
@@ -213,12 +222,15 @@ def _run_list_query(
     if status is not None:
         where.append("status = %s")
         params.append(status)
+    if before is not None:
+        where.append("(updated_at, run_id) < (to_timestamp(%s), %s)")
+        params.extend(before)
     page = _RUN_LIST_PAGE
     if where:
         page += " WHERE " + " AND ".join(where)
     params.append(limit)
-    page += " ORDER BY updated_at DESC LIMIT %s"
-    return _RUN_LIST_SELECT + page + ") AS page ORDER BY updated_at DESC", params
+    page += _RUN_LIST_ORDER + " LIMIT %s"
+    return _RUN_LIST_SELECT + page + ") AS page" + _RUN_LIST_ORDER, params
 
 
 # The runs crash recovery and the approvals surface look for. The predicate is

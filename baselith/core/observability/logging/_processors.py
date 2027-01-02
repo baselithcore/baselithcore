@@ -38,6 +38,7 @@ The fix is to capture the context where it exists, when the record is made:
 from __future__ import annotations
 
 import logging
+import sys
 from collections.abc import MutableMapping
 from typing import Any, Final
 
@@ -78,14 +79,27 @@ def current_trace_context() -> tuple[str, str, bool] | None:
         return None
 
 
+def bound_run_id() -> str | None:
+    """The run being executed, if there is one.
+
+    Read only from a module already loaded: no run is bound before it is, and
+    importing it here would load the configuration from inside a log call.
+    """
+    context = sys.modules.get("baselith.core.context")
+    read = getattr(context, "get_current_run_id", None)
+    return read() if read is not None else None
+
+
 def _structlog_context() -> dict[str, Any] | None:
+    run_id = bound_run_id()
+    own = {"run_id": run_id} if run_id else {}
     try:
         from structlog.contextvars import get_contextvars
 
-        ctx = get_contextvars()
+        ctx = {**own, **get_contextvars()}
     except Exception:  # silent-ok: structlog is optional; logging here recurses
-        return None
-    return dict(ctx) if ctx else None
+        return own or None
+    return ctx or None
 
 
 def install_correlation_record_factory() -> None:
@@ -191,6 +205,16 @@ def add_otel_context(
     if ctx is not None:
         event_dict["trace_id"], event_dict["span_id"], sampled = ctx
         event_dict["trace_flags"] = "01" if sampled else "00"
+    return event_dict
+
+
+def add_run_id(
+    _logger: Any, _method: str, event_dict: MutableMapping[str, Any]
+) -> MutableMapping[str, Any]:
+    """structlog processor: name the run a line was written in, if there is one."""
+    run_id = bound_run_id()
+    if run_id:
+        event_dict.setdefault("run_id", run_id)
     return event_dict
 
 

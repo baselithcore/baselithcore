@@ -195,13 +195,16 @@ def test_run_error_event_is_yielded_not_raised():
 def test_run_events_are_typed_by_their_name():
     raw = [
         'data: {"type": "tool_call", "data": {"tool_name": "search", "cursor": 2}}\n\n',
-        'data: {"type": "tool_result", "data": {"replayed": true}}\n\n',
+        'data: {"type": "tool_result", "data": {"replayed": true, '
+        '"outcome": "failure", "duration_ms": 1.5, "error_code": "timeout"}}\n\n',
         'data: {"type": "final", "data": {"response": "done", "intent": "qa"}}\n\n',
     ]
     call, result, final = _iter_run_events(iter(raw))
     assert isinstance(call, ToolCallEvent)
     assert (call.tool_name, call.cursor, call.category) == ("search", 2, None)
     assert isinstance(result, ToolResultEvent) and result.replayed is True
+    assert (result.outcome, result.duration_ms) == ("failure", 1.5)
+    assert result.error_code == "timeout"
     # What ``case RunFinalEvent(response="done")`` checks; the statement itself is
     # a syntax error on 3.9, which these tests also run on.
     assert isinstance(final, RunFinalEvent) and final.response == "done"
@@ -211,6 +214,24 @@ def test_an_unknown_run_event_stays_a_plain_event():
     [event] = _iter_run_events(iter(['event: brand_new\ndata: {"data": {"x": 1}}\n\n']))
     assert type(event) is RunEvent
     assert event.type == "brand_new" and event.data == {"x": 1}
+
+
+def test_a_run_event_reads_with_and_without_the_newer_fields():
+    raw = [
+        'data: {"type": "tool_call", "schema_version": 2, '
+        '"data": {"missed_events": 3}}\n\n',
+        'data: {"type": "brand_new", "schema_version": 2}\n\n',
+        'data: {"type": "final", "data": {}}\n\n',
+    ]
+    seen = [
+        (e.type, e.schema_version, e.missed_events, e.is_terminal)
+        for e in _iter_run_events(iter(raw))
+    ]
+    assert seen == [
+        ("tool_call", 2, 3, False),
+        ("brand_new", 2, 0, False),
+        ("final", 1, 0, True),
+    ]
 
 
 def test_stream_run_events_http_error():

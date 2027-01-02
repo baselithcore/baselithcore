@@ -35,7 +35,7 @@ from baselith.core.services.llm.stop_reasons import (
     TRUNCATION_STOP_REASONS,
     raise_for_refusal,
 )
-from baselith.core.services.llm.usage import Usage
+from baselith.core.services.llm.usage import Usage, reported_model
 
 logger = get_logger(__name__)
 
@@ -76,8 +76,9 @@ async def stream_text(
         prompt: The prompt, for the running token estimate.
         model: Model id, for log lines and the carrier.
         allow_refusal: Return a refusal as an empty result instead of raising.
-        record_usage: Callable taking a :class:`Usage`, called once with the
-            metered record from the final event.
+        record_usage: Callable taking a :class:`Usage`, called with the model
+            as soon as the stream names it and with the metered record from the
+            final event.
 
     Yields:
         ``(text_chunk, tokens_so_far)``; the last item, ``("", total)``, carries
@@ -100,6 +101,10 @@ async def stream_text(
                 if chunk:
                     tokens += estimate_tokens(chunk)
                     yield chunk, tokens
+            elif kind == "response.created":
+                named = reported_model(getattr(event, "response", None))
+                if named:
+                    record_usage(Usage(response_model=named))
             elif kind in _FINAL_EVENTS:
                 final = getattr(event, "response", None)
             elif kind == "response.failed":

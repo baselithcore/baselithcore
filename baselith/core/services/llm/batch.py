@@ -42,7 +42,7 @@ from baselith.core.services.llm._telemetry import (
 )
 from baselith.core.services.llm.model_capabilities import default_max_tokens
 from baselith.core.services.llm.rate_limit import acquire_llm_call_slot
-from baselith.core.services.llm.usage import Usage
+from baselith.core.services.llm.usage import Usage, reported_model
 
 if TYPE_CHECKING:
     from baselith.core.services.llm.service import LLMService
@@ -154,7 +154,9 @@ async def _anthropic_batch(
                 custom_id=result.custom_id,
                 text=text,
                 succeeded=True,
-                usage=Usage.from_anthropic(getattr(message, "usage", None)),
+                usage=Usage.from_anthropic(
+                    getattr(message, "usage", None), model=reported_model(message)
+                ),
             )
         else:
             completions[result.custom_id] = BatchCompletion(

@@ -315,7 +315,9 @@ TELEMETRY_ENABLED=true
 TELEMETRY_OTEL_ENDPOINT=http://localhost:4317
 ```
 
-Access the Jaeger UI at `http://localhost:16686`.
+Access the Jaeger UI at `http://localhost:16686`. Prometheus scrapes the API only
+once `METRICS_PASSWORD` is set: see
+[Deployment › Prometheus Metrics](../advanced/deployment.md#prometheus-metrics).
 
 !!! note "gRPC, not HTTP"
     The exporter speaks OTLP over gRPC, so `TELEMETRY_OTEL_ENDPOINT` must target port `4317` (the default), not the `4318` HTTP port. If you run Jaeger by hand instead of the compose file, publish that port: `docker run -d -e COLLECTOR_OTLP_ENABLED=true -p 16686:16686 -p 4317:4317 jaegertracing/all-in-one`.

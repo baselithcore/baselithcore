@@ -70,7 +70,7 @@ from baselith.core.services.llm.tool_calling import (
     ToolCall,
     ToolChoice,
 )
-from baselith.core.services.llm.usage import Usage
+from baselith.core.services.llm.usage import Usage, publish_usage
 
 logger = get_logger(__name__)
 
@@ -295,15 +295,8 @@ class GeminiProvider:
 
     @staticmethod
     def _record_usage(kwargs: dict[str, Any], usage: Usage) -> None:
-        """Publish the metered usage to a caller-supplied sink, when there is one.
-
-        The ``(text, total_tokens)`` return type cannot carry the
-        input/output/cache split, and re-deriving it from a tokenizer estimate
-        drops thinking tokens and bills cache reads at the full input rate.
-        """
-        sink = kwargs.get("usage_sink")
-        if isinstance(sink, list) and not usage.is_empty:
-            sink.append(usage)
+        """Publish the call's usage to the caller's sink, when there is one."""
+        publish_usage(kwargs, usage)
 
     def _config(
         self,
@@ -467,7 +460,7 @@ class GeminiProvider:
                     # Every chunk carries the cumulative metadata so far; the
                     # last one is the billed figure.
                     chunk_usage = usage_from_gemini(chunk)
-                    if not chunk_usage.is_empty:
+                    if metered.is_empty or not chunk_usage.is_empty:
                         metered = chunk_usage
                         total = chunk_usage.total
                     if text:

@@ -1,11 +1,10 @@
-"""The HTTP alert rules: the chart and the compose files agree, and they alert.
+"""The HTTP and chat alert rules: the chart and the compose files agree, and alert.
 
-The same two ratios are written twice, in ``deploy/prometheus/`` for the compose
+The same ratios are written twice, in ``deploy/prometheus/`` for the compose
 stack and in the Helm chart. A fix made to one copy only leaves the other paging
 on healthy traffic, so the expressions are compared once their namespace, route
 and window are taken out. What the rules do on real traffic is the business of
-``deploy/prometheus/tests/http-rules.test.yml``, run here when ``promtool`` is
-installed.
+``deploy/prometheus/tests/*.test.yml``, run here when ``promtool`` is installed.
 """
 
 from __future__ import annotations
@@ -68,6 +67,10 @@ def _ratio(expr: str) -> str:
             "BaselithcoreHttpLatencyHigh",
             [f"slo:http_latency_slow_ratio:rate{w}" for w in ("5m", "1h")],
         ),
+        (
+            "BaselithcoreChatFailureRatio",
+            [f"slo:chat_failure_ratio:rate{w}" for w in ("5m", "1h")],
+        ),
     ],
 )
 def test_the_chart_and_the_slo_rules_measure_the_same_ratio(
@@ -83,10 +86,35 @@ def test_both_error_alerts_share_one_threshold() -> None:
     assert f"> {chart}" in _plain()["HighErrorRate"]["expr"]
 
 
-def test_the_chart_http_alerts_outlast_their_window() -> None:
+def test_both_chat_alerts_share_one_threshold_and_count_the_same_failures() -> None:
+    thresholds = load_yaml(DEFAULT_VALUES)["prometheusRule"]["thresholds"]
+    plain = _plain()["ChatFailureRatioHigh"]["expr"]
+    assert set(re.findall(r"rate\w+ > ([\d.]+)", plain)) == {
+        str(thresholds["chatFailureRatio"])
+    }
+    (counted,) = set(re.findall(r'reason!~"([^"]+)"', plain))
+    assert f'reason!~"{counted}"' in _chart()["BaselithcoreChatFailureRatio"]["expr"]
+
+
+def test_the_reasons_a_chat_alert_leaves_out_are_ones_the_code_writes() -> None:
+    from baselith.core.orchestration.run_failure import (
+        BUDGET_EXCEEDED,
+        REQUEST_REFUSALS,
+    )
+
+    expr = _plain()["slo:chat_failure_ratio:rate5m"]["expr"]
+    (left_out,) = re.findall(r'reason!~"([^"]+)"', expr)
+    assert set(left_out.split("|")) == REQUEST_REFUSALS | {BUDGET_EXCEEDED, "conflict"}
+
+
+def test_the_chart_ratio_alerts_outlast_their_window() -> None:
     """What keeps one failed or slow request on a quiet deployment from firing."""
     chart = _chart()
-    for alert in ("BaselithcoreHttpErrorRatio", "BaselithcoreHttpLatencyHigh"):
+    for alert in (
+        "BaselithcoreHttpErrorRatio",
+        "BaselithcoreHttpLatencyHigh",
+        "BaselithcoreChatFailureRatio",
+    ):
         (window,) = set(re.findall(r"\[(\d+)m\]", chart[alert]["expr"]))
         assert int(chart[alert]["for"].removesuffix("m")) > int(window), alert
 
@@ -97,7 +125,10 @@ def test_the_memory_alert_measures_against_the_compose_limit() -> None:
     assert "/ (4 * 1024 * 1024 * 1024)" in _plain()["HighMemoryUsage"]["expr"]
 
 
-def test_the_rules_on_traffic(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "name", sorted(path.name for path in (RULES / "tests").glob("*.test.yml"))
+)
+def test_the_rules_on_traffic(name: str, tmp_path: Path) -> None:
     promtool = shutil.which("promtool")
     if promtool is None:
         pytest.skip("promtool binary not available")
@@ -107,7 +138,7 @@ def test_the_rules_on_traffic(tmp_path: Path) -> None:
         yaml.safe_dump(_chart_spec()), encoding="utf-8"
     )
     result = subprocess.run(
-        [promtool, "test", "rules", str(rules / "tests" / "http-rules.test.yml")],
+        [promtool, "test", "rules", str(rules / "tests" / name)],
         capture_output=True,
         text=True,
         timeout=120,

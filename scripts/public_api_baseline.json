@@ -301,6 +301,7 @@
       "plugin_updater",
       "queue",
       "run",
+      "runs",
       "shell",
       "test",
       "vectorstore",

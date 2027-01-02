@@ -16,6 +16,7 @@ from typing import Any, Protocol
 from uuid import uuid4
 
 from baselith.core.observability._audit_attribution import attributed as _attributed
+from baselith.core.observability._audit_attribution import correlated as _correlated
 from baselith.core.observability._audit_event_type import AuditEventType
 from baselith.core.observability.logging import get_logger
 
@@ -205,7 +206,7 @@ class AuditLogger:
             session_id=session_id,
             resource=resource,
             action=action,
-            details=details,
+            details=_correlated(details),
             success=success,
             ip_address=ip_address,
             tenant_id=tenant_id,
@@ -344,7 +345,7 @@ def audit_emit(
         session_id=session_id,
         resource=resource,
         action=action,
-        details=details,
+        details=_correlated(details),
         success=success,
         ip_address=ip_address,
         tenant_id=tenant_id,

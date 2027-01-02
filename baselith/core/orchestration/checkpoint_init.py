@@ -11,6 +11,7 @@ import time
 import uuid
 from typing import Any, cast
 
+from baselith.core.observability.agent_spans import current_traceparent
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.checkpoint import (
     STATUS_NOT_STARTED,
@@ -136,6 +137,7 @@ async def init_checkpoint(
         query=query,
         intent=intent,
         inputs=inputs,
+        traceparent=current_traceparent(),
         owner=owner,
         lease_expires_at=time.time() + lease_seconds if owner else None,
     )

@@ -66,6 +66,7 @@ from baselith.core.services.llm.tool_calling import (
     ResponseFormat,
     ToolChoice,
 )
+from baselith.core.services.llm.usage import publish_model
 
 __all__ = ["VLLM_NO_KEY", "VLLMProvider", "normalize_vllm_base_url"]
 
@@ -416,6 +417,7 @@ class VLLMProvider(VLLMRoutingMixin, OpenAIProvider):
                         if text:
                             tokens += estimate_tokens(text)
                             yield text, tokens
+                    publish_model(kwargs, chunk)
                     metered, total = extract_usage(chunk)
                     if total > 0:  # only the terminal chunk carries a count
                         billed = total

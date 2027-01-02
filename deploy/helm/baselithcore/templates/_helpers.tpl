@@ -596,3 +596,13 @@ numbers are stringified, which is what rclone expects from the environment.
   value: {{ $value | toString | quote }}
 {{- end }}
 {{- end -}}
+
+{{/*
+Whether the worker serves /metrics: "true" or nothing. Only where something was told
+to scrape this release, so a port is never open for nobody.
+*/}}
+{{- define "baselithcore.workerMetrics" -}}
+{{- if and .Values.worker.enabled .Values.worker.metrics.enabled .Values.serviceMonitor.enabled -}}
+true
+{{- end -}}
+{{- end -}}

@@ -315,6 +315,10 @@ services:
       - LOG_JSON=true
       # As on `api`: without it a run in this process cannot be cancelled.
       - BASELITH_RUN_EVENTS_BRIDGE=${BASELITH_RUN_EVENTS_BRIDGE-redis}
+      # What the jobs count, for Prometheus alone: the port is not published, and it
+      # asks for METRICS_PASSWORD. See the baselith-worker job in prometheus.yml.
+      - TASK_QUEUE_METRICS_PORT=9091
+      - PROMETHEUS_MULTIPROC_DIR=/tmp/prometheus
       # The public URL (https://host, no trailing slash). In production the
       # api refuses to start with AUTH_REQUIRED=true and no JWT issuer/audience
       # (startup_checks: UnboundJWTConfigError); both are derived from this
@@ -532,6 +536,9 @@ services:
       - ./deploy/prometheus/alert-rules.yml:/etc/prometheus/alert-rules.yml:ro
       - ./deploy/prometheus/slo-rules.yml:/etc/prometheus/slo-rules.yml:ro
       - prometheus_data:/prometheus
+    configs:
+      - source: metrics_password
+        target: /etc/prometheus/secrets/metrics_password
     networks:
       - app_net
     command:
@@ -547,6 +554,12 @@ services:
           pids: 256
     restart: unless-stopped
     logging: *logging
+
+# The password Prometheus scrapes /metrics with (see prometheus.yml). Empty when
+# METRICS_PASSWORD is not set here: the stack starts, the target stays down.
+configs:
+  metrics_password:
+    content: ${METRICS_PASSWORD:-}
 
 volumes:
   falkordb_state:

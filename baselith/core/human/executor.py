@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import contextvars
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Final
@@ -74,7 +75,9 @@ async def run_hitl_callback[T](fn: Callable[[], T]) -> T:
     """Run a blocking HITL callback on the dedicated pool.
 
     Drop-in replacement for ``asyncio.to_thread`` at human-callback call
-    sites; ``fn`` must already be argument-bound.
+    sites; ``fn`` must already be argument-bound. Like ``to_thread``, it runs
+    ``fn`` in a copy of the caller's context, so its spans and log lines stay in
+    the trace of the run that asked.
 
     Args:
         fn: The zero-argument blocking callable to run off the loop.
@@ -83,7 +86,8 @@ async def run_hitl_callback[T](fn: Callable[[], T]) -> T:
         Whatever ``fn`` returns.
     """
     loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(get_hitl_executor(), fn)
+    context = contextvars.copy_context()
+    return await loop.run_in_executor(get_hitl_executor(), context.run, fn)
 
 
 def shutdown_hitl_executor(*, wait: bool = False) -> None:

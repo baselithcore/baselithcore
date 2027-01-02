@@ -29,7 +29,6 @@ Treat this table as a default. There is no configuration hook yet: the
 framework's own call sites (tenant cost enforcement, the per-request budget,
 routing) all read :data:`DEFAULT_PRICING`. To price with negotiated rates in
 your own code, pass ``table=`` to :func:`estimate_cost` or :func:`get_price`.
-A hosted model with no row is billed at :data:`UNKNOWN_PRICE` on purpose.
 
 Rows are keyed by the bare first-party id. A decorated spelling of the same
 model — Bedrock's ``us.anthropic.claude-opus-5-v1:0``, Vertex's
@@ -150,21 +149,15 @@ class ModelPrice:
         return total * self.batch_multiplier if batch else total
 
 
-UNKNOWN_PRICE: Final[ModelPrice] = ModelPrice(
-    input_usd_per_million=100.0,
-    output_usd_per_million=100.0,
-)
+UNKNOWN_PRICE: Final[ModelPrice] = ModelPrice(100.0, 100.0)
 
 #: Zero rate for a model served by a local provider.
 LOCAL_PRICE: Final[ModelPrice] = ModelPrice(0.0, 0.0)
 
 #: Providers whose tokens carry no marginal dollar cost. Self-hosted inference
 #: is capacity-bound (GPU seconds, VRAM, a queue), not price-bound, so billing
-#: it through the unknown-model policy charges ``UNKNOWN_PRICE`` — a
-#: deliberately punitive 100 $/M that exists to make a *missing vendor row*
-#: visible. Applied to a local model it invents spend that never happened, and
-#: a per-run or per-tenant budget aborts on it. Local models are priced at zero
-#: instead, and their real cost is watched as tokens, not dollars.
+#: it at ``UNKNOWN_PRICE`` would invent spend that aborts a run or a tenant's
+#: budget. Local models are priced at zero; their cost is watched as tokens.
 LOCAL_PROVIDERS: Final[frozenset[str]] = frozenset({"ollama", "vllm"})
 
 
@@ -199,13 +192,11 @@ def qualified_model_id(provider: str | None, model: str) -> str:
 
 
 # Date of the most recent vendor price table DEFAULT_PRICING was checked
-# against, for consumers (e.g. dashboards) to display. It is NOT a full
-# re-verification of every row. The 2026-12-22 pass re-read the Google rows and
-# the OpenAI Standard text list; claude-opus-5-6 and claude-sonnet-5-6 were read
-# on 2026-12-23. The 2026-11-03 pass covered claude-opus-5-5, claude-fable-5-2,
-# claude-mythos-5-2, the claude-mythos-5-1 cache read, claude-sonnet-5-5 and
-# claude-haiku-5-5 (plus the cache-write / batch multipliers). The other
-# Anthropic rows date from 2026-09-13; no pass covers gpt-5.
+# against, for dashboards to display. NOT a full re-verification of every row:
+# the Google rows and the OpenAI text list were read on it, the two Claude 5.6
+# rows on 2026-12-23, the OpenAI embedding and image rows on 2027-01-02, the
+# Claude 5.5 / 5.2 rows (and the mythos-5-1 cache read) on 2026-11-03, the other
+# Anthropic rows on 2026-09-13. No pass covers gpt-5.
 PRICING_AS_OF: Final[str] = "2026-12-22"
 
 # Google Gemini rate cards shared by several ids below. Standard tier, paid,
@@ -225,9 +216,6 @@ PRICING_AS_OF: Final[str] = "2026-12-22"
 # * Rows with an audio input rate (gemini-3.1-flash-lite, gemini-3-flash-preview,
 #   gemini-2.5-flash-lite) carry the text / image / video rate; audio prompt
 #   tokens are not reported apart, so an audio-heavy prompt is under-estimated.
-# * gemini-3.8-flash and gemini-3.6-flash are half price through 2026-12-31
-#   (0.75 / 3.75, cache read 0.075); the rows carry the standing rate from
-#   2027-01-01, over-stating the last days of 2026: the safe side of a budget gate.
 _GEMINI_4_CARBON = ModelPrice(4.0, 20.0, cache_read_usd_per_million=0.20)
 _GEMINI_FLASH = ModelPrice(1.50, 7.50, cache_read_usd_per_million=0.15)
 _GEMINI_FLASH_LITE_3_5 = ModelPrice(0.30, 2.50, cache_read_usd_per_million=0.03)
@@ -273,18 +261,28 @@ _GPT_4_1 = _openai_card((2.0, 0.50, 8.0))
 _GPT_4_1_MINI = _openai_card((0.40, 0.10, 1.60))
 _GPT_4O = _openai_card((2.5, 1.25, 10.0))
 _GPT_4O_MINI = _openai_card((0.15, 0.075, 0.60))
+# Text in, image out: generation sends no image input (billed at its own rate).
+_GPT_IMAGE_2 = _openai_card((5.0, 1.25, 30.0))
+
+_EMBEDDING_PRICING: Final[Mapping[str, ModelPrice]] = {
+    "text-embedding-3-small": ModelPrice(0.02, 0.0),
+    "text-embedding-3-large": ModelPrice(0.13, 0.0),
+    "text-embedding-ada-002": ModelPrice(0.10, 0.0),
+}
+#: The dearest embedding row, for an embedder with none: ``UNKNOWN_PRICE`` is
+#: about a thousand times what any embedding costs.
+UNKNOWN_EMBEDDING_PRICE: Final[ModelPrice] = max(
+    _EMBEDDING_PRICING.values(), key=lambda price: price.input_usd_per_million
+)
 
 DEFAULT_PRICING: Final[Mapping[str, ModelPrice]] = {
     # Anthropic ($/1M tokens, input/output), first-party list prices. Cache
     # read/write use the derived defaults (0.1x / 1.25x input) unless the row
     # names its own rate; batch uses the derived default (0.5x).
     #
-    # Fable 5.1 broke the 0.1x cache-read derivation first: it publishes
-    # $0.25/MTok against a $10 input rate (0.025x), so deriving the rate
-    # billed 4x — on the term that dominates an agent loop, whose prefix is
-    # cached by design, and on the number the tenant budget gate aborts
-    # against (rate verified 2026-09-22). Fable 5.2 and Mythos 5.2 do the same
-    # at $0.20 against $8 (0.025x), Opus 5.5/5.6 at $0.20 against $4 (0.05x).
+    # Some rows publish a cache read below the derived 0.1x (Fable and Mythos
+    # 5.1 / 5.2 at 0.025x, Opus 5.5 / 5.6 at 0.05x). Deriving it billed 4x on the
+    # term that dominates an agent loop, whose prefix is cached by design.
     "claude-fable-5-2": ModelPrice(8.0, 40.0, cache_read_usd_per_million=0.20),
     "claude-fable-5-1": ModelPrice(10.0, 50.0, cache_read_usd_per_million=0.25),
     "claude-fable-5": ModelPrice(10.0, 50.0),
@@ -357,6 +355,13 @@ DEFAULT_PRICING: Final[Mapping[str, ModelPrice]] = {
     "gpt-4.1-mini-2025-04-14": _GPT_4_1_MINI,
     "gpt-4o-2024-08-06": _GPT_4O,
     "gpt-4o-mini-2024-07-18": _GPT_4O_MINI,
+    **_EMBEDDING_PRICING,
+    "gpt-image-1": _openai_card((5.0, 1.25, 40.0)),
+    "gpt-image-2": _GPT_IMAGE_2,
+    "gpt-image-2.5-sunburst": _GPT_IMAGE_2,
+    "gpt-image-2.5-flare": _GPT_IMAGE_2,
+    "gpt-image-2.6-sunburst": _GPT_IMAGE_2,
+    "gpt-image-2.6-flare": _GPT_IMAGE_2,
     # Google: every row was read on 2026-12-20 and again on 2026-12-22 from
     # https://ai.google.dev/gemini-api/docs/pricing; the notes above the
     # shared cards apply to all of them.
@@ -385,10 +390,7 @@ DEFAULT_PRICING: Final[Mapping[str, ModelPrice]] = {
     "gemini-2.5-pro": _GEMINI_FLASH,
     "gemini-2.5-flash": _GEMINI_FLASH_LITE_3_5,
     # Local models need no rows: every ``<local-provider>/<model>`` id is
-    # priced at zero by ``get_price`` (see LOCAL_PROVIDERS). Listing a few tags
-    # here used to imply the opposite — that an unlisted local tag was
-    # *unpriced*, which is how a self-hosted model came to be billed at
-    # UNKNOWN_PRICE.
+    # priced at zero by ``get_price`` (see LOCAL_PROVIDERS).
 }
 
 
@@ -423,11 +425,11 @@ _ID_DECORATION_RE: Final[re.Pattern[str]] = re.compile(
 )
 
 
-def _table_row(model_id: str, table: Mapping[str, ModelPrice]) -> ModelPrice | None:
-    """The row pricing *model_id*: exact key first, then its decorated forms."""
-    price = table.get(model_id)
-    if price is not None:
-        return price
+def model_row[V](model_id: str, table: Mapping[str, V]) -> V | None:
+    """The row of *table* for *model_id*: exact key first, then decorated forms."""
+    row = table.get(model_id)
+    if row is not None:
+        return row
     normalised = normalise_model_id(model_id)
     best: str | None = None
     for key in table:
@@ -453,7 +455,7 @@ def get_price(
     the first-party row: give its decorated id an explicit row in ``table`` —
     an exact key always wins.
     """
-    price = _table_row(model_id, table)
+    price = model_row(model_id, table)
     if price is not None:
         return price
     if is_local_model_id(model_id):
@@ -471,7 +473,7 @@ def is_priced(
     The unknown-model policy therefore applies only to what is left: a hosted
     model with no row, which is the case worth warning about.
     """
-    return _table_row(model_id, table) is not None or is_local_model_id(model_id)
+    return model_row(model_id, table) is not None or is_local_model_id(model_id)
 
 
 def estimate_cost(
@@ -486,10 +488,8 @@ def estimate_cost(
 ) -> float:
     """Estimate the USD cost of a single call.
 
-    ``cache_read_tokens``/``cache_write_tokens`` line up with the field
-    names on the ``Usage`` dataclass produced by the LLM service layer, so a
-    caller can forward ``usage.cache_read_tokens`` / ``usage.cache_write_tokens``
-    directly as keyword arguments.
+    ``cache_read_tokens``/``cache_write_tokens`` are named like the fields of the
+    LLM service's ``Usage``, which a caller can forward directly.
     """
     return get_price(model_id, table=table).estimate(
         input_tokens,

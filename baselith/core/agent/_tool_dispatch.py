@@ -36,6 +36,7 @@ from baselith.core.agent._safety import (
     ambient_gate_for,
     destructive_denial,
     note_undeclared_category,
+    rejected_call,
 )
 from baselith.core.agent._tool_ledger import (
     EMPTY_RESULT_NOTE as _EMPTY_RESULT_NOTE,
@@ -334,25 +335,22 @@ async def _prepare(
 ) -> tuple[ToolDefinition | None, tuple[str, bool] | None, ToolCall]:
     definition = agent._tools.get(call.name)
     if definition is None:
-        return (
-            None,
-            _runtime_error(
-                f"Error: unknown tool {escape_untrusted_markers(call.name)!r}"
-            ),
-            call,
-        )
+        unknown = f"Error: unknown tool {escape_untrusted_markers(call.name)!r}"
+        return rejected_call(context, call, "unknown_tool", unknown)
 
     invalid = invalid_arguments_message(definition, call.arguments or {})
     if invalid is not None:
         # Before the gate on purpose: a call the model got wrong must not
         # consume an approval, a rate-limit slot, a budget entry or a ledger
         # claim for work that was never going to run.
-        return None, _runtime_error(invalid), call
+        return rejected_call(context, call, "invalid_arguments", invalid, definition)
 
     # Before the chokepoint: a refused call must not consume a budget entry.
     refused = destructive_denial(agent, definition)
     if refused is not None:
-        return None, _runtime_error(refused), call
+        return rejected_call(
+            context, call, "destructive_not_allowed", refused, definition
+        )
     if not definition.category_declared and ambient_gate_for(agent) is not None:
         # A tool nobody declared keeps running as it always did: the request's
         # policy gates the categories authors wrote down, not a plain callable
@@ -475,7 +473,7 @@ async def _dispatch(
             f"Error: tool {escape_untrusted_markers(call.name)} failed: "
             f"{failure_fragment(call.name, str(exc), fallback=type(exc).__name__)}"
         )
-        note_outcome(False, "unknown" if lost else "failed")
+        note_outcome(False, "unknown" if lost else "failed", exc)
         if lost:
             failure = f"{failure}\n{OUTCOME_UNKNOWN_NOTE}"
         return failure, False, failure

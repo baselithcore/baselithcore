@@ -305,6 +305,14 @@ def cmd_queue(args: argparse.Namespace) -> int:
     return run_queue(getattr(args, "queue_command", "status") or "status", vars(args))
 
 
+def cmd_runs(args: argparse.Namespace) -> int:
+    """Execute the 'runs' command (what happened in an agent run)."""
+    from baselith.core.cli.commands.runs import run_runs
+
+    command = getattr(args, "runs_command", None) or "list"
+    return run_runs(command, vars(args), json_output=_wants_json(args))
+
+
 def cmd_ledger(args: argparse.Namespace) -> int:
     """Execute the 'ledger' command (tool calls with no known outcome)."""
     from baselith.core.cli.commands.ledger import run_ledger
@@ -399,6 +407,7 @@ COMMAND_HANDLERS_MAP = {
     "db": cmd_db,
     "cache": cmd_cache,
     "queue": cmd_queue,
+    "runs": cmd_runs,
     "ledger": cmd_ledger,
     "vectorstore": cmd_vectorstore,
     "workflow": cmd_workflow,

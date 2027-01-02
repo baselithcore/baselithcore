@@ -230,6 +230,12 @@ async def inject_memory_context(
 
         # Flatten for prompt context, marked as untrusted background data.
         context["memory_context"] = render_memory_context(memories)
+        from baselith.core.orchestration.step_record import note_references
+
+        found = [
+            (m.id, getattr(m, "score", None)) for m in memories if hasattr(m, "id")
+        ]
+        note_references(context, "memories", found)
 
         # Context Folding integration: recent conversation history, possibly
         # folded. Earlier turns can quote tool output or documents, so they

@@ -412,7 +412,7 @@ async def generate_messages(
             )
             result = cast("LLMResult", raw_result)
             span.set_attribute("gen_ai.baselith.serving_provider", serving_provider)
-            span.set_attribute("gen_ai.response.model", serving_model)
+            span.set_attribute("gen_ai.baselith.serving_model", serving_model)
         except LLMRefusalError:
             # A refusal is generated, billed output: book the turn before the
             # error propagates, or the spend leaves no trace in any ledger.

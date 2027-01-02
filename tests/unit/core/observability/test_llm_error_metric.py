@@ -95,6 +95,27 @@ def test_an_inner_failure_the_outer_call_recovers_from_is_not_an_error() -> None
     assert _errors("_ProviderDown") == before
 
 
+def test_a_failed_local_call_has_the_label_of_its_successes() -> None:
+    from baselith.core.services.llm._telemetry import record_genai_metrics
+
+    record_genai_metrics("ollama", MODEL, duration_seconds=0.1)
+    record_llm_call_error(
+        {**_chat(), "gen_ai.provider.name": "ollama"}, None, _ProviderDown()
+    )
+
+    label = f"ollama/{MODEL}"
+    assert _errors("_ProviderDown", model=label) == 1
+    answered = REGISTRY.get_sample_value(
+        "gen_ai_client_operation_duration_seconds_count",
+        {
+            "gen_ai_provider_name": "ollama",
+            "gen_ai_request_model": label,
+            "gen_ai_operation_name": "chat",
+        },
+    )
+    assert answered == 1
+
+
 def test_a_missing_model_is_labelled_unknown() -> None:
     before = _errors("_ProviderDown", model="unknown")
     record_llm_call_error({"gen_ai.operation.name": "chat"}, None, _ProviderDown())

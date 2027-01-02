@@ -52,6 +52,8 @@ from baselith.core.orchestration.call_keys import (
     CallOccurrences,
     call_step_key,
     canonical_arguments,
+    is_tool_step,
+    split_scoped_name,
 )
 
 __all__ = [
@@ -64,6 +66,7 @@ __all__ = [
     "executing_step",
     "resolve_checkpoint",
     "save_checkpoint",
+    "step_span",
 ]
 
 _active: ContextVar[Any | None] = ContextVar("baselith_active_checkpoint", default=None)
@@ -89,6 +92,23 @@ def bind_checkpoint(checkpoint: Any | None) -> Iterator[Any | None]:
     finally:
         _step.reset(step_token)
         _active.reset(token)
+
+
+def step_span(
+    tool_name: str, *, category: str, cursor: int, run_id: str
+) -> contextlib.AbstractContextManager[Any]:
+    """The span of one executed step, named without the path of its scope."""
+    from baselith.core.observability import agent_spans
+
+    scope, name = split_scoped_name(tool_name)
+    return agent_spans.step_span(
+        name,
+        scope=scope,
+        category=category,
+        is_tool=is_tool_step(category),
+        cursor=cursor,
+        run_id=run_id,
+    )
 
 
 @contextlib.contextmanager

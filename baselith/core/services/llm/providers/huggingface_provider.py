@@ -29,7 +29,7 @@ from baselith.core.services.llm.providers._huggingface_request import (
     text_of,
 )
 from baselith.core.services.llm.tool_calling import LLMResult
-from baselith.core.services.llm.usage import Usage
+from baselith.core.services.llm.usage import Usage, publish_usage, reported_model
 
 logger = get_logger(__name__)
 
@@ -230,9 +230,7 @@ class HuggingFaceProvider:
         Called on the event loop only: a worker thread outlives a caller who
         left, and the sink may be serving another request by then.
         """
-        sink = kwargs.get("usage_sink")
-        if isinstance(sink, list) and not usage.is_empty:
-            sink.append(usage)
+        publish_usage(kwargs, usage)
 
     @get_circuit_breaker(_BREAKER)
     async def generate(
@@ -295,7 +293,9 @@ class HuggingFaceProvider:
                     **chat_parameters(kwargs),
                 )
             content = (response.choices[0].message.content or "").strip()
-            usage = Usage.from_openai(getattr(response, "usage", None))
+            usage = Usage.from_openai(
+                getattr(response, "usage", None), model=reported_model(response)
+            )
             estimate = prompt_estimate(messages) + estimate_tokens(content)
             return content, usage.total or estimate, usage
 
@@ -395,7 +395,8 @@ class HuggingFaceProvider:
                 restart_dependency_timeout()
                 if isinstance(item, Usage):
                     self._record_usage(kwargs, item)
-                    yield "", item.total
+                    if not item.is_empty:
+                        yield "", item.total
                 elif item[0]:
                     yield item
         finally:
@@ -423,6 +424,7 @@ class HuggingFaceProvider:
             # re-tokenizing the full accumulated text on every chunk.
             messages = chat_messages(prompt, kwargs.get("system"))
             tokens = prompt_estimate(messages)
+            named = False
             with self._client() as client:
                 for chunk in client.chat_completion(
                     messages=messages,
@@ -434,8 +436,12 @@ class HuggingFaceProvider:
                     text = chunk.choices[0].delta.content if chunk.choices else None
                     tokens += estimate_tokens(text) if text else 0
                     yield text or "", tokens
-                    usage = Usage.from_openai(getattr(chunk, "usage", None))
-                    if not usage.is_empty:
+                    usage = Usage.from_openai(
+                        getattr(chunk, "usage", None), model=reported_model(chunk)
+                    )
+                    # The first one names the model, the last one has the counts.
+                    if not usage.is_empty or (usage.response_model and not named):
+                        named = True
                         yield usage
 
         except Exception as e:

@@ -40,6 +40,7 @@ from baselith.core.orchestration.budget_context import (
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from baselith.core.orchestration.limits import LoopLimits
     from baselith.core.reasoning.react import ToolDefinition
+    from baselith.core.services.llm.tool_calling import ToolCall
 
 logger = get_logger(__name__)
 
@@ -50,6 +51,7 @@ __all__ = [
     "default_loop_limits",
     "destructive_denial",
     "note_undeclared_category",
+    "rejected_call",
     "resolve_loop_limits",
     "shared_loop_limits",
 ]
@@ -264,3 +266,18 @@ def destructive_denial(agent: Any, definition: ToolDefinition) -> str | None:
         "(Operator: construct the Agent with autonomy_policy=AutonomyPolicy(...) "
         "to gate it through approval, or autonomy_policy=None to allow it.)"
     )
+
+
+def rejected_call(
+    context: dict[str, Any],
+    call: ToolCall,
+    code: str,
+    message: str,
+    definition: ToolDefinition | None = None,
+) -> tuple[None, tuple[str, bool], ToolCall]:
+    """Turn a call down before the chokepoint, which would have recorded it."""
+    from baselith.core.orchestration.step_record import note_rejected_call
+
+    category = "unknown" if definition is None else definition.normalized_category()
+    note_rejected_call(context, call.name, code, category=category)
+    return None, (message, True), call

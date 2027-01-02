@@ -69,4 +69,7 @@ async def inject_user_memories(context: dict[str, Any]) -> None:
         logger.warning("user_memory_recall_failed", extra={"error": type(exc).__name__})
         return
     if block:
+        from baselith.core.orchestration.step_record import note_references
+
         context[USER_MEMORY_KEY] = block
+        note_references(context, "user_memories", [(m.id, None) for m in memories])

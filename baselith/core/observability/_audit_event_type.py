@@ -46,6 +46,9 @@ class AuditEventType(str, Enum):
     # An operator asked to stop a run (live, paused or orphaned). Emitted by
     # baselith.core.orchestration.run_cancel with the authenticated principal.
     RUN_CANCEL = "run.cancel"
+    # An operator copied a run's state into a new, not started run. Emitted by
+    # POST /runs/{run_id}/fork with the authenticated principal.
+    RUN_FORK = "run.fork"
     # An administrator stopped every run, a tenant's or an agent's, or lifted such
     # a stop. Emitted by baselith.core.orchestration.run_stops.
     RUN_STOP = "run.stop"

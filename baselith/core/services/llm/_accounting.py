@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any
 
 from baselith.core.observability.genai_semconv import (
     GEN_AI_RESPONSE_FINISH_REASONS,
+    GEN_AI_RESPONSE_MODEL,
     GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS_DEPRECATED,
     GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS,
     GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS,
@@ -75,6 +76,10 @@ def set_usage_span_attributes(span: Any, usage: Usage) -> None:
     ``gen_ai.usage.cache_creation.input_tokens`` is dual-emitted with its
     replacement ``cache_write.input_tokens`` for the deprecation window.
 
+    ``gen_ai.response.model`` is written only when the provider named the model
+    that answered. The stage the call was sent to is on
+    ``gen_ai.baselith.serving_model``.
+
     Args:
         span: The active generation span.
         usage: The billed record for the turn.
@@ -86,6 +91,8 @@ def set_usage_span_attributes(span: Any, usage: Usage) -> None:
         max(usage.input_tokens, 0) + cache_read + cache_write,
     )
     span.set_attribute(GEN_AI_USAGE_OUTPUT_TOKENS, usage.output_tokens)
+    if usage.response_model:
+        span.set_attribute(GEN_AI_RESPONSE_MODEL, usage.response_model)
     if cache_read:
         span.set_attribute(GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS, cache_read)
     if cache_write:
@@ -122,6 +129,7 @@ def charge_usage_to_budget(model: str, usage: Usage) -> float:
         usage.output_tokens,
         cache_read_tokens=usage.cache_read_tokens,
         cache_write_tokens=usage.cache_write_tokens,
+        embedding=usage.embedding,
     )
 
 
@@ -176,6 +184,7 @@ async def record_usage_cost(
             cache_read_tokens=usage.cache_read_tokens,
             cache_write_tokens=usage.cache_write_tokens,
             batch=batch,
+            embedding=usage.embedding,
         )
     except UnknownModelCostRejected:
         # ``price_unknown_model`` already logged this model once per process.

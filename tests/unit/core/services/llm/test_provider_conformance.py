@@ -32,7 +32,7 @@ from baselith.core.services.llm.exceptions import LLMProviderError
 from baselith.core.services.llm.providers import _unsupported
 from baselith.core.services.llm.service import LLMService
 from baselith.core.services.llm.tool_calling import LLMToolSpec, ResponseFormat
-from baselith.core.services.llm.usage import Usage
+from baselith.core.services.llm.usage import CallUsage, Usage
 from tests.unit.core.services.llm.provider_conformance_exceptions import EXCEPTIONS
 from tests.unit.core.services.llm.provider_conformance_harness import (
     FAMILIES,
@@ -40,6 +40,7 @@ from tests.unit.core.services.llm.provider_conformance_harness import (
     Target,
 )
 from tests.unit.core.services.llm.provider_conformance_wire import (
+    ANSWERED_BY,
     INPUT_TOKENS,
     OUTPUT_TOKENS,
     Sent,
@@ -53,6 +54,7 @@ CAPABILITIES = {
     *SAMPLING,
     "http_errors",
     "release",
+    "response_model",
     "retry_after",
     "silence",
     "structured",
@@ -261,6 +263,14 @@ async def test_the_reported_usage_is_the_count(call: Call, mode: str) -> None:
         assert call.sink[-1].input_tokens == INPUT_TOKENS
         assert call.sink[-1].output_tokens == OUTPUT_TOKENS
         assert len(call.sink) == 1
+
+
+async def test_the_model_that_answered_is_told(call: Call, mode: str) -> None:
+    call.sink = sink = CallUsage()
+    await call.run(mode)
+
+    with conforms(call.target, "response_model"):
+        assert sink.response_model == ANSWERED_BY
 
 
 class TestStreaming:

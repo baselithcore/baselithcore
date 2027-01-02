@@ -169,6 +169,33 @@ spec:
               deployment: when an upstream provider is the cause the two move
               together and nothing here needs changing.
         {{- end }}
+        {{- if not (has "BaselithcoreChatFailureRatio" $off) }}
+        # A chat that fails answers HTTP 200 with `error: true`, so the HTTP error
+        # ratio stays at 0 while the model is down. Same ratio as
+        # `slo:chat_failure_ratio` in `deploy/prometheus/slo-rules.yml`. The
+        # excluded reasons are about the request (a blocked prompt, a run that is
+        # still going) or a cap somebody set, not about the service.
+        #
+        # Chats are rarer than requests, hence the longer window. As above, `for`
+        # outlasts it, so one failed chat on a quiet deployment does not fire.
+        - alert: BaselithcoreChatFailureRatio
+          expr: |-
+            (
+              (sum(rate(mas_chat_request_errors_total{namespace="{{ $ns }}",reason!~"input_blocked|invalid_request|conflict|budget_exceeded"}[10m])) or vector(0))
+              / clamp_min(sum(rate(mas_chat_requests_total{namespace="{{ $ns }}"}[10m])), 1e-9)
+            ) > {{ $t.chatFailureRatio }}
+          for: 15m
+          labels:
+            severity: critical
+            component: chat
+          annotations:
+            summary: "More than {{ mulf $t.chatFailureRatio 100 }}% of chats are failing in {{ $ns }}"
+            description: >-
+              Break mas_chat_request_errors_total down by `reason`:
+              provider_unavailable is the model or another service the answer
+              needs, run_failed is the run itself. The LLM error ratio moves with
+              the first and not with the second.
+        {{- end }}
         {{- if not (has "BaselithcoreLlmErrorRatio" $off) }}
         # Failed calls over all calls. The LLM service records the duration
         # histogram only for a call that returned, so "all calls" is its
@@ -419,6 +446,141 @@ spec:
         {{- with .Values.prometheusRule.extraRules }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
+    {{- if or (not (has "BaselithcoreQueueStalled" $off)) (not (has "BaselithcoreQueueStatsUnavailable" $off)) (not (has "BaselithcoreDbPoolWaiting" $off)) (not (has "BaselithcoreCircuitBreakerOpen" $off)) (not (has "BaselithcoreWebhookOutboxDead" $off)) (not (has "BaselithcoreRunEventsBridgeDown" $off)) (not (has "BaselithcoreRunResumeExhausted" $off)) }}
+    # The queue, and what the processes say about themselves. Same rules as the
+    # `baselith-core-runtime` group of deploy/prometheus/alert-rules.yml: change the
+    # two together.
+    - name: {{ include "baselithcore.fullname" . }}-runtime
+      {{- with .Values.prometheusRule.interval }}
+      interval: {{ . }}
+      {{- end }}
+      rules:
+        {{- if not (has "BaselithcoreQueueStalled" $off) }}
+        # A depth that never falls is a queue nobody takes from: a long queue that is
+        # being worked through falls between two scrapes, however fast it fills. Read
+        # from Redis by the API, so it fires with every worker gone.
+        - alert: BaselithcoreQueueStalled
+          expr: |-
+            max by (queue) (baselith_queue_oldest_job_age_seconds{namespace="{{ $ns }}"}) > {{ $t.queueStalledSeconds }}
+            and
+            max by (queue) (resets(baselith_queue_depth{namespace="{{ $ns }}"}[10m])) == 0
+          for: 5m
+          labels:
+            severity: warning
+            component: queue
+          annotations:
+            summary: 'Queue {{ "{{ $labels.queue }}" }} has stopped in {{ $ns }}'
+            description: >-
+              Jobs are waiting and none was taken for ten minutes. Look at
+              baselith_queue_workers for the queue: 0 is a worker that is
+              gone, more is one that hangs or a single long job in front of
+              the others. The API keeps accepting work meanwhile.
+        {{- end }}
+        {{- if not (has "BaselithcoreQueueStatsUnavailable" $off) }}
+        # The alert above has nothing to read while Redis is away: silence then means
+        # blind, not well. A deployment without a queue has no such series.
+        - alert: BaselithcoreQueueStatsUnavailable
+          expr: |-
+            max(baselith_queue_stats_up{namespace="{{ $ns }}"}) == 0
+          for: 10m
+          labels:
+            severity: warning
+            component: queue
+          annotations:
+            summary: 'The state of the task queue cannot be read in {{ $ns }}'
+            description: >-
+              The API cannot reach the queue's Redis (QUEUE_REDIS_URL), so
+              nothing says whether the queue moves, and enqueuing fails too.
+        {{- end }}
+        {{- if not (has "BaselithcoreDbPoolWaiting" $off) }}
+        # A moment of waiting is what a pool is for; five minutes of it is not.
+        - alert: BaselithcoreDbPoolWaiting
+          expr: |-
+            max by (instance, pool) (baselith_db_pool_waiting{namespace="{{ $ns }}"}) > 0
+          for: 5m
+          labels:
+            severity: warning
+            component: database
+          annotations:
+            summary: 'Requests are waiting for a database connection on {{ "{{ $labels.instance }}" }} in {{ $ns }}'
+            description: >-
+              The {{ "{{ $labels.pool }}" }} pool has had a queue for five
+              minutes; once it reaches DB_POOL_MAX_WAITING requests are
+              refused. Look for slow queries before raising DB_POOL_MAX_SIZE,
+              which takes from PostgreSQL's max_connections.
+        {{- end }}
+        {{- if not (has "BaselithcoreCircuitBreakerOpen" $off) }}
+        # A breaker reads half-open between two trials, hence the maximum over a
+        # window; `for` is twice the window, so a breaker that opened once and
+        # recovered, or that nobody has called since, does not fire.
+        - alert: BaselithcoreCircuitBreakerOpen
+          expr: |-
+            max by (instance, breaker) (max_over_time(baselith_circuit_breaker_state{namespace="{{ $ns }}"}[5m])) == 2
+          for: 10m
+          labels:
+            severity: warning
+            component: resilience
+          annotations:
+            summary: 'Circuit breaker {{ "{{ $labels.breaker }}" }} keeps opening on {{ "{{ $labels.instance }}" }} in {{ $ns }}'
+            description: >-
+              Every trial call to this dependency has failed for ten minutes,
+              so calls to it are refused without being tried. The breaker's
+              name says which dependency.
+        {{- end }}
+        {{- if not (has "BaselithcoreWebhookOutboxDead" $off) }}
+        # Every relay counts the same table, hence `max`.
+        - alert: BaselithcoreWebhookOutboxDead
+          expr: |-
+            max(baselith_webhook_outbox_rows{namespace="{{ $ns }}",state="dead"}) > 0
+          for: 10m
+          labels:
+            severity: warning
+            component: webhooks
+          annotations:
+            summary: 'Webhook events were given up in {{ $ns }}'
+            description: >-
+              Events exhausted their attempts and will not be sent again by
+              themselves. Read the error kept with each entry, fix the
+              receiver, and replay or delete them: the alert ends when none is
+              left.
+        {{- end }}
+        {{- if not (has "BaselithcoreRunEventsBridgeDown" $off) }}
+        # Unset until the bridge first publishes, so a deployment without one is silent.
+        - alert: BaselithcoreRunEventsBridgeDown
+          expr: |-
+            min by (instance) (baselith_run_events_bridge_connected{namespace="{{ $ns }}",direction="publish"}) == 0
+          for: 5m
+          labels:
+            severity: warning
+            component: orchestration
+          annotations:
+            summary: 'Runs on {{ "{{ $labels.instance }}" }} in {{ $ns }} are cut off from the other processes'
+            description: >-
+              Redis does not answer the run-events bridge, so a cancel, an
+              emergency stop or an event of a run in another process may not
+              arrive. Runs go on, and their outcomes are kept until it answers.
+        {{- end }}
+        {{- if not (has "BaselithcoreRunResumeExhausted" $off) }}
+        # Recovery runs as a process starts, so the first scrape can already read 1,
+        # and `increase` cannot count the birth of a series. The second half does.
+        - alert: BaselithcoreRunResumeExhausted
+          expr: |-
+            increase(mas_recovery_resume_exhausted_total{namespace="{{ $ns }}"}[1h]) > 0
+            or
+            (mas_recovery_resume_exhausted_total{namespace="{{ $ns }}"} > 0 unless mas_recovery_resume_exhausted_total{namespace="{{ $ns }}"} offset 1h)
+          for: 0m
+          labels:
+            severity: warning
+            component: orchestration
+          annotations:
+            summary: 'Crash recovery gave up on a run on {{ "{{ $labels.instance }}" }} in {{ $ns }}'
+            description: >-
+              A run was resumed as often as allowed without completing a step,
+              and was closed as failed. It probably took the process down each
+              time: find it in the log as resume_attempts_exhausted before
+              running it again.
+        {{- end }}
+    {{- end }}
     {{- if or (not (has "BaselithcoreUpdateAvailable" $off)) (not (has "BaselithcoreSecurityUpdateAvailable" $off)) (not (has "BaselithcoreUpdateRollbackFailed" $off)) (not (has "BaselithcoreUpdateRunStuck" $off)) }}
     # A group of its own: these are about releases and update runs, not about
     # the cell's health, so they never share an evaluation instant with the

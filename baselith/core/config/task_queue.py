@@ -194,3 +194,18 @@ class TaskQueueConfig(AliasedSettings):
         description="TCP connect deadline, in seconds, for a new task-queue "
         "Redis connection.",
     )
+
+    # The worker's own /metrics. The counters of a job end with its process, and
+    # no scrape of the API ever sees them.
+    metrics_port: int = Field(
+        default=0,
+        ge=0,
+        le=65535,
+        description=(
+            "Port on which a queue worker serves GET /metrics: everything its "
+            "jobs counted. 0 (the default) serves nothing. Needs "
+            "PROMETHEUS_MULTIPROC_DIR in the worker's environment, and "
+            "METRICS_PASSWORD unless METRICS_AUTH_REQUIRED=false. The API "
+            "process does not read it."
+        ),
+    )

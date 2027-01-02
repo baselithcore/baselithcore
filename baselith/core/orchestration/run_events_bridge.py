@@ -8,13 +8,15 @@ replica executing the run. This bridge closes that gap:
 * **Publish**: installed as the stream's broadcaster, every
   ``publish_run_event`` is serialized and published to the Redis channel
   ``events:run:<run_id>`` by one background task, in the order they were
-  published.
+  published. What waits for a slow Redis is bounded
+  (:mod:`baselith.core.orchestration.run_events_outbox`).
 * **Log**: with ``log_ttl_seconds`` set, each event is appended to the run's
   expiring log just before it is published, so a feed that was away can catch up
   (:mod:`baselith.core.orchestration.run_event_log`).
 * **Listen**: one pattern subscription per process re-injects every received
   event into the local stream — including on the publishing replica itself
-  (one Redis round trip of latency buys symmetry with no dedup machinery).
+  (one Redis round trip of latency buys symmetry with no dedup machinery). An
+  event of a type this release does not know is passed on as it came.
 
 Failure policy is fail-open at both ends: a broken publish falls back to
 local fan-out (see ``run_events.publish_run_event``); a dropped listener
@@ -34,10 +36,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
-from collections import deque
 from typing import Any
 
-from baselith.core.api.events import AgentEvent
+from baselith.core.api.events import AgentEvent, decode_event
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.run_control_channel import (
     CONTROL_PATTERNS,
@@ -45,6 +46,7 @@ from baselith.core.orchestration.run_control_channel import (
     RunControlChannel,
 )
 from baselith.core.orchestration.run_event_log import RunEventLog
+from baselith.core.orchestration.run_events_outbox import QueuedEvent, RunEventOutbox
 from baselith.core.realtime.subscriptions import close_pubsub, iter_messages
 
 logger = get_logger(__name__)
@@ -97,6 +99,11 @@ class RedisRunEventsBridge(RunControlChannel):
             log_ttl_seconds: Seconds each run's event log outlives its last
                 event; ``0`` keeps no log.
         """
+        from baselith.core.observability.metrics import (
+            RUN_EVENTS_BRIDGE_CONNECTED,
+            RUN_EVENTS_BRIDGE_DROPPED_TOTAL,
+        )
+
         super().__init__(publisher)
         self._subscriber = subscriber
         self._redis_url = redis_url
@@ -105,10 +112,13 @@ class RedisRunEventsBridge(RunControlChannel):
         self.log: RunEventLog | None = None
         # One task empties the outbox: a task per event let two events of a run
         # overtake each other on different connections.
-        self._outbox: deque[tuple[str, AgentEvent]] = deque()
+        self._outbox = RunEventOutbox()
         self._sender: asyncio.Task[None] | None = None
         self._watcher: asyncio.Task[None] | None = None
         self._ready = asyncio.Event()
+        self._publishing = RUN_EVENTS_BRIDGE_CONNECTED.labels(direction="publish")
+        self._listening = RUN_EVENTS_BRIDGE_CONNECTED.labels(direction="listen")
+        self._malformed = RUN_EVENTS_BRIDGE_DROPPED_TOTAL.labels(reason="malformed")
 
     def _build_client(self) -> Any:
         from baselith.core.cache.redis_cache import create_redis_client
@@ -180,7 +190,7 @@ class RedisRunEventsBridge(RunControlChannel):
         sender, self._sender = self._sender, None
         if sender is not None:
             sender.cancel()
-        self._outbox.clear()
+        self._outbox.close()
         logger.info("run_events_bridge_stopped")
 
     # -- publish side ------------------------------------------------------
@@ -193,7 +203,9 @@ class RedisRunEventsBridge(RunControlChannel):
         fan-out.
         """
         loop = asyncio.get_running_loop()
-        self._outbox.append((run_id, event))
+        displaced = self._outbox.add(run_id, event)
+        if displaced is not None:
+            self._deliver_here(*displaced)
         if self._sender is None or self._sender.done():
             self._sender = loop.create_task(
                 self._send_outbox(), name="run-events-bridge-sender"
@@ -201,10 +213,17 @@ class RedisRunEventsBridge(RunControlChannel):
 
     async def _send_outbox(self) -> None:
         """Send everything queued, oldest first, in batches."""
-        while self._outbox:
-            size = min(len(self._outbox), _PUBLISH_BATCH)
-            batch = [self._outbox.popleft() for _ in range(size)]
-            for run_id, event, error in await self._send(batch):
+        while batch := self._outbox.take(_PUBLISH_BATCH):
+            try:
+                refused = await self._send(batch)
+            except asyncio.CancelledError:
+                # Stopped mid-send: whether Redis took these is unknown.
+                logger.warning(
+                    "run_events_bridge_stopped_while_sending",
+                    extra={"events": len(batch)},
+                )
+                raise
+            for run_id, event, error in refused:
                 # The event was not delivered locally either (broadcast owns
                 # delivery) — re-inject locally so this replica's subscribers
                 # still see it.
@@ -212,12 +231,17 @@ class RedisRunEventsBridge(RunControlChannel):
                     "run_events_bridge_publish_failed_local_reinject",
                     extra={"run_id": run_id, "error": str(error)},
                 )
-                from baselith.core.orchestration.run_events import get_run_event_stream
+                self._deliver_here(run_id, event)
 
-                get_run_event_stream().publish(run_id, event)
+    @staticmethod
+    def _deliver_here(run_id: str, event: AgentEvent) -> None:
+        """Give an event Redis will not carry to this process's followers."""
+        from baselith.core.orchestration.run_events import get_run_event_stream
+
+        get_run_event_stream().publish(run_id, event)
 
     async def _send(
-        self, batch: list[tuple[str, AgentEvent]]
+        self, batch: list[QueuedEvent]
     ) -> list[tuple[str, AgentEvent, Exception]]:
         """Log and publish ``batch`` in one round trip; returns what was refused.
 
@@ -238,7 +262,9 @@ class RedisRunEventsBridge(RunControlChannel):
                     pipe.publish(f"{RUN_EVENTS_CHANNEL_PREFIX}{run_id}", wire)
                 results = await pipe.execute(raise_on_error=False)
         except Exception as exc:  # silent-ok: the caller logs each failure
+            self._publishing.set(0)
             return [(run_id, event, exc) for run_id, event in batch]
+        self._publishing.set(1)
         publishes = set(published_at)
         refused = next(
             (
@@ -265,6 +291,12 @@ class RedisRunEventsBridge(RunControlChannel):
         while True:
             await asyncio.sleep(REFRESH_SECONDS)
             await self._sync_stops()
+
+    async def _sync_stops(self) -> bool:
+        """Read the stops; it also tells, on an idle bridge, if Redis answers."""
+        read = await super()._sync_stops()
+        self._publishing.set(read)
+        return read
 
     async def _subscribed(self) -> None:
         """The subscription is up: read what was said while nobody listened."""
@@ -295,6 +327,7 @@ class RedisRunEventsBridge(RunControlChannel):
                     if message.get("type") == "psubscribe":
                         # One confirmation per pattern; ``data`` counts them.
                         if message.get("data") == len(_PATTERNS):
+                            self._listening.set(1)
                             self._in_background(self._subscribed(), "run-stops-read")
                         continue
                     if message.get("type") != "pmessage":
@@ -313,8 +346,9 @@ class RedisRunEventsBridge(RunControlChannel):
                     if not stream.has_subscribers(run_id):
                         continue
                     try:
-                        event = AgentEvent.model_validate_json(message["data"])
+                        event = decode_event(message["data"])
                     except Exception as exc:
+                        self._malformed.inc()
                         logger.warning(
                             "run_events_bridge_malformed_event",
                             extra={"channel": channel, "error": str(exc)},
@@ -325,6 +359,7 @@ class RedisRunEventsBridge(RunControlChannel):
                 await close_pubsub(pubsub)
                 raise
             except Exception as exc:
+                self._listening.set(0)
                 logger.warning(
                     "run_events_bridge_listener_reconnect",
                     extra={"error": str(exc)},

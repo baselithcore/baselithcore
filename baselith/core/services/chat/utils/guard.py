@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from baselith.core.services.chat.exceptions import ChatServiceError
+from baselith.core.services.chat.exceptions import InputBlockedError
 
 
 def validate_input(query: str) -> None:
@@ -19,14 +19,14 @@ def validate_input(query: str) -> None:
         query: The user query.
 
     Raises:
-        ChatServiceError: If the query is blocked.
+        InputBlockedError: If the query is blocked.
     """
     from baselith.core.orchestration.guard_pipeline import get_input_guard
 
     verdict = get_input_guard().validate(query)
     if not verdict.is_valid:
         reason = verdict.blocked_reason or "Potentially harmful content detected"
-        raise ChatServiceError(f"Blocked by InputGuard: {reason}")
+        raise InputBlockedError(f"Blocked by InputGuard: {reason}")
 
 
 __all__ = ["validate_input"]

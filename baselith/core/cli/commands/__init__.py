@@ -16,6 +16,7 @@ __all__ = [
     "plugin_updater",
     "queue",
     "run",
+    "runs",
     "shell",
     "test",
     "vectorstore",

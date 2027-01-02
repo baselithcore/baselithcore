@@ -314,12 +314,14 @@ def charge_llm_cost(
     cache_read_tokens: int = 0,
     cache_write_tokens: int = 0,
     batch: bool = False,
+    embedding: bool = False,
 ) -> float:
     """Charge an LLM call against the ambient budget, if one is active.
 
     ``cache_read_tokens``/``cache_write_tokens`` line up with the field names
     on the LLM service's ``Usage`` dataclass, so a caller can forward
     ``usage.cache_read_tokens`` / ``usage.cache_write_tokens`` directly.
+    ``embedding`` picks the rate an unpriced model is charged at.
 
     Returns the USD cost charged (0.0 when no budget is active). Raises
     :class:`~baselith.core.orchestration.limits.BudgetExceededError` when the charge
@@ -357,6 +359,7 @@ def charge_llm_cost(
                 cache_read_tokens=cache_read_tokens,
                 cache_write_tokens=cache_write_tokens,
                 batch=batch,
+                embedding=embedding,
             )
         except UnknownModelCostRejected:
             # This seam's only charging exception is BudgetExceededError; a

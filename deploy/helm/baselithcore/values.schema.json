@@ -436,6 +436,21 @@
             "type": "string"
           }
         },
+        "metrics": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "The worker's own /metrics, rendered with a PodMonitor when serviceMonitor.enabled.",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "port": {
+              "type": "integer",
+              "minimum": 1024,
+              "maximum": 65535
+            }
+          }
+        },
         "terminationGracePeriodSeconds": {
           "type": "integer",
           "minimum": 0
@@ -699,6 +714,12 @@
               "maximum": 1,
               "description": "Fraction of 5xx responses that fires the alert. A ratio and not a count on purpose: an absolute threshold is either useless on a cell serving ten requests a minute or deaf on one serving ten thousand. Measured on http_requests_total, which is also the availability SLI in deploy/prometheus/slo-rules.yml."
             },
+            "chatFailureRatio": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "maximum": 1,
+              "description": "Fraction of chats that failed that fires the alert. A failed chat answers HTTP 200, so httpErrorRatio does not count it. Refused requests and budget caps are left out."
+            },
             "llmErrorRatio": {
               "type": "number",
               "exclusiveMinimum": 0,
@@ -719,6 +740,11 @@
             "securityEventsPerSecond": {
               "type": "number",
               "exclusiveMinimum": 0
+            },
+            "queueStalledSeconds": {
+              "type": "integer",
+              "minimum": 60,
+              "description": "How long the next job may wait, with no job taken meanwhile, before the queue counts as stopped. Keep it above the longest job when a single worker runs them all."
             },
             "volumeUsedRatio": {
               "type": "number",

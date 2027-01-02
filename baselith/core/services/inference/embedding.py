@@ -23,6 +23,12 @@ from baselith.core.services.inference._batching import (
     map_batches,
 )
 from baselith.core.services.inference._http import RemoteClient, tls_context
+from baselith.core.services.inference._metering import (
+    MeteredEmbedding,
+    billed_model,
+    report_usage,
+    usage_is_collected,
+)
 from baselith.core.services.inference._protocols import (
     EMBED_PATHS,
     embed_payload,
@@ -83,6 +89,8 @@ class RemoteEmbeddingBackend:
             self._path,
             embed_payload(self._api, self._model, inputs, truncate=self._truncate),
         )
+        # Before the vectors are read: a malformed answer was billed too.
+        await report_usage(body, self._model, inputs)
         return parse_embeddings(self._api, body, len(texts))
 
     async def aclose(self) -> None:
@@ -129,11 +137,20 @@ class EmbeddingService:
         model: str,
         dim: int,
         batch_size: int,
+        billed_as: str | None = None,
     ) -> None:
+        """Args:
+        backend: Turns one batch into vectors.
+        model: Embedding model id.
+        dim: Vector size.
+        batch_size: Texts per request.
+        billed_as: The pricing id when the backend is a paid API.
+        """
         self._backend = backend
         self._model = model
         self._dim = dim
         self._batch_size = batch_size
+        self._billed_as = billed_as
 
     @classmethod
     def from_config(
@@ -149,7 +166,13 @@ class EmbeddingService:
             if cfg.backend == "local"
             else RemoteEmbeddingBackend(cfg, transport=transport)
         )
-        return cls(backend, model=cfg.model, dim=cfg.dim, batch_size=cfg.batch_size)
+        return cls(
+            backend,
+            model=cfg.model,
+            dim=cfg.dim,
+            batch_size=cfg.batch_size,
+            billed_as=billed_model(cfg),
+        )
 
     @property
     def model(self) -> str:
@@ -188,7 +211,7 @@ class EmbeddingService:
 
     async def embed_query(self, text: str) -> list[float]:
         """Embed one query string (``BASELITH_EMBEDDING_QUERY_PREFIX`` applies)."""
-        return self._checked(await self._backend.embed([text], is_query=True))[0]
+        return (await self._embed_batched([text], is_query=True))[0]
 
     async def embed_queries(self, texts: list[str]) -> list[list[float]]:
         """Embed several queries (batched; the query prefix applies to each)."""
@@ -197,8 +220,19 @@ class EmbeddingService:
     async def _embed_batched(
         self, texts: list[str], *, is_query: bool
     ) -> list[list[float]]:
-        """Embed ``texts`` in batches, overlapping them on a remote backend."""
+        """Embed ``texts`` in batches, overlapping them on a remote backend.
 
+        A paid API is checked and booked here, unless the caller does it.
+        """
+        if self._billed_as is None or usage_is_collected() or not texts:
+            return await self._vectors(texts, is_query=is_query)
+        metered = MeteredEmbedding(self._billed_as)
+        await metered.check()
+        vectors = await metered.run(lambda: self._vectors(texts, is_query=is_query))
+        metered.settle()
+        return vectors
+
+    async def _vectors(self, texts: list[str], *, is_query: bool) -> list[list[float]]:
         async def one(batch: list[str]) -> list[list[float]]:
             return self._checked(await self._backend.embed(batch, is_query=is_query))
 

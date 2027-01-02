@@ -15,6 +15,55 @@ v0.4.0 module moves, see the [Migration Guide](migration-guide.md).
 
 ---
 
+## A run is explained from its id, and its traces, metrics and cost are complete
+
+Items 1 to 5 may ask something of you.
+
+1. **The production templates delete old runs.** `configs/.env.production` and the Helm
+   values keep finished runs and completed tool-ledger rows for 90 days; `compose.yaml`
+   reads the same file. Set `RETENTION_CHECKPOINT_DAYS=0` and
+   `RETENTION_TOOL_LEDGER_DAYS=0` to keep them. Without the templates nothing expires,
+   as before, and a destruction hold always wins.
+2. **Vision, image and hosted-embedding calls cost money in the books too.** They count
+   in the run budget, the tenant's spend and the usage reports, so a run can now reach a
+   limit it never met. An embedding model without a price, your own OpenAI-compatible
+   server on a public hostname included, is charged the dearest embedding rate we list
+   ($0.13 per million tokens). Use its internal hostname, or
+   `BASELITH_UNKNOWN_MODEL_COST_POLICY=zero`, to charge nothing.
+3. **Prometheus signs in.** Both Compose files scrape as the user `metrics`: set the same
+   `METRICS_PASSWORD` for the API and for Compose, and add `api` to `TRUSTED_HOSTS`.
+   Without the password the target gets 401, then 429. Needs Compose 2.23.1 or later.
+4. **Labels changed value.** `mas_chat_request_errors_total{reason="exception"}` is now
+   one of `provider_unavailable`, `run_failed`, `budget_exceeded`, `input_blocked`,
+   `invalid_request`, `conflict`. `mas_llm_errors_total{model}` names a local model
+   `ollama/…` or `vllm/…`, as the `gen_ai_*` metrics do, and counts vision and image
+   failures. `mas_tool_rate_limited_total` names at most 100 tools per process, then
+   `other`.
+5. **Span names changed.** `execute_tool tot:<hash>…` is now `step <name>`, with the rest
+   in `baselith.step.scope`. Swarm agents a model named share `invoke_agent dynamic`;
+   their name is in `gen_ai.agent.name`. Paths and queries of incoming requests are
+   masked, so search by `http.route` or by `baselith.run.id`.
+6. **A failed run marks its agent span** with an error code. The message and the stack
+   trace stay in the log. The span now includes the output guard and the final save.
+7. **`gen_ai.response.model` is only what the provider returned.** What it used to hold
+   is in `gen_ai.baselith.serving_model`.
+8. **Run events have a `schema_version`**, and `tool_result` is also sent for a refused
+   or failed call: it carries `outcome`, `duration_ms` and `error_code`, and can arrive
+   without a `tool_call` before it. A replica passes on event types it does not know,
+   between replicas of this release or later.
+9. **With Redis stalled, progress events past 2048 per process are dropped.** Outcomes
+   are kept, and the run's next event says how many are missing in `missed_events`.
+10. **Without a token cap**, and with `ORCHESTRATOR_CONTEXT_WINDOW_TOKENS` unset, token
+    pressure is measured against the model's published context window.
+
+11. **A queue worker serves its jobs' metrics** on port 9091, in the Helm chart when
+    `serviceMonitor` and `worker` are enabled, and in Compose without publishing it. It
+    takes only `METRICS_USERNAME` and `METRICS_PASSWORD`: a monitor that signs in as the
+    administrator gets 401. `worker.metrics.enabled: false` turns it off.
+
+See [Orchestration](../core-modules/orchestration.md) and
+[Observability](../core-modules/observability-module.md).
+
 ## Every tool call passes one gate, and leaves a record of how it ended
 
 What a running deployment can notice. Items 1 to 4 may ask something of you.

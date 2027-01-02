@@ -319,6 +319,37 @@ WEBHOOK_OUTBOX_ROWS = Gauge(
 )
 
 
+# === Run-events bridge ===
+# Set by baselith.core.orchestration.run_events_bridge as it works, not read at
+# scrape time, so they are also there in multiprocess mode. A worker counts as
+# disconnected while any live one is (``livemin``).
+RUN_EVENTS_BRIDGE_OUTBOX = Gauge(
+    "baselith_run_events_bridge_outbox_events",
+    "Run events waiting to be sent to Redis.",
+    multiprocess_mode="livesum",
+)
+RUN_EVENTS_BRIDGE_DROPPED_TOTAL = Counter(
+    "baselith_run_events_bridge_dropped_total",
+    "Run events the Redis bridge did not carry, by reason.",
+    ["reason"],  # outbox_full / outcome_displaced / shutdown / malformed
+)
+RUN_EVENTS_BRIDGE_CONNECTED = Gauge(
+    "baselith_run_events_bridge_connected",
+    "1 while Redis answers the bridge (publish) or its subscription is open (listen).",
+    ["direction"],  # publish / listen
+    multiprocess_mode="livemin",
+)
+
+
+# === Tracing ===
+# Emitted from baselith.core.observability._span_drops, which lists the reasons.
+TELEMETRY_SPANS_DROPPED_TOTAL = Counter(
+    "baselith_telemetry_spans_dropped_total",
+    "Spans recorded that never reached the collector, by reason.",
+    ["reason"],  # queue_full / export_failed / flush_timeout
+)
+
+
 # === Live runtime state, read at scrape time ===
 # Database pool, circuit-breaker and routed-event-bridge numbers that those
 # subsystems already keep. Computed when Prometheus scrapes and not before: no
@@ -353,6 +384,7 @@ __all__ = [
     "UPDATE_RUN_INFLIGHT_AGE",
     "UPDATE_RUN_TOTAL",
     "WEBHOOK_OUTBOX_ROWS",
+    "TELEMETRY_SPANS_DROPPED_TOTAL",
     # Logging
     "LOG_RECORDS_TOTAL",
     # Chat

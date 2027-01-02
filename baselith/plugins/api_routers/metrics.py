@@ -35,7 +35,6 @@ widely parseable — claim of the two. No scraper loses anything by it.
 
 import asyncio
 import os
-import secrets
 
 from fastapi import APIRouter, HTTPException, Request, status
 from fastapi.responses import Response
@@ -53,25 +52,11 @@ _basic = HTTPBasic(auto_error=False)
 
 def _is_scrape_credential(credentials: HTTPBasicCredentials) -> bool:
     """True for the configured scrape-only credential, in constant time."""
-    config = get_security_config()
-    if config.metrics_password is None:
-        return False
-    scrape_password = config.metrics_password.get_secret_value()
-    if not scrape_password:
-        # "" is unset, never a credential: a bare ``METRICS_PASSWORD=`` line
-        # must not open the endpoint to ``metrics:`` with an empty password.
-        return False
-    # Both halves are compared on every call, so the response time does not
-    # say which one was wrong. Bytes, because compare_digest raises on
-    # non-ASCII str.
-    user_ok = secrets.compare_digest(
-        credentials.username.encode("utf-8"),
-        config.metrics_username.encode("utf-8"),
+    from baselith.core.observability._scrape_credential import is_scrape_credential
+
+    return is_scrape_credential(
+        get_security_config(), credentials.username, credentials.password
     )
-    password_ok = secrets.compare_digest(
-        credentials.password.encode("utf-8"), scrape_password.encode("utf-8")
-    )
-    return user_ok and password_ok
 
 
 async def _authenticate(request: Request, credentials: HTTPBasicCredentials) -> None:
@@ -132,11 +117,17 @@ def _render_metrics(accept_header: str) -> tuple[bytes, str]:
         have no exemplars to offer in that deployment shape.
     """
     encoder, content_type = choose_encoder(accept_header)
+    registry = CollectorRegistry()
     if os.environ.get("PROMETHEUS_MULTIPROC_DIR"):
-        registry = CollectorRegistry()
         multiprocess.MultiProcessCollector(registry)
-        return encoder(registry), content_type
-    return encoder(REGISTRY), content_type
+    else:
+        registry.register(REGISTRY)
+    # Not the state of any process, so in neither: the API tells how the queue is,
+    # because when the queue stops its worker is what is missing.
+    from baselith.core.task_queue.queue_stats import QueueStatsCollector
+
+    registry.register(QueueStatsCollector())
+    return encoder(registry), content_type
 
 
 @router.get(

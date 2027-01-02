@@ -2,7 +2,8 @@
 
 Split out of ``openai_provider`` for the module size cap: images share the
 client and the error taxonomy with chat, and nothing else — no prompt
-shaping, no usage accounting, no tool calling.
+shaping, no tool calling. The call is booked through
+:mod:`baselith.core.services.llm.side_calls`.
 """
 
 from __future__ import annotations
@@ -13,6 +14,11 @@ from baselith.core.observability.logging import get_logger
 from baselith.core.services.llm.errors import map_provider_exception
 from baselith.core.services.llm.exceptions import LLMProviderError, describe_exception
 from baselith.core.services.llm.images import GeneratedImage, decode_image_payload
+from baselith.core.services.llm.providers._openai_responses_result import (
+    usage_from_response,
+)
+from baselith.core.services.llm.side_calls import metered_call
+from baselith.core.services.llm.usage import reported_model
 
 logger = get_logger(__name__)
 
@@ -42,8 +48,8 @@ async def generate_image(
         model: Image model; ``DEFAULT_IMAGE_MODEL`` when None.
         size: Provider size string; a landscape cover when None.
         quality: Quality tier (``low``/``medium``/``high`` for the GPT image
-            models). Omitted from the request when None, because the accepted
-            values differ per model (``dall-e-3`` takes ``standard``/``hd``)
+            models, plus ``xhigh``/``max`` from 2.5 on). Omitted from the
+            request when None, because the accepted values differ per model
             and the API rejects unknown ones.
         **kwargs: Passthrough parameters.
 
@@ -53,18 +59,30 @@ async def generate_image(
     Raises:
         LLMProviderError: The API refused the request, or returned a payload
             with no image in it.
+        CostBudgetExceededError: The tenant has no budget left.
+        BudgetExceededError: The image put the request over its budget.
     """
     chosen = model or DEFAULT_IMAGE_MODEL
     if quality is not None:
         kwargs["quality"] = quality
-    try:
-        response = await client.images.generate(
-            model=chosen,
-            prompt=prompt,
-            size=size or DEFAULT_IMAGE_SIZE,
-            n=1,
-            **kwargs,
+    async with metered_call("openai", chosen, operation="generate_content") as call:
+        try:
+            response = await client.images.generate(
+                model=chosen,
+                prompt=prompt,
+                size=size or DEFAULT_IMAGE_SIZE,
+                n=1,
+                **kwargs,
+            )
+        except Exception as e:
+            logger.error(f"OpenAI image generation error: {describe_exception(e)}")
+            raise map_provider_exception(e, provider="OpenAI") from e
+        # Booked before the payload is read: an image that does not decode was
+        # paid for too.
+        usage = usage_from_response(
+            getattr(response, "usage", None), model=reported_model(response)
         )
+        await call.book(usage)
         item = (response.data or [None])[0]
         payload = getattr(item, "b64_json", None) if item else None
         if not payload:
@@ -81,9 +99,5 @@ async def generate_image(
             media_type=media_type,
             model=chosen,
             revised_prompt=getattr(item, "revised_prompt", None),
+            usage=usage,
         )
-    except LLMProviderError:
-        raise
-    except Exception as e:
-        logger.error(f"OpenAI image generation error: {describe_exception(e)}")
-        raise map_provider_exception(e, provider="OpenAI") from e

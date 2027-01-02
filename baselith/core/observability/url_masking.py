@@ -48,10 +48,14 @@ DIGEST_HEX_CHARS: Final = 16
 
 _PLAIN_WORD: Final = re.compile(r"[A-Za-z][A-Za-z_-]{0,14}")
 _VERSION: Final = re.compile(r"v?[0-9]{1,3}(?:\.[0-9]{1,2})?")
-#: A URL inside free text. It stops at whitespace, quotes and angle brackets,
-#: so an already masked ``<h:...>`` segment ends the match: masking twice
+#: A URL inside free text. It stops at whitespace, quotes and angle brackets
+#: (an apostrophe is legal in a URL, so one followed by more of it is not the
+#: closing quote: stopping there would leave the rest unmasked), so an already
+#: masked ``<h:...>`` segment ends the match: masking twice
 #: changes nothing.
-_URL_IN_TEXT: Final = re.compile(r"\b[A-Za-z][A-Za-z0-9+.\-]{0,31}://[^\s<>\"'`]+")
+_URL_IN_TEXT: Final = re.compile(
+    r"\b[A-Za-z][A-Za-z0-9+.\-]{0,31}://(?:[^\s<>\"'`]|'(?=[\w%/~-]))+"
+)
 
 
 def segment_looks_secret(segment: str) -> bool:

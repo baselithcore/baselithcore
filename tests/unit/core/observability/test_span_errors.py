@@ -9,6 +9,7 @@ import pytest
 from baselith.core.observability._span_errors import database_error, exportable_text
 from baselith.core.observability.span_exporters import InMemoryExporter
 from baselith.core.observability.tracing import SpanStatus, Tracer
+from baselith.core.services.llm.exceptions import LLMProviderError
 
 pytestmark = [pytest.mark.unit]
 
@@ -125,3 +126,27 @@ def test_the_bridged_span_gets_no_stack_trace_for_a_database_error() -> None:
     calls.clear()
     Tracer._mark_otel_error(_OtelSpan(), ValueError("plain"))
     assert [name for name, _ in calls] == ["record_exception", "set_status"]
+
+
+def test_a_providers_answer_is_in_neither_the_message_nor_the_stack() -> None:
+    """The SDK's error quotes the body; the error raised over it does not."""
+
+    class _SdkError(Exception):
+        __module__ = "ollama._types"
+
+    def _call(raised: type[Exception], message: str) -> Exception:
+        try:
+            raise _SdkError("bad key sk-live-9999 for prompt: my IBAN is DE89")
+        except _SdkError as body:
+            try:
+                raise raised(message) from body
+            except Exception as exc:
+                return exc
+
+    mapped = _call(LLMProviderError, "Ollama error: ResponseError (HTTP 400)")
+    assert exportable_text(mapped) == "Ollama error: ResponseError (HTTP 400)"
+    # One that is not worded by the framework may repeat the body.
+    assert exportable_text(_call(RuntimeError, "my IBAN is DE89")) == "RuntimeError"
+    assert exportable_text(_SdkError("my IBAN is DE89")) == "_SdkError"
+    # No provider behind it: as any other exception.
+    assert exportable_text(LLMProviderError("no model configured")) is None

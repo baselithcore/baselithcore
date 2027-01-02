@@ -88,6 +88,7 @@ def price_unknown_model(
     cache_read_tokens: int = 0,
     cache_write_tokens: int = 0,
     batch: bool = False,
+    embedding: bool = False,
 ) -> float:
     """Resolve the USD cost of a call to a model absent from the pricing table.
 
@@ -99,6 +100,8 @@ def price_unknown_model(
     A locally-served model never reaches here: it is priced at zero by
     :func:`baselith.core.models.pricing.get_price`, because charging it ``UNKNOWN_PRICE``
     would bill 100 $/M for inference that cost no money at all.
+
+    An *embedding* model is charged the dearest known embedding rate instead.
 
     Raises:
         UnknownModelCostRejected: When the policy is ``reject``.
@@ -113,9 +116,9 @@ def price_unknown_model(
     if policy == "zero":
         return 0.0
 
-    from baselith.core.models.pricing import UNKNOWN_PRICE
+    from baselith.core.models.pricing import UNKNOWN_EMBEDDING_PRICE, UNKNOWN_PRICE
 
-    return UNKNOWN_PRICE.estimate(
+    return (UNKNOWN_EMBEDDING_PRICE if embedding else UNKNOWN_PRICE).estimate(
         max(prompt_tokens, 0),
         max(completion_tokens, 0),
         cache_read_tokens=max(cache_read_tokens, 0),
@@ -132,6 +135,7 @@ def llm_call_cost_usd(
     cache_read_tokens: int = 0,
     cache_write_tokens: int = 0,
     batch: bool = False,
+    embedding: bool = False,
 ) -> float:
     """USD cost of one LLM call for tenant metering.
 
@@ -139,7 +143,7 @@ def llm_call_cost_usd(
     returns 0.0 when no budget is active), so out-of-request calls — background
     jobs, scripts — are metered too. A model absent from the pricing table is
     priced via :func:`price_unknown_model` (``BASELITH_UNKNOWN_MODEL_COST_POLICY``,
-    default ``charge``).
+    default ``charge``); *embedding* picks the rate it then charges.
     """
     from baselith.core.models.pricing import estimate_cost, is_priced
 
@@ -151,6 +155,7 @@ def llm_call_cost_usd(
             cache_read_tokens=cache_read_tokens,
             cache_write_tokens=cache_write_tokens,
             batch=batch,
+            embedding=embedding,
         )
     return estimate_cost(
         model,

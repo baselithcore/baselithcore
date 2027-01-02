@@ -86,7 +86,12 @@ original log line *and* emits a structured event:
 | `self_modify.rollback` | `baselith/core/skill_evolution/approval.py` — a skill passed the eval gate but the `self_modify` autonomy approval was refused; the write is rolled back and audited with `success=False` (`action="skill_evolution.approval_rollback"`, `details.reason`, `details.rolled_back`); and `baselith/core/models/routing_stats.py` — the scoreboard handed a category back to the static policy (`action="routing.override_revert"`) |
 | `compliance.register` | `baselith/core/compliance/registry.py` — `action="register"` when an AI system enters the register (`success=False` for an Art. 5 prohibited category), `action="lifecycle"` on `advance_lifecycle` |
 | `compliance.assessment` | `baselith/core/compliance/prohibited.py` (`art5_screening`, `success=False` when prohibited), `baselith/core/compliance/registry.py` (`reclassify`) |
+| `run.fork` | `baselith/plugins/api_routers/routes/runs.py` — an operator forked a run (`resource` is the new run; `details` carry `source_run_id` and `source_version`) |
 | `payment.executed` / `payment.failed` | `baselith/core/ap2/payments.py` — every `execute_payment` outcome: `executed` for a captured charge, `failed` for a decline or an executor error (`resource` is the merchant id, `action` the intent id; `details` carry `transaction_id`, `amount_cents`, `status`, `psp`). See [AP2 — Payment Execution](ap2.md#ap2-payment-execution-execute_payment) |
+
+Whatever its type, an event raised while a run executes carries the run in
+`details.run_id`, and one raised inside a trace `details.trace_id`. A value given by the
+code that raised the event is kept.
 
 Successful per-request authentication is deliberately **not** emitted as an
 audit record — it is a per-request hot path, and the volume would drown the
@@ -117,6 +122,7 @@ How a call ended is on its closing event:
 | `run_id` | The run the call belongs to: its own, the checkpoint's, the enclosing request's, else the ambient [`hook_run_scope`](orchestration.md#hook-run-scope). A call outside any run gets an id of its own. |
 | `plugin` | The plugin whose code made the call, or whose tool was called. |
 | `run_policy`, `run_policy_fingerprint` | The name of the [run policy](orchestration.md#run-policy) in force, and a digest of what it allows. The name stays the profile's when a tenant or a plugin narrows it; the digest changes. |
+| `error_code` | Why the call did not succeed, from the [closed list](orchestration.md#explaining-a-run) of the run report. |
 | `error_type` | The class of the exception that ended the call; never its message. |
 | `replayed` | `True` when the idempotency ledger answered and nothing was sent. |
 

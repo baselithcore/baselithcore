@@ -205,6 +205,23 @@ async def _search_text(
     )
 
 
+def note_retrieved(context: dict[str, Any], results: list[Any]) -> None:
+    """Leave the ids and scores of the retrieved documents on the run's record.
+
+    A custom retrieval may return hits of its own shape: one without a document id
+    is left out, since a record must not fail the answer.
+    """
+    from baselith.core.orchestration.step_record import note_references
+
+    ids = [getattr(getattr(r, "document", None), "id", None) for r in results]
+    found = [
+        (doc_id, getattr(r, "score", None))
+        for doc_id, r in zip(ids, results, strict=True)
+        if doc_id is not None
+    ]
+    note_references(context, "documents", found)
+
+
 def _enforce_floor(results: list[Any], config: Any) -> list[Any]:
     """Apply ``CHAT_MIN_RELEVANCE_SCORE`` to the hits (a no-op while it is 0)."""
     floor = _number_setting(config, "min_relevance_score", 0.0)
@@ -422,6 +439,7 @@ class StandardRagHandler(BaseFlowHandler):
                 }
 
             results, context_text, sources = await self.retrieve(query, context)
+            note_retrieved(context, results)
 
             if not results:
                 return {

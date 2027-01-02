@@ -206,6 +206,7 @@ def decode_result(data: dict[str, Any]) -> LLMResult:
             cache_read_tokens=int(usage.get("cache_read_tokens", 0)),
             cache_write_tokens=int(usage.get("cache_write_tokens", 0)),
             estimated=bool(usage.get("estimated", False)),
+            response_model=usage.get("response_model"),
         ),
         stop_details=data.get("stop_details"),
         truncated=bool(data.get("truncated", False)),

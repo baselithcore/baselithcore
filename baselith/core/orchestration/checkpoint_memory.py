@@ -351,8 +351,11 @@ class InMemoryCheckpointStore:
         tenant_id: str | None = None,
         status: str | None = None,
         limit: int = 50,
+        before: tuple[float, str] | None = None,
     ) -> list[dict[str, Any]]:
         """Recent run summaries, newest first (the run-explorer read path).
+
+        ``before`` is the ``(updated_at, run_id)`` the previous page ended on.
 
         Unlike :meth:`list_resumable` — which answers "what must crash recovery
         pick up" — this lists runs in *any* state so an operator can inspect a
@@ -366,7 +369,9 @@ class InMemoryCheckpointStore:
             if (tenant_id is None or (d.get("tenant_id") or "default") == tenant_id)
             and (status is None or d.get("status") == status)
         ]
-        rows.sort(key=lambda r: r["updated_at"], reverse=True)
+        rows.sort(key=lambda r: (r["updated_at"], r["run_id"]), reverse=True)
+        if before is not None:
+            rows = [r for r in rows if (r["updated_at"], r["run_id"]) < before]
         return rows[: max(0, limit)] if limit else rows
 
 
@@ -377,7 +382,12 @@ def summarize_run(data: dict[str, Any]) -> dict[str, Any]:
     ``plugin_data``, ``answer``): a list of runs must stay cheap to serve, and
     the detail endpoint returns the full state.
     """
+    from baselith.core.orchestration.run_report import run_error_code
+
     trajectory = data.get("trajectory") or []
+    budget = data.get("budget") or {}
+    created = float(data.get("created_at", 0.0) or 0.0)
+    updated = float(data.get("updated_at", 0.0) or 0.0)
     return {
         "run_id": data.get("run_id", ""),
         "tenant_id": data.get("tenant_id"),
@@ -389,8 +399,13 @@ def summarize_run(data: dict[str, Any]) -> dict[str, Any]:
         "trajectory_length": len(trajectory),
         "error": data.get("error"),
         "awaiting_approval": bool(data.get("pending_approval")),
-        "created_at": float(data.get("created_at", 0.0) or 0.0),
-        "updated_at": float(data.get("updated_at", 0.0) or 0.0),
+        "error_code": run_error_code(data.get("status"), data.get("error")),
+        "duration_ms": round(max(0.0, updated - created) * 1000, 1),
+        "cost_usd": budget.get("cost_usd"),
+        "tokens": budget.get("tokens"),
+        "forked_from": data.get("forked_from"),
+        "created_at": created,
+        "updated_at": updated,
     }
 
 

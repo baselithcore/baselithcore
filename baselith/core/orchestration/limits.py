@@ -30,8 +30,8 @@ DEFAULT_MAX_TOOL_CALLS: Final[int] = 50
 DEFAULT_MAX_TOKENS: Final[int] = 400_000
 #: Fallback wall-clock deadline (seconds) for one request.
 DEFAULT_MAX_SECONDS: Final[float] = 600.0
-#: Assumed model context window; denominator of :meth:`LoopBudget.token_pressure`
-#: when a caller explicitly disabled the token cap.
+#: Context window assumed for a model whose own is not known; denominator of
+#: :meth:`LoopBudget.token_pressure` when a caller disabled the token cap.
 DEFAULT_CONTEXT_WINDOW_TOKENS: Final[int] = 200_000
 
 
@@ -99,14 +99,32 @@ def _default_max_seconds() -> float | None:
 
 
 def _context_window_tokens() -> int:
-    """Configured context window used by the token-pressure fallback."""
+    """The context window used by the token-pressure fallback.
+
+    What the operator set wins; otherwise the published window of the configured
+    model, and the setting's default for a model whose window is not known.
+    """
     config = _orchestration_settings()
     raw = getattr(config, "context_window_tokens", DEFAULT_CONTEXT_WINDOW_TOKENS)
+    if "context_window_tokens" not in getattr(config, "model_fields_set", ()):
+        raw = _model_context_window() or raw
     try:
         value = int(raw)
     except (TypeError, ValueError):
         return DEFAULT_CONTEXT_WINDOW_TOKENS
     return max(value, 0)
+
+
+def _model_context_window() -> int | None:
+    """The published window of the configured LLM model, when it is known."""
+    try:
+        from baselith.core.config.services import get_llm_config
+        from baselith.core.models.context_windows import known_context_window
+
+        return known_context_window(get_llm_config().model)
+    except Exception:  # config must not break loops
+        logger.debug("llm_settings_unavailable", exc_info=True)
+        return None
 
 
 class BudgetExceededError(RuntimeError):
@@ -372,7 +390,8 @@ class LoopBudget:
         When a caller explicitly disabled the cap the signal must not silently
         vanish — a pressure that is structurally 0.0 makes every consumer of it
         dead code — so it falls back to the assembled context measured against
-        the configured context window (``ORCHESTRATOR_CONTEXT_WINDOW_TOKENS``).
+        the context window of the configured model
+        (``ORCHESTRATOR_CONTEXT_WINDOW_TOKENS`` overrides it).
 
         Handlers poll this to trigger context compaction *before* a hard cap
         aborts the request (e.g. compact when ``token_pressure() > 0.8``).

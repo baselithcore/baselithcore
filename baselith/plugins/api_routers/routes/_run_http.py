@@ -15,12 +15,13 @@ from fastapi import HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from starlette.types import Receive, Scope, Send
 
-from baselith.core.api.events import AgentEvent, EventType
+from baselith.core.api.events import AgentEvent, EventType, ForwardedEvent
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.checkpoint_errors import CheckpointConflictError
 from baselith.core.orchestration.run_event_log import RunReplay
 from baselith.core.orchestration.run_events import TERMINAL_EVENT_TYPES
 from baselith.core.orchestration.run_events_bridge import get_run_event_log
+from baselith.core.orchestration.run_events_outbox import MISSED_EVENTS
 from baselith.plugins.api_routers.routes._run_snapshot import snapshot_event
 from baselith.plugins.api_routers.routes._sse import (
     HEARTBEAT,
@@ -139,7 +140,23 @@ def event_frame(event: AgentEvent) -> str:
 
 
 def public_event(event: AgentEvent) -> AgentEvent:
-    """``event`` as an end user may see it: an error is a code, never its text."""
+    """``event`` as an end user may see it: an error is a code, never its text.
+
+    Of an event this release does not know it cannot tell what may be shown, so
+    only the envelope goes out: that it happened, its type, its id and when.
+    """
+    if isinstance(event, ForwardedEvent):
+        return ForwardedEvent(
+            type=event.type,
+            id=event.id,
+            timestamp=event.timestamp,
+            schema_version=event.schema_version,
+            data={
+                key: event.data[key]
+                for key in ("run_id", MISSED_EVENTS)
+                if key in event.data
+            },
+        )
     if event.type is not EventType.ERROR:
         return event
     error = event.data.get("error")

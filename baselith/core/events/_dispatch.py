@@ -8,7 +8,7 @@ dead-letter queue, so behaviour is unchanged.
 from __future__ import annotations
 
 import asyncio
-import functools
+import contextvars
 from typing import Any
 
 from baselith.core.events.types import AsyncHandler, SyncHandler
@@ -73,7 +73,11 @@ async def call_sync_handler(
     stats: Any,
     dlq: Any,
 ) -> None:
-    """Call a sync handler in executor with error handling."""
+    """Call a sync handler in executor with error handling.
+
+    It runs in a copy of the caller's context, as an async handler does: same
+    trace, same principal, same run.
+    """
 
     def sync_wrapper(event_data: dict[str, Any]) -> None:
         from baselith.core.context import (
@@ -94,7 +98,8 @@ async def call_sync_handler(
 
     try:
         loop = asyncio.get_running_loop()
-        await loop.run_in_executor(None, functools.partial(sync_wrapper, data))
+        context = contextvars.copy_context()
+        await loop.run_in_executor(None, context.run, sync_wrapper, data)
         stats.events_handled += 1
     except Exception as e:
         stats.errors += 1

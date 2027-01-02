@@ -18,12 +18,17 @@ def _groups(*args: str) -> list[dict]:
     return objects[0]["spec"]["groups"]
 
 
+def _names(groups: list[dict]) -> list[str]:
+    """What follows the release in the name of each group."""
+    return [group["name"].removeprefix("release-baselithcore") for group in groups]
+
+
 def test_update_notices_live_in_their_own_group() -> None:
     """Notices about a release are not health: a separate group keeps them off
     the health alerts' evaluation instant and droppable as a unit."""
     groups = _groups()
-    assert len(groups) == 2
-    every = {rule["alert"]: rule for rule in groups[1]["rules"]}
+    assert _names(groups) == ["", "-runtime", "-updates"]
+    every = {rule["alert"]: rule for rule in groups[-1]["rules"]}
     assert set(every) == {
         "BaselithcoreUpdateAvailable",
         "BaselithcoreSecurityUpdateAvailable",
@@ -50,7 +55,7 @@ def test_update_notices_live_in_their_own_group() -> None:
 def test_update_run_alerts_render_and_the_group_disappears_when_all_are_disabled() -> (
     None
 ):
-    rules = {rule["alert"]: rule for rule in _groups()[1]["rules"]}
+    rules = {rule["alert"]: rule for rule in _groups()[-1]["rules"]}
     failed = rules["BaselithcoreUpdateRollbackFailed"]
     stuck = rules["BaselithcoreUpdateRunStuck"]
     assert "baselith_update_rollback_failed_runs{" in failed["expr"]
@@ -66,8 +71,8 @@ def test_update_run_alerts_render_and_the_group_disappears_when_all_are_disabled
     args: list[str] = []
     for i, name in enumerate(names):
         args += ["--set", f"prometheusRule.disabledAlerts[{i}]={name}"]
-    assert len(_groups(*args)) == 1
-    assert len(_groups(*args[:6])) == 2
+    assert _names(_groups(*args)) == ["", "-runtime"]
+    assert _names(_groups(*args[:6])) == ["", "-runtime", "-updates"]
 
 
 def test_update_cache_dir_is_writable_under_a_read_only_root() -> None:

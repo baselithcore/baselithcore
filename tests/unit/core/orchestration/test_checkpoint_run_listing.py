@@ -118,7 +118,8 @@ async def test_postgres_run_list_has_no_nullable_catch_all() -> None:
     assert params == [50]
 
     sql, params = _run_list_query("t1", None, 10)
-    assert "WHERE tenant_id = %s ORDER BY updated_at DESC LIMIT %s" in sql
+    order = "ORDER BY updated_at DESC, run_id DESC"
+    assert f"WHERE tenant_id = %s {order} LIMIT %s" in sql
     assert params == ["t1", 10]
 
     sql, params = _run_list_query("t1", "failed", 5)

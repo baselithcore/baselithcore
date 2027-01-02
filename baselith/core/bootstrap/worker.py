@@ -27,15 +27,18 @@ every periodic sweep.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import os
 import socket
 import sys
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from baselith.core.bootstrap._job_flush import FLUSH_TIMEOUT_S, FlushMemory
 from baselith.core.bootstrap.process import (
     check_compliance_profile,
     check_configuration,
@@ -61,9 +64,6 @@ __all__ = [
     "wind_down",
 ]
 
-#: Longest a job's process waits for its last spans and audit records to leave. A
-#: collector that is down costs each job a bounded delay.
-FLUSH_TIMEOUT_S = 3.0
 #: Longest the plugins and the orchestrator of a job may take to stop, together.
 WIND_DOWN_TIMEOUT_S = 15.0
 #: What waits for the writes a job started and did not wait for, by module.
@@ -86,6 +86,8 @@ class _Runtime:
 
 _runtime: _Runtime | None = None
 _bridge: RedisRunEventsBridge | None = None
+#: Shared with the processes of the jobs, so created before any is forked.
+_flush_memory: FlushMemory | None = None
 
 
 # -- in the worker, before any job ------------------------------------------
@@ -99,9 +101,11 @@ def check_worker_start() -> None:
         ComplianceProfileError: Strict profile, and the configuration has a gap.
     """
     from baselith.core.observability.logging import ensure_configured
+    from baselith.core.observability.logging._forked import write_nothing_while_forking
 
     set_process_role(ProcessRole.WORKER)
     ensure_configured()
+    write_nothing_while_forking()
     check_configuration()
     _open_audit_trail()
     # Opened to find out whether it can be: a job's process opens its own.
@@ -116,7 +120,9 @@ def prepare_worker() -> None:
         AuditChainKeyError: See :func:`check_worker_start`.
         ComplianceProfileError: See :func:`check_worker_start`.
     """
+    global _flush_memory
     check_worker_start()
+    _flush_memory = FlushMemory()
     start_error_tracking()
     if _telemetry_enabled():
         _quietly(_import_telemetry, "telemetry_import")
@@ -143,6 +149,7 @@ def _import_telemetry() -> None:
     """Load the tracing SDK here, so that no job's process has to."""
     import opentelemetry.sdk.trace.export  # noqa: F401
 
+    import baselith.core.observability._span_drops
     import baselith.core.observability.otel  # noqa: F401
 
 
@@ -310,21 +317,67 @@ def job_process() -> Iterator[None]:
     try:
         yield
     finally:
-        # In a thread: both wait for a file lock or a collector, and neither can
-        # be interrupted. The process exits right after, whatever is left.
-        closer = threading.Thread(target=_write_out, name="job-flush", daemon=True)
-        closer.start()
-        closer.join(FLUSH_TIMEOUT_S)
-        if closer.is_alive():
-            logger.warning("job_flush_incomplete", timeout_s=FLUSH_TIMEOUT_S)
+        _flush()
         _quietly(flush_logging, "logging")
 
 
-def _write_out() -> None:
+def _flush() -> None:
+    """Write out the audit trail and the telemetry, for as long as each may take.
+
+    In a thread: both wait for a file lock or a collector, and neither can be
+    interrupted. The process exits right after, whatever is left. Only the wait for
+    the collector gets shorter while it is down (:mod:`._job_flush`): the audit
+    records go first and always have the full time.
+    """
+    deadline = time.monotonic() + FLUSH_TIMEOUT_S
+    audit_written = threading.Event()
+    # In the job's context, so what it logs still names the job.
+    context = contextvars.copy_context()
+    closer = threading.Thread(
+        target=context.run,
+        args=(_write_out, audit_written),
+        name="job-flush",
+        daemon=True,
+    )
+    closer.start()
+    if not audit_written.wait(FLUSH_TIMEOUT_S):
+        logger.warning(
+            "job_flush_incomplete", waiting_for="audit_trail", timeout_s=FLUSH_TIMEOUT_S
+        )
+        return
+    memory = _flush_memory or FlushMemory()
+    timeout = memory.timeout(FLUSH_TIMEOUT_S)
+    left = max(deadline - time.monotonic(), 0.0)
+    closer.join(min(timeout, left))
+    finished = not closer.is_alive()
+    # A wait the audit trail cut short says nothing about the collector.
+    if finished or left >= timeout / 2:
+        memory.record(finished=finished, waited=timeout)
+    if not finished:
+        logger.warning(
+            "job_flush_incomplete",
+            waiting_for="telemetry",
+            timeout_s=timeout,
+            spans_lost=_count_unsent_spans(),
+        )
+
+
+def _write_out(audit_written: threading.Event) -> None:
     _quietly(_close_audit_trail, "audit_trail")
+    audit_written.set()
     otel = sys.modules.get("baselith.core.observability.otel")
     if otel is not None:
         _quietly(otel.shutdown_telemetry, "telemetry")
+
+
+def _count_unsent_spans() -> int:
+    # Looked up, not imported: with no exporter there is nothing to count.
+    drops = sys.modules.get("baselith.core.observability._span_drops")
+    try:
+        return drops.count_unsent_spans() if drops is not None else 0
+    except Exception as exc:  # the job is over: its outcome stands
+        logger.warning("worker_step_failed", step="span_count", error=str(exc))
+        return 0
 
 
 # -- shared -----------------------------------------------------------------

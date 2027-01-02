@@ -19,7 +19,8 @@ import atexit
 import logging
 import queue
 import sys
-from collections.abc import MutableMapping
+from collections.abc import Iterator, MutableMapping
+from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import lru_cache
 from logging.handlers import QueueHandler, QueueListener
@@ -33,6 +34,7 @@ from ._processors import (
     _count_log_record,
     add_otel_context,
     add_record_correlation,
+    add_run_id,
     current_trace_context,
     install_correlation_record_factory,
     record_correlation,
@@ -210,6 +212,7 @@ def configure_logging(
             structlog.stdlib.add_logger_name,
             structlog.contextvars.merge_contextvars,
             add_otel_context,
+            add_run_id,
             _count_log_record,
             structlog.stdlib.PositionalArgumentsFormatter(),
             structlog.processors.StackInfoRenderer(),
@@ -382,6 +385,7 @@ class bind_context:
 
     def __enter__(self) -> bind_context:
         if STRUCTLOG_AVAILABLE:
+            self._previous = dict(structlog.contextvars.get_contextvars())
             bind_contextvars(**self.context)
         else:
             # ContextVar fallback for thread/async safety in standard logging.
@@ -393,8 +397,32 @@ class bind_context:
     def __exit__(self, *args: Any) -> None:
         if STRUCTLOG_AVAILABLE:
             unbind_contextvars(*self.context.keys())
+            # A nested block hands the outer value back, it does not erase it.
+            outer = self.context.keys() & self._previous.keys()
+            bind_contextvars(**{key: self._previous[key] for key in outer})
         else:
             _log_context.set(self._previous)
+
+
+@contextmanager
+def isolated_context(**kwargs: Any) -> Iterator[None]:
+    """Bind only *kwargs* for the block, and put back what was bound before.
+
+    For a unit of work that shares a process with others, like a queued job:
+    it starts without the previous one's fields, and whatever it adds with
+    :func:`add_context` ends with it.
+    """
+    if STRUCTLOG_AVAILABLE:
+        before = dict(structlog.contextvars.get_contextvars())
+    else:
+        before = dict(_log_context.get() or {})
+    clear_context()
+    add_context(**kwargs)
+    try:
+        yield
+    finally:
+        clear_context()
+        add_context(**before)
 
 
 def add_context(**kwargs: Any) -> None:

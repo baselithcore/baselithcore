@@ -197,6 +197,7 @@ def result_from_turn(
         usage = Usage.estimate(
             estimate_tokens(render_as_prompt(messages), model),
             estimate_tokens(text, model),
+            response_model=usage.response_model,
         )
     provider._record_usage(kwargs, usage)
 

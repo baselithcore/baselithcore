@@ -127,6 +127,7 @@ async def generate_structured(
             usage = Usage.estimate(
                 estimate_tokens(prompt, model),
                 estimate_tokens("".join(text_parts), model),
+                response_model=usage.response_model,
             )
         provider._record_usage(kwargs, usage)
 

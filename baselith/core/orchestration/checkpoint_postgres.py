@@ -358,14 +358,18 @@ class PostgresCheckpointStore(CheckpointLeaseOps, CheckpointBulkOps):
         tenant_id: str | None = None,
         status: str | None = None,
         limit: int = 50,
+        before: tuple[float, str] | None = None,
     ) -> list[dict[str, Any]]:
         """Recent run summaries in any state, newest first.
+
+        ``before`` is the ``(listed_at, run_id)`` the previous page ended on.
 
         Complements :meth:`list_resumable` (which answers "what must crash
         recovery pick up") with the operator read path: completed and failed
         runs stay inspectable after the fact.
         """
-        sql, params = _run_list_query(tenant_id, status, max(1, min(limit, 500)))
+        size = max(1, min(limit, 500))
+        sql, params = _run_list_query(tenant_id, status, size, before)
         # An operator listing: the read replica serves it when one is configured
         # (replica lag is fine here; an approval decision never reads this).
         async with get_async_cursor(row_factory=dict_row, read_only=True) as cur:
@@ -381,6 +385,8 @@ class PostgresCheckpointStore(CheckpointLeaseOps, CheckpointBulkOps):
             summary = summarize_run(data)
             # The trajectory itself was stripped server-side; its length wasn't.
             summary["trajectory_length"] = int(row.get("trajectory_length") or 0)
+            # What the page is ordered by, for the next page's ``before``.
+            summary["listed_at"] = row.get("listed_at") or summary["updated_at"]
             out.append(summary)
         return out
 

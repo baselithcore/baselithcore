@@ -326,7 +326,7 @@ def test_record_metric_success(chat_service):
         mock_total.labels.assert_called_with(route="sync")
 
         chat_service._record_metric("chat_request_errors_total", route="async")
-        mock_err.labels.assert_called_with(route="async", reason="exception")
+        mock_err.labels.assert_called_with(route="async", reason="run_failed")
 
         chat_service._record_metric("chat_request_latency", route="stream", value=0.5)
         mock_lat.labels.assert_called_with(route="stream")

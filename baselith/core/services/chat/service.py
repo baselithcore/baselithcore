@@ -310,7 +310,9 @@ class ChatService:
             # Run the underlying async orchestrator in a temporary loop.
             result = asyncio.run(self.agent.process(req.query, context))
             if result.get("error"):
-                self._record_metric("chat_request_errors_total", route="sync")
+                self._record_metric(
+                    "chat_request_errors_total", route="sync", failure=result
+                )
 
             from baselith.core.services.chat.utils.pause import outcome_fields
 
@@ -322,8 +324,8 @@ class ChatService:
                 conversation_id=req.conversation_id,
                 **outcome_fields(result),
             )
-        except Exception:
-            self._record_metric("chat_request_errors_total", route="sync")
+        except Exception as exc:
+            self._record_metric("chat_request_errors_total", route="sync", failure=exc)
             raise
         finally:
             self._record_metric(
@@ -337,15 +339,7 @@ class ChatService:
         WARNING: Blocking call, like :meth:`handle_chat`. Use
         :meth:`handle_chat_stream_async` from any async context.
 
-        This used to `return self.agent.process_stream(...)` directly. That is
-        an ASYNC generator, so the returned object satisfied the annotation
-        only because the orchestrator is typed ``Any``; iterating it with a
-        plain ``for`` raised ``'async_generator' object is not iterable`` at the
-        call site, a long way from the cause. Every test passed because they all
-        inject a mock whose ``process_stream`` is a sync generator — the one
-        shape production never has.
-
-        It now drives the async path on a private event loop, the same bridge
+        It drives the async path on a private event loop, the same bridge
         :meth:`handle_chat` uses for the non-streaming case, and delegates to
         :meth:`handle_chat_stream_async` so the guardrails, metrics, the
         streaming-disabled fallback and the error stream have exactly one
@@ -439,7 +433,9 @@ class ChatService:
                 )
                 learn()
             if result.get("error"):
-                self._record_metric("chat_request_errors_total", route="async_sync")
+                self._record_metric(
+                    "chat_request_errors_total", route="async_sync", failure=result
+                )
 
             from baselith.core.services.chat.utils.pause import outcome_fields
 
@@ -450,8 +446,10 @@ class ChatService:
                 conversation_id=req.conversation_id,
                 **outcome_fields(result),
             )
-        except Exception:
-            self._record_metric("chat_request_errors_total", route="async_sync")
+        except Exception as exc:
+            self._record_metric(
+                "chat_request_errors_total", route="async_sync", failure=exc
+            )
             raise
         finally:
             self._record_metric(
@@ -488,10 +486,14 @@ class ChatService:
         return await open_chat_stream(self, req, run_id)
 
     def _record_metric(
-        self, name: str, route: str = "", value: float | None = None
+        self,
+        name: str,
+        route: str = "",
+        value: float | None = None,
+        failure: BaseException | dict[str, Any] | str | None = None,
     ) -> None:
         """Update the chat Prometheus metrics (see ``utils.metrics``)."""
-        record_chat_metric(name, route, value)
+        record_chat_metric(name, route, value, failure)
 
 
 __all__ = ["ChatService", "ChatServiceConfig", "response_sources"]
