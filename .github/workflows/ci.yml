@@ -741,10 +741,12 @@ jobs:
           # transformers, pypdf or playwright, so a CVE in an extra used to
           # surface only through Trivy. --no-deps: the export is fully pinned,
           # so nothing is resolved or installed.
+          # --disable-pip with it: pip would check the pins against each other
+          # again, and refuse the click override the lock needs for deepeval.
           uv export --frozen --all-extras --no-default-groups \
             --no-emit-project --no-hashes --format requirements-txt \
             -o /tmp/lock-audit.txt
-          pip-audit --no-deps -r /tmp/lock-audit.txt \
+          pip-audit --no-deps --disable-pip -r /tmp/lock-audit.txt \
             $(python scripts/audit_ignores.py)
 
   # ------------------------------------------------------------
