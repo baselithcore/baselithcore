@@ -204,6 +204,7 @@ def plugin_host(
     import baselith.core.auth.manager as auth_manager
     import baselith.core.chat.service as chat_service
     import baselith.core.middleware.security as security
+    import baselith.core.orchestration.checkpoint_factory as checkpoint_factory
     import baselith.core.plugins.api as plugins_api
     import baselith.core.plugins.exporters.router as backstage
     import baselith.core.plugins.metrics as plugin_metrics
@@ -243,6 +244,11 @@ def plugin_host(
         (backstage, "_registry"),
     ):
         monkeypatch.setattr(module, attribute, None)
+    # The checkpoint store too: one an earlier test resolved for Postgres would
+    # be used here, where Postgres is off.
+    monkeypatch.setattr(checkpoint_factory, "_store", None)
+    monkeypatch.setattr(checkpoint_factory, "_resolved", False)
+    monkeypatch.setattr(checkpoint_factory, "_initialized", False)
     modules_before = set(sys.modules)
 
     host = PluginHost(root, monkeypatch)
