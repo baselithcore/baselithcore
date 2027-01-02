@@ -352,7 +352,20 @@ required-version = ">=0.12.0"
 # command is a working development environment, not a runtime-only one; CI
 # asks for what it wants explicitly (`--no-default-groups --group test`).
 default-groups = ["dev"]
+# deepeval (the `evaluation` extra) caps click below 8.4.0, and every
+# huggingface-hub 2.x, which transformers 5.25 and later need, asks for 8.4.2.
+# Without this the lock holds a transformers with CVE-2026-145808. deepeval
+# uses click only for its command line, and both run together (tried with
+# click 8.5.1). Drop it when a deepeval release accepts click 8.4.2.
+# It applies to this lock only: an export that holds `evaluation` must be
+# installed with --no-deps, and `pip install` with both extras still resolves
+# an older transformers.
+override-dependencies = ["click>=8.4.2"]
 constraint-dependencies = [
+  # CVE-2026-145808: `transformers serve` ignores its model pin, fixed in
+  # 5.25.0. Held here and not in the `huggingface` extra, where the same floor
+  # would make pip pick a deepeval from two major versions ago.
+  "transformers>=5.25.0",
   # PYSEC-2026-3628: duplicate Host headers forwarded on HTTP/2 -> HTTP/1.1
   # downgrade (request smuggling, CWE-444). Transitive via httpx[http2].
   "h2>=4.4.1",

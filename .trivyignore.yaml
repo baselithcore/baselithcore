@@ -18,36 +18,6 @@
 
 vulnerabilities:
   # ----------------------------------------------------------------
-  # transformers' own model server — never started by this project
-  # ----------------------------------------------------------------
-  - id: CVE-2026-145808
-    paths:
-      - uv.lock
-      - "**/site-packages/transformers-*.dist-info/METADATA"
-    statement: >-
-      The `transformers serve` command does not enforce its force_model pin, so
-      an unauthenticated client of that server can load any model. Fixed in
-      5.25.0; the lock holds 5.14.1 (huggingface).
-      The block is a cap in deepeval (the `evaluation` extra): transformers 5.25.0
-      requires huggingface-hub>=2.4, every 2.x of which requires click>=8.4.2,
-      while deepeval 4.3.7, the newest, still requires click<8.4.0.
-      Reachability: the weakness is only in the server that command starts.
-      Nothing in baselith/, scripts/, sdk/, deploy/, the Dockerfile or the
-      compose files starts it or imports transformers.cli; the project uses
-      transformers as a library, with model ids from deployment configuration.
-      Re-argued 2027-01-02, and NOT extended: a way out exists. With
-      `override-dependencies = ["click>=8.4.2"]` under [tool.uv] the lock
-      resolves to transformers 5.27.1 and keeps deepeval 4.1.5; in that
-      environment deepeval imports and its command starts on click 8.5.1, and
-      transformers loads and runs a small local model. What it costs: an export
-      that holds `evaluation` must be installed with --no-deps, and the same
-      step moves huggingface-hub to 2.x and docling-slim to 2.159, so it needs
-      an image build and the document and embedding checks before it lands.
-      Declaring the two extras as uv `conflicts` does not work: the
-      `evaluation` side of the lock then stays on transformers 5.17.0.
-    expired_at: 2027-01-22
-
-  # ----------------------------------------------------------------
   # accelerate 1.14.0 — present only with the `huggingface` extra installed
   # ----------------------------------------------------------------
   - id: CVE-2026-69112

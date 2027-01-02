@@ -88,6 +88,17 @@ instance.
 pip install "baselith-core[evaluation]"   # deepeval; also set EVAL_ENABLED=true
 ```
 
+DeepEval declares `click<8.4.0`, while `huggingface-hub` 2.x, which recent
+`transformers` releases need, asks for `click>=8.4.2`. Two consequences when you
+install `evaluation` beside `huggingface`:
+
+- **From a checkout**, use `uv sync --extra evaluation --extra huggingface`. The
+  lockfile overrides the `click` limit and holds a current `transformers`. If you
+  install from `uv export` instead, pass `--no-deps`: an installer that checks the
+  requirements again refuses the set.
+- **With `pip install`**, the resolver keeps an older `transformers`. Keep the two
+  extras in separate environments if you need the newest one.
+
 ```python
 import asyncio
 
