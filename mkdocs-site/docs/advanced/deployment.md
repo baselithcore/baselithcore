@@ -610,6 +610,23 @@ if any weight blob over 50MB is not reachable from the `main` snapshot, the
 only one read offline: a lost race, or a half-finished `.incomplete` download,
 now stops the build instead of adding 2.3GB to every pull.
 
+**Every baked model is pinned.** The build reads each model repository at a fixed
+commit, and compares the bytes with a sha256 written in the `Dockerfile`: the
+spaCy wheel, the embedder's and the reranker's weights, and each Docling file
+the image keeps, the OCR weights included (they come from another host, and
+Docling does not check them). `main` and tags move; without the pin, two builds
+of one commit could ship different weights. A file that differs, is missing or
+is not in the list stops the build and is named. What follows from it:
+
+- To build with another embedder or reranker, pass its revision and digest too:
+  `EMBEDDER_MODEL`, `EMBEDDER_REVISION`, `EMBEDDER_SHA256` (of its
+  `model.safetensors`), and the same three for `RERANKER_`. The repository has to
+  hold, or be convertible to, a single safetensors file.
+- A Docling upgrade that changes models stops the build until the new revisions
+  and digests are reviewed and written in the `Dockerfile`.
+- A model that cannot be downloaded stops the build. It used to print a warning
+  and leave an image that could not embed offline.
+
 **Docling's models are in the image as well**, under `/app/models/docling`, and
 `DOCLING_ARTIFACTS_PATH` points at them. The `document_sources` plugin reads PDFs
 with Docling, which otherwise fetches its layout and table models from the Hub and

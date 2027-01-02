@@ -174,6 +174,13 @@ What a running deployment can notice. Items 1 and 3 may ask something of you.
 
 ---
 
+## Images are drawn by another model when none is named
+
+OpenAI shut down `gpt-image-1`, the former default, on 23 October 2026, so a call to
+`generate_image` without `model=` failed. It now uses `gpt-image-2.5-sunburst`, one of
+the two replacements OpenAI names. Prices differ: name a model with `model=` if you
+depend on one.
+
 ## The `mineru` extra is gone
 
 What a running deployment can notice. Item 2 may ask something of you.

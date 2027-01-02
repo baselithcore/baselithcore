@@ -712,6 +712,8 @@ pull-request-only, so the release job cannot commit here. Follows
 ## [Unreleased]
 
 ### Fixed
+- **Image generation works by default again.** OpenAI shut down `gpt-image-1`; the default is now
+  `gpt-image-2.5-sunburst`.
 - **Nothing a user typed leaves for Sentry or the worker log.** An event says where and what
   failed, without exception messages, log text, local variables or request data;
   `SENTRY_SEND_CONTENT=true` sends the text too, masked. The worker log names a job by its id and
@@ -792,6 +794,9 @@ pull-request-only, so the release job cannot commit here. Follows
   off.
 
 ### Security
+- **The models in the image are pinned.** The build reads each one at a fixed commit and compares it with a digest:
+  the embedder, the reranker, Docling's models and its OCR weights. Building with another `EMBEDDER_MODEL` or
+  `RERANKER_MODEL` needs the matching `_REVISION` and `_SHA256`, and a model that cannot be downloaded stops the build.
 - **The indirect-injection scanner reads agent-directed phrasing, not only
   the classic override.** `IndirectInjectionScanner` (and so
   `scan_external_content` on MCP results, tool output, chat context and

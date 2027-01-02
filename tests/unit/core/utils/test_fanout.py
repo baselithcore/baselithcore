@@ -209,10 +209,17 @@ async def test_without_drain_types_a_pause_like_error_is_just_a_failure() -> Non
     async def pauser(halt: Halt) -> None:
         raise _Pause("approval")
 
-    async def slow(halt: Halt) -> None:
-        await asyncio.sleep(1.0)
+    ended: list[str] = []
 
-    started = asyncio.get_running_loop().time()
+    async def slow(halt: Halt) -> None:
+        try:
+            await asyncio.sleep(1.0)
+        except asyncio.CancelledError:
+            ended.append("cancelled")
+            raise
+        ended.append("finished")
+
     with pytest.raises(_Pause):
         await run_fanout([pauser, slow])
-    assert asyncio.get_running_loop().time() - started < 0.5
+    # Cancelled, as after any failure; a pause would have let it finish.
+    assert ended == ["cancelled"]

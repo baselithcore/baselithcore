@@ -417,7 +417,7 @@ class OpenAIProvider:
 
         Args:
             prompt: The whole brief for the image.
-            model: Image model; ``gpt-image-1`` when None.
+            model: Image model; ``gpt-image-2.5-sunburst`` when None.
             size: Provider size string; a landscape cover when None.
             quality: Quality tier; omitted from the request when None.
             **kwargs: Passthrough parameters.

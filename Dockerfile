@@ -306,21 +306,33 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 #
 # Skipped for ML_RUNTIME=remote (there is nothing to load the models with); the
 # directory is still created because the runtime stage copies it.
+# Pinned like the spaCy wheel above: the revision is the commit of the model
+# repository, so two builds of one commit bake the same files, and the digest is
+# that of the safetensors weights the image ships. `main` moves, and bge-m3's
+# safetensors come from a conversion pull request no revision covers. Another
+# EMBEDDER_MODEL or RERANKER_MODEL needs its own two values; a mismatch stops the
+# build.
+ARG EMBEDDER_REVISION="5617a9f61b028005a4858fdac845db406aefb181"
+ARG EMBEDDER_SHA256="993b2248881724788dcab8c644a91dfd63584b6e5604ff2037cb5541e1e38e7e"
+ARG RERANKER_REVISION="233902d25c440f23af6f7d6e94d2946bac0bee0a"
+ARG RERANKER_SHA256="821d1aa69520101d6e0737f78a042ae25b19e5cb9160701909d10434f4aeb0ae"
 RUN mkdir -p /build/models && [ "${ML_RUNTIME}" = "remote" ] || python - <<'PY'
-import os, sys, threading
+import hashlib, os, sys, threading
 from pathlib import Path
 site = Path("/install") / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
 sys.path.insert(0, site.as_posix())
 from sentence_transformers import SentenceTransformer, CrossEncoder
-for name, loader in (
-    (os.getenv("BUILD_EMBEDDER_MODEL"), SentenceTransformer),
-    (os.getenv("BUILD_RERANKER_MODEL"), CrossEncoder),
-):
-    try:
-        loader(name)
-        print(f"[docker] cached model: {name}")
-    except Exception as e:
-        print(f"[docker] warning: unable to cache {name}: {e}", file=sys.stderr)
+cache = Path(os.environ["HF_HOME"])
+pins = {}
+for role, loader in (("EMBEDDER", SentenceTransformer), ("RERANKER", CrossEncoder)):
+    name, revision = os.environ[f"BUILD_{role}_MODEL"], os.environ[f"{role}_REVISION"]
+    loader(name, revision=revision)
+    repo = cache / f"models--{name.replace('/', '--')}"
+    # The runtime asks for `main`, offline: point it at the pinned commit.
+    (repo / "refs").mkdir(exist_ok=True)
+    (repo / "refs" / "main").write_text(revision)
+    pins[repo] = (revision, os.environ[f"{role}_SHA256"])
+    print(f"[docker] cached model: {name} at {revision[:12]}")
 
 # transformers converts a pickled-only repo to safetensors on a background
 # thread (`Thread-auto_conversion`), started by the loader above and not
@@ -345,7 +357,6 @@ for thread in threading.enumerate():
 # the pickle and the hub's "no safetensors on main" marker leaves one copy
 # that loads offline without unpickling anything. Verified with
 # `--network none`: SentenceTransformer("BAAI/bge-m3") encodes from it.
-cache = Path(os.environ["HF_HOME"])
 for repo in sorted(cache.glob("models--*")):
     ref = repo / "refs" / "main"
     if not ref.is_file():
@@ -391,6 +402,14 @@ if orphans:
         file=sys.stderr,
     )
     sys.exit(1)
+
+for repo, (revision, expected) in pins.items():
+    with (repo / "snapshots" / revision / "model.safetensors").open("rb") as weights:
+        found = hashlib.file_digest(weights, "sha256").hexdigest()
+    if found != expected:
+        print(f"ERROR: {repo.name}: weights are {found}, pinned {expected}", file=sys.stderr)
+        sys.exit(1)
+print("[docker] embedder and reranker weights match their pinned digests")
 PY
 
 # --- Docling's models ---
@@ -415,11 +434,32 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         && apt-get install -y --no-install-recommends libgl1 libglib2.0-0t64; }
 
 RUN mkdir -p /build/models/docling && [ "${ML_RUNTIME}" = "remote" ] || python - <<'PY'
-import shutil, sys
+import hashlib, shutil, sys
 from pathlib import Path
 site = Path("/install") / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
 sys.path.insert(0, site.as_posix())
+import huggingface_hub
 from docling.utils.model_downloader import download_models
+
+# The commit each repository is read at, and below the digest of every file the
+# image keeps. Docling asks for `main` or for a tag, both of which move, and
+# writes the OCR weights, from another host, without checking them.
+REVISIONS = {
+    "docling-project/docling-layout-heron": "8f39ad3c0b4c58e9c2d2c84a38465abf757272d8",
+    "docling-project/docling-layout-heron-onnx": "40bde044036bb181c130ddf6c51792187268748f",
+    "docling-project/docling-models": "fc0f2d45e2218ea24bce5045f58a389aed16dc23",
+    "docling-project/docling-form-field-classifier": "4f29a8a99a3fe1a549078e354df2dc5ef3c67466",
+}
+snapshot_download = huggingface_hub.snapshot_download
+
+
+def pinned_download(repo_id, revision=None, **kwargs):
+    if repo_id not in REVISIONS:
+        sys.exit(f"ERROR: Docling asks for {repo_id}@{revision}, which has no pinned revision")
+    return snapshot_download(repo_id=repo_id, revision=REVISIONS[repo_id], **kwargs)
+
+
+huggingface_hub.snapshot_download = pinned_download
 
 out = Path("/build/models/docling")
 # The code and picture-classifier models serve options the reader leaves off.
@@ -435,10 +475,58 @@ for unused in (
     out / "docling-project--docling-models" / "model_artifacts" / "tableformer" / "fast",
 ):
     shutil.rmtree(unused, ignore_errors=True)
-need = ("docling-project--docling-layout*", "docling-project--docling-models", "RapidOcr")
-missing = [n for n in need if not any(p.is_dir() and any(p.rglob("*")) for p in out.glob(n))]
-if missing:
-    print(f"ERROR: Docling models not downloaded: {', '.join(missing)}", file=sys.stderr)
+EXPECTED = {
+    "RapidOcr/PP-OCRv6_det_small.onnx":
+        "090f04abcd9d9a7498bc4ebf677e4cb9bdce1fe4197ddb7e529f1ef44e1ff94f",
+    "RapidOcr/PP-OCRv6_det_small.pth":
+        "fbdc74c97ea7b770ab22cbdc1bba01a52bdf1975efcf3442057356d622b05d54",
+    "RapidOcr/PP-OCRv6_rec_small.onnx":
+        "6f327246b50388f3c176ae304bd95767ea6dc0c9ae92153ef8cbe210b3c14884",
+    "RapidOcr/PP-OCRv6_rec_small.pth":
+        "0107b2ad694ccc9b1db7cf9ed3ffbc93d1795d9e08d9cf823127243a87bce516",
+    "RapidOcr/ch_ppocr_mobile_v2.0_cls_mobile.onnx":
+        "e47acedf663230f8863ff1ab0e64dd2d82b838fceb5957146dab185a89d6215c",
+    "RapidOcr/ch_ptocr_mobile_v2.0_cls_mobile.pth":
+        "bfe13860824b3365c0c7f7ccfcddc8ff11645c60051739ff18bc9913f60c98e1",
+    "RapidOcr/ppocrv6_dict.txt":
+        "b5f2bfe2bdd9448429e3e82b51c789775d9b42f2403d082b00662eb77e401c5d",
+    "docling-project--docling-form-field-classifier/model.npz":
+        "c892e73474ad722be16c007c92303bbfba87371a223e91eceafdb02e6e1110de",
+    "docling-project--docling-layout-heron/config.json":
+        "fdea30805ce2f5666b147fca941dcdd27ad468e27d6ed21902207d3da056a97d",
+    "docling-project--docling-layout-heron/model.safetensors":
+        "00333a43451945aaf89db8ca9c0a17e75d1537c17db60fdb91aa95f4c7929e0c",
+    "docling-project--docling-layout-heron/preprocessor_config.json":
+        "cd38cd59999e7a95d68e487fbe5132df3d4e5c32a0836add57e6126ba0c4eaf1",
+    "docling-project--docling-models/config.json":
+        "9c34024dc28ff47b75818f415e769809798c29bf9bde6f2ccc63a4acb62396d9",
+    "docling-project--docling-models/model_artifacts/tableformer/accurate/tableformer_accurate.safetensors":
+        "2a7d6c924b3cd12fb99a09280ca9c33a89c5d60b93253617d2e088c1a40374d9",
+    "docling-project--docling-models/model_artifacts/tableformer/accurate/tm_config.json":
+        "984e122ceb8ccf84d84c9d2882f6f2302a44b4f1e577babd6289892c36f3cffd",
+}
+
+
+def shipped(path):
+    """Everything but the hub's bookkeeping and the repository's own paperwork."""
+    return path.is_file() and ".cache" not in path.parts and path.suffix not in (".md", ".png") \
+        and not path.name.startswith(".git")
+
+
+found = {
+    path.relative_to(out).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+    for path in out.rglob("*")
+    if shipped(path)
+}
+# By content, not by name: a release of Docling or RapidOCR may rename a file it
+# still ships. Bytes nobody listed, or listed ones that are gone, stop the build.
+unknown = sorted(name for name, digest in found.items() if digest not in EXPECTED.values())
+missing = sorted(name for name, digest in EXPECTED.items() if digest not in found.values())
+if unknown or missing:
+    for name in unknown:
+        print(f"ERROR: {name}: {found[name]} is not a pinned digest", file=sys.stderr)
+    for name in missing:
+        print(f"ERROR: {name}: no file has its pinned digest {EXPECTED[name]}", file=sys.stderr)
     sys.exit(1)
 size = sum(f.stat().st_size for f in out.rglob("*") if f.is_file())
 print(f"[docker] cached Docling models: {size >> 20} MB in {out}")
