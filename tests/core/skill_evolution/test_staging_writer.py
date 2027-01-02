@@ -13,8 +13,10 @@ from baselith.core.skill_evolution.staging import STALE_STAGING_SECONDS
 from baselith.core.skill_evolution.types import SkillProposal
 from baselith.core.skill_evolution.writer import ManagedSkillWriter
 from tests.core.skill_evolution.staging_support import (
+    EXISTING,
     NAME,
     SKILL,
+    service_with_live_skill,
 )
 from tests.core.skill_evolution.staging_support import (
     make_service as _service,
@@ -25,58 +27,11 @@ from tests.core.skill_evolution.staging_support import (
 
 # --- revisions ----------------------------------------------------------------
 
-EXISTING = """\
-## Clarification
-
-Ask which encodings uploads may use.
-
-## Rationalizations
-
-- Excuse: "It is always UTF-8." Rebuttal: uploads come from anywhere.
-
-## Verification
-
-Parse a Latin-1 sample and confirm it round-trips.
-"""
-REVISED = EXISTING.replace("confirm it round-trips.", "confirm every accent survives.")
-
-
-async def _service_with_live_skill(tmp_path: Path):
-    service, store, writer = await _service(tmp_path)
-    await writer.write(
-        SkillProposal(name=NAME, description="Existing description", body=EXISTING)
-    )
-    await writer.update_best_score(NAME, 0.6)
-
-    # The first generation names the skill (and collides), the second is the revision.
-    answers = [SKILL, REVISED]
-
-    async def generate(_prompt: str) -> str:
-        return answers.pop(0)
-
-    assert service.proposer is not None
-    service.proposer._generate = generate  # type: ignore[method-assign]
-    return service, store, writer
-
-
-async def test_a_revision_that_wins_is_published_without_asking_a_person(
-    tmp_path: Path,
-) -> None:
-    service, _store, writer = await _service_with_live_skill(tmp_path)
-
-    decision = await service.evolve(_validator(0.9))  # default policy, no channel
-
-    assert decision is not None and decision.accepted
-    assert (await writer.read_body(NAME) or "").strip() == REVISED.strip()
-    assert (await writer.read_meta(NAME))["version"] == 2
-    assert await writer.verify(NAME)
-    assert not await writer.has_staged(NAME)
-
 
 async def test_a_revision_that_loses_leaves_the_live_skill_byte_identical(
     tmp_path: Path,
 ) -> None:
-    service, _store, writer = await _service_with_live_skill(tmp_path)
+    service, _store, writer = await service_with_live_skill(tmp_path)
     before = (writer.root / NAME / "SKILL.md").read_bytes()
 
     decision = await service.evolve(_validator(0.5))
@@ -88,7 +43,7 @@ async def test_a_revision_that_loses_leaves_the_live_skill_byte_identical(
 
 
 async def test_a_revision_is_not_live_while_it_is_scored(tmp_path: Path) -> None:
-    service, _store, writer = await _service_with_live_skill(tmp_path)
+    service, _store, writer = await service_with_live_skill(tmp_path)
     before = (writer.root / NAME / "SKILL.md").read_bytes()
     during: list[bytes] = []
 

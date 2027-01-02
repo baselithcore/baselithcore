@@ -155,7 +155,8 @@ class GateDecision(BaseModel):
     in any form: a staged one deleted, a live one restored to its previous
     version, or a never-accepted first version removed. ``staged`` says the
     candidate was judged in the staging area, so an accepted one is not in the
-    catalog until it is published.
+    catalog until it is published. ``pending`` says it passed the gate and waits
+    for a person: it is not accepted, and still staged.
     """
 
     skill_name: str
@@ -164,6 +165,7 @@ class GateDecision(BaseModel):
     previous_best: float | None = None
     rolled_back: bool = False
     staged: bool = False
+    pending: bool = False
 
 
 class SkillImpact(BaseModel):

@@ -10,7 +10,7 @@ from baselith.core.skill_evolution.gating import SkillGate
 from baselith.core.skill_evolution.proposer import SkillProposer
 from baselith.core.skill_evolution.service import SkillEvolutionService
 from baselith.core.skill_evolution.store import InMemoryPatternStore
-from baselith.core.skill_evolution.types import Pattern, PatternKind
+from baselith.core.skill_evolution.types import Pattern, PatternKind, SkillProposal
 from baselith.core.skill_evolution.writer import ManagedSkillWriter
 
 NAME = "avoid-utf8-assumption"
@@ -93,3 +93,40 @@ def disk(tmp_path: Path) -> list[str]:
     return sorted(
         str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*") if p.is_file()
     )
+
+
+EXISTING = """\
+## Clarification
+
+Ask which encodings uploads may use.
+
+## Rationalizations
+
+- Excuse: "It is always UTF-8." Rebuttal: uploads come from anywhere.
+
+## Verification
+
+Parse a Latin-1 sample and confirm it round-trips.
+"""
+REVISED = EXISTING.replace("confirm it round-trips.", "confirm every accent survives.")
+
+
+async def service_with_live_skill(
+    tmp_path: Path,
+) -> tuple[SkillEvolutionService, InMemoryPatternStore, ManagedSkillWriter]:
+    """A service whose next cycle revises the live skill ``NAME`` (best 0.6)."""
+    service, store, writer = await make_service(tmp_path)
+    await writer.write(
+        SkillProposal(name=NAME, description="Existing description", body=EXISTING)
+    )
+    await writer.update_best_score(NAME, 0.6)
+
+    # The first generation names the skill (and collides), the second is the revision.
+    answers = [SKILL, REVISED]
+
+    async def generate(_prompt: str) -> str:
+        return answers.pop(0)
+
+    assert service.proposer is not None
+    service.proposer._generate = generate  # type: ignore[method-assign]
+    return service, store, writer

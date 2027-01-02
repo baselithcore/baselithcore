@@ -157,15 +157,15 @@ longer matches is refused and removed, and the candidate stays staged. Any other
 error from the rename still refuses the publish.
 
 `evolve()` deletes the candidate in a `finally` block, so an error or a
-cancellation leaves nothing behind either, and clears candidates orphaned by a
-dead run (older than six hours). A candidate that is **waiting for a person** is
+cancellation leaves nothing behind either (a revision already waiting for a person
+is kept), and clears candidates orphaned by a dead run (older than six hours). A candidate that is **waiting for a person** is
 not an orphan: while the approval is requested the candidate carries an
 `approval.pending` mark (`writer.mark_approval_pending(name)`, dropped by
 `writer.clear_approval_pending(name)` once the person has decided), and neither
 `purge_stale_staging()` nor staging a candidate of the same name touches a marked
 candidate for up to seven days (`PENDING_APPROVAL_SECONDS`), after which the
-ordinary rule applies and the mark no longer protects it. A denied, failed or
-cancelled candidate is deleted at once, mark and all, and an approved one is
+ordinary rule applies and the mark no longer protects it. A denied or failed
+candidate is deleted at once, mark and all, and an approved one is
 published without the mark. `writer.discard(name)` is the call for a caller
 that runs the steps itself; it deletes the staged candidate and nothing else, so
 a rejected revision never rolls the live skill back to an older version. A version
@@ -257,15 +257,14 @@ propose→gate cycle is governed like any high-stakes action:
   `SUPERVISED` **and** `SEMI_AUTONOMOUS`, automatic only at
   `FULLY_AUTONOMOUS` (see
   [Orchestration › AutonomyPolicy](orchestration.md#autonomypolicy-three-tier-spectrum)).
-  **A new skill needs a person by default**: with no `autonomy_policy` the
-  supervised policy applies to a skill that does not exist yet, and with no
-  `human_intervention` channel the approval is denied. A revision of a skill that
-  already stands needs none unless you pass a policy. Pass
-  `autonomy_policy=` (and `human_intervention=`) to choose for both, and
-  `AutonomyPolicy(level=AutonomyLevel.FULLY_AUTONOMOUS)` to opt out. The request
-  names the skill, the SHA-256 of what is staged and a preview of it, and the
-  skill is not in the catalog while the person decides. Denied or unavailable
-  approval deletes the candidate (fail closed).
+  **A person decides by default**, for a new skill and for a revision of one that
+  already stands: with no `autonomy_policy` the supervised policy applies to both.
+  Pass `AutonomyPolicy(level=AutonomyLevel.FULLY_AUTONOMOUS)` to opt out. The
+  request names the skill, the SHA-256 of what is staged and a preview of it, and
+  the candidate is not in the catalog while the person decides. A "no" on the
+  `human_intervention` channel deletes it. With no channel a new skill is deleted
+  too, and a revision stays pending: see
+  [A revision waits for a person](#a-revision-waits-for-a-person).
 - **Rejection cooldown.** The source patterns of a rejected proposal go on
   the proposer's cooldown: they stay `CANDIDATE` (re-proposable), but not
   on the very next cycle.
@@ -279,6 +278,37 @@ decision = await evolution.evolve(
     human_intervention=intervention,      # approval channel
 )
 ```
+
+### A revision waits for a person
+
+Every tenant already reads the version a revision would replace, so a better score
+alone does not publish it. When nobody could be asked (no `human_intervention`
+channel, a channel that raised, or a process stopped while the person was deciding)
+`evolve()` returns a decision with `pending=True` and `accepted=False`. The live
+skill is untouched and the candidate stays staged for up to seven days. Settle it
+later, from any process that shares the directory:
+
+```python
+for request in await evolution.writer.list_pending_approvals():
+    text = await evolution.writer.read_staged(request["name"])   # what to review
+    await evolution.decide_pending(
+        request["name"], approved=True, digest=request["sha256"]
+    )
+```
+
+`digest` ties the decision to the text that was reviewed: another candidate under the
+same name is refused with a `ValueError`. An approved revision is published with the
+score it earned and its source patterns are promoted. If the live skill changed in the
+meantime, the revision is rejected instead. Call it under the tenant the cycle ran
+under, because the patterns are stored per tenant. While a revision is pending no other
+one is generated for that skill.
+
+A channel that answers `False` counts as a "no", also when it does so because its own
+timeout ran out.
+
+To undo a published revision, `await evolution.writer.rollback(name)` restores the
+previous version and its integrity hash. The best score stays where the revision put
+it, so the next one has to beat that.
 
 ### Multi-objective fitness (`FitnessVector`)
 
