@@ -1,5 +1,5 @@
 {{- if .Values.migrations.enabled }}
-# Pre-deploy Alembic migration Job. Runs `alembic upgrade head` BEFORE the
+# Pre-deploy Alembic migration Job. Runs `baselith db migrate` BEFORE the
 # rollout: a bad migration fails this Job (and the helm upgrade) instead of
 # crash-looping the whole ReplicaSet, and pods no longer contend on the
 # migration advisory lock during rolling deploys. The api pods then boot with
@@ -42,7 +42,10 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
-          command: ["alembic", "upgrade", "head"]
+          # Not the bare `alembic` CLI: this one takes the migration lock, and
+          # when the release is rolled back to this image it accepts a schema
+          # a later release already migrated instead of failing the hook.
+          command: ["baselith", "db", "migrate"]
           # Hook-scoped copies (migrations-env.yaml), created at hook-weight -5.
           # The release's own ConfigMap/Secret do not exist yet on a first
           # install, and an envFrom that cannot resolve leaves the pod stuck

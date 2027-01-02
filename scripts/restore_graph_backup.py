@@ -2,7 +2,10 @@
 """
 Graph Database Restore Script
 
-Restores graph database from JSON backup created by backup_graph.py
+Restores graph database from JSON backup created by backup_graph.py, into the
+graph GRAPH_DB_URL and GRAPH_DB_NAME name. A graph that already holds nodes is
+refused unless --clear is given, and the first failure stops the restore with a
+non-zero exit.
 """
 
 import json
@@ -16,10 +19,21 @@ from redis.commands.graph import Graph
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from baselith.core.config import get_storage_config
+from baselith.core.observability.redaction import redact_url_credentials
 
 _storage_config = get_storage_config()
 GRAPH_DB_URL = _storage_config.graph_db_url
 GRAPH_DB_NAME = _storage_config.graph_db_name
+
+
+def _quote_name(name: str) -> str:
+    """A label, relationship type or property name, quoted for Cypher."""
+    return "`" + name.replace("`", "``") + "`"
+
+
+def _named(properties: dict) -> dict:
+    """``properties`` with quoted keys: the client quotes only the values."""
+    return {_quote_name(key): value for key, value in properties.items()}
 
 
 def restore_graph(backup_file: Path, clear_existing: bool = False):
@@ -38,19 +52,11 @@ def restore_graph(backup_file: Path, clear_existing: bool = False):
     print(f"   Nodes: {len(backup_data['nodes'])}")
     print(f"   Relationships: {len(backup_data['relationships'])}")
 
-    print(f"\n🔄 Connecting to graph database: {GRAPH_DB_URL}")
-
-    # Parse Redis URL
-    if GRAPH_DB_URL.startswith("redis://"):
-        url_parts = GRAPH_DB_URL.replace("redis://", "").split(":")
-        host = url_parts[0]
-        port = int(url_parts[1]) if len(url_parts) > 1 else 6379
-    else:
-        host = "localhost"
-        port = 6379
+    print(f"\n🔄 Connecting to graph database: {redact_url_credentials(GRAPH_DB_URL)}")
 
     try:
-        r = redis.Redis(host=host, port=port, decode_responses=True)
+        # The URL carries the password, the database number and TLS.
+        r = redis.Redis.from_url(GRAPH_DB_URL, decode_responses=True)
         r.ping()
         print("✅ Connected to Redis")
     except Exception as e:
@@ -67,89 +73,57 @@ def restore_graph(backup_file: Path, clear_existing: bool = False):
         except Exception as e:
             print(f"❌ Failed to clear existing data: {e}")
             return False
+    else:
+        try:
+            existing = graph.query("MATCH (n) RETURN count(n)").result_set[0][0]
+        except Exception as e:
+            print(f"❌ Failed to read the target graph: {e}")
+            return False
+        if existing:
+            print(
+                f"❌ Graph '{GRAPH_DB_NAME}' already holds {existing} nodes; nothing "
+                "was restored. Pass --clear to delete them first."
+            )
+            return False
 
     # Restore nodes
     print(f"\n📦 Restoring {len(backup_data['nodes'])} nodes...")
     node_map = {}  # Map old IDs to new IDs
-
-    for i, node in enumerate(backup_data["nodes"], 1):
-        labels = ":".join(node["labels"])
-        props = node["properties"]
-
-        # Build property string
-        prop_parts = []
-        for key, value in props.items():
-            if isinstance(value, str):
-                prop_parts.append(f"{key}: '{value}'")
-            elif isinstance(value, list):
-                # Convert list to string representation
-                list_str = str(value).replace("'", "\\'")
-                prop_parts.append(f"{key}: '{list_str}'")
-            else:
-                prop_parts.append(f"{key}: {value}")
-
-        prop_string = "{" + ", ".join(prop_parts) + "}" if prop_parts else ""
-
-        query = f"CREATE (n:{labels} {prop_string}) RETURN id(n)"
-
-        try:
-            result = graph.query(query)
-            new_id = result.result_set[0][0]
-            node_map[node["id"]] = new_id
-
+    try:
+        for i, node in enumerate(backup_data["nodes"], 1):
+            labels = "".join(f":{_quote_name(label)}" for label in node["labels"])
+            # Values travel as parameters: text with a quote in it is data.
+            result = graph.query(
+                f"CREATE (n{labels}) SET n = $props RETURN id(n)",
+                {"props": _named(node["properties"])},
+            )
+            node_map[node["id"]] = result.result_set[0][0]
             if i % 100 == 0:
                 print(f"   Restored {i}/{len(backup_data['nodes'])} nodes...")
-        except Exception as e:
-            print(f"❌ Failed to restore node {i}: {e}")
-            print(f"   Query: {query}")
-            continue
+        print(f"✅ Restored {len(node_map)} nodes")
 
-    print(f"✅ Restored {len(node_map)} nodes")
-
-    # Restore relationships
-    print(f"\n🔗 Restoring {len(backup_data['relationships'])} relationships...")
-    restored_rels = 0
-
-    for i, rel in enumerate(backup_data["relationships"], 1):
-        source_id = node_map.get(rel["source_id"])
-        target_id = node_map.get(rel["target_id"])
-
-        if source_id is None or target_id is None:
-            print(f"⚠️  Skipping relationship {i}: node not found")
-            continue
-
-        rel_type = rel["type"]
-        props = rel.get("properties", {})
-
-        # Build property string
-        prop_parts = []
-        for key, value in props.items():
-            if isinstance(value, str):
-                prop_parts.append(f"{key}: '{value}'")
-            else:
-                prop_parts.append(f"{key}: {value}")
-
-        prop_string = "{" + ", ".join(prop_parts) + "}" if prop_parts else ""
-
-        query = f"""
-        MATCH (a), (b)
-        WHERE id(a) = {source_id} AND id(b) = {target_id}
-        CREATE (a)-[r:{rel_type} {prop_string}]->(b)
-        """
-
-        try:
-            graph.query(query)
-            restored_rels += 1
-
+        # Restore relationships
+        print(f"\n🔗 Restoring {len(backup_data['relationships'])} relationships...")
+        for i, rel in enumerate(backup_data["relationships"], 1):
+            graph.query(
+                "MATCH (a), (b) WHERE id(a) = $source AND id(b) = $target "
+                f"CREATE (a)-[r:{_quote_name(rel['type'])}]->(b) SET r = $props",
+                {
+                    "source": node_map[rel["source_id"]],
+                    "target": node_map[rel["target_id"]],
+                    "props": _named(rel.get("properties") or {}),
+                },
+            )
             if i % 100 == 0:
                 print(
-                    f"   Restored {restored_rels}/{len(backup_data['relationships'])} relationships..."
+                    f"   Restored {i}/{len(backup_data['relationships'])} relationships..."
                 )
-        except Exception as e:
-            print(f"❌ Failed to restore relationship {i}: {e}")
-            continue
+    except Exception as e:
+        print(f"❌ Restore stopped: {type(e).__name__}: {e}")
+        print("   The graph is incomplete. Run again with --clear to start over.")
+        return False
 
-    print(f"✅ Restored {restored_rels} relationships")
+    print(f"✅ Restored {len(backup_data['relationships'])} relationships")
     print("\n✅ Restore complete!")
 
     return True

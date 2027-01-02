@@ -270,7 +270,7 @@ class TestPrometheusRule:
             if rule["alert"] == "BaselithcoreHttpLatencyHigh"
         )
         matchers = re.findall(r'route!~"([^"]+)"', rule["expr"])
-        assert len(matchers) == 2 and matchers[0] == matchers[1]
+        assert len(matchers) == 3 and len(set(matchers)) == 1
         # Prometheus anchors a matcher at both ends, hence `fullmatch`: a route
         # served under a prefix the pattern does not spell out is not excluded.
         for route in (
