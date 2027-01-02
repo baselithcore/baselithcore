@@ -25,6 +25,7 @@ from baselith.core.observability.redaction import (
     redact_secrets,
     redact_sensitive,
     redact_url_credentials,
+    redact_value,
 )
 from baselith.core.observability.sentry import _before_send_content
 
@@ -48,6 +49,13 @@ NEW_KEYS = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def _judge_every_key_afresh():
+    """Verdicts on key names are remembered process-wide: a name an earlier
+    test asked about would be answered from memory, whatever the code says."""
+    redmod._judge_short_key.cache_clear()
+
+
 @pytest.fixture
 def masking_on(monkeypatch):
     class _Cfg:
@@ -69,6 +77,10 @@ class TestEveryPassKnowsEveryName:
     def test_structured_key(self, key):
         assert _key_is_sensitive(key) is True
 
+    def test_a_key_too_long_to_remember_is_still_judged(self) -> None:
+        assert _key_is_sensitive("x" * 200 + "_password") is True
+        assert _key_is_sensitive("x" * 200) is False
+
     @pytest.mark.parametrize("key", NEW_KEYS)
     def test_sentry(self, key):
         event = {"extra": {key: "hunter2", "harmless": 1}}
@@ -79,6 +91,16 @@ class TestEveryPassKnowsEveryName:
         assert connector_redact("pwd=hunter2 private_key=k", ()) == (
             "pwd=*** private_key=***"
         )
+
+
+class TestStructuredFieldNames:
+    @pytest.mark.parametrize("key", ["cookie", "Cookie", "set-cookie", "Set-Cookie"])
+    def test_a_header_no_keyword_covers(self, key):
+        assert redact_value({key: "sid=1"}) == {key: "[REDACTED]"}
+
+    @pytest.mark.parametrize("key", ["user", "cookies_enabled", "http_status"])
+    def test_an_ordinary_field_is_kept(self, key):
+        assert redact_value({key: "value"}) == {key: "value"}
 
 
 class TestQuotedValuesInMessages:
@@ -112,6 +134,25 @@ class TestQuotedValuesInMessages:
         event = {"event": 'payload={"client_secret": "s3"} sent'}
         out = redact_sensitive(None, "info", event)["event"]
         assert out == 'payload={"client_secret": "[REDACTED]"} sent'
+
+
+class TestPlaceholderLookingValues:
+    @pytest.mark.parametrize("value", ["X", "XX", "XXXX", "x", "-", "0"])
+    def test_only_an_absent_value_is_left_alone(self, value):
+        assert _mask_text(f"password={value}") == "password=[REDACTED]"
+        assert redact_secrets(f"password={value}") == "password=[REDACTED]"
+
+
+class TestTheCommonLineIsCheap:
+    def test_nothing_credential_like_skips_the_credential_pass(self, monkeypatch):
+        """It runs on the calling thread for every string of every log line."""
+
+        def must_not_run(*_args):
+            raise AssertionError("the credential pass ran on a plain line")
+
+        monkeypatch.setattr(redmod, "_mask_credentials", must_not_run)
+        line = "GET /health 200 in 12 ms for john@example.com"
+        assert _mask_text(line) == "GET /health 200 in 12 ms for joh***@example.com"
 
 
 class TestWhitespaceSeparatedValues:

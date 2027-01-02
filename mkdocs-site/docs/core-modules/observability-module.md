@@ -1026,6 +1026,7 @@ the same, and a record that holds no secret spends less on the test itself.
 | `Authorization: Bearer <token>` | `Authorization: [REDACTED]` — the scheme word belongs to the value |
 | `password hunter2`, `Bearer abcdefgh123` | `password [REDACTED]`, `Bearer [REDACTED]` |
 | a JWT (`eyJ….….…`) anywhere | `[REDACTED]` |
+| `redis://user:pw@host` inside a text | `redis://[REDACTED]@host` |
 
 **Nothing to hide, nothing to mask.** A value that holds nothing is left as it is, by
 key and in text: a secret-named field whose value is `None` or `""`, and an unquoted
