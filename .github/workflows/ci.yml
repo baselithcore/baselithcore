@@ -440,8 +440,16 @@ jobs:
           version: "0.12.0"
           enable-cache: true
           cache-dependency-glob: uv.lock
-      - name: Install package
-        run: uv pip install --system -e .
+      # Locked, not freshly resolved: FastAPI and Pydantic write part of the
+      # schema, so a release of theirs would fail this job on a pull request
+      # that changed nothing. The nightly run is where new releases are tried.
+      - name: Install locked runtime dependencies
+        run: |
+          uv export --frozen --no-default-groups --no-emit-project \
+            --format requirements-txt -o /tmp/requirements-runtime.txt
+          uv pip install --system --no-config --require-hashes \
+            -r /tmp/requirements-runtime.txt
+          uv pip install --system --no-deps -e .
       - name: Regenerate and diff OpenAPI schema
         run: |
           PYTHONPATH=. python scripts/export_openapi.py sdk/openapi.json
