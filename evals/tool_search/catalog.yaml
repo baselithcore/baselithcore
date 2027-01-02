@@ -1,0 +1,69 @@
+# Tools of the deterministic tool-search gate (scripts/run_regression_evals.py).
+# Synthetic, written in the style of what MCP servers of these kinds publish: a
+# prefixed name, one English sentence, argument names. Several do nearly the same
+# thing on purpose (several ways to send a message or to find one), because that
+# is what a real catalogue looks like.
+- {name: gmail__send_email, description: "Send an email message from the user's mailbox.", arguments: [to, subject, body, cc]}
+- {name: gmail__search_messages, description: "Search the mailbox with Gmail query syntax and return matching messages.", arguments: [query, max_results]}
+- {name: gmail__create_draft, description: "Save a message as a draft without sending it.", arguments: [to, subject, body]}
+- {name: gmail__add_label, description: "Apply a label to one or more messages.", arguments: [message_ids, label]}
+- {name: slack__post_message, description: "Post a message to a channel or a direct conversation.", arguments: [channel, text, thread_ts]}
+- {name: slack__list_channels, description: "List the channels of the workspace.", arguments: [cursor, limit]}
+- {name: slack__set_status, description: "Set the status text and emoji of the current user.", arguments: [text, emoji, expires_at]}
+- {name: calendar__create_event, description: "Create an event and invite attendees.", arguments: [title, start, end, attendees, location]}
+- {name: calendar__list_events, description: "List the events between two dates.", arguments: [start, end, calendar_id]}
+- {name: calendar__find_free_slot, description: "Find a time when all the given people are available.", arguments: [attendees, duration_minutes, before]}
+- {name: calendar__delete_event, description: "Cancel an event and notify its attendees.", arguments: [event_id]}
+- {name: drive__search_files, description: "Search files and folders by name or content.", arguments: [query, mime_type]}
+- {name: drive__upload_file, description: "Upload a local file to a folder.", arguments: [path, folder_id]}
+- {name: drive__share_file, description: "Give a person access to a file.", arguments: [file_id, email, role]}
+- {name: drive__delete_file, description: "Move a file to the trash.", arguments: [file_id]}
+- {name: docs__create_document, description: "Create a new text document with the given content.", arguments: [title, markdown]}
+- {name: docs__export_pdf, description: "Export a document as PDF.", arguments: [document_id]}
+- {name: sheets__append_row, description: "Append a row of values at the end of a spreadsheet.", arguments: [spreadsheet_id, values]}
+- {name: sheets__read_range, description: "Read the cells of a spreadsheet range.", arguments: [spreadsheet_id, range]}
+- {name: jira__create_issue, description: "Open a new issue in a project.", arguments: [project, type, summary, description, priority]}
+- {name: jira__transition_issue, description: "Move an issue to another workflow status.", arguments: [issue_key, status]}
+- {name: jira__log_work, description: "Record time spent on an issue.", arguments: [issue_key, hours, comment]}
+- {name: jira__assign_issue, description: "Change the assignee of an issue.", arguments: [issue_key, account_id]}
+- {name: github__create_pull_request, description: "Open a pull request between two branches.", arguments: [repo, head, base, title, body]}
+- {name: github__list_commits, description: "List the commits of a branch.", arguments: [repo, branch, since]}
+- {name: github__merge_pull_request, description: "Merge an approved pull request.", arguments: [repo, number, method]}
+- {name: github__rerun_workflow, description: "Run a failed workflow again.", arguments: [repo, run_id]}
+- {name: crm__create_contact, description: "Add a person or company to the address book of the sales team.", arguments: [name, company, email, phone]}
+- {name: crm__update_deal, description: "Update the stage or the amount of a deal.", arguments: [deal_id, stage, amount]}
+- {name: crm__list_deals, description: "List open deals with their owner and expected close date.", arguments: [owner, stage]}
+- {name: billing__create_invoice, description: "Create an invoice for a customer.", arguments: [customer_id, lines, due_date]}
+- {name: billing__list_unpaid, description: "List invoices that are past their due date.", arguments: [customer_id, days_overdue]}
+- {name: billing__refund_payment, description: "Give money back to a customer for a charge.", arguments: [charge_id, amount, reason]}
+- {name: billing__cancel_subscription, description: "Stop a recurring plan at the end of the period.", arguments: [subscription_id, immediately]}
+- {name: bank__get_balance, description: "Current balance of a company account.", arguments: [account_id]}
+- {name: bank__make_transfer, description: "Wire money to a beneficiary.", arguments: [iban, amount, currency, reference]}
+- {name: hr__request_leave, description: "Submit a holiday or sick leave request.", arguments: [employee_id, start, end, kind]}
+- {name: hr__list_employees, description: "List employees by department.", arguments: [department]}
+- {name: hr__get_payslip, description: "Download the payslip of a month.", arguments: [employee_id, month]}
+- {name: expenses__submit_report, description: "Submit receipts for reimbursement.", arguments: [trip, receipts, total]}
+- {name: travel__search_flights, description: "Search flights between two airports.", arguments: [origin, destination, date, passengers]}
+- {name: travel__book_hotel, description: "Book a room in a hotel.", arguments: [city, check_in, check_out, guests]}
+- {name: maps__get_directions, description: "Route and travel time between two addresses.", arguments: [origin, destination, mode]}
+- {name: weather__get_forecast, description: "Weather forecast for a place over the next days.", arguments: [city, days]}
+- {name: fx__convert_currency, description: "Convert an amount using today's exchange rate.", arguments: [amount, from, to]}
+- {name: text__translate, description: "Translate text into another language.", arguments: [text, target_language]}
+- {name: audio__transcribe, description: "Turn a recording into text with speaker labels.", arguments: [file_id, language]}
+- {name: image__generate, description: "Generate a picture from a description.", arguments: [prompt, size]}
+- {name: web__search, description: "Search the public web.", arguments: [query, recency_days]}
+- {name: web__fetch_page, description: "Read the content of a web page.", arguments: [url]}
+- {name: warehouse__stock_level, description: "Units available for a product in each warehouse.", arguments: [sku]}
+- {name: warehouse__create_purchase_order, description: "Order goods from a supplier.", arguments: [supplier_id, items, delivery_date]}
+- {name: shipping__track_parcel, description: "Where a shipment is and when it will arrive.", arguments: [tracking_number]}
+- {name: shipping__create_label, description: "Print a shipping label for an order.", arguments: [order_id, carrier]}
+- {name: support__reply_ticket, description: "Answer a customer's support ticket.", arguments: [ticket_id, text, public]}
+- {name: support__list_tickets, description: "List support tickets waiting for an answer.", arguments: [queue, priority]}
+- {name: analytics__run_query, description: "Run a read-only SQL query on the data warehouse.", arguments: [sql]}
+- {name: analytics__build_chart, description: "Draw a chart from a table of results.", arguments: [data, kind, title]}
+- {name: iam__reset_password, description: "Send a password reset link to a user.", arguments: [username]}
+- {name: iam__grant_role, description: "Give a user a role on a system.", arguments: [username, role, system]}
+- {name: monitoring__list_alerts, description: "List alerts that are firing right now.", arguments: [service, severity]}
+- {name: monitoring__silence_alert, description: "Mute an alert for a period.", arguments: [alert_id, hours]}
+- {name: deploy__rollback_release, description: "Go back to the previous version of a service.", arguments: [service, environment]}
+- {name: contracts__request_signature, description: "Send a contract for electronic signature.", arguments: [document_id, signers]}

@@ -143,7 +143,7 @@ class TestBaselineDocument:
         target = tmp_path / "baseline.json"
         write_baseline(tmp_path, target)
         counts = load_baseline(target)
-        assert set(counts) == {"cases", "red_team", "retrieval", "runs"}
+        assert set(counts) == {"cases", "red_team", "retrieval", "runs", "tool_search"}
         assert all(isinstance(v, int) for v in counts.values())
 
     def test_load_baseline_document_keeps_metadata(self, tmp_path: Path) -> None:

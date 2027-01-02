@@ -62,6 +62,10 @@ class Expect:
         prompt_contains: Substrings that must appear in the sent conversation.
         system_prompt_contains: Substrings of the system prompt.
         tools: Exact set of tool names offered.
+        tool_specs: How named tools must be described to the model:
+            ``{name: {"description": substring, "parameters": [names]}}``, both
+            keys optional. ``tools`` alone passes when every description and
+            schema is lost on the way.
         response_format: Expected structured-output schema name.
         roles: Exact role sequence of the history sent, oldest first. This is
             what catches a loop that rebuilds the conversation instead of
@@ -77,6 +81,7 @@ class Expect:
     prompt_contains: list[str] = field(default_factory=list)
     system_prompt_contains: list[str] = field(default_factory=list)
     tools: list[str] | None = None
+    tool_specs: dict[str, dict[str, Any]] | None = None
     response_format: str | None = None
     roles: list[str] | None = None
     tool_results: list[dict[str, Any]] | None = None
@@ -101,12 +106,32 @@ class Expect:
                 raise CassetteMismatch(
                     f"turn {index}: tools offered {offered} != expected {sorted(self.tools)}"
                 )
+        self._check_tool_specs(index, call.get("tools") or [])
         if self.response_format is not None:
             fmt = call.get("response_format")
             actual = getattr(fmt, "name", None)
             if actual != self.response_format:
                 raise CassetteMismatch(
                     f"turn {index}: response_format {actual!r} != {self.response_format!r}"
+                )
+
+    def _check_tool_specs(self, index: int, offered: list[Any]) -> None:
+        """Assert what the model is told about each tool, beyond its name."""
+        specs = {spec.name: spec for spec in offered}
+        for name, wanted in (self.tool_specs or {}).items():
+            if name not in specs:
+                raise CassetteMismatch(f"turn {index}: tool {name!r} was not offered")
+            needle = wanted.get("description", "")
+            if needle not in specs[name].description:
+                raise CassetteMismatch(
+                    f"turn {index}: the description of {name!r} lacks {needle!r}: "
+                    f"{specs[name].description!r}"
+                )
+            arguments = sorted(specs[name].parameters.get("properties", {}))
+            if "parameters" in wanted and arguments != sorted(wanted["parameters"]):
+                raise CassetteMismatch(
+                    f"turn {index}: {name!r} is offered with arguments {arguments} "
+                    f"!= expected {sorted(wanted['parameters'])}"
                 )
 
     def _check_shape(self, index: int, messages: list[Message] | None) -> None:
