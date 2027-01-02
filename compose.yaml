@@ -209,7 +209,11 @@ services:
       resources:
         limits:
           cpus: '0.5'
-          memory: 512M
+          # Twice maxmemory. Redis counts only its data against maxmemory; the
+          # graph module, client buffers and the pages copied while the AOF is
+          # rewritten come on top. With the two equal, a full Redis was killed
+          # by the kernel instead of evicting.
+          memory: 1G
 
   # === Qdrant (Vector Store) ===
   qdrant:
