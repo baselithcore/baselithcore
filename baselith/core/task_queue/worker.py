@@ -139,7 +139,8 @@ class TenantAwareWorker(Worker):
 
         1. **Identity** — tenant, user, plugin and the plugin's pinned LLM
            policy are restored from the job's metadata; see :func:`_tenant_for`
-           for what a job that names no tenant resolves to.
+           for what a job that names no tenant resolves to. So is the run
+           policy, which can only narrow this process's own.
         2. **Trace** — a ``CONSUMER`` span parented on the ``traceparent`` the
            enqueuer left in the metadata, so the job appears inside the trace
            that asked for it instead of starting an orphan.
@@ -155,6 +156,12 @@ class TenantAwareWorker(Worker):
         """
         from baselith.core.bootstrap.worker import job_process
         from baselith.core.context import reset_plugin_context, set_plugin_context
+        from baselith.core.orchestration.run_policy_scope import (
+            RunPolicyScope,
+        )
+        from baselith.core.orchestration.run_policy_scope import (
+            policy_from_meta as run_policy_from_meta,
+        )
         from baselith.core.services.llm.policy import (
             bind_llm_policy,
             policy_from_meta,
@@ -178,7 +185,10 @@ class TenantAwareWorker(Worker):
         )
         try:
             with system_scope or nullcontext():
+                # After the tenant: this process's own policy for it, narrowed by
+                # the one the job was enqueued under.
                 with (
+                    RunPolicyScope(run_policy_from_meta(meta), lock=True),
                     job_process()
                     if getattr(self, "is_horse", False)
                     else nullcontext(),

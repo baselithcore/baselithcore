@@ -83,12 +83,14 @@ class ActionSpec:
             default stays distinguishable as *undeclared*, so the typed
             ``Agent``'s standalone guard (which refuses only tools explicitly
             declared destructive) leaves it alone.
+        required_scope: The scope a delegation needs to run the action.
     """
 
     name: str
     description: str
     input_schema: dict[str, Any] = field(default_factory=dict)
     category: str = UNDECLARED_DESTRUCTIVE
+    required_scope: str | None = None
 
     def __post_init__(self) -> None:
         if self.category not in AUTONOMY_CATEGORIES:

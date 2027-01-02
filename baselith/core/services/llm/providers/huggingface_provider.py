@@ -17,7 +17,7 @@ from baselith.core.observability.logging import get_logger
 from baselith.core.resilience.circuit_breaker import get_circuit_breaker
 from baselith.core.resilience.dependency_timeout import restart_dependency_timeout
 from baselith.core.services.llm.cost_control import estimate_tokens
-from baselith.core.services.llm.errors import map_provider_exception
+from baselith.core.services.llm.errors import map_provider_exception, safe_error_text
 from baselith.core.services.llm.exceptions import LLMProviderError, describe_exception
 from baselith.core.services.llm.providers._huggingface_request import (
     chat_messages,
@@ -220,7 +220,7 @@ class HuggingFaceProvider:
         except Exception as e:
             logger.error(f"Failed to load local model {model}: {describe_exception(e)}")
             raise LLMProviderError(
-                f"Failed to load model {model}: {describe_exception(e)}"
+                f"Failed to load model {model}: {safe_error_text(e)}"
             ) from e
 
     @staticmethod

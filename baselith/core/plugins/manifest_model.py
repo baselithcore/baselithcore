@@ -42,6 +42,7 @@ from pydantic import (
     field_validator,
 )
 
+from .permissions import PluginRuntime
 from .runtime_state import normalize_runtime_state_paths
 
 #: Marks a manifest key the core deliberately does not interpret. Borrowed
@@ -183,6 +184,7 @@ class PluginManifestModel(BaseModel):
     tenancy: str = "shared"
     llm_scopes: list[Any] | None = None
     permissions: Any = None
+    runtime: PluginRuntime | None = None
 
     # --- Supply chain -------------------------------------------------------
     integrity_sha256: str | None = None

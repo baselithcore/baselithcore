@@ -25,7 +25,7 @@ class TestFallbackChain:
 
     async def test_falls_through_on_exception(self) -> None:
         async def boom() -> str:
-            raise RuntimeError("primary down")
+            raise RuntimeError("primary down, key sk-synthetic")
 
         async def backup() -> str:
             return "ok-backup"
@@ -40,7 +40,8 @@ class TestFallbackChain:
         assert outcome.result == "ok-backup"
         assert outcome.provider == "backup"
         assert outcome.attempts[0].succeeded is False
-        assert "primary down" in (outcome.attempts[0].error or "")
+        # The type only: this text is quoted to callers, the message is logged.
+        assert outcome.attempts[0].error == "RuntimeError"
         assert outcome.attempts[1].succeeded
 
     async def test_skips_providers_with_open_breaker(self) -> None:

@@ -121,7 +121,12 @@ class EventBus:
         else:
             target = self._handlers[event_name]
 
-        entry = (priority, handler)
+        # Whoever emits the event, the handler runs on behalf of the plugin that
+        # subscribed it (bound while its ``initialize`` or a route of it runs).
+        from baselith.core.context import bound_to_plugin, get_current_plugin
+
+        owner = get_current_plugin()
+        entry = (priority, bound_to_plugin(handler, owner) if owner else handler)
         target.append(entry)
         # Sort by priority (descending)
         target.sort(key=lambda x: -x[0])

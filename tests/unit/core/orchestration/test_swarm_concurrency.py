@@ -23,11 +23,6 @@ async def test_subtask_fanout_respects_concurrency_cap(monkeypatch):
     # Budget enforcement is orthogonal here — make it a no-op.
     monkeypatch.setattr(sh, "enforce_iteration", lambda ctx: None)
 
-    async def _noop_tool(ctx, name):
-        return None
-
-    monkeypatch.setattr(sh, "enforce_tool_invocation", _noop_tool)
-
     handler = SwarmHandler(colony_config=SwarmConfig(max_concurrent_subtasks=3))
 
     # Stub the colony so assignment always succeeds without real agents.

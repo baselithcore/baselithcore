@@ -7,7 +7,7 @@ Orchestrates complex logical reasoning using Tree-of-Thought flows.
 from typing import Any
 
 from baselith.core.observability.logging import get_logger
-from baselith.core.orchestration.autonomy import DESTRUCTIVE
+from baselith.core.orchestration._categories import UNDECLARED_DESTRUCTIVE
 from baselith.core.orchestration.checkpoint_inputs import UNRESOLVED_TOOLS_KEY
 from baselith.core.orchestration.enforcement import enforce_iteration
 from baselith.core.orchestration.handlers import BaseFlowHandler
@@ -16,6 +16,7 @@ from baselith.core.orchestration.run_failure import (
     INVALID_REQUEST,
     PROVIDER_UNAVAILABLE,
     failure_code,
+    failure_text,
     steers_run,
 )
 from baselith.core.reasoning.tot.answer import compose_answer
@@ -152,7 +153,7 @@ class ReasoningHandler(BaseFlowHandler):
                 "response": "Sorry, an error occurred during reasoning.",
                 "error": True,
                 ERROR_CODE_KEY: failure_code(e),
-                "metadata": {"error": str(e)},
+                "metadata": {"error": failure_text(e)},
             }
 
     async def _run_tot(
@@ -301,6 +302,10 @@ class ReasoningHandler(BaseFlowHandler):
                 "hit_limit": result.hit_limit,
             },
         }
+        if result.history_shortened:
+            # The answer was given without everything the run had found.
+            response["metadata"]["history_shortened"] = result.history_shortened
+            response["metadata"]["user_text_cut"] = result.user_text_cut
         if result.error is not None:
             # An LLM outage is a failed request, not an answer: flag it so the
             # orchestrator and callers do not record it as a successful turn.
@@ -385,7 +390,8 @@ class ReasoningHandler(BaseFlowHandler):
         :class:`~baselith.core.orchestration.parallel.ToolCall`; ``context["tool_registry"]``
         maps tool names to callables and ``context["tool_categories"]`` maps
         tool names to their autonomy category (read_only | mutating |
-        destructive | external_side_effect). The executor is wired with the
+        destructive | external_side_effect); ``context["tool_scopes"]`` maps
+        the ones that need it to the scope a delegation must hold. The executor is wired with the
         per-request autonomy policy, budget, and contract from the context, so
         the same gating and caps apply as in the main loop. Tools without a
         declared category default to ``destructive`` (fail-safe: gated for
@@ -427,6 +433,7 @@ class ReasoningHandler(BaseFlowHandler):
         # The injected activation tool only loads skill instructions into
         # context — side-effect-free by construction.
         categories.setdefault("activate_skill", "read_only")
+        scopes = context.get("tool_scopes") or {}
         undeclared = [n for n in registry_map if n not in categories]
         if undeclared and context.get("autonomy_policy") is not None:
             logger.warning(
@@ -438,7 +445,12 @@ class ReasoningHandler(BaseFlowHandler):
                 sorted(undeclared),
             )
         for name, fn in registry_map.items():
-            executor.register_tool(name, fn, category=categories.get(name, DESTRUCTIVE))
+            executor.register_tool(
+                name,
+                fn,
+                category=categories.get(name, UNDECLARED_DESTRUCTIVE),
+                required_scope=scopes.get(name),
+            )
 
         results = await executor.execute_parallel(context["tool_calls"])
         outputs = {

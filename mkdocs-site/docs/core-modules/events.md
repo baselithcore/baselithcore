@@ -304,6 +304,11 @@ This ensures that:
 - Security policies and rate limits are applied correctly within the background execution.
 - Observability logs maintain the correct correlation.
 
+The plugin is the exception: it is the subscriber's, not the emitter's. A handler
+subscribed by a plugin, while it initialises or in one of its routes, runs as that
+plugin whoever emits the event, so its [`permissions:`](../plugins/packaging.md#permissions)
+and its LLM policy apply.
+
 !!! note "Multi-Tenancy"
     If an event is emitted outside of a tenant context, it defaults to the `default` tenant context within handlers. If no user is bound, the user context is simply left unset in the handler (per-user resolution then falls back to the tenant).
 

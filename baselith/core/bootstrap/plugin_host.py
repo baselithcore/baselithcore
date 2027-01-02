@@ -7,11 +7,16 @@ routes, a worker only activates.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from baselith.core.observability.logging import get_logger
+
+if TYPE_CHECKING:
+    from baselith.core.plugins import PluginMetadata
 
 logger = get_logger(__name__)
 
@@ -135,6 +140,34 @@ def declare_resources(root: Path, configs: dict[str, Any]) -> PluginResources:
     return resources
 
 
+def _manifest_on_disk(loader: Any) -> Callable[[str], PluginMetadata]:
+    """The lookup of what an installed plugin declares, started here or not."""
+    from baselith.core.plugins import PluginMetadata
+    from baselith.core.plugins.discovery import find_manifest
+
+    @lru_cache(maxsize=256)  # asked on every guarded call
+    def _find(name: str) -> PluginMetadata | None:
+        for plugin_dir in loader.discover_plugins():
+            manifest = find_manifest(plugin_dir)
+            try:
+                found = manifest and PluginMetadata.from_file(manifest)
+            except Exception as exc:
+                # If it is the one looked for, the lookup fails: a refusal.
+                logger.warning(f"Unreadable manifest in {plugin_dir}: {exc}")
+                continue
+            if found and found.name == name:
+                return found
+        return None
+
+    def _declared(name: str) -> PluginMetadata:
+        metadata = _find(name)
+        if metadata is None:
+            raise LookupError(f"plugin {name!r} has no readable manifest here")
+        return metadata
+
+    return _declared
+
+
 def build_plugin_host(root: Path, configs: dict[str, Any]) -> PluginHost:
     """Create the plugin machinery and make it this process's.
 
@@ -163,5 +196,10 @@ def build_plugin_host(root: Path, configs: dict[str, Any]) -> PluginHost:
     # screen which plugin may reach it, read a secret, or invoke a tool. Default
     # mode is `warn`, so a deployment that has not migrated its manifests
     # behaves exactly as before.
-    install_plugin_guards(registry)
+    on_disk = _manifest_on_disk(loader)
+    install_plugin_guards(
+        registry,
+        lambda name: on_disk(name).permissions,
+        lambda name: on_disk(name).runtime,
+    )
     return PluginHost(configs, registry, lifecycle, loader, controller)

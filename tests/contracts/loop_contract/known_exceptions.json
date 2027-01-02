@@ -1,0 +1,4 @@
+{
+  "about": "What an execution loop does not guarantee yet. Keys are loop/guarantee/case. An entry goes when its case holds; none is ever added to make a red test green.",
+  "exceptions": {}
+}

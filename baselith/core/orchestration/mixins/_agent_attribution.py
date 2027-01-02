@@ -25,8 +25,10 @@ from collections.abc import Iterator
 from typing import Any
 
 from baselith.core.context import reset_plugin_context, set_plugin_context
-from baselith.core.observability.agent_spans import agent_span
+from baselith.core.observability.agent_spans import agent_span, current_agent_id
 from baselith.core.observability.logging import get_logger
+from baselith.core.orchestration.budget_context import get_active_budget
+from baselith.core.orchestration.run_control import check_stop, get_run_control
 
 logger = get_logger(__name__)
 
@@ -77,7 +79,13 @@ def dispatch_attribution(orchestrator: Any, intent: str) -> Iterator[str | None]
     owner = intent_owner(orchestrator, intent)
     token = set_plugin_context(owner) if owner else None
     try:
+        budget = get_active_budget()
+        if owner and budget is not None:
+            budget.narrow_to_policy()  # the plugin's own caps, now that it is known
         with agent_span(intent, plugin=owner, kind="handler"):
+            # The run has an agent now, and a stop may be about that agent.
+            get_run_control().name_agents(intent, owner, current_agent_id())
+            check_stop()
             yield owner
     finally:
         if token is not None:

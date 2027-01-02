@@ -195,7 +195,7 @@ async def stream_messages(
         # which a server may fill with the prompt or a credential it echoed.
         logger.error(f"streaming message error: {safe_error_text(e)}")
         raise map_provider_exception(
-            e, provider="OpenAI-compatible", action="streaming", redact=True
+            e, provider="OpenAI-compatible", action="streaming"
         ) from None
     finally:
         if stream is not None:

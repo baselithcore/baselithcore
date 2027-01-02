@@ -15,6 +15,103 @@ v0.4.0 module moves, see the [Migration Guide](migration-guide.md).
 
 ---
 
+## Every tool call passes one gate, and leaves a record of how it ended
+
+What a running deployment can notice. Items 1 to 4 may ask something of you.
+
+1. **MCP clients can be refused.** An inbound `tools/call` now meets the hooks and the
+   rate limit an agent's own tools meet. So do TOOL, HTTP and CODE nodes of a workflow,
+   each browser action and each sandbox run of the coding agent. For one minor release
+   `MCP_GOVERNED_TOOL_CALLS=false` puts inbound calls back on the autonomy check alone.
+2. **A contract that lists tools must list the new names**: the browser actions
+   (`browser_click` and the like) and `execute_code` for the coding agent. Both count on
+   the tool-call cap of the request.
+3. **The audit trail says more.** The event that closes a call (`tool.invoke`, or
+   `tool.blocked` when it was refused) carries `outcome` (`success`, `failure`, `refused`,
+   `unknown`), `duration_ms` and `run_id`, and a tool that failed is no longer recorded
+   as a success. A call that can change something also writes `tool.start` before it
+   runs; the two share `details.call_id`. Do not count `tool.start` as a second call.
+4. **Connector tools are audited as `<name>.<action>`.** A filter on
+   `connector:<name>` should also match `details.connector`.
+5. **`MCP_AUTONOMY_LEVEL` applies over HTTP too.** `fully_autonomous` now lets HTTP
+   clients run tools with side effects.
+6. **Two MCP tools with one name are an error.** The second used to replace the first.
+   Call `unregister_tool` before registering a name again.
+
+## Every execution loop ends a run the same way
+
+A pending approval, a spent budget, a lost lease and an administrator's stop now leave
+every loop as what they are. Some used to turn them into a failed step and carry on. If
+you call these classes yourself:
+
+1. **`EngineeredLoop.run` and `ParallelToolExecutor.execute_parallel` raise them**;
+   `Colony.execute_batch` raises a pending approval after its other tasks have finished.
+2. **A failed `SkillResult` is a failure**: `success=False` from the parallel executor,
+   a failed node in a workflow.
+3. **An answer nobody could check is not valid.** `SelfCorrector` returns
+   `is_valid=False` when its review failed, `PersonaEnsemble` leaves out the personas that
+   failed and raises when all did, `InternalDebate` raises when a whole round failed.
+4. **In a workflow, a spent budget is never retried** nor passed over by
+   `on_error: continue`, and `execute()` raises a lost lease or a stop.
+5. **Prompts that quote outside text carry its envelope**: workflow LLM and agent nodes,
+   lessons, graph relations. Their text changes, and so does a prompt cache built on it.
+
+The guarantees are listed loop by loop in
+[Execution Loop Contract](../architecture/execution-loop-contract.md).
+
+## A cancel is confirmed, and everything can be stopped at once
+
+1. **The run-events bridge is on by default** in the Helm chart and in both Compose
+   files: cancels, emergency stops and run events cross the cache Redis. Set
+   `BASELITH_RUN_EVENTS_BRIDGE=""` for a deployment without Redis.
+2. **Cancelling a run in another process can take three seconds**, and answers **409
+   `run_executing_elsewhere`** when that process does not confirm. It used to answer 202
+   whatever happened. During a rolling upgrade a process of the older release gives this
+   409 even when it did stop.
+3. **A cancelled job gives up its remaining attempts.**
+4. **`/run-stops` is new**: an administrator stops every run, a tenant's or an agent's,
+   and the stop also holds for what starts later, until it is lifted. See
+   [Orchestration](../core-modules/orchestration.md).
+
+## A typo in a security setting stops the start
+
+1. **An unknown `BASELITH_COMPLIANCE_PROFILE` in strict mode, or an unreadable value of
+   the strict switch itself when a profile is set, stops the start.** Both used to leave the deployment without
+   strict checks. Check the spelling before you upgrade.
+2. **An unknown `BASELITH_PLUGIN_PERMISSIONS` means `enforce`**, and under `enforce` a
+   declaration that cannot be read is refused, in the worker too.
+3. **The text of an upstream error stays in the log.** Callers get `error_code`, the run
+   id, the kind of error and its HTTP status. Code that reads the message must read
+   `error_code` instead.
+4. **A revision of a learned skill waits for a person**, as a new skill already did, and
+   expires after seven days undecided; the live version stays in use. To publish on the
+   score alone, pass `AutonomyPolicy(level=AutonomyLevel.FULLY_AUTONOMOUS)`.
+
+## Long conversations keep what the user said
+
+1. **The user's own turns are cut last.** When that happens the result says so
+   (`history_shortened`, `user_text_cut`). A model may not notice the note left in the
+   text: act on the field.
+2. **Text ReAct and document answers shorten and retry** when the model says the request
+   is too long, up to three times. They used to fail.
+3. **An overflow on a stream raises `LLMContextOverflowError`**, not a generic streaming
+   error.
+
+## One policy for a run, in three profiles
+
+Nothing changes until you choose a profile: the limits are the same as before.
+
+1. **New with no profile set**: one `tool_without_category` warning for each tool that
+   declares no category, and the policy's fingerprint in the audit trail, in job metadata
+   and in checkpoints.
+2. **Before `ORCHESTRATOR_RUN_PROFILE=enterprise-secure`**, give every tool its category:
+   one without is refused. Inbound MCP calls with side effects are refused as well,
+   because nobody can be asked to approve them.
+3. **Install the tenant resolver in the worker too** (`set_run_policy_resolver`).
+4. **A paused workflow keeps its approval gate when it is resumed.**
+
+See [Run policy](../core-modules/orchestration.md#run-policy).
+
 ## The document index is rebuilt once
 
 What a running deployment can notice. Items 1 and 5 may ask something of you.

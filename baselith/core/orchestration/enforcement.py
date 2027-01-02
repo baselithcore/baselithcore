@@ -20,11 +20,11 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import time
 from collections.abc import Mapping
 from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from baselith.core.auth.principal import current_principal
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.autonomy import AutonomyPolicy, enforce_approval
 from baselith.core.orchestration.checkpoint_approval_match import args_preview
@@ -32,7 +32,10 @@ from baselith.core.orchestration.hook_decisions import (
     PreHookOutcome,
     ToolHookDenied,
 )
-from baselith.core.orchestration.hook_views import args_digest, redaction_result
+from baselith.core.orchestration.hook_views import redaction_result
+
+if TYPE_CHECKING:
+    from baselith.core.orchestration.tool_audit import GateDigest
 
 logger = get_logger(__name__)
 
@@ -43,104 +46,6 @@ _UNSET = object()
 
 #: Longest approval reason shown to a reviewer (characters, after joining).
 _MAX_REASON_CHARS = 1000
-
-
-def _args_digest(args: Any) -> str:
-    """SHA-256 hex over the canonicalized arguments — never the raw values."""
-    return args_digest(args)
-
-
-class _GateDigest:
-    """The digest of the arguments a gate is deciding on, computed once.
-
-    The hook event, the approval binding and the audit record all carry the
-    SHA-256 of the same arguments, and serialising a large argument three
-    times is the cost of the gate. The digest is remembered against the
-    arguments *object* it was taken from: the original arguments and the
-    redacted copy a hook asked for are two objects and get two digests, so
-    each record still names exactly what it describes.
-    """
-
-    __slots__ = ("_args", "_digest")
-
-    def __init__(self) -> None:
-        self._args: Any = _UNSET
-        self._digest: str | None = None
-
-    def of(self, args: Any | None) -> str | None:
-        """``args``' digest (``None`` for no arguments); one hash per object."""
-        if args is None:
-            return None
-        if args is not self._args or self._digest is None:
-            digest = _args_digest(args)  # raises before anything is remembered
-            self._args, self._digest = args, digest
-        return self._digest
-
-
-def _optional_str(value: Any) -> str | None:
-    """``value`` as a non-empty string, or ``None``."""
-    if value is None:
-        return None
-    text = value if isinstance(value, str) else str(value)
-    return text or None
-
-
-def _run_id(context: Mapping[str, Any]) -> str | None:
-    """The context's ``run_id``, else the checkpoint's."""
-    run_id = context.get("run_id")
-    if run_id is None:
-        run_id = getattr(context.get("checkpoint"), "run_id", None)
-    return _optional_str(run_id)
-
-
-async def _emit_tool_audit(
-    context: Mapping[str, Any],
-    tool_name: str,
-    category: str,
-    args: Any | None,
-    *,
-    blocked: str | None = None,
-    rule: str | None = None,
-    obligations: Mapping[str, Any] | None = None,
-    digests: _GateDigest | None = None,
-) -> None:
-    """Record the invocation on the audit trail; never breaks the tool path."""
-    try:
-        from baselith.core.observability.audit import AuditEventType, get_audit_logger
-
-        details: dict[str, Any] = {}
-        if args is not None:
-            details["args_digest"] = (digests or _GateDigest()).of(args)
-        agent_id = context.get("agent_id")
-        if agent_id:
-            details["agent_id"] = agent_id
-        # Who the call is for and through which client, when the task acts under a
-        # principal. The user is also the event's ``user_id`` (below, and by the
-        # audit logger when no request bound one); what the user id alone cannot
-        # say is that an agent acted *for* them, and which one.
-        principal = current_principal()
-        if principal is not None and principal.client_id:
-            details["client_id"] = principal.client_id
-        if principal is not None and principal.delegated:
-            details["delegated"] = True
-            if principal.user_id:
-                details["on_behalf_of"] = principal.user_id
-        if blocked is not None:
-            details["reason"] = blocked
-        if rule is not None:
-            details["rule"] = rule
-        if obligations:
-            details.update(obligations)
-        await get_audit_logger().log(
-            AuditEventType.TOOL_BLOCKED if blocked else AuditEventType.TOOL_INVOKE,
-            resource=tool_name,
-            action=category,
-            tenant_id=context.get("tenant_id"),
-            details=details,
-            success=blocked is None,
-        )
-    except Exception:  # pragma: no cover - observability must not break tools
-        logger.debug("tool_audit_emit_failed", exc_info=True)
 
 
 def enforce_iteration(context: Mapping[str, Any] | None) -> None:
@@ -177,7 +82,7 @@ async def _run_pre_hooks(
     tool_name: str,
     category: str,
     args: Any | None,
-    digests: _GateDigest,
+    digests: GateDigest,
 ) -> PreHookOutcome:
     """Dispatch the pre-hooks and read their obligations (fail closed)."""
     from baselith.core.orchestration.hook_identity import (
@@ -185,10 +90,11 @@ async def _run_pre_hooks(
         resolve_hook_identity,
     )
     from baselith.core.orchestration.hooks import ToolHookEvent
+    from baselith.core.orchestration.tool_audit import context_run_id, optional_str
 
     hooks = _hooks_for(context)
     agent_id, run_id = resolve_hook_identity(
-        _optional_str(context.get("agent_id")), _run_id(context)
+        optional_str(context.get("agent_id")), context_run_id(context)
     )
     user_id, client_id = principal_identity()
     event = ToolHookEvent(
@@ -263,39 +169,6 @@ async def _redacted_args(
     return result.args, result.matches
 
 
-#: Longest hook rule id recorded on the audit trail.
-_MAX_RULE_CHARS = 200
-
-
-def _obligation_details(
-    outcome: PreHookOutcome | None, *, matches: int | None
-) -> dict[str, Any]:
-    """What the hooks asked for, for the audit record: ids, kinds, counts.
-
-    No reason text and never an argument value: ``hook_rules`` (sorted,
-    de-duplicated rule ids of every obligation returned),
-    ``approval_required_by_hook`` and, once the redaction pass ran on the
-    real arguments (``matches`` is not ``None``), ``redacted_kinds`` and
-    ``redaction_matches``.
-    """
-    if outcome is None or outcome.empty:
-        return {}
-    details: dict[str, Any] = {}
-    declared: list[str | None] = [a.rule for a in outcome.approvals]
-    declared.extend(r.rule for r in outcome.redactions)
-    rules = {str(rule)[:_MAX_RULE_CHARS] for rule in declared if rule is not None}
-    if rules:
-        details["hook_rules"] = sorted(rules)
-    if outcome.approvals:
-        details["approval_required_by_hook"] = True
-    if matches is not None and outcome.redactions:
-        details["redacted_kinds"] = sorted(
-            {kind for r in outcome.redactions for kind in r.kinds}
-        )
-        details["redaction_matches"] = matches
-    return details
-
-
 def _approval_reason(outcome: PreHookOutcome) -> str:
     """The hooks' reasons for the reviewer: origin-prefixed, masked, one line.
 
@@ -305,10 +178,11 @@ def _approval_reason(outcome: PreHookOutcome) -> str:
     (:func:`~baselith.core.orchestration.autonomy.enforce_approval` caps it).
     """
     from baselith.core.orchestration.hook_redaction import mask_view_text, single_line
+    from baselith.core.orchestration.tool_audit import MAX_RULE_CHARS
 
     parts = []
     for approval in outcome.approvals:
-        origin = single_line(str(approval.rule or ""), _MAX_RULE_CHARS)
+        origin = single_line(str(approval.rule or ""), MAX_RULE_CHARS)
         prefix = f"[hook {origin}]" if origin else "[hook]"
         text = single_line(mask_view_text(approval.reason or ""), _MAX_REASON_CHARS)
         parts.append(f"{prefix} {text}".strip())
@@ -324,13 +198,16 @@ async def enforce_tool_invocation(
     cost_usd: float | None = None,
     args: Any | None = None,
     accepts_rewrite: bool = False,
+    required_scope: str | None = None,
 ) -> Any | None:
     """Gate a single tool invocation through every configured control.
 
     Fail-closed order:
 
     1. **Contract** — ``contract_validator.check_tool_call`` rejects tools that
-       violate the agent's ``allowed_tools`` / ``must_not`` capabilities, and
+       violate the agent's ``allowed_tools`` / ``must_not`` capabilities, the
+       run policy those it does not allow
+       (:func:`~baselith.core.orchestration.run_policy_gate.hold_to_policy`), and
        ``baselith.core.plugins.access.check_tool_permitted`` rejects one outside the
        bound plugin's declared ``permissions.tools``.
     2. **Pre-hooks** — a raising hook blocks the call; the obligations hooks
@@ -349,6 +226,11 @@ async def enforce_tool_invocation(
 
     Each control is skipped only when its primitive is not on the context.
 
+    This decides; it does not run the tool. Called on its own, its audit record
+    says the call was allowed and nothing about how it ended. Use
+    :func:`~baselith.core.orchestration.governed_call.governed_call` to run the
+    tool too and have the outcome, the duration and the run on the one record.
+
     Args:
         context: The orchestration context carrying the safety primitives
             (``agent_id`` and ``run_id`` are read onto the hook event when
@@ -366,6 +248,8 @@ async def enforce_tool_invocation(
             hook's view.
         accepts_rewrite: The caller executes with the arguments this returns.
             Without it a hook-requested redaction denies the call.
+        required_scope: The scope a delegation must have been granted to run the
+            tool. Nothing for a caller that is not one.
 
     Returns:
         The arguments to execute with when a redaction changed them, else
@@ -373,6 +257,8 @@ async def enforce_tool_invocation(
 
     Raises:
         ContractViolationError: Tool not permitted by the agent contract.
+        RunPolicyError: Tool not permitted by the run policy.
+        DelegatedScopeError: The delegation lacks ``required_scope``.
         ToolNotPermittedError: Tool outside the bound plugin's declared
             ``permissions.tools`` set (only under
             ``BASELITH_PLUGIN_PERMISSIONS=enforce``).
@@ -382,17 +268,34 @@ async def enforce_tool_invocation(
         BudgetExceededError: Tool-call or cost cap exceeded.
         ValueError: Unknown autonomy category.
     """
+    from baselith.core.orchestration.run_policy_gate import gate_applies, hold_to_policy
+
     if not context:
-        return None
+        if not gate_applies(required_scope):
+            return None
+        context = {}
+    from baselith.core.orchestration.tool_audit import (
+        RECORD_KEY,
+        GateDigest,
+        emit_tool_audit,
+        emit_tool_audit_detached,
+        obligation_details,
+    )
+
+    started = time.perf_counter()
     final_args = args
-    digests = _GateDigest()
+    digests = GateDigest()
     changed = False
     outcome: PreHookOutcome | None = None
     matches: int | None = None
     try:
+        from baselith.core.orchestration.run_control import gate_stop
+
+        await gate_stop(context)  # an administrator's stop outranks every rule
         validator = context.get("contract_validator")
         if validator is not None:
             validator.check_tool_call(tool_name)
+        context = hold_to_policy(context, tool_name, category, required_scope)
         # Declared plugin capability, when a plugin is bound to this call. Sits
         # next to the contract check because both answer "may this tool run at
         # all?", before the approval and budget questions of *whether it
@@ -461,25 +364,53 @@ async def enforce_tool_invocation(
             limiter = get_default_tool_rate_limiter()
         if limiter is not None:
             limiter.check(tool_name, category, tenant_id=context.get("tenant_id"))
+    except asyncio.CancelledError:
+        # Given up on while a hook or a reviewer was deciding: never run.
+        emit_tool_audit_detached(
+            context,
+            tool_name,
+            category,
+            final_args,
+            blocked="cancelled before a decision",
+            outcome="refused",
+            duration_ms=(time.perf_counter() - started) * 1000,
+        )
+        raise
     except Exception as exc:
         denied = exc if isinstance(exc, ToolHookDenied) else None
-        await _emit_tool_audit(
+        await emit_tool_audit(
             context,
             tool_name,
             category,
             final_args,
             blocked=denied.reason if denied is not None else str(exc),
             rule=denied.rule if denied is not None else None,
-            obligations=_obligation_details(outcome, matches=matches),
+            obligations=obligation_details(outcome, matches=matches),
             digests=digests,
+            outcome="refused",
+            duration_ms=(time.perf_counter() - started) * 1000,
         )
         raise
-    await _emit_tool_audit(
-        context,
-        tool_name,
-        category,
-        final_args,
-        obligations=_obligation_details(outcome, matches=matches),
-        digests=digests,
-    )
+    obligations = obligation_details(outcome, matches=matches)
+    record = context.get(RECORD_KEY)
+    if record is not None:
+        # The caller runs the tool through the record and it is written when
+        # the call ends: one record per call, with how it went.
+        record.hold(
+            context,
+            tool_name,
+            category,
+            final_args,
+            obligations=obligations,
+            digests=digests,
+        )
+    else:
+        await emit_tool_audit(
+            context,
+            tool_name,
+            category,
+            final_args,
+            obligations=obligations,
+            digests=digests,
+        )
     return final_args if changed else None

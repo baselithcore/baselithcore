@@ -73,13 +73,18 @@ YIELDED_KEY = "yielded_for_shutdown"
 _LEASE_METHODS = ("claim", "renew_lease", "release_lease")
 
 
+def process_id() -> str:
+    """``host:pid`` of this process, the part every owner id of it starts with."""
+    return f"{socket.gethostname()}:{os.getpid()}"
+
+
 def new_owner_id() -> str:
     """A fresh owner id for one attempt at a run: ``host:pid:random``.
 
     Per attempt, not per process: two resumes of the same run racing inside
     one worker must exclude each other exactly like two replicas do.
     """
-    return f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:12]}"
+    return f"{process_id()}:{uuid.uuid4().hex[:12]}"
 
 
 #: ``{run_id: owner}`` of a lease taken for the attempt about to start.
@@ -285,6 +290,7 @@ __all__ = [
     "hand_over_lease",
     "lease_is_live",
     "new_owner_id",
+    "process_id",
     "supports_leases",
     "take_handed_over_lease",
     "was_yielded",

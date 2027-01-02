@@ -13,6 +13,7 @@ from baselith.core.orchestration.run_failure import (
     ERROR_CODE_KEY,
     INVALID_REQUEST,
     failure_code,
+    failure_text,
     steers_run,
 )
 from baselith.core.services.vision import (
@@ -121,5 +122,5 @@ class VisionHandler(BaseFlowHandler):
                 "response": "An error occurred during image analysis.",
                 "error": True,
                 ERROR_CODE_KEY: failure_code(e),
-                "metadata": {"error": str(e)},
+                "metadata": {"error": failure_text(e)},
             }

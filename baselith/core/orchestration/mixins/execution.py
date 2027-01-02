@@ -14,7 +14,6 @@ from baselith.core.orchestration.checkpoint_lease import end_checkpoint_attempt
 from baselith.core.orchestration.checkpoint_principal import RunPrincipalScope
 from baselith.core.orchestration.checkpoint_scope import (
     bind_checkpoint,
-    save_checkpoint,
 )
 from baselith.core.orchestration.limits import (
     BudgetExceededError,
@@ -33,6 +32,7 @@ from baselith.core.orchestration.mixins._context_assembly import (
 )
 from baselith.core.orchestration.mixins._failure_paths import (
     cancelled_result,
+    handle_approval_pause,
     handle_budget_exceeded,
     handle_cancellation,
     handle_checkpoint_conflict,
@@ -170,26 +170,37 @@ class ExecutionMixin:
         Returns:
             Processing result dictionary
         """
+        from baselith.core.orchestration.guard_pipeline import guard_input_async
+        from baselith.core.orchestration.run_policy_scope import RunPolicyScope
+
+        # Input guardrails run before any budget/LLM spend; a blocked query
+        # returns a structured result instead of entering the loop. The async
+        # variant layers content moderation (when configured) on top of the
+        # regex guard.
+        with RunPolicyScope():
+            blocked = await guard_input_async(query)
+            if blocked is not None:
+                return blocked
+            return await self._process_guarded(
+                query, context or {}, intent, run_id, resume
+            )
+
+    async def _process_guarded(
+        self,
+        query: str,
+        context: dict[str, Any],
+        intent: str | None,
+        run_id: str | None,
+        resume: bool,
+    ) -> dict[str, Any]:
+        """Body of :meth:`process`, under the run's policy."""
         from baselith.core.orchestration.budget_context import (
             activate_budget,
             activate_request_gate,
             deactivate_budget,
             deactivate_request_gate,
         )
-        from baselith.core.orchestration.guard_pipeline import (
-            guard_input_async,
-            guard_output_async,
-        )
-
-        # Input guardrails run before any budget/LLM spend; a blocked query
-        # returns a structured result instead of entering the loop. The async
-        # variant layers content moderation (when configured) on top of the
-        # regex guard.
-        blocked = await guard_input_async(query)
-        if blocked is not None:
-            return blocked
-
-        context = context or {}
+        from baselith.core.orchestration.guard_pipeline import guard_output_async
 
         # Inject per-request budget tracker. Handlers downstream call
         # ``budget.tick()`` before each agent loop step; LLM dollar cost is
@@ -264,10 +275,13 @@ class ExecutionMixin:
         identity: RunPrincipalScope | None = None,
     ) -> dict[str, Any]:
         """Body of :meth:`process`, run with the budget bound as ambient."""
+        from baselith.core.orchestration.run_policy_scope import (
+            narrow_autonomy,
+            resume_run_policy,
+        )
+
         if getattr(self, "contract_validator", None) is not None:
             context["contract_validator"] = self.contract_validator
-        if getattr(self, "autonomy_policy", None) is not None:
-            context["autonomy_policy"] = self.autonomy_policy
 
         # 0. Tenant isolation guard — prevent cross-tenant leakage if middleware
         #    has been bypassed or context has been tampered. The middleware sets
@@ -293,10 +307,17 @@ class ExecutionMixin:
             if resume and identity is not None:
                 checkpoint = checkpoint_mgr.checkpoint
                 identity.rebind(checkpoint.inputs, checkpoint.tenant_id)
+                resume_run_policy(checkpoint.inputs)
             # Resume restores the previously-classified intent, skipping a
             # redundant (and possibly nondeterministic) re-classification.
             if checkpoint_mgr.checkpoint.intent:
                 intent = checkpoint_mgr.checkpoint.intent
+
+        if getattr(self, "autonomy_policy", None) is not None:
+            # After a resume has said what the run was started under.
+            context["autonomy_policy"] = narrow_autonomy(
+                self.autonomy_policy, source="orchestrator"
+            )
 
         # 0c/1. Resolve the intent (rag_only pin, checkpoint restore, classifier)
         #       while recalling memory. The one place a cancel can land before
@@ -409,33 +430,9 @@ class ExecutionMixin:
             )
             return result
         except ApprovalPendingError as e:
-            # Durable human-in-the-loop pause: the checkpoint is already
-            # persisted as awaiting_approval (with the pending tool/category);
-            # persist the budget too so the resumed run keeps its caps. Not an
-            # error — the caller records a decision and resumes by run_id.
-            logger.info(
-                "run_paused_awaiting_approval",
-                extra={"intent": intent, "run_id": e.run_id, "tool": e.tool_name},
+            return await handle_approval_pause(
+                e, intent, checkpoint_mgr, events_run_id, budget
             )
-            if checkpoint_mgr is not None:
-                checkpoint_mgr.update_budget(budget.snapshot())
-                await save_checkpoint(checkpoint_mgr)
-            publish_run_event(
-                events_run_id,
-                EventType.HUMAN_REQUEST,
-                {"tool_name": e.tool_name, "category": e.category},
-            )
-            return {
-                "response": str(e),
-                "intent": intent,
-                "error": False,
-                "awaiting_approval": True,
-                "run_id": e.run_id,
-                "pending_approval": {
-                    "tool_name": e.tool_name,
-                    "category": e.category,
-                },
-            }
         except asyncio.CancelledError:
             # Not an Exception: the generic handler below never saw it, so a
             # client disconnect or a shutdown left the checkpoint pinned at
@@ -484,9 +481,11 @@ class ExecutionMixin:
         from contextlib import aclosing
 
         from baselith.core.orchestration.mixins._streaming import run_stream
+        from baselith.core.orchestration.run_policy_scope import RunPolicyScope
 
-        async with aclosing(
-            run_stream(self, query, context, intent, run_id, resume)
-        ) as stream:
-            async for chunk in stream:
-                yield chunk
+        with RunPolicyScope():
+            async with aclosing(
+                run_stream(self, query, context, intent, run_id, resume)
+            ) as stream:
+                async for chunk in stream:
+                    yield chunk

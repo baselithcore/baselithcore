@@ -213,9 +213,17 @@ export BASELITH_COMPLIANCE_PROFILE=ai-act-high-risk
 export BASELITH_COMPLIANCE_PROFILE_STRICT=true   # fail startup on any gap
 ```
 
-`BASELITH_COMPLIANCE_PROFILE_STRICT` accepts `1`/`true`/`yes`/`on` (since
-1.10 `on` counts as well); an unrecognised value leaves strict mode off and
-logs a warning ([Configuration › Boolean environment flags](config.md#boolean-environment-flags)).
+`BASELITH_COMPLIANCE_PROFILE_STRICT` accepts `1`/`true`/`yes`/`on` and
+`0`/`false`/`no`/`off`; unset or empty means not strict. Any other value stops the
+start with `ComplianceStrictModeError` when a profile is set, in strict mode or not:
+`BASELITH_COMPLIANCE_PROFILE_STRICT=ture` used to start with a warning and no strict
+mode. With no profile there is nothing to be strict about and the value is not read.
+
+A profile name that is not in the table below is a mistake, not a posture. In strict
+mode it stops the start with `UnknownComplianceProfileError`, naming the value and the
+accepted ones: before, a misspelled `ai-act-high-risk` was read as `off` and the strict
+deployment started with nothing checked. Without strict mode it is logged and read as
+`off`, as before.
 
 | Profile | Requires |
 | ------- | -------- |

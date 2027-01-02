@@ -50,6 +50,23 @@ Use a `psql` at least as new as the `pg_dump` that wrote the file; the Helm
 CronJob dumps with `backup.image` (`postgres:16-alpine`), and the nightly drill
 restores with that same image.
 
+### Stopping agents that must not go on
+
+An agent that is doing damage is stopped first and understood afterwards. With an
+admin API key of the platform tenant:
+
+```bash
+curl -X POST https://api.example.com/v1/run-stops -H "X-API-Key: $ADMIN_KEY" \
+  -H "Content-Type: application/json" -d '{"scope": "global", "reason": "…"}'
+```
+
+`200` means that every process confirmed it. `409` `stop_not_confirmed` means that
+the stop is in force but the runs named in the message may go on: restart the
+processes that did not answer, workers included. Narrow it with `"scope": "tenant"` or
+`"agent"`, and lift it with `DELETE /v1/run-stops/{stop_id}`. It needs
+`BASELITH_RUN_EVENTS_BRIDGE=redis` on the API and on the workers, which the Helm chart
+and the Compose stacks set ([REST › Stop runs without their ids](../api/rest.md#stop-runs-without-their-ids)).
+
 ### Handling High Error Rate Alerts
 
 When Prometheus triggers a **HighErrorRate** alert (HTTP 5xx > 5%, and more than two of them in 5 minutes):

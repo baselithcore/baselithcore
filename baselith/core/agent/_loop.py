@@ -143,7 +143,7 @@ def _turn_call(
 
     async def _generate(
         on_text: Callable[[str], None] | None,
-    ) -> tuple[LLMResult, int]:
+    ) -> tuple[LLMResult, dict[str, Any]]:
         if on_live is not None:
             on_live()
         extra = {"on_text": on_text} if on_text is not None else {}
@@ -180,7 +180,7 @@ def _turn_call(
             identity,
             lambda: _generate(on_text),
             message_from_result,
-            lambda shortened: sent.replay(messages, shortened),
+            lambda recorded: sent.replay(messages, recorded),
         )
 
     return _durable
@@ -410,12 +410,14 @@ async def drive(
             if reopened:
                 continue
             yield Completed(
-                result=AgentResult(
-                    output=text,
-                    text=text,
-                    tool_calls_made=tool_calls_made,
-                    iterations=iteration,
-                    messages=messages,
+                result=sent.cuts.onto(
+                    AgentResult(
+                        output=text,
+                        text=text,
+                        tool_calls_made=tool_calls_made,
+                        iterations=iteration,
+                        messages=messages,
+                    )
                 )
             )
             return
@@ -444,12 +446,14 @@ async def drive(
         if reopened:
             continue
         yield Completed(
-            result=AgentResult(
-                output=parsed,
-                text=text,
-                tool_calls_made=tool_calls_made,
-                iterations=iteration,
-                messages=messages,
+            result=sent.cuts.onto(
+                AgentResult(
+                    output=parsed,
+                    text=text,
+                    tool_calls_made=tool_calls_made,
+                    iterations=iteration,
+                    messages=messages,
+                )
             )
         )
         return

@@ -34,6 +34,7 @@ import secrets
 from dataclasses import dataclass, field, replace
 
 from baselith.plugins.coding_agent.runner.screening import screen, screen_texts
+from baselith.plugins.coding_agent.types import CodeExecutionResult
 
 MARKER = "@@CODING_AGENT_REPORT@@"
 #: Characters of one failure's traceback kept in the report.
@@ -321,6 +322,15 @@ def _verified(report: TestReport, item_skipped: int) -> TestReport:
     return report
 
 
+def parse_run(run: CodeExecutionResult, key: str) -> TestReport:
+    """:func:`parse_report` of a finished sandbox run."""
+    exit_code = (
+        run.exit_code if run.exit_code is not None else (0 if run.success else 1)
+    )
+    seconds = run.execution_time_ms / 1000
+    return parse_report(run.output, run.error, exit_code, seconds, key=key)
+
+
 def parse_report(
     stdout: str, stderr: str, exit_code: int, seconds: float = 0.0, *, key: str
 ) -> TestReport:
@@ -386,6 +396,7 @@ __all__ = [
     "build_test_script",
     "new_run_key",
     "parse_report",
+    "parse_run",
     "report_marker",
     "runner_source",
     "screen",

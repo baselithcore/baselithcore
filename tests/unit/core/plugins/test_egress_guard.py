@@ -192,7 +192,7 @@ class TestGuardLifecycle:
             assert_url_safe("https://evil.example/x")
         assert not isinstance(excinfo.value, EgressNotPermittedError)
 
-    def test_a_broken_resolver_does_not_break_outbound_traffic(
+    def test_a_broken_resolver_refuses_outbound_traffic_under_enforce(
         self, as_plugin, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("BASELITH_PLUGIN_PERMISSIONS", "enforce")
@@ -203,6 +203,5 @@ class TestGuardLifecycle:
         set_permissions_resolver(boom)
         as_plugin("demo")
 
-        with pytest.raises(SsrfError) as excinfo:
+        with pytest.raises(EgressNotPermittedError):
             assert_url_safe("https://evil.example/x")
-        assert not isinstance(excinfo.value, EgressNotPermittedError)

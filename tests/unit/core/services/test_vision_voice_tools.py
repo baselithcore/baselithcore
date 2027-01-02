@@ -113,7 +113,7 @@ async def test_register_vision_tools(mock_mcp_server):
         else:
             res = await func(image_data="b")
         assert res["status"] == "error"
-        assert f"Error in {tool_name}" in res["error"]
+        assert res["error"] == "Exception"  # the text is for the log
 
 
 @pytest.mark.asyncio
@@ -162,7 +162,7 @@ async def test_register_voice_tools(mock_mcp_server):
         mock_voice_service.speech_to_text.side_effect = Exception("STT Error")
         res_stt_err = await stt(audio_base64=b64_audio)
         assert res_stt_err["status"] == "error"
-        assert "STT Error" in res_stt_err["error"]
+        assert res_stt_err["error"] == "Exception"
 
         # Test list_voices
         list_v = tool_registry["list_voices"]

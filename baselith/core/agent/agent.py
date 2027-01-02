@@ -105,6 +105,8 @@ class AgentResult[OutputT]:
             user turns, assistant turns verbatim, and the ``tool_result``
             blocks that answered them. Useful for tracing, replay and
             evaluation; empty only for a run that never reached the model.
+        history_shortened: Times what was sent had to be shortened to fit the model.
+        user_text_cut: Whether that left out part of what the user wrote earlier.
     """
 
     output: OutputT
@@ -112,6 +114,8 @@ class AgentResult[OutputT]:
     tool_calls_made: list[str] = field(default_factory=list)
     iterations: int = 0
     messages: list[Message] = field(default_factory=list)
+    history_shortened: int = 0
+    user_text_cut: bool = False
 
 
 class Agent[OutputT]:

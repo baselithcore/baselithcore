@@ -58,6 +58,7 @@ from baselith.core.services.llm.exceptions import (
     LLMProviderError,
     RateLimitError,
     StreamInterruptedError,
+    describe_exception,
 )
 from baselith.core.services.llm.messages import (
     Message,
@@ -185,7 +186,9 @@ async def _messages_with_retry(
         if not is_retryable(e):
             raise
         logger.warning(f"Rate limit hit (messages), will retry: {e}")
-        raise RateLimitError(str(e), retry_after=retry_after_from_exception(e)) from e
+        raise RateLimitError(
+            safe_error_text(e), retry_after=retry_after_from_exception(e)
+        ) from e
 
 
 async def _degrade_to_prompt(
@@ -460,11 +463,11 @@ async def generate_messages(
         except LLMProviderError:
             raise
         except Exception as e:
-            # A streamed turn's failure text is never echoed: an upstream body
-            # may quote the prompt or a credential (type and status only).
-            detail = safe_error_text(e) if on_text is not None else str(e)
+            # The failure's text is never echoed: an upstream body may quote
+            # the prompt or a credential (type and status only).
+            detail = safe_error_text(e)
             span.set_attribute("gen_ai.baselith.error", detail)
-            logger.error(f"Message generation failed: {detail}")
+            logger.error(f"Message generation failed: {describe_exception(e)}")
             raise LLMProviderError(f"Message generation failed: {detail}") from None
 
         # The model that answered, provider-namespaced when local.

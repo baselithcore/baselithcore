@@ -50,7 +50,9 @@ from baselith.core.services.llm.errors import (
     RETRYABLE_ERRORS,
     LLMServerError,
     is_retryable,
+    neutral_error_text,
     retry_after_from_exception,
+    safe_error_text,
 )
 from baselith.core.services.llm.exceptions import (
     LLMProviderError,
@@ -70,10 +72,6 @@ Chunk = tuple[str, int]
 #: a refused connection goes to the next stage instead, because the caller is
 #: watching an empty screen and has already waited once.
 _RETRY_OPENING = (RateLimitError, LLMServerError)
-
-#: Never an empty string: every httpx timeout class stringifies to ``""``,
-#: which is exactly what a hung local model server produces.
-_describe = describe_exception
 
 
 def _candidates(
@@ -165,7 +163,7 @@ async def _first_chunk(
             raise
         # A provider without the neutral error classes, recognised by its text.
         raise RateLimitError(
-            str(exc), retry_after=retry_after_from_exception(exc)
+            safe_error_text(exc), retry_after=retry_after_from_exception(exc)
         ) from exc
 
 
@@ -237,10 +235,10 @@ async def open_stream(
         except fatal:
             raise
         except Exception as exc:  # any failure to open tries the next stage
-            failures.append(f"{provider}:{use_model} ({_describe(exc)})")
+            failures.append(f"{provider}:{use_model} ({neutral_error_text(exc)})")
             logger.warning(
                 "llm_stream_provider_failed",
-                extra={"provider": provider, "error": _describe(exc)},
+                extra={"provider": provider, "error": describe_exception(exc)},
             )
             continue
 

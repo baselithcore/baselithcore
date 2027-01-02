@@ -32,15 +32,14 @@ BreakerCheck = Callable[[], bool]
 
 
 def _describe(exc: BaseException) -> str:
-    """``Type: message``, or just ``Type`` when the exception carries none.
+    """The error's type and HTTP status; its message goes to the log only.
 
-    A bare ``{exc}`` is empty for the failures that matter most here: an
-    ``asyncio.TimeoutError`` from a stage deadline, and every ``httpx`` timeout
-    class, all stringify to ``""``. Logging that produced ``error: ''`` — a
-    chain that fell through for no stated reason.
+    This text reaches callers through :class:`AllProvidersFailedError`, and an
+    upstream's message can quote a prompt or a credential.
     """
-    message = str(exc).strip()
-    return f"{type(exc).__name__}: {message}" if message else type(exc).__name__
+    status = getattr(exc, "status_code", None)
+    name = type(exc).__name__
+    return f"{name} (HTTP {status})" if isinstance(status, int) else name
 
 
 class AllProvidersFailedError(RuntimeError):
@@ -206,7 +205,7 @@ class FallbackChain[T]:
                 )
                 logger.warning(
                     "fallback_provider_failed",
-                    extra={"provider": provider.name, "error": _describe(exc)},
+                    extra={"provider": provider.name, "error": str(exc) or repr(exc)},
                 )
                 continue
             attempts.append(ProviderAttempt(provider=provider.name, succeeded=True))

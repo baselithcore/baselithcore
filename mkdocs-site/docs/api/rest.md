@@ -874,7 +874,8 @@ arrive twice under the same `id`.
 cancels its run, so attaching afterwards shows `error: cancelled`; re-send the
 request with its `Idempotency-Key` to resume it. A plain `POST /chat` learns no id
 until it has answered. A run executing in a queue worker (`POST /agent/async`) is
-not reached by a cancel or a message.
+reached by a cancel or a message when the worker has the Redis bridge on as well;
+otherwise the answer is `409` `run_executing_elsewhere`, and the run goes on.
 
 ### Correct a run while it works
 
@@ -1430,6 +1431,7 @@ omits it leaves these routers unmounted (the table rows marked "mounted by
 | `/compliance/*` — systems, summary, pending registration, automated decisions, profile, audit — [Compliance › Admin API](../core-modules/compliance.md#admin-api) | API key / Bearer (`require_user`) + `compliance:manage` scope, on a credential of the platform tenant (`default`): the registers are deployment-wide, so one bound to another tenant gets `403` whatever its scopes | `COMPLIANCE_ENABLED=true` |
 | `GET /runs/{run_id}/history`, `GET /runs/{run_id}/history/{version}`, `GET /runs/{run_id}/events` (SSE), `POST /runs/{run_id}/fork`, `POST /runs/{run_id}/cancel` — [Orchestration › Durable checkpointing](../core-modules/orchestration.md#durable-checkpointing-resume) | HTTP Basic (`verify_credentials`) | `ORCHESTRATOR_CHECKPOINT_ENABLED=true` (default) |
 | `GET /agent/runs/{run_id}/events` (SSE), `POST /agent/runs/{run_id}/cancel`, `POST /agent/runs/{run_id}/messages` — [Stop or follow your own run](#stop-or-follow-your-own-run), [Correct a run while it works](#correct-a-run-while-it-works) | API key / Bearer (`require_user`), scope `chat:read` / `chat:write`, only for a run the caller started | `ORCHESTRATOR_CHECKPOINT_ENABLED=true` (default) |
+| `POST`/`GET /run-stops`, `DELETE /run-stops/{stop_id}` — [Stop runs without their ids](#stop-runs-without-their-ids) | API key / Bearer with the `admin` role (`require_admin`); beyond the caller's own tenant, only on a credential of the platform tenant (`default`) | none; answers `409` `stop_channel_off` without `BASELITH_RUN_EVENTS_BRIDGE=redis` |
 | `GET /approvals`, `POST /approvals/{run_id}/decision`, `POST /approvals/{run_id}/resume` — [Orchestration › Durable approvals](../core-modules/orchestration.md#durable-human-in-the-loop-approvals-pause-decide-resume) | HTTP Basic (`verify_credentials`) | `ORCHESTRATOR_CHECKPOINT_ENABLED=true` (default) |
 | `GET /workflows`, `POST /workflows/validate`, `POST /workflows/generate`, `GET`/`PUT`/`DELETE /workflows/{id}`, `POST /workflows/{id}/run`, `GET /workflows/runs`, `GET /workflows/runs/{run_id}`, `POST /workflows/runs/{run_id}/resume` — [Workflow Catalog & API](../core-modules/workflow-catalog.md#http-api) | HTTP Basic (`verify_credentials`) | `WORKFLOWS_ENABLED=true` |
 | `POST /workflows/{id}/trigger` — signed inbound webhook, `X-Baselith-Signature` with a per-workflow derived key — [Workflow Catalog & API › Inbound trigger](../core-modules/workflow-catalog.md#inbound-trigger) | HMAC signature (no Basic Auth); answers `503` without `WORKFLOWS_TRIGGER_SECRET` | `WORKFLOWS_ENABLED=true` |
@@ -1443,7 +1445,8 @@ Ops note: when running more than one replica, set
 can be served by **any** replica, not only the one executing the run — see
 [cross-replica delivery](../core-modules/orchestration.md#cross-replica-delivery-the-redis-bridge).
 The same bridge carries `POST /runs/{run_id}/cancel` and
-`POST /agent/runs/{run_id}/messages` to the replica that executes the run; without it a run executing elsewhere answers `409`.
+`POST /agent/runs/{run_id}/messages` to the process that executes the run; without it a run executing elsewhere answers `409`.
+Set it on the queue workers as well. The Helm chart and the Compose stacks do both.
 
 **Run events and cancel.** `GET /runs/{run_id}/events` can be opened at any
 time: an unknown run answers `404`; a run that already completed, failed
@@ -1460,8 +1463,53 @@ ignored. See
 `200` `{"run_id", "status": "cancelled" | "already_finished", "delivered": null}`,
 `202` `{"status": "cancel_requested", "delivered": "local" | "broadcast"}`,
 `404`, `409` (`run_executing_elsewhere`, `run_changed`) or `503` while the
-server is draining. It is idempotent and audited as `run.cancel` — see
+server is draining. `broadcast` means that the process executing the run confirmed
+the cancel; `run_executing_elsewhere` that none did within about three seconds. It is idempotent and audited as `run.cancel` — see
 [Cancelling a live run](../core-modules/orchestration.md#cancelling-a-live-run).
+
+### Stop runs without their ids
+
+For an administrator who has to stop everything, a tenant or an agent, now and until
+further notice:
+
+```bash
+curl -X POST http://localhost:8000/v1/run-stops -H "X-API-Key: $ADMIN_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"scope": "agent", "agent": "invoicing", "reason": "wrong amounts"}'
+# 200 {"stop_id": "5b1c…", "tenant_id": null, "agent": "invoicing", …, "confirmed_processes": 4}
+
+curl http://localhost:8000/v1/run-stops -H "X-API-Key: $ADMIN_KEY"
+curl -X DELETE http://localhost:8000/v1/run-stops/5b1c… -H "X-API-Key: $ADMIN_KEY"
+```
+
+| `scope` | Stops | Other fields |
+| --- | --- | --- |
+| `global` | every run | none |
+| `tenant` | the runs of one tenant | `tenant_id`, yours when omitted |
+| `agent` | the runs in which one agent works | `agent`: its intent, plugin or agent name. `tenant_id`: only that tenant's |
+
+An administrator of the platform tenant may stop anything. One of any other tenant
+may stop only that tenant's runs, whatever the scope: `global` or another `tenant_id`
+is `403`, and a stop that is not about their tenant is neither listed nor lifted
+(`404`). A stop the platform set for their tenant is listed with
+`set_by_platform: true` and no reason or author, and lifting it is `403`. Their own
+stop of the same scope does not replace it: both hold, and lifting one leaves the
+other. The platform may lift either.
+
+Runs that are executing end as [a cancelled run](../core-modules/orchestration.md#cancelling-a-live-run)
+does. A run that starts under the stop ends the same way, and so does a paused one
+that is resumed. Lifting the stop lets new runs start; the ones it ended stay ended.
+
+| Answer | Meaning |
+| --- | --- |
+| `200` | every process on the channel confirmed, and no run in scope is left in one that did not |
+| `409` `stop_not_confirmed` | the stop **is in force**, but not everybody confirmed it: the message counts the processes and names the runs that may go on. Send the request again to check again |
+| `409` `stop_channel_off` | nothing changed: the Redis bridge is off on this server |
+| `503` `stop_store_unavailable` | Redis could not be read or written; list the stops before relying on one |
+
+What a confirmation can and cannot tell, and what happens when Redis is down, is in
+[Stopping everything, a tenant or an agent](../core-modules/orchestration.md#stopping-everything-a-tenant-or-an-agent).
+Each change is audited as `run.stop`.
 
 ---
 

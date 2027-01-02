@@ -186,7 +186,8 @@ def published_gate(agent: Any, context: Mapping[str, Any]) -> Iterator[None]:
     The tool contract travels the same way, on its own terms: the contract this
     agent answers to (its own, else the one it inherited) is the one the agents
     it runs answer to, policy or no policy. Otherwise handing a task to a nested
-    agent would be a way around the list of tools the parent may call.
+    agent would be a way around the list of tools the parent may call. Its hook
+    registry travels with the contract, for the same reason.
 
     Nothing is published when the agent has no agent tool, or when what is
     ambient already says the same: a request that published a policy keeps it,
@@ -209,8 +210,10 @@ def published_gate(agent: Any, context: Mapping[str, Any]) -> Iterator[None]:
     contract = context.get("contract_validator")
     ambient = get_request_gate()
     governed = ambient is not None and ambient.autonomy_policy is not None
+    hooks = context.get("tool_hooks")
     same_contract = contract is (ambient.contract_validator if ambient else None)
-    if (policy is None or governed) and same_contract:
+    same_hooks = hooks is (ambient.tool_hooks if ambient else None)
+    if (policy is None or governed) and same_contract and same_hooks:
         yield
         return
     if governed and ambient is not None:
@@ -228,6 +231,8 @@ def published_gate(agent: Any, context: Mapping[str, Any]) -> Iterator[None]:
             for key in ("autonomy_policy", "human_intervention", "checkpoint")
         }
     controls["contract_validator"] = contract
+    controls["tool_hooks"] = hooks
+    controls["run_id"] = context.get("run_id") or (ambient.run_id if ambient else None)
     token = activate_request_gate(
         {key: value for key, value in controls.items() if value is not None},
         autonomy_policy=policy,

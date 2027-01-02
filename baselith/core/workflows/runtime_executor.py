@@ -132,6 +132,7 @@ def default_executor_factory(config: WorkflowsConfig | None = None) -> ExecutorF
 def _read_only_plugin_tools() -> dict[str, Callable[..., Any]]:
     try:
         from baselith.core.di import ServiceRegistry
+        from baselith.core.mcp.plugin_tools import bind_plugin_tool
         from baselith.core.plugins import PluginRegistry
 
         if not ServiceRegistry.has(PluginRegistry):
@@ -155,5 +156,8 @@ def _read_only_plugin_tools() -> dict[str, Callable[..., Any]]:
                 and tool.get("handler")
                 and tool.get("name")
             ):
-                tools[tool["name"]] = tool["handler"]
+                name = tool["name"]
+                tools[name] = bind_plugin_tool(plugin, name, tool["handler"])
+                # Read by the TOOL node's gate, which only has the callable.
+                setattr(tools[name], "required_scope", tool.get("required_scope"))  # noqa: B010
     return tools

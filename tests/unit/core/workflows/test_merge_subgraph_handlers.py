@@ -139,7 +139,8 @@ class TestSubgraph:
         )
         result = await WorkflowExecutor().execute(outer, "x")
         assert result.status == ExecutionStatus.FAILED
-        assert "inner exploded" in (result.error or "")
+        # Which subgraph and what kind; the tool's own words are for the log.
+        assert result.error == "Subgraph 'inner' failed: RuntimeError"
 
     async def test_missing_subgraph_config_fails(self):
         outer = WorkflowBuilder("outer").start().subgraph("nested").end().build()

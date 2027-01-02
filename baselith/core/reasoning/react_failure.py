@@ -18,6 +18,7 @@ model's reading of what failed are unchanged.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final
 
 from baselith.core.observability.logging import get_logger
@@ -41,6 +42,7 @@ __all__ = [
     "failure_fragment",
     "failure_observation",
     "lost_answer",
+    "unknown_tool_message",
 ]
 
 #: Longest tool-authored failure text kept (characters, before the cut marker).
@@ -89,6 +91,20 @@ def failure_observation(name: str, exc: Exception) -> str:
     )
 
 
+def unknown_tool_message(name: str, tools: Mapping[str, ToolDefinition]) -> str:
+    """Runtime narration for a tool the model invented.
+
+    ``name`` is whatever the model wrote, so it is tool-adjacent content being
+    interpolated into a string that lands outside the untrusted envelope; its
+    markers are neutralised. The registered names are the operator's own and
+    need no scrubbing.
+    """
+    return (
+        f"Error: unknown tool '{escape_untrusted_markers(name)}'. "
+        f"Available tools: {list(tools)}"
+    )
+
+
 def lost_answer(tool: ToolDefinition, exc: BaseException) -> bool:
     """Whether ``exc`` leaves the effect of a call to ``tool`` unknown.
 
@@ -127,8 +143,9 @@ def control_flow_errors() -> tuple[type[BaseException], ...]:
       to enforce, not the tool's to report as an error the model may retry.
     * ``CheckpointConflictError`` -- another executor owns the run; every
       further write from this copy would clobber the newer state.
+    * ``RunStoppedError`` -- an administrator stopped what runs here.
 
-    The gate in front of a call already lets all three out. This is the same
+    The gate in front of a call already lets them all out. This is the same
     rule for the call itself. Imported on use, so the loop modules stay cheap.
     Note that ``ApprovalPendingError`` is an ``OSError`` (``PermissionError``):
     a handler for these must come before any ``except OSError`` retry.
@@ -139,5 +156,11 @@ def control_flow_errors() -> tuple[type[BaseException], ...]:
     from baselith.core.orchestration.autonomy import ApprovalPendingError
     from baselith.core.orchestration.checkpoint_errors import CheckpointConflictError
     from baselith.core.orchestration.limits import BudgetExceededError
+    from baselith.core.orchestration.run_control import RunStoppedError
 
-    return (ApprovalPendingError, BudgetExceededError, CheckpointConflictError)
+    return (
+        ApprovalPendingError,
+        BudgetExceededError,
+        CheckpointConflictError,
+        RunStoppedError,
+    )

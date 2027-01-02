@@ -87,7 +87,7 @@ async def test_unexpected_executor_error_is_contained():
             raise RuntimeError("kaput")
 
     record = await _runtime(_greeter(), executor=Boom()).run("greet", "x")
-    assert record.status == FAILED and "kaput" in (record.error or "")
+    assert record.status == FAILED and record.error == "RuntimeError"
 
 
 async def test_timeout_marks_the_run_timed_out():

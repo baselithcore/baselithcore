@@ -205,6 +205,7 @@ def make_run_skill_script_tool(loader: DeclarativeSkillLoader) -> ToolDefinition
     """
     # Lazy import: baselith.core.reasoning pulls the whole reasoning stack, which
     # this module must not load at import time.
+    from baselith.core.orchestration.governed_call import note_outcome
     from baselith.core.reasoning.react import ToolDefinition
 
     async def run_skill_script_tool(
@@ -221,7 +222,11 @@ def make_run_skill_script_tool(loader: DeclarativeSkillLoader) -> ToolDefinition
                 loader, skill.strip(), script.strip(), list(args or [])
             )
         except (ValueError, SkillLoadError, SkillSandboxError) as exc:
+            note_outcome(False, "failed")
             return f"Error: {exc}"
+        if result.exit_code != 0:
+            # The model reads the exit code; the audit record cannot, in text.
+            note_outcome(False, "failed")
         return json.dumps(
             {
                 "exit_code": result.exit_code,

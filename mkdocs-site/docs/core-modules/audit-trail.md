@@ -76,13 +76,14 @@ original log line *and* emits a structured event:
 | `privacy.consent` | `baselith/core/privacy/consent.py` — `action="grant"` on `ConsentService.grant`, `action="withdraw"` on `withdraw` (`details.purpose` names the processing purpose) |
 | `transparency.mark` | `baselith/core/transparency/service.py` |
 | `incident.open` / `incident.milestone` / `incident.close` | `baselith/core/incidents/service.py` |
-| `tool.invoke` / `tool.blocked` | `baselith/core/orchestration/enforcement.py` — every tool invocation gated by `enforce_tool_invocation` |
+| `tool.invoke` / `tool.blocked` | `baselith/core/orchestration/tool_audit.py` — one per tool call, written when the call ends, whoever made it: an agent, a workflow node, an MCP client, a browser task |
 | `tool.hook_grant` | `baselith/core/orchestration/hook_grant_cache.py` — the first time a tool-hook registry resolves whether a plugin's hooks may read argument and result views, and each time the answer changes. A system event: `user_id` is `system`, no tenant (`resource` is the plugin name, `action` is `tool_hooks.args`, `success` is whether the views are granted, `details.reason` names the condition that decided) |
 | `run.cancel` | `baselith/core/orchestration/run_cancel.py` — one per request to stop a run, refused ones included (`resource` is the run id) |
+| `run.stop` | `baselith/core/orchestration/run_stops.py` — one per stop set (`action="stop"`) or lifted (`action="lift"`), failed attempts included (`resource` is the scope in words; `details.outcome` is `confirmed`, `not_confirmed`, `lifted` or the error, and `details` counts the processes that answered; `success` is false for a stop not everybody confirmed) |
 | `run.message` | `baselith/core/orchestration/run_messages.py` — one per message its user sends to a run, refused ones included (`success=False`); `details` carry the message id, its length and the outcome, never the text |
 | `self_modify.propose` | `baselith/core/skill_evolution/service.py` — a skill synthesis proposal enters the gate; `baselith/core/optimization/evolution/evolve.py` — an evolutionary mutation is accepted into the archive |
 | `self_modify.apply` / `self_modify.reject` | `baselith/core/skill_evolution/gating.py` (skill gate decisions), `baselith/core/optimization/tune_gate.py` (auto-tune eval gate), `baselith/core/optimization/compile.py` (prompt-compilation landing), `baselith/core/models/routing_stats.py` (`apply` with `action="routing.override"`: the scoreboard started overriding the static model pick, or moved to another challenger) and `baselith/core/prompts/registry.py` (`apply` with `action="prompt.promote"`: a prompt label now points at another version) |
-| `self_modify.rollback` | `baselith/core/skill_evolution/service.py` — a skill passed the eval gate but the `self_modify` autonomy approval was refused; the write is rolled back and audited with `success=False` (`action="skill_evolution.approval_rollback"`, `details.reason`, `details.rolled_back`); and `baselith/core/models/routing_stats.py` — the scoreboard handed a category back to the static policy (`action="routing.override_revert"`) |
+| `self_modify.rollback` | `baselith/core/skill_evolution/approval.py` — a skill passed the eval gate but the `self_modify` autonomy approval was refused; the write is rolled back and audited with `success=False` (`action="skill_evolution.approval_rollback"`, `details.reason`, `details.rolled_back`); and `baselith/core/models/routing_stats.py` — the scoreboard handed a category back to the static policy (`action="routing.override_revert"`) |
 | `compliance.register` | `baselith/core/compliance/registry.py` — `action="register"` when an AI system enters the register (`success=False` for an Art. 5 prohibited category), `action="lifecycle"` on `advance_lifecycle` |
 | `compliance.assessment` | `baselith/core/compliance/prohibited.py` (`art5_screening`, `success=False` when prohibited), `baselith/core/compliance/registry.py` (`reclassify`) |
 | `payment.executed` / `payment.failed` | `baselith/core/ap2/payments.py` — every `execute_payment` outcome: `executed` for a captured charge, `failed` for a decline or an executor error (`resource` is the merchant id, `action` the intent id; `details` carry `transaction_id`, `amount_cents`, `status`, `psp`). See [AP2 — Payment Execution](ap2.md#ap2-payment-execution-execute_payment) |
@@ -93,9 +94,46 @@ security-relevant signal. It remains available as a log line.
 
 ### Tool invocations (`tool.invoke` / `tool.blocked`)
 
-The orchestration enforcement chokepoint records **one event per gated tool
-invocation**: `tool.invoke` when every gate passed, `tool.blocked` (with the
-refusal reason in `details.reason`, `success=False`) when any gate raised.
+Every tool call leaves **one event saying how it ended**: `tool.invoke`
+for a call that was made, `tool.blocked` (with the refusal reason in
+`details.reason`) for one that was refused.
+
+A call that can have an effect (any category but `read_only`, an undeclared one
+included) also leaves a **`tool.start`** event, written after the controls allowed it
+and before it is made. A sink that commits each event, as the database trail does,
+holds it by then. The two share `details.call_id`. A `tool.start` that no later event
+closes is a call nobody saw end: the process was killed in the middle of it, or the
+MCP task that carried it was cancelled before its first step. Treat it as a call that
+may have taken effect. `success` on a `tool.start` means only that the call was
+allowed. A read has one event and no `tool.start`.
+
+How a call ended is on its closing event:
+
+| `details` key | Content |
+| ------------- | ------- |
+| `outcome` | `success`, `failure` (the tool raised, or returned a result that says it failed), `refused` (a control said no, or the turn stopped before an allowed call was made) or `unknown` (the answer was lost, so the call may have taken effect). |
+| `call_id` | One id per call, on its `tool.start` and on the event that closes it. Absent from a call a control refused before it was allowed. |
+| `duration_ms` | How long the tool ran; for a refusal, how long the decision took. |
+| `run_id` | The run the call belongs to: its own, the checkpoint's, the enclosing request's, else the ambient [`hook_run_scope`](orchestration.md#hook-run-scope). A call outside any run gets an id of its own. |
+| `plugin` | The plugin whose code made the call, or whose tool was called. |
+| `run_policy`, `run_policy_fingerprint` | The name of the [run policy](orchestration.md#run-policy) in force, and a digest of what it allows. The name stays the profile's when a tenant or a plugin narrows it; the digest changes. |
+| `error_type` | The class of the exception that ended the call; never its message. |
+| `replayed` | `True` when the idempotency ledger answered and nothing was sent. |
+
+`success` is true for the outcome `success` and for nothing else. A failed tool
+used to be recorded as `success=True`, because the record was written before the
+tool ran.
+
+The idempotency ledger also holds an entry before a call, and does not replace
+`tool.start`. It needs a run to key on, may be kept in memory, lets the call through
+when it cannot be reached, and does not say who the call was for.
+
+Two limits. Text is not read for an error, so a tool that answers
+`"Error: ..."` as a plain string counts as a success unless it says otherwise
+(`baselith.core.orchestration.governed_call.note_outcome`). And code that calls
+`enforce_tool_invocation` directly records the decision only, with no `outcome`:
+it runs the tool itself and the gate cannot see how that went.
+
 `resource` is the tool name, `action` the autonomy category, and
 `agent_id`/`tenant_id` ride along when the context carries them. Arguments
 appear only as `details.args_digest` — a SHA-256 over their canonical JSON,
@@ -164,8 +202,9 @@ moving to another version — is audited under the `self_modify.*` family: `prop
 accepted, `reject` when it is refused (a rejection that rolled the change
 back carries `details.rolled_back`). `self_modify.rollback` records a
 standalone rollback: emitted when an eval-accepted skill is rolled back
-because the `self_modify` human-approval gate denied it (or no approval
-channel was available). Skill-gate records include the
+because the `self_modify` human-approval gate denied it (or, for a new
+skill, no approval channel was available). A revision nobody could be asked
+about stays pending, and the record is written when it is decided. Skill-gate records include the
 validation score, previous best, and (for multi-objective validators) the
 fitness breakdown; tune-gate records include the score and the registered
 candidate prompt version.

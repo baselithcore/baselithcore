@@ -335,8 +335,8 @@ class RunCancelResult(BaseModel):
     delivered: Literal["local", "broadcast"] | None = Field(
         default=None,
         description="With ``cancel_requested``: ``local`` when this replica "
-        "executes the run, ``broadcast`` when the request was published for "
-        "the replica that does (cross-replica control, Redis bridge on).",
+        "executes the run, ``broadcast`` when the process that does confirmed "
+        "the cancel (cross-replica control, Redis bridge on).",
     )
 
 

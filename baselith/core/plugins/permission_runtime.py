@@ -7,9 +7,13 @@ order, and getting that order wrong in one of them is how a staged rollout
 starts denying traffic it promised not to:
 
 1. Is a plugin bound to this call at all? Core traffic is never gated.
-2. What mode is the deployment in? ``off`` never consults a declaration.
+2. What mode is the deployment in? ``off`` never consults a declaration. A run
+   policy that enforces them (the ``enterprise-secure`` profile) outranks it.
 3. Did this plugin *declare* anything? One that did not is not migrated yet,
    and is never refused — that is what makes ``enforce`` safe to switch on.
+
+A declaration that could not be read is not an absent one: in ``enforce`` the
+call is refused. That includes a process with no resolver installed.
 
 Only after all three does the declaration decide. This module owns that
 sequence once, as :func:`decide`, so the three guards cannot drift apart.
@@ -66,22 +70,29 @@ def set_permissions_resolver(resolver: PermissionsResolver | None) -> None:
     """
     global _RESOLVER
     _RESOLVER = resolver
+    if resolver is not None:
+        resolve_permission_mode()  # a mistyped mode is reported at start-up
 
 
 def permissions_for(plugin: str) -> PluginPermissions | None:
     """The declared permissions of ``plugin``, or ``None`` when unknown.
 
-    A resolver that raises yields ``None``: a broken lookup must not break the
-    call path it guards, and ``None`` means "not migrated", which is the
-    permissive branch everywhere.
+    ``None`` means "not migrated", the permissive branch everywhere, so a
+    lookup that fails raises instead of returning it. With no resolver there is
+    nothing to fail: :func:`decide` refuses first where it has to.
     """
-    if _RESOLVER is None:
-        return None
+    return None if _RESOLVER is None else _RESOLVER(plugin)
+
+
+def _policy_enforces() -> bool:
+    """Whether the run policy holds plugins to what they declare."""
+    from baselith.core.orchestration.run_policy import RunPolicyError
+    from baselith.core.orchestration.run_policy_scope import effective_run_policy
+
     try:
-        return _RESOLVER(plugin)
-    except Exception:
-        logger.debug("plugin_permissions_lookup_failed", exc_info=True)
-        return None
+        return effective_run_policy().plugin_permissions_enforced
+    except RunPolicyError:
+        return True
 
 
 def decide(
@@ -104,10 +115,28 @@ def decide(
         return Decision.ALLOW, "", PermissionMode.WARN
 
     mode = resolve_permission_mode()
+    if not mode.enforces and _policy_enforces():
+        mode = PermissionMode.ENFORCE
     if mode is PermissionMode.OFF:
         return Decision.ALLOW, plugin, mode
 
-    permissions = permissions_for(plugin)
+    if _RESOLVER is None and mode.enforces:
+        logger.error(
+            "plugin_permissions_unavailable",
+            extra={"plugin": plugin, "mode": mode.value},
+        )
+        return Decision.DENY, plugin, mode
+    try:
+        permissions = permissions_for(plugin)
+    except Exception:
+        # Unknown is not "declared nothing": where declarations are enforced the
+        # call is refused, elsewhere it proceeds and is reported.
+        logger.warning(
+            "plugin_permissions_lookup_failed",
+            extra={"plugin": plugin, "mode": mode.value},
+            exc_info=True,
+        )
+        return (Decision.DENY if mode.enforces else Decision.WARN), plugin, mode
     if permissions is None or not permissions.declared:
         return Decision.ALLOW, plugin, mode
 

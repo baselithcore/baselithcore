@@ -30,7 +30,11 @@ from baselith.core.observability.metrics import (
     GUARDRAIL_LATENCY_SECONDS,
     GUARDRAIL_REDACTIONS_TOTAL,
 )
-from baselith.core.orchestration.run_failure import ERROR_CODE_KEY, INPUT_BLOCKED
+from baselith.core.orchestration.run_failure import (
+    ERROR_CODE_KEY,
+    INPUT_BLOCKED,
+    PROVIDER_UNAVAILABLE,
+)
 from baselith.core.utils.env_flags import env_bool
 
 logger = get_logger(__name__)
@@ -119,7 +123,9 @@ async def guard_input_async(query: str) -> dict[str, Any] | None:
     jailbreak/harmful — plus out_of_scope under a configured topical rail —
     at or above the confidence threshold. Moderator and classifier failures
     are fail-open: an outage degrades to unguarded service, never to a chat
-    outage.
+    outage. With ``ORCHESTRATOR_MODERATION_ON_ERROR=closed`` (set by the
+    ``enterprise-secure`` profile) it is the other way round: what could not be
+    checked is refused with the code ``provider_unavailable``.
     """
     blocked = guard_input(query)
     if blocked is not None:
@@ -141,10 +147,12 @@ async def _moderate_input(query: str) -> dict[str, Any] | None:
         return None
     moderator = moderation.get_moderator()
     if moderator is None:
-        return None
+        return _input_unchecked() if moderation_missing() else None
     try:
         verdict = await moderator.moderate(query)
     except Exception as exc:
+        if moderation_fails_closed():
+            return _input_unchecked(exc)
         logger.warning("moderation_unavailable_fail_open", extra={"error": str(exc)})
         return None
     if not verdict.flagged:
@@ -165,6 +173,38 @@ async def _moderate_input(query: str) -> dict[str, Any] | None:
         "intent": "blocked_by_moderation",
         "error": True,
         ERROR_CODE_KEY: INPUT_BLOCKED,
+    }
+
+
+def moderation_fails_closed() -> bool:
+    """Whether the run policy refuses what moderation could not check."""
+    from baselith.core.orchestration.run_policy import MODERATION
+    from baselith.core.orchestration.run_policy_scope import fails_closed
+
+    return fails_closed(MODERATION)
+
+
+def moderation_missing() -> bool:
+    """Moderation was asked for, cannot be built, and the policy minds.
+
+    An unknown provider, or one without its key: the log says which.
+    """
+    asked = bool(os.environ.get("BASELITH_MODERATION_PROVIDER", "").strip())
+    return asked and moderation_fails_closed()
+
+
+def _input_unchecked(exc: Exception | None = None) -> dict[str, Any]:
+    """The refusal of a request no moderator looked at (fail-closed)."""
+    logger.error(
+        "moderation_unavailable_request_refused",
+        extra={"error": type(exc).__name__ if exc else "no moderator"},
+    )
+    return {
+        "response": "Request refused: content moderation is unavailable. "
+        "Please try again later.",
+        "intent": "moderation_unavailable",
+        "error": True,
+        ERROR_CODE_KEY: PROVIDER_UNAVAILABLE,
     }
 
 
@@ -201,6 +241,8 @@ async def _classify_input_taxonomy(query: str) -> dict[str, Any] | None:
     GUARDRAIL_LATENCY_SECONDS.labels(layer="input_taxonomy").observe(
         time.perf_counter() - started
     )
+    if not classification.available and moderation_fails_closed():
+        return _input_unchecked()
     blockable = {"jailbreak", "harmful"}
     if getattr(input_guard.config, "allowed_topics", None):
         blockable.add("out_of_scope")
@@ -282,10 +324,12 @@ async def _guard_output_rails(result: dict[str, Any]) -> dict[str, Any]:
         return result
     moderator = moderation.get_moderator()
     if moderator is None:
-        return result
+        return _withhold(result) if moderation_missing() else result
     try:
         verdict = await moderator.moderate(response)
     except Exception as exc:
+        if moderation_fails_closed():
+            return _withhold(result, exc)
         logger.warning(
             "output_moderation_unavailable_fail_open", extra={"error": str(exc)}
         )
@@ -309,6 +353,20 @@ async def _guard_output_rails(result: dict[str, Any]) -> dict[str, Any]:
             "provider": verdict.provider,
             "categories": sorted(verdict.categories),
         }
+    return result
+
+
+def _withhold(result: dict[str, Any], exc: Exception | None = None) -> dict[str, Any]:
+    """Replace an answer no moderator looked at (fail-closed); the run failed."""
+    logger.error(
+        "output_moderation_unavailable_response_withheld",
+        extra={"error": type(exc).__name__ if exc else "no moderator"},
+    )
+    result["response"] = (
+        "Response withheld: content moderation is unavailable. Please try again later."
+    )
+    result["error"] = True
+    result[ERROR_CODE_KEY] = PROVIDER_UNAVAILABLE
     return result
 
 

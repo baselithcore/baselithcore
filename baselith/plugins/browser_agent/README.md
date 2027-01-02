@@ -9,6 +9,15 @@ Official BaselithCore plugin for browser automation.
 - visual reasoning via `VisionService`
 - reads what the user adds to the run while it works (`POST /agent/runs/{run_id}/messages`), once per step
 
+## What the model is told
+
+- The address and the title of the page are sealed as data: whoever wrote the page wrote them.
+- A refused action and a failed one join the history the model reads, so it can choose
+  something else. A click whose answer was lost is told as one that may have worked.
+- A spent budget, a lost run or an administrator's stop ends the task by raising.
+
+In a durable run a click or a typed text is also recorded in the tool ledger.
+
 ## Compatibility
 
 During the migration away from `baselith/core/agents`, legacy imports from `baselith.core.agents.browser_*` remain available as temporary shims.

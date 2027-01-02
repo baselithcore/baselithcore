@@ -204,6 +204,10 @@ RATIONALE: [Brief explanation of how you balanced the perspectives]"""
             return response, "Direct synthesis"
 
         except Exception as e:
+            from baselith.core.orchestration.run_failure import steers_run
+
+            if steers_run(e):
+                raise
             logger.error(f"Synthesis failed: {e}")
             return self._synthesize_simple(query, perspectives, debate_result)
 

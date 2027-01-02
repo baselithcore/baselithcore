@@ -47,11 +47,6 @@ def _json_dumps(value):
 def _no_budget(monkeypatch):
     monkeypatch.setattr(sh, "enforce_iteration", lambda ctx: None)
 
-    async def _noop(ctx, name):
-        return None
-
-    monkeypatch.setattr(sh, "enforce_tool_invocation", _noop)
-
 
 def _handler(**kwargs) -> SwarmHandler:
     kwargs.setdefault("llm_service", _StubLLM())

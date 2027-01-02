@@ -102,6 +102,9 @@ and the `WEBHOOK_OUTBOX_*` transactional-outbox settings under
 `PLUGIN_UPDATE_*`, `CORE_UPDATE_REPO`, `DISTRIBUTION_UPDATE_REPO` and
 `SYSTEM_UPGRADE_GUIDE_URL` settings read by `get_plugin_update_config()` are listed under
 [Plugin Updates › Configuration](plugin-updates.md#configuration).
+The run profile (`ORCHESTRATOR_RUN_PROFILE`), the settings beside it and the
+`ORCHESTRATOR_LOOP_*` caps are under
+[Orchestration › Run policy](orchestration.md#run-policy).
 
 ---
 

@@ -110,6 +110,9 @@ colony = Colony(memory_manager=memory)
 # - CVE-2024-1234 severity Critical
 ```
 
+Memories and relations were extracted from stored text, so both reach the sub-task's
+prompt sealed as data.
+
 ### Dynamic Persona Generation
 
 Instead of static roles, the `SwarmHandler` use the LLM to **generate specialized personas** on-the-fly based on the query. For a security task, it might spawn a "Penetration Tester" and a "Compliance Officer" dynamically.
@@ -236,6 +239,11 @@ batch, never by the random `Task.id`. A recorded winner that is no longer
 registered in the resumed colony can still replay a recorded result; if its
 execution was never recorded, the task fails naming the agent rather than
 being silently re-auctioned. Without a checkpoint nothing changes.
+
+A task that fails is listed in `BatchResult.failed` and the others go on. What is about
+the whole run is raised instead. A task that waits for an approval pauses the batch once
+the other tasks have finished. A spent budget, a lost lease or an administrator's stop
+cancels the others.
 
 ### Scenario Simulation Mode
 

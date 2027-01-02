@@ -187,7 +187,7 @@ class TestRunDue:
         results = await scheduler.run_due(_dt(2026, 1, 5, 12, 0))
         assert len(results) == 1
         assert results[0].status == ExecutionStatus.FAILED
-        assert "exploded" in (results[0].error or "")
+        assert results[0].error == "Scheduled run failed: RuntimeError"
         assert len(webhooks.events) == 1
         assert webhooks.events[0][1]["error"] == results[0].error
         # Still rescheduled after a failure.

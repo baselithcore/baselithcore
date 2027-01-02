@@ -31,6 +31,7 @@ from baselith.core.orchestration.checkpoint_lease import (
     take_handed_over_lease,
 )
 from baselith.core.orchestration.checkpoint_principal import record_run_principal
+from baselith.core.orchestration.run_policy_scope import record_run_policy
 
 logger = get_logger(__name__)
 
@@ -77,7 +78,11 @@ async def init_checkpoint(
         CheckpointConflictError: A fresh run's ``run_id`` already exists in
             the store (it would otherwise be overwritten), or a fork changed
             (cancelled, started by another caller) while it was being started.
+        RunStoppedError: ``resume`` of a queued job's run that was cancelled.
     """
+    from baselith.core.orchestration.run_cancel import stays_cancelled
+    from baselith.core.orchestration.run_control import RunStoppedError
+
     leased = supports_leases(store)
     owner = new_owner_id() if leased else None
     lease_seconds = configured_lease_seconds()
@@ -90,6 +95,11 @@ async def init_checkpoint(
             existing = await cast(Any, store).claim(run_id, owner, lease_seconds)
         else:
             existing = await store.load(run_id)
+        if existing is not None and stays_cancelled(existing, context):
+            # Cancelled after this attempt first read it and before it owned it.
+            if leased:
+                await cast(Any, store).release_lease(run_id, owner)
+            raise RunStoppedError("the run was cancelled")
         if existing is not None:
             _restore_budget(budget, existing.budget or {})
             restored = restore_run_inputs(context, existing.inputs)
@@ -119,6 +129,7 @@ async def init_checkpoint(
 
     inputs = capture_run_inputs(context)
     record_run_principal(inputs)
+    record_run_policy(inputs)
     checkpoint = Checkpoint(
         run_id=run_id or uuid.uuid4().hex,
         tenant_id=context.get("tenant_id"),

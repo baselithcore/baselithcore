@@ -25,6 +25,7 @@ from pydantic import BaseModel
 
 from baselith.core.orchestration.checkpoint_scope import current_checkpoint
 
+from .gate import SandboxRunRefused
 from .harness import TestReport
 
 M = TypeVar("M", bound=BaseModel)
@@ -87,19 +88,28 @@ async def durable_tests(
     tests: str,
     run: Callable[[str, str], Awaitable[TestReport]],
 ) -> TestReport:
-    """``run(code, tests)``, recorded as a step when ``scope`` is set."""
+    """``run(code, tests)``, recorded as a step when ``scope`` is set.
+
+    A refused run is never recorded: nothing ran, and a resumed run asks again.
+    """
     if scope is None:
-        return await run(code, tests)
+        try:
+            return await run(code, tests)
+        except SandboxRunRefused as refusal:
+            return refusal.report()
 
     async def _run() -> dict[str, Any]:
         return report_to_dict(await run(code, tests))
 
-    recorded = await scope.run_step(
-        "run_tests",
-        {"code": digest(code), "tests": digest(tests)},
-        _run,
-        category="sandbox",
-    )
+    try:
+        recorded = await scope.run_step(
+            "run_tests",
+            {"code": digest(code), "tests": digest(tests)},
+            _run,
+            category="sandbox",
+        )
+    except SandboxRunRefused as refusal:
+        return refusal.report()
     return report_from_dict(recorded)
 
 

@@ -15,6 +15,7 @@ from baselith.core.utils.env_flags import env_bool
 __all__ = [
     "DEFAULT_TOOL_OUTPUT_MAX_CHARS",
     "UNTRUSTED_OUTPUT_SYSTEM_RULE",
+    "cut_enveloped",
     "escape_untrusted_markers",
     "sanitize_tool_output",
     "truncate_tool_output",
@@ -66,6 +67,11 @@ _ESCAPED_LOOSE_CLOSE = "&lt;/untrusted_tool_output"
 _ENVELOPE_RE = re.compile(
     r'\A<untrusted_tool_output tool="[^"]*">(?P<body>.*)</untrusted_tool_output>\Z',
     re.DOTALL,
+)
+#: The markers :func:`wrap_untrusted` writes, and only those: one inside a payload
+#: is escaped, so what this matches is an envelope's own edge.
+_EDGE_RE = re.compile(
+    rf'(?P<open>{UNTRUSTED_OPEN_PREFIX}"[^"]*">)|{UNTRUSTED_CLOSE_TAG}'
 )
 
 #: One sentence for an agent system prompt. Wiring the envelope without telling
@@ -263,3 +269,60 @@ def truncate_tool_output(text: str, max_chars: int | None = None) -> str:
         return text
     marker = f"\n… [truncated {omitted} chars] …\n"
     return text[:head_len] + marker + text[-tail_len:]
+
+
+def _envelope_spans(text: str) -> list[tuple[int, int, int, int]]:
+    """``(open start, open end, close start, close end)`` of each envelope.
+
+    One that is never closed runs to the end of the text.
+    """
+    spans: list[tuple[int, int, int, int]] = []
+    opened: tuple[int, int] | None = None
+    for edge in _EDGE_RE.finditer(text):
+        if opened is None and edge["open"]:
+            opened = edge.span()
+        elif opened is not None and not edge["open"]:
+            spans.append((*opened, *edge.span()))
+            opened = None
+    if opened is not None:
+        spans.append((*opened, len(text), len(text)))
+    return spans
+
+
+def cut_enveloped(text: str, *, head: int, tail: int = 0, marker: str = "…") -> str:
+    """Cut ``text`` down to its two ends without breaking an untrusted envelope.
+
+    A plain cut can take the closing marker with it, and what follows then reads
+    as tool output; or cut through an opening one, and what follows reads as the
+    runtime's. Here an envelope the cut falls in is closed before ``marker`` and
+    opened again after it, under the same tool name. ``marker`` is therefore
+    always outside: the words of the runtime, which no payload can imitate.
+
+    Args:
+        text: Text holding any number of envelopes, or none.
+        head: Characters kept at the start.
+        tail: Characters kept at the end.
+        marker: What stands for the part removed.
+
+    Returns:
+        The cut text, or ``text`` itself when cutting would not make it shorter.
+    """
+    start, end = max(head, 0), len(text) - max(tail, 0)
+    if start >= end:
+        return text
+    closing = opening = ending = ""
+    for open_start, open_end, close_start, close_end in _envelope_spans(text):
+        if open_start < start < open_end:
+            start = open_start
+        elif open_end <= start < close_end:
+            start, closing = min(start, close_start), UNTRUSTED_CLOSE_TAG
+        if open_start < end < open_end:
+            end = open_start
+        elif close_start <= end < close_end:
+            end = close_end
+        elif open_end <= end < close_start:
+            opening = text[open_start:open_end]
+        if tail > 0 and close_start == close_end:
+            ending = UNTRUSTED_CLOSE_TAG
+    cut = text[:start].rstrip() + closing + marker + opening + text[end:] + ending
+    return cut if len(cut) < len(text) else text

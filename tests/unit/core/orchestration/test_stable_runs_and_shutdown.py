@@ -34,6 +34,7 @@ from baselith.core.orchestration.run_completion import (
     COMPLETION_NOTIFY_KEY,
     register_completion_notifier,
 )
+from baselith.core.orchestration.run_control import RunStoppedError
 from baselith.core.orchestration.run_ids import (
     derive_run_id,
     process_with_stable_run_id,
@@ -41,6 +42,34 @@ from baselith.core.orchestration.run_ids import (
 from baselith.core.task_queue.jobs import agent_run as job_module
 
 pytestmark = [pytest.mark.unit]
+
+
+class _CancelledMeanwhile(InMemoryCheckpointStore):
+    """An operator cancels between the retry's read of the run and its claim."""
+
+    async def claim(self, run_id: str, owner: str, *args: Any, **kwargs: Any) -> Any:
+        checkpoint = await self.load(run_id)
+        assert checkpoint is not None
+        checkpoint.error = "cancelled"
+        await self.save(checkpoint)
+        return await super().claim(run_id, owner, *args, **kwargs)
+
+
+async def test_a_retry_that_loses_the_race_to_a_cancel_runs_nothing() -> None:
+    store, handler = _CancelledMeanwhile(), _TwoStepHandler()
+    await store.save(
+        Checkpoint(run_id="run-x", query="q", status=STATUS_FAILED, error="503")
+    )
+    with pytest.raises(RunStoppedError):
+        await process_with_stable_run_id(
+            _orchestrator(store, handler),
+            "q",
+            {COMPLETION_NOTIFY_KEY: {"task_id": "job-1"}},
+            "run-x",
+        )
+    assert handler.executed == []
+    after = await store.load("run-x")
+    assert after is not None and (after.error, after.owner) == ("cancelled", None)
 
 
 def _orchestrator(store: Any, handler: Any) -> Any:
@@ -94,6 +123,30 @@ def test_derived_ids_are_stable_and_scoped_to_tenant_and_principal() -> None:
     assert base != derive_run_id(
         "chat", "idempotency:k1", tenant_id="t1", principal="u2"
     )
+
+
+@pytest.mark.parametrize(
+    ("context", "runs_again"),
+    [({COMPLETION_NOTIFY_KEY: {"task_id": "job-1"}}, False), ({}, True)],
+    ids=["queued-job", "chat"],
+)
+async def test_a_retry_does_not_undo_the_cancel_of_a_queued_run(
+    context: dict[str, Any], runs_again: bool
+) -> None:
+    """A chat run is recorded cancelled when its client leaves: that one resumes."""
+    store = InMemoryCheckpointStore()
+    handler = _TwoStepHandler()
+    handler.fail_second = False
+    await store.save(
+        Checkpoint(run_id="run-x", query="q", status=STATUS_FAILED, error="cancelled")
+    )
+
+    result = await process_with_stable_run_id(
+        _orchestrator(store, handler), "q", context, "run-x"
+    )
+
+    assert bool(handler.executed) is runs_again
+    assert bool(result.get("error")) is not runs_again
 
 
 async def test_a_retry_under_the_same_id_resumes_and_skips_completed_steps() -> None:

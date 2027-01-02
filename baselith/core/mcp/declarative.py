@@ -42,6 +42,7 @@ from baselith.core.mcp.pool import MCPConnectionPool
 from baselith.core.mcp.schema_clean import clean_input_schema, clean_prose
 from baselith.core.mcp.stdio_client_transport import validate_command
 from baselith.core.observability.logging import get_logger
+from baselith.core.orchestration._categories import UNDECLARED_DESTRUCTIVE
 
 if TYPE_CHECKING:
     from baselith.core.reasoning.react_types import ToolDefinition
@@ -140,7 +141,7 @@ async def mount_configured_servers(
 #: What an undeclared server's tools are treated as: the most restrictive
 #: category, matching ``ToolDefinition``'s own default, so an unknown server is
 #: gated rather than waved through. (It used to be ``read_only``.)
-UNKNOWN_SERVER_CATEGORY = "destructive"
+UNKNOWN_SERVER_CATEGORY = UNDECLARED_DESTRUCTIVE
 
 #: A tool name as the MCP spec writes them (1-128 of ``A-Za-z0-9_.-``), tightened
 #: to 64 so ``<server>.<tool>`` stays within common model-API name limits.

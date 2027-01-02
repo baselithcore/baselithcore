@@ -464,12 +464,13 @@ class TreeOfThoughts:
 
     async def _expand_contents(self, prompt: str, k: int) -> list[str]:
         """One expansion's thoughts, sandbox results spliced in (one step)."""
-        response = await self.llm_service.generate_response(prompt)
-        thoughts = self._parse_thoughts(response, k)
-
-        # Tool Execution Logic
+        ask = self.llm_service.generate_response
+        if self.tools:  # recorded first: a script may pause the run here
+            response = await recorded("tot_ask", digest(prompt), lambda: ask(prompt))
+        else:
+            response = await ask(prompt)
         processed: list[str] = []
-        for thought_content in thoughts:
+        for thought_content in self._parse_thoughts(response, k):
             code_match = re.search(
                 r"\[EXECUTE\](.*?)\[/EXECUTE\]", thought_content, re.DOTALL
             )

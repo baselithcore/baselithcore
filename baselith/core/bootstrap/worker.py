@@ -12,6 +12,8 @@ no ``atexit``, no interpreter shutdown. So each piece of the shared bootstrap
   the log writer), opened when the job starts and written out when it ends.
 * :func:`activate_plugins`, on the loop of a job that runs an agent: every plugin
   the API would have active, so the run finds the same intents, tools and policies.
+  With ``BASELITH_RUN_EVENTS_BRIDGE=redis`` the job also joins the run-events
+  bridge: its events reach the API's subscribers, and a cancel or a stop reaches it.
   A plugin's ``initialize`` therefore runs once per agent job;
   :func:`~baselith.core.lifecycle.role.process_role` tells it where it is, and
   ``worker: false`` in its block of ``configs/plugins.yaml`` keeps it out.
@@ -46,6 +48,7 @@ from baselith.core.observability.logging import get_logger
 
 if TYPE_CHECKING:
     from baselith.core.bootstrap.plugin_host import PluginHost, PluginResources
+    from baselith.core.orchestration.run_events_bridge import RedisRunEventsBridge
     from baselith.core.plugins._activator import PluginActivator
 
 logger = get_logger(__name__)
@@ -82,6 +85,7 @@ class _Runtime:
 
 
 _runtime: _Runtime | None = None
+_bridge: RedisRunEventsBridge | None = None
 
 
 # -- in the worker, before any job ------------------------------------------
@@ -120,6 +124,9 @@ def prepare_worker() -> None:
         asyncio.run(_load_plugins())
     except Exception as exc:  # a job that needs them tries again, and reports it
         logger.error("worker_plugins_not_loaded", error=str(exc), exc_info=True)
+        from baselith.core.plugins.guards import install_unresolved_guards
+
+        install_unresolved_guards()
     from baselith.core.task_queue.jobs import preload
 
     # Last: it ends with ``gc.freeze``, which covers all that was loaded so far.
@@ -180,6 +187,7 @@ async def activate_plugins() -> None:
     an intent it serves comes up. One that fails to start is logged and left out,
     and the run goes on without it. Idempotent.
     """
+    await _join_bridge()
     runtime = await _load_plugins()
     if runtime.active:
         return
@@ -192,6 +200,38 @@ async def activate_plugins() -> None:
     if get_plugin_config().auto_load:
         await runtime.activator.auto_activate(runtime.discoveries)
     initialize_chat_service_with_plugins(runtime.host.registry)
+
+
+async def _join_bridge() -> None:
+    """Connect this job to the run-control channel, before its run can start.
+
+    One that cannot be joined leaves the run out of an operator's reach, so it is
+    logged as an error: a cancel then answers that nobody confirmed it.
+    """
+    global _bridge
+    # Asked here too: a deployment without the bridge must not load its module.
+    if _bridge is not None or not os.environ.get("BASELITH_RUN_EVENTS_BRIDGE"):
+        return
+    try:
+        from baselith.core.orchestration.run_events_bridge import (
+            start_configured_bridge,
+        )
+
+        _bridge = await start_configured_bridge()
+    except Exception as exc:
+        logger.error("job_run_control_unavailable", error=str(exc), exc_info=True)
+
+
+async def _leave_bridge() -> None:
+    """Send the events still queued, the run's outcome among them, and leave."""
+    global _bridge
+    bridge, _bridge = _bridge, None
+    if bridge is None:
+        return
+    try:
+        await bridge.stop(drain_timeout=FLUSH_TIMEOUT_S)
+    except Exception as exc:
+        logger.warning("job_run_control_stop_failed", error=str(exc))
 
 
 def _register_vectorstore() -> None:
@@ -208,7 +248,7 @@ async def wind_down() -> None:
 
     In the order the API uses: the orchestrator's pending memory writes, the
     plugins, then the ledger writes and audit events any of them may have left
-    running. Never raises.
+    running, and the run-control channel last. Never raises.
     """
     global _runtime
     runtime = _runtime
@@ -232,6 +272,7 @@ async def wind_down() -> None:
             await getattr(loaded, drain)(timeout=FLUSH_TIMEOUT_S)
         except Exception as exc:
             logger.warning("job_pending_writes_lost", drain=drain, error=str(exc))
+    await _leave_bridge()
 
 
 async def _stop_plugin(registry: Any, plugin: Any) -> None:

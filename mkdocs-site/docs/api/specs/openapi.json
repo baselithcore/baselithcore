@@ -3184,7 +3184,7 @@
                 "type": "null"
               }
             ],
-            "description": "With ``cancel_requested``: ``local`` when this replica executes the run, ``broadcast`` when the request was published for the replica that does (cross-replica control, Redis bridge on).",
+            "description": "With ``cancel_requested``: ``local`` when this replica executes the run, ``broadcast`` when the process that does confirmed the cancel (cross-replica control, Redis bridge on).",
             "title": "Delivered"
           },
           "run_id": {
@@ -3529,6 +3529,240 @@
           "updated_at"
         ],
         "title": "RunState",
+        "type": "object"
+      },
+      "RunStopList": {
+        "description": "``GET /run-stops``.",
+        "properties": {
+          "stops": {
+            "items": {
+              "$ref": "#/components/schemas/RunStopState"
+            },
+            "title": "Stops",
+            "type": "array"
+          }
+        },
+        "required": [
+          "stops"
+        ],
+        "title": "RunStopList",
+        "type": "object"
+      },
+      "RunStopRequest": {
+        "description": "Body of ``POST /run-stops``.",
+        "properties": {
+          "agent": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With ``agent``: the intent, the plugin or the agent name. A run in which that agent works is stopped whole.",
+            "title": "Agent"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Free text for the audit trail and the list of stops. Never shown to the users whose runs stop.",
+            "title": "Reason"
+          },
+          "scope": {
+            "description": "What to stop. Always explicit: an empty body stops nothing.",
+            "enum": [
+              "global",
+              "tenant",
+              "agent"
+            ],
+            "title": "Scope",
+            "type": "string"
+          },
+          "tenant_id": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With ``tenant``, the tenant (yours when omitted). With ``agent``, only that tenant's runs of the agent; an administrator of the platform tenant who omits it stops the agent for every tenant.",
+            "title": "Tenant Id"
+          }
+        },
+        "required": [
+          "scope"
+        ],
+        "title": "RunStopRequest",
+        "type": "object"
+      },
+      "RunStopSet": {
+        "description": "``POST /run-stops``: the stop, and who confirmed it.",
+        "properties": {
+          "agent": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent"
+          },
+          "confirmed_processes": {
+            "description": "Processes that answered that they hold the stop: all those connected to the run-control channel.",
+            "title": "Confirmed Processes",
+            "type": "integer"
+          },
+          "created_at": {
+            "description": "Unix seconds.",
+            "title": "Created At",
+            "type": "number"
+          },
+          "created_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created By"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "set_by_platform": {
+            "description": "Only the platform lifts or replaces it. Another tenant's administrator does not read its reason and author.",
+            "title": "Set By Platform",
+            "type": "boolean"
+          },
+          "stop_id": {
+            "description": "The same for the same scope set by the same side.",
+            "title": "Stop Id",
+            "type": "string"
+          },
+          "tenant_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tenant Id"
+          }
+        },
+        "required": [
+          "stop_id",
+          "tenant_id",
+          "agent",
+          "reason",
+          "created_by",
+          "set_by_platform",
+          "created_at",
+          "confirmed_processes"
+        ],
+        "title": "RunStopSet",
+        "type": "object"
+      },
+      "RunStopState": {
+        "description": "A stop in force.",
+        "properties": {
+          "agent": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent"
+          },
+          "created_at": {
+            "description": "Unix seconds.",
+            "title": "Created At",
+            "type": "number"
+          },
+          "created_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created By"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "set_by_platform": {
+            "description": "Only the platform lifts or replaces it. Another tenant's administrator does not read its reason and author.",
+            "title": "Set By Platform",
+            "type": "boolean"
+          },
+          "stop_id": {
+            "description": "The same for the same scope set by the same side.",
+            "title": "Stop Id",
+            "type": "string"
+          },
+          "tenant_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tenant Id"
+          }
+        },
+        "required": [
+          "stop_id",
+          "tenant_id",
+          "agent",
+          "reason",
+          "created_by",
+          "set_by_platform",
+          "created_at"
+        ],
+        "title": "RunStopState",
         "type": "object"
       },
       "SignedAssets": {
@@ -10766,10 +11000,318 @@
         ]
       }
     },
+    "/run-stops": {
+      "get": {
+        "deprecated": true,
+        "description": "The stops in force, oldest first.\n\nAn administrator of the platform tenant sees all of them; any other sees those\nof their own tenant, not the wider ones that may cover it. Those the platform set\ncome without reason and author.",
+        "operationId": "stops_in_force_run_stops_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunStopList"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "summary": "Stops In Force",
+        "tags": [
+          "runs"
+        ]
+      },
+      "post": {
+        "deprecated": true,
+        "description": "Stop the runs in scope, and every one that starts until the stop is lifted.\n\nRuns that are executing are cancelled as ``POST /runs/{run_id}/cancel`` does:\nthey end ``failed`` with ``error: cancelled`` and are not resumed. A run that\nstarts under the stop ends the same way at once. Runs waiting for an approval\nstay as they are, and stop if they are resumed. Setting the same scope again\nreplaces the stop, unless the platform set it and you are the tenant's\nadministrator: then yours is added to it.\n\n* **200**: every process connected to the run-control channel confirmed the\n  stop, and no run in scope is left in a process that did not.\n* **409 ``stop_not_confirmed``**: the stop **is in force**, but not everybody\n  confirmed it. The message counts the processes and names the runs that may go\n  on. Send the request again to check again.\n* **409 ``stop_channel_off``**: nothing was changed; the Redis run-events bridge\n  is off on this server.\n* **503**: Redis could not be read or written.\n\nA process with the bridge off is noticed only while it executes a run.",
+        "operationId": "stop_runs_run_stops_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RunStopRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunStopSet"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "summary": "Stop Runs",
+        "tags": [
+          "runs"
+        ]
+      }
+    },
+    "/run-stops/{stop_id}": {
+      "delete": {
+        "deprecated": true,
+        "description": "Lift a stop; runs start again. Those it ended stay ended.\n\nOther processes hear of it at once, or within seconds if they miss it. **404**\nfor a stop that is not in force or not about your tenant, **403** for one the\nplatform set.",
+        "operationId": "lift_run_stops__stop_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "stop_id",
+            "required": true,
+            "schema": {
+              "title": "Stop Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunStopState"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "summary": "Lift",
+        "tags": [
+          "runs"
+        ]
+      }
+    },
     "/runs/{run_id}/cancel": {
       "post": {
         "deprecated": true,
-        "description": "Stop a run, wherever it is. Idempotent and audited.\n\n* **200 ``cancelled``** \u2014 the run was paused for approval, orphaned (no\n  executor holds it) or a fork never started: it is now ``failed`` with ``error: cancelled`` and\n  will not be resumed by the recovery sweep.\n* **202 ``cancel_requested``** \u2014 the run is executing; its task was told to\n  stop (``delivered: local``), or the request was published for the replica\n  that executes it (``delivered: broadcast``, Redis run-events bridge on).\n  The in-flight model call and async tool calls stop where they await; a\n  tool running on a thread finishes and its result is discarded; a remote\n  MCP tool is not told to stop. Watch ``GET /runs/{run_id}/events`` for the\n  terminal ``error: cancelled``.\n* **200 ``already_finished``** \u2014 the run had completed or failed.\n* **404** \u2014 no such run. **409** \u2014 ``run_executing_elsewhere`` (another\n  replica executes it and the cross-replica bridge is off) or\n  ``run_changed`` (the run kept changing under the write). **503** \u2014 the\n  process is shutting down.\n\nCancelling a run that was queued for a worker process is not covered: only\nruns executing in an API process (or paused / orphaned in the store) are.",
+        "description": "Stop a run, wherever it is. Idempotent and audited.\n\n* **200 ``cancelled``** \u2014 the run was paused for approval, orphaned (no\n  executor holds it) or a fork never started: it is now ``failed`` with ``error: cancelled`` and\n  will not be resumed by the recovery sweep.\n* **202 ``cancel_requested``** \u2014 the run is executing; its task was told to\n  stop (``delivered: local``), or the process that executes it, another API\n  replica or a queue worker, confirmed that it told it to\n  (``delivered: broadcast``, Redis run-events bridge on).\n  The in-flight model call and async tool calls stop where they await; a\n  tool running on a thread finishes and its result is discarded; a remote\n  MCP tool is not told to stop. Watch ``GET /runs/{run_id}/events`` for the\n  terminal ``error: cancelled``.\n* **200 ``already_finished``** \u2014 the run had completed or failed.\n* **404** \u2014 no such run. **409** \u2014 ``run_executing_elsewhere`` (another\n  process executes it and did not confirm the cancel: the bridge is off on one\n  of the two sides, or that process is not answering) or ``run_changed`` (the run kept changing under the write). **503** \u2014 the\n  process is shutting down.\n\nA run that is still waiting in the queue has no checkpoint yet: **404** until a\nworker takes it. To stop runs without knowing their ids, see ``POST /run-stops``.",
         "operationId": "cancel_runs__run_id__cancel_post",
         "parameters": [
           {
@@ -16603,9 +17145,314 @@
         ]
       }
     },
+    "/v1/run-stops": {
+      "get": {
+        "description": "The stops in force, oldest first.\n\nAn administrator of the platform tenant sees all of them; any other sees those\nof their own tenant, not the wider ones that may cover it. Those the platform set\ncome without reason and author.",
+        "operationId": "runs_stops_in_force",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunStopList"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "summary": "Stops In Force",
+        "tags": [
+          "runs"
+        ]
+      },
+      "post": {
+        "description": "Stop the runs in scope, and every one that starts until the stop is lifted.\n\nRuns that are executing are cancelled as ``POST /runs/{run_id}/cancel`` does:\nthey end ``failed`` with ``error: cancelled`` and are not resumed. A run that\nstarts under the stop ends the same way at once. Runs waiting for an approval\nstay as they are, and stop if they are resumed. Setting the same scope again\nreplaces the stop, unless the platform set it and you are the tenant's\nadministrator: then yours is added to it.\n\n* **200**: every process connected to the run-control channel confirmed the\n  stop, and no run in scope is left in a process that did not.\n* **409 ``stop_not_confirmed``**: the stop **is in force**, but not everybody\n  confirmed it. The message counts the processes and names the runs that may go\n  on. Send the request again to check again.\n* **409 ``stop_channel_off``**: nothing was changed; the Redis run-events bridge\n  is off on this server.\n* **503**: Redis could not be read or written.\n\nA process with the bridge off is noticed only while it executes a run.",
+        "operationId": "runs_stop_runs",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RunStopRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunStopSet"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "summary": "Stop Runs",
+        "tags": [
+          "runs"
+        ]
+      }
+    },
+    "/v1/run-stops/{stop_id}": {
+      "delete": {
+        "description": "Lift a stop; runs start again. Those it ended stay ended.\n\nOther processes hear of it at once, or within seconds if they miss it. **404**\nfor a stop that is not in force or not about your tenant, **403** for one the\nplatform set.",
+        "operationId": "runs_lift",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "stop_id",
+            "required": true,
+            "schema": {
+              "title": "Stop Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunStopState"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "summary": "Lift",
+        "tags": [
+          "runs"
+        ]
+      }
+    },
     "/v1/runs/{run_id}/cancel": {
       "post": {
-        "description": "Stop a run, wherever it is. Idempotent and audited.\n\n* **200 ``cancelled``** \u2014 the run was paused for approval, orphaned (no\n  executor holds it) or a fork never started: it is now ``failed`` with ``error: cancelled`` and\n  will not be resumed by the recovery sweep.\n* **202 ``cancel_requested``** \u2014 the run is executing; its task was told to\n  stop (``delivered: local``), or the request was published for the replica\n  that executes it (``delivered: broadcast``, Redis run-events bridge on).\n  The in-flight model call and async tool calls stop where they await; a\n  tool running on a thread finishes and its result is discarded; a remote\n  MCP tool is not told to stop. Watch ``GET /runs/{run_id}/events`` for the\n  terminal ``error: cancelled``.\n* **200 ``already_finished``** \u2014 the run had completed or failed.\n* **404** \u2014 no such run. **409** \u2014 ``run_executing_elsewhere`` (another\n  replica executes it and the cross-replica bridge is off) or\n  ``run_changed`` (the run kept changing under the write). **503** \u2014 the\n  process is shutting down.\n\nCancelling a run that was queued for a worker process is not covered: only\nruns executing in an API process (or paused / orphaned in the store) are.",
+        "description": "Stop a run, wherever it is. Idempotent and audited.\n\n* **200 ``cancelled``** \u2014 the run was paused for approval, orphaned (no\n  executor holds it) or a fork never started: it is now ``failed`` with ``error: cancelled`` and\n  will not be resumed by the recovery sweep.\n* **202 ``cancel_requested``** \u2014 the run is executing; its task was told to\n  stop (``delivered: local``), or the process that executes it, another API\n  replica or a queue worker, confirmed that it told it to\n  (``delivered: broadcast``, Redis run-events bridge on).\n  The in-flight model call and async tool calls stop where they await; a\n  tool running on a thread finishes and its result is discarded; a remote\n  MCP tool is not told to stop. Watch ``GET /runs/{run_id}/events`` for the\n  terminal ``error: cancelled``.\n* **200 ``already_finished``** \u2014 the run had completed or failed.\n* **404** \u2014 no such run. **409** \u2014 ``run_executing_elsewhere`` (another\n  process executes it and did not confirm the cancel: the bridge is off on one\n  of the two sides, or that process is not answering) or ``run_changed`` (the run kept changing under the write). **503** \u2014 the\n  process is shutting down.\n\nA run that is still waiting in the queue has no checkpoint yet: **404** until a\nworker takes it. To stop runs without knowing their ids, see ``POST /run-stops``.",
         "operationId": "runs_cancel",
         "parameters": [
           {

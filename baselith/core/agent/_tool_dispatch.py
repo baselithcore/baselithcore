@@ -8,11 +8,9 @@ stringify whatever came back. Four things were missing, and each one is here:
    belongs became an opaque ``TypeError`` *after* the call had consumed a
    budget entry. Validated against the tool's own JSON Schema, it becomes a
    message the model can correct on its next turn.
-2. **Gating** — every dispatch goes through
-   :func:`baselith.core.orchestration.enforcement.enforce_tool_invocation`, the single
-   chokepoint that owns the contract check, the plugin-capability check, the
-   approval gate, the tool-call budget, the rate limiter, the pre-hooks and the
-   audit trail. The loop enforced none of them.
+2. **Gating** — every dispatch goes through the chokepoint
+   (:func:`baselith.core.orchestration.governed_call.gate_call`), which owns every
+   control and the one audit record the call leaves.
 3. **Rendering** — a :class:`~baselith.core.plugins.result.SkillResult` becomes its
    ``snapshot`` (not a Pydantic repr) and its ``success`` decides ``is_error``;
    every tool-controlled string is bounded, scanned and sealed in the untrusted
@@ -23,8 +21,6 @@ stringify whatever came back. Four things were missing, and each one is here:
    content plus its occurrence in the run
    (:mod:`baselith.core.orchestration.call_keys`), not its position, so a retry whose
    model takes a different path still replays what already happened.
-
-Split from ``agent.py`` for the file-size cap.
 """
 
 from __future__ import annotations
@@ -33,6 +29,7 @@ import asyncio
 import dataclasses
 import json
 import time
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from baselith.core.agent._safety import (
@@ -46,6 +43,12 @@ from baselith.core.agent._tool_ledger import (
 from baselith.core.agent._tool_ledger import claim_prepared, settle
 from baselith.core.agent._tool_specs import build_tool_specs, system_prompt_for
 from baselith.core.observability.logging import get_logger
+from baselith.core.orchestration.governed_call import (
+    NOT_MADE,
+    ToolCallRecord,
+    note_outcome,
+    note_replayed,
+)
 from baselith.core.orchestration.tool_effects import (
     OUTCOME_UNKNOWN_NOTE,
     effect_of_result,
@@ -105,13 +108,13 @@ def gate_context(agent: Agent) -> dict[str, Any]:
     approval for every effectful tool of every standalone typed agent, with no
     channel to approve on — a fail-closed break, not a fix.
 
-    The request's tool contract is inherited whatever policy the agent carries,
-    or a nested agent would be a way around the list of tools the request may
-    call. An agent with a contract of its own answers to that one.
+    The request's tool contract and hooks are inherited whatever policy the agent
+    carries, or a nested agent would be a way around them. An agent with a
+    contract, or a hook registry, of its own answers to that one.
     """
     from baselith.core.orchestration.budget_context import (
         get_active_budget,
-        get_request_gate,
+        with_request_controls,
     )
 
     context: dict[str, Any] = {"tenant_id": ambient_tenant()}
@@ -128,19 +131,8 @@ def gate_context(agent: Agent) -> dict[str, Any]:
         value = getattr(agent, attribute, None)
         if value is not None:
             context[key] = value
-    gate = ambient_gate_for(agent)
-    if gate is not None:
-        # The request's own controls fill only what the agent does not carry.
-        for key, value in (
-            ("autonomy_policy", gate.autonomy_policy),
-            ("human_intervention", gate.human_intervention),
-            ("checkpoint", gate.checkpoint),
-        ):
-            if value is not None and key not in context:
-                context[key] = value
-    request = get_request_gate()
-    if request is not None and request.contract_validator is not None:
-        context.setdefault("contract_validator", request.contract_validator)
+    # The request's own controls fill only what the agent does not carry.
+    with_request_controls(context, approvals=ambient_gate_for(agent) is not None)
     # Who is calling, for the hook events (an explicit ``agent_id`` attribute,
     # else the contract's declared name). The run id is added by the loop,
     # which knows the run-level id.
@@ -169,9 +161,7 @@ def _renderable(value: Any) -> Any:
 def _runtime_error(message: str) -> tuple[str, bool]:
     """A runtime-authored failure observation (never envelope-wrapped).
 
-    The loop's own narration stays outside the untrusted envelope — teaching
-    the model to distrust the runtime would be teaching it to distrust itself —
-    so any fragment the tool or the model controls is scrubbed of envelope
+    Callers scrub any fragment the tool or the model controls of envelope
     markers before it is interpolated.
     """
     return message, True
@@ -183,6 +173,7 @@ async def _gate(
     context: dict[str, Any],
     *,
     accepts_rewrite: bool = True,
+    record: ToolCallRecord | None = None,
 ) -> str | dict[str, Any] | None:
     """Push the call through the enforcement chokepoint.
 
@@ -196,16 +187,18 @@ async def _gate(
         BudgetExceededError: A per-request cap was hit (fail-closed).
     """
     from baselith.core.orchestration.autonomy import ApprovalPendingError
-    from baselith.core.orchestration.enforcement import enforce_tool_invocation
+    from baselith.core.orchestration.governed_call import gate_call
     from baselith.core.orchestration.limits import BudgetExceededError
 
     try:
-        rewritten = await enforce_tool_invocation(
+        rewritten = await gate_call(
             context,
             definition.name,
             definition.normalized_category(),
             args=call.arguments or {},
             accepts_rewrite=accepts_rewrite,
+            record=record,
+            required_scope=definition.required_scope,
         )
     except (ApprovalPendingError, BudgetExceededError):
         raise
@@ -256,19 +249,25 @@ async def execute_tool(
         ApprovalPendingError: A durable human-in-the-loop pause.
         BudgetExceededError: A per-request cap was hit (fail-closed).
     """
-    definition, early, run_call = await gate_tool_call(agent, call, context)
+    record = ToolCallRecord()
+    definition, early, run_call = await gate_tool_call(agent, call, context, record)
     if definition is None:
         assert early is not None
+        record.abandon(NOT_MADE)
         return early
-    return await run_prepared_call(
-        agent,
-        definition,
-        call,
-        run_id=run_id,
-        step=step,
-        occurrence=occurrence,
-        run_arguments=run_call.arguments if run_call is not call else None,
-        hook_context=context,
+    return await record.run(
+        partial(
+            run_prepared_call,
+            agent,
+            definition,
+            call,
+            run_id=run_id,
+            step=step,
+            occurrence=occurrence,
+            run_arguments=run_call.arguments if run_call is not call else None,
+            hook_context=context,
+        ),
+        idempotent=definition.idempotent,
     )
 
 
@@ -294,20 +293,23 @@ async def prepare_tool_call(
 
 
 async def gate_tool_call(
-    agent: Agent, call: ToolCall, context: dict[str, Any]
+    agent: Agent,
+    call: ToolCall,
+    context: dict[str, Any],
+    record: ToolCallRecord | None = None,
 ) -> tuple[ToolDefinition | None, tuple[str, bool] | None, ToolCall]:
     """Resolve and gate one call; also return the call to actually run.
 
     Separated from the execution half so a multi-tool turn can gate its calls
-    strictly in order and then overlap only the approved invocations. Gate
-    order is load-bearing: approval and budget refusals are fail-closed and
-    abort the turn, so a tool later in the turn must not already be running
-    when an earlier one is denied.
+    strictly in order, then overlap only the approved ones: a refusal that
+    aborts the turn must find no later tool already running.
 
     Args:
         agent: The owning agent.
         call: What the model asked for.
         context: The gate context from :func:`gate_context`.
+        record: Holds the call's audit record until it ends; the caller runs the
+            call through it. Without one the gate writes its own.
 
     Returns:
         ``(definition, None, run_call)`` when the call may run, or
@@ -319,11 +321,16 @@ async def gate_tool_call(
         ApprovalPendingError: A durable human-in-the-loop pause.
         BudgetExceededError: A per-request cap was hit (fail-closed).
     """
-    return await _prepare(agent, call, context, accepts_rewrite=True)
+    return await _prepare(agent, call, context, accepts_rewrite=True, record=record)
 
 
 async def _prepare(
-    agent: Agent, call: ToolCall, context: dict[str, Any], *, accepts_rewrite: bool
+    agent: Agent,
+    call: ToolCall,
+    context: dict[str, Any],
+    *,
+    accepts_rewrite: bool,
+    record: ToolCallRecord | None = None,
 ) -> tuple[ToolDefinition | None, tuple[str, bool] | None, ToolCall]:
     definition = agent._tools.get(call.name)
     if definition is None:
@@ -354,10 +361,8 @@ async def _prepare(
         note_undeclared_category(definition)
         context = {k: v for k, v in context.items() if k != "autonomy_policy"}
 
-    gated = (
-        await _gate(definition, call, context)
-        if accepts_rewrite
-        else await _gate(definition, call, context, accepts_rewrite=False)
+    gated = await _gate(
+        definition, call, context, accepts_rewrite=accepts_rewrite, record=record
     )
     if isinstance(gated, str):
         return None, _runtime_error(gated), call
@@ -418,6 +423,7 @@ async def run_prepared_call(
     )
     if held is not None:
         observation, ok = held
+        note_replayed(known=ok)
         raw: Any = observation
     else:
         observation, ok, raw = await _dispatch(agent, definition, run_call, key)
@@ -463,18 +469,19 @@ async def _dispatch(
             "unknown" if lost else "failed",
             str(exc) or type(exc).__name__,
         )
-        # The prefix and the tool name are the runtime's; what the tool said
-        # (an HTTP tool may put the remote body in its exception) is bounded,
-        # scanned and sealed in the untrusted envelope.
+        # The prefix and the name are the runtime's; what the tool said (maybe a
+        # remote body) is bounded, scanned and sealed in the untrusted envelope.
         failure = (
             f"Error: tool {escape_untrusted_markers(call.name)} failed: "
             f"{failure_fragment(call.name, str(exc), fallback=type(exc).__name__)}"
         )
+        note_outcome(False, "unknown" if lost else "failed")
         if lost:
             failure = f"{failure}\n{OUTCOME_UNKNOWN_NOTE}"
         return failure, False, failure
 
     observation, ok = render_observation(call.name, _renderable(raw))
+    note_outcome(ok, "failed" if not ok else "landed", raw)
     if not observation:
         # A successful SkillResult with neither snapshot nor message renders to
         # "". Every earlier consumer concatenated observations into a prompt,

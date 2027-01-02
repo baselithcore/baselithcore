@@ -278,7 +278,7 @@ def test_a_failure_after_create_still_removes_the_container() -> None:
     result = _run(factory, FileTransfer(inputs={}))
 
     assert result.exit_code == 1
-    assert "boom" in result.stderr
+    assert result.stderr == "RuntimeError"
     container.remove.assert_called_once_with(force=True)
     assert output.closed
 
@@ -289,7 +289,7 @@ def test_a_failed_create_reports_the_error() -> None:
     result = _run(factory, FileTransfer(inputs={}))
 
     assert result.exit_code == 1
-    assert "no daemon" in result.stderr
+    assert result.stderr == "RuntimeError"
     container.remove.assert_not_called()
 
 

@@ -36,6 +36,7 @@ from baselith.core.orchestration.run_failure import (
     ERROR_CODE_KEY,
     PROVIDER_UNAVAILABLE,
     failure_code,
+    failure_text,
     steers_run,
 )
 from baselith.core.services.llm import get_llm_service
@@ -404,6 +405,9 @@ class StandardRagHandler(BaseFlowHandler):
         Returns:
             Dict[str, Any]: ``response``, ``sources`` (one descriptor dict per
             cited document, see :func:`build_rag_sources`) and ``metadata``.
+            ``metadata["shortened_to_fit"]`` says what was left out when the
+            model refused the request as too long
+            (:mod:`baselith.core.orchestration.handlers.rag_fitting`).
             With hits it also carries the retrieved context block under
             ``_grounding_context``, the private key the output guard hands to
             the groundedness rail and then strips before the result leaves
@@ -427,12 +431,26 @@ class StandardRagHandler(BaseFlowHandler):
                 }
 
             about_user = user_memories_of(context)
-            response = await self.llm_service.generate_response(
-                prompt=await build_rag_user_prompt_async(
-                    context_text, query, context.get("history_text", ""), about_user
+            from baselith.core.orchestration.handlers.rag_fitting import RagRequest
+            from baselith.core.reasoning.overflow_recovery import send_shortening
+
+            async def _send(asked: RagRequest) -> Any:
+                return await self.llm_service.generate_response(
+                    prompt=await asked.prompt(),
+                    system_prompt=rag_system_prompt(about_user),
+                )
+
+            response, asked, shortened = await send_shortening(
+                _send,
+                RagRequest(
+                    results, context_text, query, _history_of(context), about_user
                 ),
-                system_prompt=rag_system_prompt(about_user),
+                RagRequest.shorter,
             )
+            if shortened:
+                # Cite, and judge the answer against, what the model read.
+                context_text = asked.context_text
+                sources = build_rag_sources(asked.results)
 
             rerank = getattr(self.config, "enable_reranking", False)
             return {
@@ -443,7 +461,11 @@ class StandardRagHandler(BaseFlowHandler):
                 _GROUNDING_CONTEXT_KEY: (
                     f"{context_text}\n\n{about_user}" if about_user else context_text
                 ),
-                "metadata": {"rag_retrieved": len(results), "rerank_used": rerank},
+                "metadata": {
+                    "rag_retrieved": len(results),
+                    "rerank_used": rerank,
+                    **asked.cuts(),
+                },
             }
 
         except Exception as e:
@@ -454,5 +476,5 @@ class StandardRagHandler(BaseFlowHandler):
                 "response": "An error occurred while searching for information.",
                 "error": True,
                 ERROR_CODE_KEY: failure_code(e),
-                "metadata": {"error": str(e)},
+                "metadata": {"error": failure_text(e)},
             }

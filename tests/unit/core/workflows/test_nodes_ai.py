@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 
+from baselith.core.orchestration.tool_output import wrap_untrusted
 from baselith.core.workflows.builder import (
     NodeType,
     WorkflowDefinition,
@@ -344,7 +345,7 @@ class TestRetrieveNode:
             _wf(node), initial_input="q"
         )
         assert result.status is ExecutionStatus.FAILED
-        assert "vector store down" in (result.error or "")
+        assert result.error == "ConnectionError"
 
     async def test_pipeline_retrieve_then_llm(self):
         async def retriever(query, *, top_k, collection):
@@ -359,4 +360,5 @@ class TestRetrieveNode:
             services={"retriever": retriever, "llm": llm}
         ).execute(_wf(retrieve, llm_node), initial_input="capital of France?")
         assert result.output == "Paris."
-        assert llm.calls[0]["prompt"] == "Context:\nParis\nQ: capital of France?"
+        passage = wrap_untrusted("Paris", source="workflow")
+        assert llm.calls[0]["prompt"] == f"Context:\n{passage}\nQ: capital of France?"

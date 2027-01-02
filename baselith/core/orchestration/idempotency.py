@@ -82,6 +82,7 @@ __all__ = [
     "InMemoryToolLedger",
     "ToolCallInFlight",
     "ToolLedger",
+    "ToolLedgerUnavailable",
     "ToolOutcome",
     "ToolOutcomeUnknown",
     "claim_call",
@@ -92,7 +93,9 @@ __all__ = [
 
 logger = get_logger(__name__)
 
-OutcomeStatus = Literal["in_flight", "completed", "failed", "unknown"]
+#: ``unavailable`` is never stored: it is the answer for a call the ledger could
+#: not be asked about, where the run policy refuses those.
+OutcomeStatus = Literal["in_flight", "completed", "failed", "unknown", "unavailable"]
 
 #: Default cap for the in-process ledger. A long-lived worker must not grow an
 #: unbounded dict of every tool call it has ever made.
@@ -131,6 +134,21 @@ class ToolOutcomeUnknown(ToolCallInFlight):
             f"the outcome of an earlier '{tool}' call is unknown: it may have taken "
             "effect, so it was not repeated. A person has to check it "
             "(baselith ledger list)"
+        )
+
+
+class ToolLedgerUnavailable(ToolCallInFlight):
+    """The ledger could not be asked, and the policy refuses an unrecorded effect.
+
+    Nothing ran: the same call can be made once the ledger answers again.
+    """
+
+    @staticmethod
+    def _describe(tool: str) -> str:
+        return (
+            f"tool '{tool}' was not run: the record of calls with effects is "
+            "unavailable, and this deployment does not make one without it. "
+            "Try again later"
         )
 
 

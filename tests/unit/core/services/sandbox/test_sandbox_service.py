@@ -106,4 +106,4 @@ def test_docker_failure_handling(mock_docker_client, mock_docker_pkg):
     result = service.execute_code("print('fail')")
 
     assert result.exit_code == 1
-    assert "Boom" in result.stderr
+    assert result.stderr == "MockDockerException"

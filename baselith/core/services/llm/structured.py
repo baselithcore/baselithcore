@@ -53,8 +53,13 @@ from baselith.core.services.llm.errors import (
     LLMRefusalError,
     is_retryable,
     retry_after_from_exception,
+    safe_error_text,
 )
-from baselith.core.services.llm.exceptions import LLMProviderError, RateLimitError
+from baselith.core.services.llm.exceptions import (
+    LLMProviderError,
+    RateLimitError,
+    describe_exception,
+)
 from baselith.core.services.llm.model_capabilities import configured_max_tokens
 from baselith.core.services.llm.rate_limit import acquire_llm_call_slot
 from baselith.core.services.llm.stop_reasons import STOP_REFUSAL, apply_stop_reason
@@ -137,7 +142,9 @@ async def _native_with_retry(
         if not is_retryable(e):
             raise
         logger.warning(f"Rate limit hit (structured), will retry: {e}")
-        raise RateLimitError(str(e), retry_after=retry_after_from_exception(e)) from e
+        raise RateLimitError(
+            safe_error_text(e), retry_after=retry_after_from_exception(e)
+        ) from e
 
 
 async def generate_structured(
@@ -334,9 +341,10 @@ async def generate_structured(
         except LLMProviderError:
             raise
         except Exception as e:
-            span.set_attribute("gen_ai.baselith.error", str(e))
-            logger.error(f"Structured generation failed: {e}")
-            raise LLMProviderError(f"Structured generation failed: {e}") from e
+            detail = safe_error_text(e)
+            span.set_attribute("gen_ai.baselith.error", detail)
+            logger.error(f"Structured generation failed: {describe_exception(e)}")
+            raise LLMProviderError(f"Structured generation failed: {detail}") from e
 
         # The model that answered, provider-namespaced when local: see
         # ``baselith.core.models.pricing.qualified_model_id``.

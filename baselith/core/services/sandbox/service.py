@@ -24,7 +24,7 @@ from baselith.core.config.sandbox import (
     get_sandbox_config,
 )
 
-from ._logs import read_capped_logs
+from ._logs import host_failure, read_capped_logs
 from .bootstrap import FileTransfer
 from .docker_factory import DockerFactory
 from .policy import build_sandbox_runtime_kwargs, capped_log_config
@@ -359,7 +359,7 @@ class SandboxService:
             logger.error(f"Sbx execution failed: {e}")
             return ExecutionResult(
                 stdout="",
-                stderr=str(e),
+                stderr=host_failure(e),
                 exit_code=1,
                 execution_time=time.time() - start_time,
             )
@@ -466,7 +466,7 @@ class SandboxService:
                 logger.error(f"Sandbox (Docker) execution failed: {e}")
                 return ExecutionResult(
                     stdout="",
-                    stderr=str(e),
+                    stderr=host_failure(e),
                     exit_code=1,
                     execution_time=time.time() - start_time,
                 )

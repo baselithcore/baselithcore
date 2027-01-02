@@ -433,8 +433,9 @@ which is what a chain is for.
 model's window raises `LLMContextOverflowError`, a `LLMClientError`: no retry, no
 fallback, no effect on the breaker. It is recognised from an HTTP 413, from the provider's
 error code, or from the wording of a 400 or 422, for every provider that goes through
-`map_provider_exception`, for Gemini and for the OpenAI Responses API. The agent loops
-catch it and send a shorter conversation
+`map_provider_exception`, for Gemini and for the OpenAI Responses API. A streamed request
+raises it too, instead of the general "Streaming failed". The agent loops and the document
+answers catch it and send less
 ([Agent](agent.md#a-conversation-too-long-for-the-model)). Wordings differ between
 providers and change: one that is not recognised stays a plain `LLMClientError`, as
 before. Ollama shortens the input itself without an error, so there is nothing to recognise.
@@ -1311,20 +1312,28 @@ from baselith.core.services.llm import PluginLLMPolicy, set_plugin_llm_policy_re
 set_plugin_llm_policy_resolver(my_policy_lookup)
 ```
 
-Resolution rules (all fail **open** to the default service — governance must
-never break LLM availability):
+Resolution rules (unless the policy is `strict`, all fail **open** to the default
+service — governance must never break LLM availability):
 
 - A pinned **model** is governance, not a hint: it also wins over the plugin's
   own per-call `model=` overrides (string, streaming and structured paths).
 - A pinned **provider** requires an explicit model when it differs from the
   default provider (the default model belongs to the default provider); a
   cross-provider pin without a model is ignored.
+- **`PluginLLMPolicy(strict=True)`** turns the pin from a preference into a rule, for a
+  plugin whose data may go to one provider only. The pin is served as written or the call
+  fails with `PinnedProviderUnavailableError`: an unsupported provider, a missing
+  credential or a missing model no longer falls back to the default, and the configured
+  fallback chain is not used. Voice calls on an OpenAI-type provider follow it too. The
+  flag travels with queued jobs. The default is `False`.
 - An unsupported provider, a resolver error, or an unusable target (e.g.
-  missing credentials) degrades to the deployment default. A resolver
-  exception is never silent: it is logged at `debug` as
-  `llm_policy_resolver_failed` with the plugin name and the traceback, so a
-  misbehaving governance source shows up as soon as an operator raises the log
-  level (see the [exception policy](../advanced/best-practices.md#exception-policy-and-the-silent-handler-ratchet)).
+  missing credentials) degrades to the deployment default.
+- A **resolver that raises** is logged as an error, `llm_policy_resolver_failed`, with the
+  plugin name and the traceback. If its last answer for that plugin was a strict pin, the
+  call fails with `PinnedProviderUnavailableError`; a job queued meanwhile carries that
+  last pin. Any other plugin keeps working on the default. One limit: the last answer is
+  remembered per process, so until the resolver has answered once for a plugin nothing says
+  that its pin is strict, and the call uses the default.
 
 **Background jobs carry the pin with them.** Most jobs run with no plugin started,
 so the resolver an admin plugin installs at activation does not exist there —
@@ -1873,16 +1882,21 @@ Three deliberate limits on what is honoured:
 `None` in any of those cases is not a failure: the retry layer simply falls back
 to its own exponential curve.
 
-### Error text in logs
+### Error text: what the log keeps and what a caller is told
 
-`describe_exception` (the text providers put into `LLMProviderError` messages
-and log lines) runs the upstream message through the shared
+An upstream error can quote the prompt it was sent or the credential it was called with.
+So the exceptions this layer raises name the provider, the error class and the HTTP
+status, and nothing the upstream wrote: `OpenAI error: BadRequestError (HTTP 400)`. The
+full message is in the log. The same holds further out: see
+[Orchestration › What a failed run tells its caller](orchestration.md#what-a-failed-run-tells-its-caller).
+
+`describe_exception` (the text of the log lines) runs the upstream message through the shared
 `baselith.core.observability.redaction.redact_secrets`, so a bearer token, an `api_key=`
 pair or a JWT that a provider echoes back is masked. The message is cut to
 4096 characters before that pass, so a megabyte error body costs a bounded
-scan. `safe_error_text` is
-stricter and keeps only the class name and HTTP status; the streaming paths use
-it because a stream failure can carry request bodies.
+scan. It masks only the credential shapes it knows, which is why it is for logs.
+`safe_error_text` keeps only the class name and HTTP status, and is what goes into an
+exception message, a span attribute or a response.
 
 ### Concurrency Cap (per process)
 
@@ -3265,7 +3279,7 @@ print(result.cost_usd)         # compute_seconds * SANDBOX_COST_PER_COMPUTE_SECO
 
 BaselithCore supports two types of sandboxing for secure code execution:
 
-1. **Docker (Standard)**: Uses standard Docker containers with `network_mode="none"` (unless `SANDBOX_ENABLE_NETWORK` opts in) and resource limits. It provides a good balance between performance and security for most tasks. Container stdout and stderr are read as a stream against a 1 MiB budget per stream (`sandbox/_logs.py`) and truncated with a notice beyond it, so code that prints until its timeout cannot hand the API process a buffer of its choosing. The one-shot run path also asks the daemon for a `json-file` log capped at one 1 MiB file (`capped_log_config()`), bounding what a `print` loop can write to the host.
+1. **Docker (Standard)**: Uses standard Docker containers with `network_mode="none"` (unless `SANDBOX_ENABLE_NETWORK` opts in) and resource limits. It provides a good balance between performance and security for most tasks. Container stdout and stderr are read as a stream against a 1 MiB budget per stream (`sandbox/_logs.py`) and truncated with a notice beyond it, so code that prints until its timeout cannot hand the API process a buffer of its choosing. That stderr is the program's own; when the container runtime fails instead, `stderr` holds only the type of its error and the log has the text. The one-shot run path also asks the daemon for a `json-file` log capped at one 1 MiB file (`capped_log_config()`), bounding what a `print` loop can write to the host.
 2. **Docker Sandbox (sbx)**: A premium, **MicroVM-based** isolation layer. It uses the `sbx` CLI to spin up lightweight microVMs for every agent session, providing the strongest possible security boundary against "jailbreak" attempts.
 
 **Where the wait runs.** The one-shot Docker run blocks a thread for the whole container run, so it runs on a **dedicated sandbox pool** (`baselith.core.utils.concurrency.run_sandbox_call`, `ORCHESTRATOR_TOOL_THREADS` wide) instead of the interpreter's default executor that DNS resolution and audit appends share; a burst of slow sandbox runs cannot queue those short calls, and the caller's tenant and principal travel with the call. See [Agent › how a tool call runs](agent.md#how-a-tool-call-runs).

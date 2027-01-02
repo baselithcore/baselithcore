@@ -162,3 +162,17 @@ class TestTheDeadLetterReplay:
         meta = self._replay(dlq, "job-1")["meta"]
 
         assert "principal" not in meta
+
+    @pytest.mark.parametrize("storable", [True, False])
+    def test_a_replay_keeps_the_run_policy_and_locks_when_it_cannot(self, storable):
+        from baselith.core.orchestration.run_policy import LOCKED, RunPolicy
+        from baselith.core.orchestration.run_policy_scope import policy_from_meta
+
+        names = {"wipe"} if storable else {f"tool-{i}" for i in range(2000)}
+        policy = RunPolicy(denied_tools=frozenset(names))
+        dlq = DeadLetterQueue(connection=FakeRedis())
+        dlq.record(_job({"run_policy": policy.to_record()}), "boom", "tb")
+
+        meta = self._replay(dlq, "job-1")["meta"]
+
+        assert policy_from_meta(meta) == (policy if storable else LOCKED)

@@ -22,6 +22,7 @@ plugins/
 │   ├── agent.py           # CodingAgent: public tasks, review, provenance
 │   ├── flows.py           # fix / write / refactor / tests flows
 │   ├── loop.py            # Verified loop on baselith.core.loops.EngineeredLoop
+│   ├── gate.py            # The tool gate in front of each sandbox run
 │   ├── harness.py         # pytest run in the sandbox, keyed report
 │   ├── screening.py       # What code and tests may not reach before they run
 │   ├── llm.py             # Typed answers via response_format
@@ -93,6 +94,14 @@ async with BrowserAgent(headless=True) as agent:
 | `done`     | Goal complete | `{"action": "done", "reasoning": "task done"}`             |
 
 ### Durability in a checkpointed run
+
+Each action the model chooses (`browser_navigate`, `browser_click`, `browser_type`,
+`browser_scroll`, `browser_wait`) passes the
+[tool gate](orchestration.md#orchestrator) of the request the task runs in: its
+hooks, its tool contract (which has to list the actions, if it lists tools) and its
+tool-call budget. A refused action is not performed and the model is told why; a
+spent budget ends the run. An action is not held for approval on its own: the task
+is approved as a whole. Each one leaves its own audit record.
 
 A browser task **cannot be resumed mid-way**. Its state lives in the browser
 (the current page, cookies, half-filled forms) and a resumed run starts with a
@@ -214,6 +223,25 @@ explanation = await agent.explain_code(code, language="javascript")  # nothing r
 Only Python executes; other languages get `explain_code`. The sandbox image
 must contain pytest: `agent-sandbox:latest` built from
 `baselith/core/services/sandbox/Dockerfile.sandbox` does.
+
+### Each run is a gated call
+
+The agent returns code. It never writes to your repository and never opens a shell:
+its one effect is running code in the sandbox. Each such run passes the
+[tool gate](orchestration.md#tool-hooks-hookspy) under the name `execute_code`
+(category `mutating`), the same name as the MCP tool and the Tree of Thoughts step,
+so one hook covers all three (`baselith/plugins/coding_agent/runner/gate.py`). The
+hook sees `code` and `tests`, and for a workspace also `target`, `test_path` and the
+names of the `files`; what it has masked is what runs.
+
+- A refused run is not made. The reason is the evidence the next attempt reads, and
+  the task ends unsuccessful when every attempt is refused.
+- A tool contract that lists its tools has to list `execute_code` beside `fix_code`.
+- Each run counts on the request's tool-call budget. A spent budget, a stop or a pause
+  ends the task with its error; it is not an attempt.
+- Runs are not held for approval one by one: the task is approved as a whole.
+- A run whose tests fail did its job and is audited as a success. One that ends with no
+  report (a crash, a timeout) is a failure.
 
 ### Repository fixes
 
@@ -402,7 +430,8 @@ replays the answers and runs it already paid for and continues from the first
 step that never finished: a crash during attempt 3 costs attempt 3, not
 attempts 1–3. A prompt that differs for any reason simply misses and runs for
 real. A lost lease (`CheckpointConflictError`) stops the task instead of
-being reported as a failed attempt. `explain_code` (one call, nothing
+being reported as a failed attempt. A run the gate refused is not recorded, so a
+resumed task asks again. `explain_code` (one call, nothing
 executed) is not recorded. Without a checkpoint nothing changes.
 
 ---

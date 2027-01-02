@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -154,6 +155,9 @@ class TestInitializePlugin:
     """The bounded ``initialize`` every load path shares."""
 
     class _Plugin(Plugin):
+        # No manifest beside this file: the name ``initialize`` is bound to.
+        metadata = SimpleNamespace(name="sample")  # type: ignore[assignment]
+
         def __init__(self, outcome: BaseException | None = None) -> None:
             super().__init__()
             self._outcome = outcome

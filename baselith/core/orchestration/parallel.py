@@ -11,20 +11,27 @@ from collections.abc import Callable
 from typing import Any
 
 from baselith.core.observability.logging import get_logger
-from baselith.core.orchestration.autonomy import DESTRUCTIVE
-from baselith.core.orchestration.enforcement import enforce_tool_invocation
+from baselith.core.orchestration._categories import UNDECLARED_DESTRUCTIVE
+from baselith.core.orchestration.effect_once import effect_once, reported_failure
+from baselith.core.orchestration.governed_call import (
+    NOT_MADE,
+    ToolCallRecord,
+    gate_call,
+    outcome_of_error,
+)
 from baselith.core.orchestration.hook_identity import ambient_tenant
-from baselith.core.orchestration.parallel_hooks import dispatch_parallel_post
 from baselith.core.orchestration.parallel_types import (
     ExecutionPlan,
     ToolCall,
     ToolResult,
     ToolStatus,
 )
+from baselith.core.orchestration.tool_effects import OUTCOME_UNKNOWN_NOTE
 from baselith.core.orchestration.tool_output import (
     sanitize_tool_output,
     truncate_tool_output,
 )
+from baselith.core.utils.fanout import Halt
 
 logger = get_logger(__name__)
 
@@ -82,15 +89,18 @@ class ParallelToolExecutor:
             loop_budget: Optional ``baselith.core.orchestration.limits.LoopBudget``. When
                 set, each executed tool call is recorded against the per-request
                 tool-call cap; exceeding it aborts further calls (fail-closed).
+                ``None`` counts against the running request's budget, if any.
             contract_validator: Optional
                 ``baselith.core.orchestration.contract.ContractValidator``. When set, a
                 tool absent from ``allowed_tools`` or listed in ``must_not`` is
-                rejected before execution.
+                rejected before execution. ``None`` uses the running
+                request's contract, if any.
             tool_hooks: Optional
                 ``baselith.core.orchestration.hooks.ToolHookRegistry`` whose
                 ``pre`` hooks may veto a call (it is then skipped) and whose
                 ``post`` hooks observe every finished call. ``None`` uses the
-                process-wide default registry (a no-op when empty).
+                running request's registry, else the process-wide one (a no-op
+                when empty).
             agent_id: The calling agent, put on both hook phases; defaults to
                 the name ``contract_validator`` declares, else ``None``.
             run_id: The run-level id the calls belong to, on both phases.
@@ -114,6 +124,7 @@ class ParallelToolExecutor:
         self.run_id = run_id
         self._tools: dict[str, Callable] = {}
         self._tool_categories: dict[str, str] = {}
+        self._tool_scopes: dict[str, str | None] = {}
         # Lazy-init: ``asyncio.Semaphore`` binds to the loop active at
         # construction. Defer creation until first use so the executor can be
         # constructed at module import or shared across loops in tests.
@@ -125,7 +136,11 @@ class ParallelToolExecutor:
         return self._semaphore
 
     def register_tool(
-        self, name: str, handler: Callable, category: str = DESTRUCTIVE
+        self,
+        name: str,
+        handler: Callable,
+        category: str = UNDECLARED_DESTRUCTIVE,
+        required_scope: str | None = None,
     ) -> None:
         """
         Register a tool handler.
@@ -140,9 +155,11 @@ class ParallelToolExecutor:
                 fails safe — an undeclared tool is gated, never silently waved
                 through. Declare ``read_only`` explicitly for side-effect-free
                 tools.
+            required_scope: The scope a delegation needs to run the tool.
         """
         self._tools[name] = handler
         self._tool_categories[name] = category
+        self._tool_scopes[name] = required_scope
 
     def analyze_dependencies(self, calls: list[ToolCall]) -> ExecutionPlan:
         """
@@ -219,21 +236,39 @@ class ParallelToolExecutor:
         Returns:
             List[ToolResult]: Results mapped back to the original call
                              order, including success/failure telemetry.
+
+        Raises:
+            Exception: What pauses or ends the run (a pending approval, a spent
+                budget, a lost lease, an administrator's stop). Calls under way
+                finish first; no later one starts.
         """
+        from baselith.core.orchestration.checkpoint_scope import enclosing_unit
+        from baselith.core.orchestration.durable_fanout import restore_pause
+        from baselith.core.orchestration.run_failure import steers_run
+
         plan = self.analyze_dependencies(calls)
         results_map: dict[str, ToolResult] = {}
 
         # Index calls by id once so per-group lookup is O(group) instead of
         # rescanning the full call list for every parallel group (O(G*N)).
         call_map = {c.id: c for c in calls}
+        unit = enclosing_unit()
+        scope = unit.scope("parallel_tools") if unit is not None else None
+        halt = Halt()
 
         for group in plan.parallel_groups:
             # Execute group in parallel
             group_calls = [call_map[cid] for cid in group]
             group_results = await asyncio.gather(
-                *[self._execute_single(c) for c in group_calls],
+                *[self._execute_single(c, scope, halt) for c in group_calls],
                 return_exceptions=True,
             )
+            steering = [
+                r for r in group_results if isinstance(r, Exception) and steers_run(r)
+            ]
+            if steering:
+                await restore_pause(scope)
+                raise steering[0]
 
             # Process results
             for call, result in zip(group_calls, group_results, strict=True):
@@ -250,7 +285,9 @@ class ParallelToolExecutor:
         # Return in original order
         return [results_map[c.id] for c in calls if c.id in results_map]
 
-    async def _execute_single(self, call: ToolCall) -> ToolResult:
+    async def _execute_single(
+        self, call: ToolCall, scope: Any | None, halt: Halt
+    ) -> ToolResult:
         """
         Execute a single tool call within a concurrency-guarded scope.
 
@@ -259,10 +296,14 @@ class ParallelToolExecutor:
 
         Args:
             call: The tool invocation request.
+            scope: The batch's checkpoint scope, to record its effects in.
+            halt: Set once the run has to pause or end.
 
         Returns:
             ToolResult: Enriched metadata about the call's outcome.
         """
+        from baselith.core.orchestration.run_failure import steers_run
+
         start = time.perf_counter()
         call.status = ToolStatus.RUNNING
 
@@ -288,150 +329,150 @@ class ParallelToolExecutor:
         # autonomy approval, tool-call budget, rate limit, veto-capable
         # pre-hooks and the audit trail -- the same call the Agent and ReAct
         # loops make. This used to re-implement three of them by hand and skip
-        # the rest. A denial skips the call (fail-closed) and never raises into
-        # the surrounding gather.
-        # Tenant read once per call: the pre event, the rate limiter, the audit
-        # record and the post event all name the same one.
-        tenant_id = ambient_tenant()
+        # the rest. A denial skips the call (fail-closed); only what pauses or
+        # ends the whole run is raised.
+        category = self._tool_categories.get(call.tool_name, UNDECLARED_DESTRUCTIVE)
+        context = self._gate_context()
+        record = ToolCallRecord()
         try:
-            rewritten = await enforce_tool_invocation(
-                {
-                    "contract_validator": self.contract_validator,
-                    "autonomy_policy": self.autonomy_policy,
-                    "human_intervention": self.human_intervention,
-                    "loop_budget": self.loop_budget,
-                    "tool_hooks": self.tool_hooks,
-                    "tenant_id": tenant_id,
-                    "agent_id": self.agent_id,
-                    "run_id": self.run_id,
-                },
+            rewritten = await gate_call(
+                context,
                 call.tool_name,
-                self._tool_categories.get(call.tool_name, DESTRUCTIVE),
+                category,
                 args=call.parameters,
                 accepts_rewrite=True,
+                record=record,
+                required_scope=self._tool_scopes.get(call.tool_name),
             )
             if rewritten is not None and not isinstance(rewritten, dict):
                 # Never fall back to the unredacted arguments.
+                record.abandon("redacted arguments are not a mapping")
                 raise PermissionError("redacted arguments are not a mapping")
         except Exception as e:
             call.status = ToolStatus.SKIPPED
+            if steers_run(e):
+                halt.set()
+                raise
             logger.warning(
                 "tool_blocked_by_gate",
                 tool_name=call.tool_name,
                 reason=str(e),
             )
-            return ToolResult(
-                call_id=call.id,
-                tool_name=call.tool_name,
-                success=False,
-                error=str(e),
-            )
+            return self._failed(call, str(e))
 
         # A pre-hook's redaction changes what the tool receives, never the
         # call record: ``call.parameters`` stays what was asked for.
         run_parameters = rewritten if rewritten is not None else call.parameters
-        async with self._get_semaphore():
-            try:
-                timeout = call.timeout_seconds or self.default_timeout
-                # Clamp to the request's remaining wall-clock budget so a
-                # parallel tool cannot outlive ``LoopLimits.max_seconds``
-                # (the sequential react_tools path already does this).
-                if self.loop_budget is not None:
-                    remaining = self.loop_budget.remaining_seconds()
-                    if remaining is not None:
-                        timeout = max(min(timeout, remaining), 0.001)
-                result = await asyncio.wait_for(
-                    handler(**run_parameters),
-                    timeout=timeout,
-                )
-                call.status = ToolStatus.COMPLETED
-                raw_result = result
+        loop_budget = context["loop_budget"]
+        # The place of this call among the batch's identical ones: drawn before
+        # the slot is waited for, so a resumed batch draws the same one.
+        occurrence = (
+            scope.next_occurrence(call.tool_name, call.parameters)
+            if scope is not None
+            else 0
+        )
 
-                if isinstance(result, str):
-                    # Same observation hygiene as the sequential ReAct path:
-                    # bound the size first (an oversized result overflows the
-                    # next reasoning turn), then scan it for indirect-injection
-                    # smuggling. Non-string results are structured payloads for
-                    # downstream code, not prompt text — left untouched.
-                    result = sanitize_tool_output(
-                        truncate_tool_output(result), source=call.tool_name
-                    )
-                elapsed_ms = (time.perf_counter() - start) * 1000
-                await self._dispatch_post(
-                    call,
-                    tenant_id=tenant_id,
-                    ok=True,
-                    elapsed_ms=elapsed_ms,
-                    args=run_parameters,
-                    result=raw_result,
-                )
-                return ToolResult(
-                    call_id=call.id,
-                    tool_name=call.tool_name,
-                    success=True,
-                    result=result,
-                    execution_time_ms=elapsed_ms,
-                )
+        async def run() -> Any:
+            timeout = call.timeout_seconds or self.default_timeout
+            # Clamp to the request's remaining wall-clock budget so a
+            # parallel tool cannot outlive ``LoopLimits.max_seconds``
+            # (the sequential react_tools path already does this).
+            remaining = loop_budget.remaining_seconds() if loop_budget else None
+            if remaining is not None:
+                timeout = max(min(timeout, remaining), 0.001)
+            return await effect_once(
+                lambda: asyncio.wait_for(handler(**run_parameters), timeout=timeout),
+                tool=call.tool_name,
+                category=category,
+                scope=scope,
+                args=call.parameters,
+                occurrence=occurrence,
+            )
 
-            except TimeoutError:
-                call.status = ToolStatus.FAILED
-                await self._dispatch_post(
-                    call,
-                    tenant_id=tenant_id,
-                    ok=False,
-                    elapsed_ms=(time.perf_counter() - start) * 1000,
-                    args=run_parameters,
-                )
-                return ToolResult(
-                    call_id=call.id,
-                    tool_name=call.tool_name,
-                    success=False,
-                    error=f"Timeout after {call.timeout_seconds}s",
-                )
-            except Exception as e:
-                call.status = ToolStatus.FAILED
-                logger.error(f"Tool {call.tool_name} failed: {e}")
-                await self._dispatch_post(
-                    call,
-                    tenant_id=tenant_id,
-                    ok=False,
-                    elapsed_ms=(time.perf_counter() - start) * 1000,
-                    args=run_parameters,
-                    result=str(e),
-                )
-                return ToolResult(
-                    call_id=call.id,
-                    tool_name=call.tool_name,
-                    success=False,
-                    error=str(e),
-                )
+        try:
+            async with self._get_semaphore():
+                if halt.is_set():
+                    call.status = ToolStatus.SKIPPED
+                    return self._failed(call, NOT_MADE)
+                result = await record.run(run, post=True)
+        except Exception as e:
+            call.status = ToolStatus.FAILED
+            if steers_run(e):
+                halt.set()
+                raise
+            error = (
+                f"Timeout after {call.timeout_seconds}s"
+                # An effect whose answer was lost is raised from the time limit.
+                if isinstance(e, TimeoutError) or isinstance(e.__cause__, TimeoutError)
+                else str(e)
+            )
+            logger.error(f"Tool {call.tool_name} failed: {error}")
+            if outcome_of_error(e, category) == "unknown":
+                # Nothing repeats a call here, and whoever reads the result
+                # must not either before looking.
+                error = f"{error}\n{OUTCOME_UNKNOWN_NOTE}"
+            return self._failed(call, error)
+        finally:
+            # Cancelled while it waited for a slot: allowed, never made.
+            record.abandon(NOT_MADE)
 
-    async def _dispatch_post(
-        self,
-        call: ToolCall,
-        *,
-        ok: bool,
-        elapsed_ms: float,
-        args: Any | None = None,
-        result: Any | None = None,
-        tenant_id: str | None = None,
-    ) -> None:
-        """Fire ``post`` hooks for a finished call (never raises).
-
-        Body in :func:`baselith.core.orchestration.parallel_hooks.dispatch_parallel_post`
-        (module size cap).
-        """
-        await dispatch_parallel_post(
-            self.tool_hooks,
-            call.tool_name,
-            self._tool_categories.get(call.tool_name, DESTRUCTIVE),
-            ok=ok,
-            elapsed_ms=elapsed_ms,
-            args=args,
+        failure = reported_failure(result)
+        if failure is not None:
+            call.status = ToolStatus.FAILED
+            return self._failed(call, failure, result)
+        call.status = ToolStatus.COMPLETED
+        if isinstance(result, str):
+            # Same observation hygiene as the sequential ReAct path: bound the
+            # size first (an oversized result overflows the next reasoning
+            # turn), then scan it for indirect-injection smuggling. Non-string
+            # results are structured payloads for downstream code, not prompt
+            # text, and are left untouched.
+            result = sanitize_tool_output(
+                truncate_tool_output(result), source=call.tool_name
+            )
+        return ToolResult(
+            call_id=call.id,
+            tool_name=call.tool_name,
+            success=True,
             result=result,
-            tenant_id=tenant_id,
-            agent_id=self.agent_id,
-            run_id=self.run_id,
+            execution_time_ms=(time.perf_counter() - start) * 1000,
+        )
+
+    def _gate_context(self) -> dict[str, Any]:
+        """The executor's own controls, and the request's where it has none."""
+        from baselith.core.orchestration.budget_context import (
+            get_active_budget,
+            get_request_gate,
+            with_request_controls,
+        )
+
+        # Imposed policies come with their approval channel and checkpoint: an
+        # approval then pauses the run. An executor with its own asks its own.
+        gate = get_request_gate()
+        imposed = gate is not None and self.autonomy_policy is gate.autonomy_policy
+        budget = self.loop_budget
+        context = {
+            "contract_validator": self.contract_validator,
+            "autonomy_policy": self.autonomy_policy,
+            "human_intervention": self.human_intervention,
+            "loop_budget": budget if budget is not None else get_active_budget(),
+            "tool_hooks": self.tool_hooks,
+            # Read once per call: the pre event, the rate limiter, the audit
+            # record and the post event all name the same tenant.
+            "tenant_id": ambient_tenant(),
+            "agent_id": self.agent_id,
+            "run_id": self.run_id,
+        }
+        return with_request_controls(context, approvals=imposed)
+
+    @staticmethod
+    def _failed(call: ToolCall, error: str, result: Any = None) -> ToolResult:
+        return ToolResult(
+            call_id=call.id,
+            tool_name=call.tool_name,
+            success=False,
+            result=result,
+            error=error,
         )
 
     def get_stats(self) -> dict[str, Any]:

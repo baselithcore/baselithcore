@@ -99,7 +99,7 @@ class TestSearchKnowledgeBase:
             results = await _builtin_tools.search_knowledge_base("anything")
 
         assert len(results) == 1
-        assert "qdrant down" in results[0]["error"]
+        assert results[0]["error"].endswith("search unavailable: RuntimeError")
         assert "score" not in results[0]
 
     async def test_default_collection_is_a_sentinel_not_a_name(
@@ -217,7 +217,7 @@ class TestIndexDocument:
             result = await _builtin_tools.index_document("body")
 
         assert result["status"] == "error"
-        assert "no pool" in result["error"]
+        assert result["error"] == "Indexing unavailable: RuntimeError"
 
 
 class TestPlanTask:
@@ -274,7 +274,7 @@ class TestPlanTask:
             result = await _builtin_tools.plan_task("ship it")
 
         assert result["status"] == "error"
-        assert "no provider" in result["error"]
+        assert result["error"] == "Planner unavailable: RuntimeError"
         assert "steps" not in result
 
     async def test_empty_plan_is_an_error(self) -> None:

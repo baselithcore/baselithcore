@@ -73,6 +73,7 @@ def _worker_process(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """A process that has not been prepared, whatever ran in it before."""
     role = process_role()
     monkeypatch.setattr(worker, "_runtime", None)
+    monkeypatch.setattr(worker, "_bridge", None)
     set_process_role(ProcessRole.WORKER)
     yield
     set_process_role(role)
@@ -175,6 +176,56 @@ def test_a_plugin_that_does_not_stop_does_not_hold_the_job(
     begun = time.monotonic()
     run_in_job_loop(worker.activate_plugins())
     assert time.monotonic() - begun < 20
+
+
+class _Channel:
+    """The run-control channel, noting when the job is on it."""
+
+    def __init__(self, diary: Path) -> None:
+        self.diary = diary
+
+    async def stop(self, drain_timeout: float = 0.0) -> None:
+        assert drain_timeout > 0, "the run's last events would be dropped"
+        with self.diary.open("a") as diary:
+            diary.write("left\n")
+
+
+def test_a_job_is_reachable_before_its_run_starts_and_until_it_has_ended(
+    plugin_host: PluginHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plugin_host.add("courier", DIARIST)
+    diary = plugin_host.plugins_dir / "courier" / "diary.txt"
+
+    async def join() -> _Channel:
+        with diary.open("a") as page:
+            page.write("joined\n")
+        return _Channel(diary)
+
+    monkeypatch.setenv("BASELITH_RUN_EVENTS_BRIDGE", "redis")
+    monkeypatch.setattr(
+        "baselith.core.orchestration.run_events_bridge.start_configured_bridge", join
+    )
+    for _ in range(2):  # each job has its own loop, so its own connection
+        run_in_job_loop(worker.activate_plugins())
+
+    lines = [line for line in _diary(plugin_host) if line != "import"]
+    assert lines == ["joined", "start", "worker", "stop", "left"] * 2
+
+
+def test_a_channel_that_cannot_be_joined_does_not_fail_the_job(
+    plugin_host: PluginHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plugin_host.add("courier", DIARIST)
+
+    async def join() -> None:
+        raise RuntimeError("bad address")
+
+    monkeypatch.setenv("BASELITH_RUN_EVENTS_BRIDGE", "redis")
+    monkeypatch.setattr(
+        "baselith.core.orchestration.run_events_bridge.start_configured_bridge", join
+    )
+    run_in_job_loop(worker.activate_plugins())
+    assert _diary(plugin_host) == ["import", "start", "worker", "stop"]
 
 
 def test_a_collector_that_does_not_answer_costs_a_bounded_delay(

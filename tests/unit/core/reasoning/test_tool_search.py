@@ -201,3 +201,44 @@ class TestWithToolSearch:
         assert [t.name for t in marked] == ["a", "ping"]
         assert all(t.searchable for t in marked)
         assert not plain.searchable
+
+
+@pytest.mark.asyncio
+class TestWordsThatLookAlike:
+    @pytest.mark.parametrize(
+        ("query", "expected"),
+        [
+            ("la mia mail", "gmail__send_email"),  # contained in "gmail" and "email"
+            ("riscrivi il paragrafo", "notion__append"),  # "paragraph"
+        ],
+    )
+    async def test_stand_for_a_word_no_tool_has(
+        self, query: str, expected: str
+    ) -> None:
+        finder = search_tool(HIDDEN).finder
+        assert finder is not None
+        assert expected in await finder.suggest(query)
+
+    async def test_change_nothing_when_the_word_itself_is_there(self) -> None:
+        tools = searchable([_tool("a", "Read a page"), _tool("b", "Read the pages24")])
+        finder = search_tool(tools).finder
+        assert finder is not None
+        assert await finder.suggest("page") == ("a",)
+
+    async def test_short_words_stand_for_none(self) -> None:
+        finder = search_tool(HIDDEN).finder
+        assert finder is not None
+        assert await finder.suggest("il re di me") == ()
+
+    async def test_an_empty_search_is_logged_without_the_request(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from unittest.mock import Mock
+
+        logger = Mock()
+        monkeypatch.setattr("baselith.core.reasoning.tool_search.logger", logger)
+        finder = search_tool(HIDDEN).finder
+        assert finder is not None
+        await finder.suggest("qwxz vbnm")
+        ((message, count), _) = logger.info.call_args
+        assert message.startswith("tool_search_empty") and count == len(HIDDEN)

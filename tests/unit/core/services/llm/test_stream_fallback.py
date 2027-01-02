@@ -112,9 +112,12 @@ class TestOpenStream:
                 "baselith.core.services.llm._stream_fallback._clone_service",
                 return_value=secondary,
             ),
-            pytest.raises(LLMProviderError, match="secondary down"),
+            pytest.raises(LLMProviderError) as caught,
         ):
             await open_stream(service, "p", "llama3.2", {})
+        # Which stages failed and how; what an upstream wrote stays in the log.
+        assert str(caught.value).count("(ConnectionError)") == 2
+        assert "down" not in str(caught.value)
 
     async def test_empty_stream_is_not_a_failure(self):
         service = _make_service()
@@ -158,7 +161,7 @@ class TestOpenStream:
             patch(
                 "baselith.core.services.llm._stream_fallback._clone_service"
             ) as clone,
-            pytest.raises(LLMProviderError, match="down"),
+            pytest.raises(LLMProviderError, match="ConnectionError"),
         ):
             await open_stream(service, "p", "llama3.2", {})
         clone.assert_not_called()

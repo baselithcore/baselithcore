@@ -26,6 +26,7 @@ from typing import Any
 from baselith.core.orchestration.autonomy import ApprovalPendingError
 from baselith.core.orchestration.checkpoint_errors import CheckpointConflictError
 from baselith.core.orchestration.limits import BudgetExceededError
+from baselith.core.orchestration.run_control import RunStoppedError
 
 __all__ = [
     "BUDGET_EXCEEDED",
@@ -38,6 +39,7 @@ __all__ = [
     "RUN_FAILED",
     "failure_code",
     "failure_reason",
+    "failure_text",
     "is_budget_error",
     "result_error_code",
     "steers_run",
@@ -127,14 +129,72 @@ def failure_code(exc: BaseException) -> str:
     return RUN_FAILED
 
 
+def failure_text(exc: BaseException, *, within: str = "") -> str:
+    """What may be told about ``exc`` outside the process log.
+
+    A run's failure is read by its caller, and kept on the checkpoint, the job
+    record and the run feed. An upstream error can quote the prompt or a
+    credential, so those get its type and HTTP status; whoever reports it logs
+    the full text with the run id. A refusal by the run's own gates is this
+    framework's wording and says what to change, so it is kept.
+
+    Args:
+        exc: What failed.
+        within: The package the failed call belongs to, when it words its own
+            validation errors: their text is kept too (see :func:`_written_in`).
+    """
+    from baselith.core.orchestration.contract import ContractViolationError
+    from baselith.core.orchestration.idempotency import ToolCallInFlight
+    from baselith.core.orchestration.rate_limit import ToolRateLimitExceededError
+    from baselith.core.security.ssrf import SsrfError
+    from baselith.core.services.llm.errors import safe_error_text
+
+    refused = isinstance(
+        exc,
+        ContractViolationError
+        | SsrfError
+        | ToolCallInFlight
+        | ToolRateLimitExceededError,
+    ) or (
+        # An ``errno`` marks the operating system's own, which names a path.
+        isinstance(exc, PermissionError) and exc.errno is None
+    )
+    if refused or (within and _written_in(exc, within)):
+        return str(exc)
+    return safe_error_text(exc)
+
+
+def _written_in(exc: BaseException, package: str) -> bool:
+    """Whether ``package`` wrote the text of ``exc``.
+
+    It did when it defines the class, or raised one of Python's or this
+    framework's for a reason of its own. One raised *because of* another error
+    may quote it, one that only passed through was worded elsewhere, and an
+    ``errno`` marks the operating system's, which names a path.
+    """
+    inside = (package, f"{package}.")
+    module = type(exc).__module__
+    if module == inside[0] or module.startswith(inside[1]):
+        return True
+    chained = exc.__cause__ or (exc.__context__ and not exc.__suppress_context__)
+    trace = exc.__traceback__
+    ours = module == "builtins" or module.startswith("baselith.core.")
+    if not ours or chained or trace is None or getattr(exc, "errno", None) is not None:
+        return False
+    while trace.tb_next is not None:
+        trace = trace.tb_next
+    raised_in = str(trace.tb_frame.f_globals.get("__name__", ""))
+    return raised_in == inside[0] or raised_in.startswith(inside[1])
+
+
 def steers_run(exc: BaseException) -> bool:
     """Whether a handler must re-raise ``exc`` instead of reporting a failure.
 
-    An approval pause, a lost lease and an exhausted budget are decisions about
-    the run, not about the handler's work.
+    An approval pause, a lost lease, an administrator's stop and an exhausted
+    budget are decisions about the run, not about the handler's work.
     """
     return isinstance(
-        exc, ApprovalPendingError | CheckpointConflictError
+        exc, ApprovalPendingError | CheckpointConflictError | RunStoppedError
     ) or is_budget_error(exc)
 
 

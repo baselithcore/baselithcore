@@ -48,6 +48,7 @@ from .node_gate import (
     IDEMPOTENT_HTTP_METHODS,
     gate_http_call,
     http_category,
+    new_call_record,
 )
 
 if TYPE_CHECKING:
@@ -242,9 +243,11 @@ async def handle_http(
     elif config.get("body") is not None:
         request["content"] = str(render_value(config["body"], scope)).encode("utf-8")
 
-    # Approval of a call that writes, when the run carries a policy (opt-in:
-    # WORKFLOWS_AUTONOMY_LEVEL). Before anything leaves the process, and with
-    # what the call would send; a redaction a hook asked for is applied here.
+    # Hooks, rate limit and audit always; approval of a call that writes when the
+    # run carries a policy (opt-in: WORKFLOWS_AUTONOMY_LEVEL). Before anything
+    # leaves the process, and with what the call would send; a redaction a hook
+    # asked for is applied here.
+    record = new_call_record()
     url, headers, request = await gate_http_call(
         context,
         node,
@@ -253,18 +256,21 @@ async def handle_http(
         headers=headers,
         request=request,
         credential=credential.name if credential is not None else None,
+        record=record,
     )
 
-    policy = _policy()
-    pinned_url, host = await asyncio.to_thread(resolve_pinned_target, url, policy)
-    if credential is not None:
-        # After the egress screen, before anything is sent: the host compared
-        # is the one the connection is pinned to, parsed exactly as the screen
-        # parsed it (so ``https://api.crm.example@evil.test/`` is evil.test).
-        _check_destination(node, credential, url, host, policy.allow_internal)
-        headers.update(credential.headers)
+    async def _screened() -> tuple[str, str]:
+        policy = _policy()
+        pinned, host = await asyncio.to_thread(resolve_pinned_target, url, policy)
+        if credential is not None:
+            # After the egress screen, before anything is sent: the host compared
+            # is the one the connection is pinned to, parsed exactly as the screen
+            # parsed it (so ``https://api.crm.example@evil.test/`` is evil.test).
+            _check_destination(node, credential, url, host, policy.allow_internal)
+            headers.update(credential.headers)
+        return pinned, host
 
-    async def _send() -> dict[str, Any]:
+    async def _send(pinned_url: str, host: str) -> dict[str, Any]:
         client = executor._services.get("http_client")
         owns_client = client is None
         if client is None:
@@ -301,12 +307,18 @@ async def handle_http(
 
     # A write is made once per visit: replayed when the run is resumed, retried
     # only after an answer that says it failed.
-    answer: dict[str, Any] = await run_effect(
-        node,
-        context,
-        _send,
-        tool=HTTP_TOOL_NAME,
-        category=http_category(method),
-        idempotent=method in IDEMPOTENT_HTTP_METHODS,
-    )
-    return answer
+    idempotent = method in IDEMPOTENT_HTTP_METHODS
+
+    async def _call() -> dict[str, Any]:
+        pinned_url, host = await _screened()
+        sent: dict[str, Any] = await run_effect(
+            node,
+            context,
+            lambda: _send(pinned_url, host),
+            tool=HTTP_TOOL_NAME,
+            category=http_category(method),
+            idempotent=idempotent,
+        )
+        return sent
+
+    return await record.run(_call, idempotent=idempotent, post=True)

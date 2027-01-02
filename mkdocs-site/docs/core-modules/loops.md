@@ -96,8 +96,13 @@ log = LessonLog(max_lessons=10)
 log.record(attempt=1, evidence=pytest_output, fingerprint="a41c92f0b3d7")
 print(log.render())
 # Previous attempts failed. Do not repeat these approaches:
-# Attempt 1 failed [a41c92f0b3d7]: FAILED tests/test_orders.py::test_total - ...
+# <untrusted_tool_output tool="lessons">Attempt 1 failed [a41c92f0b3d7]: FAILED
+# tests/test_orders.py::test_total - ...</untrusted_tool_output>
 ```
+
+The lines quote what a command printed, so they are sealed as data. Put the block in a
+prompt as it is. `AttemptContext.last_evidence` is the raw output: seal it with
+`wrap_untrusted` before a model reads it.
 
 `EngineeredLoop` does this automatically and hands the rendered block to the
 actor via `AttemptContext.lessons`.
@@ -118,7 +123,10 @@ picks it up:
 | `budget_exceeded` | The attached `LoopBudget` hit a cap. |
 
 Ordinary failure never raises: losing is a documented outcome, and an
-`escalate` hook that itself fails is logged without masking the result.
+`escalate` hook that itself fails is logged without masking the result. What the actor
+raises to pause or end the whole run does leave the loop: a pending approval, a budget
+spent inside the attempt, a run another executor took over, an administrator's stop.
+Another attempt would only work past it. `budget_exceeded` is for the loop's own count.
 
 ```python
 loop = EngineeredLoop(act=act, verify=verify, escalate=page_oncall,

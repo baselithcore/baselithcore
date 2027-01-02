@@ -25,6 +25,7 @@ from baselith.core.services.llm.errors import (
     RETRYABLE_ERRORS,
     is_retryable,
     retry_after_from_exception,
+    safe_error_text,
 )
 from baselith.core.services.llm.exceptions import RateLimitError
 from baselith.core.services.llm.interfaces import LLMProviderProtocol
@@ -211,4 +212,4 @@ class ProviderCallMixin:
                 else "",
                 e,
             )
-            raise RateLimitError(str(e), retry_after=retry_after) from e
+            raise RateLimitError(safe_error_text(e), retry_after=retry_after) from e

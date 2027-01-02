@@ -71,6 +71,11 @@ def resolve_ledger(agent: Agent) -> ToolLedger | None:
         # opposite of what that setting promises.
         raise
     except Exception as exc:
+        from baselith.core.orchestration.run_policy import TOOL_LEDGER
+        from baselith.core.orchestration.run_policy_scope import fails_closed
+
+        if fails_closed(TOOL_LEDGER):
+            raise
         logger.warning(f"tool ledger unavailable, calls are not deduped: {exc}")
         return None
     return agent._tool_ledger
@@ -92,7 +97,7 @@ async def claim_prepared(
     stable ``run_id`` (without one there is nothing to deduplicate against: a
     fresh id per attempt is a different call by definition), and the tool is not
     ``read_only``. A ledger that cannot be reached is not a fourth one: the call
-    runs, unrecorded, exactly as in the ReAct loop.
+    runs, unrecorded, unless the run policy stops it, exactly as in the ReAct loop.
 
     Returns:
         ``(key, outcome)``. ``outcome`` is the ``(observation, ok)`` to return in

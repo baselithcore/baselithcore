@@ -105,8 +105,12 @@ def build_gate_context(agent: Any) -> dict[str, Any]:
     Only the primitives the agent actually holds are placed on it; each control
     at the chokepoint is a no-op when its key is absent, so an agent wired with
     nothing still passes through the shared plugin-capability, rate-limit,
-    pre-hook and audit steps.
+    pre-hook and audit steps. Inside an orchestrated request, the contract and
+    the hooks the agent does not carry are the request's: a nested agent is no
+    way around them.
     """
+    from baselith.core.orchestration.budget_context import with_request_controls
+
     context: dict[str, Any] = {"tenant_id": ambient_tenant()}
     if agent._contract_validator is not None:
         context["contract_validator"] = agent._contract_validator
@@ -126,6 +130,7 @@ def build_gate_context(agent: Any) -> dict[str, Any]:
     # same two values, so a call's pre and post events always agree.
     from baselith.core.orchestration.hook_identity import agent_id_of, run_id_of
 
+    with_request_controls(context)
     agent_id = agent_id_of(agent)
     if agent_id is not None:
         context["agent_id"] = agent_id
@@ -352,6 +357,7 @@ async def dispatch_post_hook(
             way :func:`build_gate_context` derives it when omitted, then the
             ambient hook scope.
     """
+    from baselith.core.orchestration.budget_context import with_request_controls
     from baselith.core.orchestration.hook_identity import (
         agent_id_of,
         principal_identity,
@@ -365,7 +371,11 @@ async def dispatch_post_hook(
         get_tool_hook_registry,
     )
 
-    hooks = getattr(agent, "_tool_hooks", None) or get_tool_hook_registry()
+    hooks = (
+        getattr(agent, "_tool_hooks", None)
+        or with_request_controls({}).get("tool_hooks")
+        or get_tool_hook_registry()
+    )
     # Explicit ids first, then the ambient hook scope: the same resolution
     # the chokepoint applies to the pre event.
     agent_id, run_id = resolve_hook_identity(

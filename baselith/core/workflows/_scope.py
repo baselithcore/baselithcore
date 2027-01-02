@@ -35,6 +35,7 @@ __all__ = [
     "RESERVED_NAMES",
     "TemplateError",
     "build_scope",
+    "placeholder_roots",
     "render_template",
     "render_value",
     "resolve_path",
@@ -145,6 +146,24 @@ def resolve_path(scope: Mapping[str, Any], path: str) -> Any:
             continue
         raise TemplateError(f"unresolved reference {path.strip()!r}")
     return current
+
+
+def placeholder_roots(text: str) -> list[tuple[str, str | None]]:
+    """The ``(name, key)`` each placeholder of ``text`` starts from.
+
+    ``{{ nodes.search[0] }}`` starts from ``("nodes", "search")`` and
+    ``{{ output | json }}`` from ``("output", None)``. A malformed reference
+    names nothing; rendering it is what fails.
+    """
+    roots: list[tuple[str, str | None]] = []
+    last = text.rfind("}}")
+    for match in _PLACEHOLDER.finditer(text[: last + 2] if last >= 0 else ""):
+        try:
+            keys = _parse_path(_split_unquoted(match.group(1), "|")[0])
+        except TemplateError:
+            continue
+        roots.append((str(keys[0]), str(keys[1]) if len(keys) > 1 else None))
+    return roots
 
 
 def _stringify(value: Any) -> str:
@@ -296,12 +315,19 @@ def _evaluate(expression: str, scope: Mapping[str, Any]) -> Any:
     return value
 
 
-def render_template(text: str, scope: Mapping[str, Any]) -> str:
+def render_template(
+    text: str,
+    scope: Mapping[str, Any],
+    *,
+    quote: Callable[[str, str], str] | None = None,
+) -> str:
     """Render every ``{{ ... }}`` placeholder in ``text`` as a string.
 
     Args:
         text: Template text.
         scope: Data the placeholders resolve against.
+        quote: Given a placeholder and its rendered text, returns what to put
+            in its place.
 
     Returns:
         The rendered text; structured values are JSON-encoded.
@@ -314,12 +340,12 @@ def render_template(text: str, scope: Mapping[str, Any]) -> str:
     # of the text for every "{{" there.
     last = text.rfind("}}")
     closed = 0 if last < 0 else last + 2
-    rendered = (
-        _PLACEHOLDER.sub(
-            lambda m: _stringify(_evaluate(m.group(1), scope)), text[:closed]
-        )
-        + text[closed:]
-    )
+
+    def _fill(match: re.Match[str]) -> str:
+        filled = _stringify(_evaluate(match.group(1), scope))
+        return filled if quote is None else quote(match.group(0), filled)
+
+    rendered = _PLACEHOLDER.sub(_fill, text[:closed]) + text[closed:]
     if len(rendered) > MAX_RENDERED_CHARS:
         raise TemplateError(f"rendered text exceeds {MAX_RENDERED_CHARS} characters")
     return rendered

@@ -39,7 +39,7 @@ here, so ``baselith.core.reasoning.react`` remains the single public import path
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from baselith.core.loops.stall import StallGuard
 from baselith.core.observability.logging import get_logger
@@ -54,6 +54,9 @@ from baselith.core.reasoning.react_types import (
     ToolDefinition,
     TraceStep,
 )
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from baselith.core.reasoning.overflow_recovery import HistoryCuts
 
 logger = get_logger(__name__)
 
@@ -245,6 +248,13 @@ class ReActAgent(ToolExecutionMixin):
 
     async def _run_loop(self, query: str) -> ReActResult:
         """The loop behind :meth:`run`, under the run's hook identity."""
+        from baselith.core.reasoning.overflow_recovery import HistoryCuts
+
+        cuts = HistoryCuts()
+        return cuts.onto(await self._iterate(query, cuts))
+
+    async def _iterate(self, query: str, cuts: HistoryCuts) -> ReActResult:
+        """Run the loop; what had to be left out is counted on ``cuts``."""
         # Lazy import: react_native imports names from this module.
         from baselith.core.reasoning.react_native import (
             _last_observation,
@@ -253,7 +263,7 @@ class ReActAgent(ToolExecutionMixin):
         )
 
         if resolve_native_mode(self):
-            return await run_native_loop(self, query)
+            return await run_native_loop(self, query, cuts)
 
         trace: list[TraceStep] = []
         messages = self._build_initial_messages(query)
@@ -270,7 +280,7 @@ class ReActAgent(ToolExecutionMixin):
             messages += [{"role": "user", "content": t} for t in inbox.take()]
 
             try:
-                llm_output = await self._call_llm(messages)
+                llm_output = await self._call_llm(messages, cuts)
             except ReActLLMError as exc:
                 return ReActResult(
                     final_answer=str(exc),
@@ -412,7 +422,7 @@ class ReActAgent(ToolExecutionMixin):
             {"role": "user", "content": query},
         ]
 
-    async def _call_llm(self, messages: list) -> str:
+    async def _call_llm(self, messages: list, cuts: HistoryCuts) -> str:
         """Send the conversation to the LLM and return its raw output.
 
         Raises:
@@ -424,41 +434,15 @@ class ReActAgent(ToolExecutionMixin):
         if llm is None:
             raise ReActLLMError("llm_unavailable", LLM_UNAVAILABLE_ANSWER)
 
-        # Deterministic compaction bounds prompt growth on long runs.
-        from baselith.core.reasoning.history import compact_messages
+        from baselith.core.reasoning.react_text_turn import send_text_turn
 
-        messages = compact_messages(messages)
-        # Convert message list to a flat prompt string compatible with LLMService
-        prompt = self._messages_to_prompt(messages)
-        system_prompt = next(
-            (m["content"] for m in messages if m.get("role") == "system"), None
-        )
         try:
-            # The LLM service is reached through an untyped lazy accessor, so
-            # bind the result before returning it rather than handing `Any`
-            # straight back from a method that promises `str`.
-            response: str = await llm.generate_response(
-                prompt=prompt,
-                system_prompt=system_prompt,
-            )
-            return response
+            return await send_text_turn(llm, messages, cuts)
         except Exception as exc:
             if steers_run(exc):
                 raise  # an exhausted budget ends the run, it is not an outage
             logger.error("ReAct LLM call failed: %s", exc)
             raise ReActLLMError("llm_error", LLM_ERROR_ANSWER) from exc
-
-    @staticmethod
-    def _messages_to_prompt(messages: list) -> str:
-        """Flatten a messages list into a single prompt string."""
-        parts = []
-        for msg in messages:
-            role = msg.get("role", "user")
-            content = msg.get("content", "")
-            if role == "system":
-                continue  # passed separately as system_prompt
-            parts.append(f"{role.capitalize()}: {content}")
-        return "\n\n".join(parts)
 
     def _get_llm_service(self) -> Any:
         if self._llm_service is not None:

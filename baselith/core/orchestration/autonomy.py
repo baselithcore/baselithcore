@@ -77,6 +77,10 @@ class AutonomyPolicy:
             )
         return category in _APPROVAL_MATRIX[self.level]
 
+    def narrow(self, other: AutonomyPolicy) -> AutonomyPolicy:
+        """The stricter of the two: the lower level asks for more approvals."""
+        return self if self.level <= other.level else other
+
 
 #: Longest approval reason shown to a reviewer (characters).
 MAX_APPROVAL_REASON_CHARS: Final[int] = 500

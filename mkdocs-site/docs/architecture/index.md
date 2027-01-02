@@ -41,6 +41,16 @@ The agentic patterns implemented in the framework.
 
 </div>
 
+<div class="feature-card" markdown>
+
+### :material-check-all: Execution Loop Contract
+
+What every agent loop guarantees, and the exceptions.
+
+[:octicons-arrow-right-24: Read](execution-loop-contract.md)
+
+</div>
+
 </div>
 
 ---

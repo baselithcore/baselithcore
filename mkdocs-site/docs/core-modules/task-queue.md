@@ -806,6 +806,12 @@ the job was enqueued or stored in the dead-letter record. A job that exhausts it
 record, empty when it had none), and a replay enqueues it under that principal
 again; a record stored before this field replays as it did.
 
+The [run policy](orchestration.md#run-policy) travels beside it, as `meta["run_policy"]`, with the same
+protections: a caller's `meta` never replaces it, a replay keeps it, and a record that
+cannot be read or was changed locks the job, so that no tool runs. The worker holds the
+job to its own policy narrowed by the one the job carries, so a missing record gives
+the worker's own.
+
 ---
 
 ## Configuration

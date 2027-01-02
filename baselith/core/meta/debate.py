@@ -6,10 +6,11 @@ Identifies semantic agreements, highlights unresolved tensions, and
 calculates consensus levels to guide meta-cognitive synthesis.
 """
 
-import asyncio
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
 from baselith.core.observability.logging import get_logger
+from baselith.core.utils.fanout import Halt, run_fanout
 
 if TYPE_CHECKING:
     from baselith.core.services.llm import LLMService
@@ -23,6 +24,16 @@ from .types import (
 )
 
 logger = get_logger(__name__)
+
+
+def _note_failure(exc: Exception, failures: list[Exception] | None) -> None:
+    """Record a failed call, unless it pauses or ends the run: then re-raise."""
+    from baselith.core.orchestration.run_failure import steers_run
+
+    if steers_run(exc):
+        raise exc
+    if failures is not None:
+        failures.append(exc)
 
 
 class InternalDebate:
@@ -77,6 +88,10 @@ class InternalDebate:
 
         Returns:
             DebateResult with rounds, consensus, and key points
+
+        Raises:
+            Exception: The model answered nothing in a round (the last
+                failure), or something paused or ended the run.
         """
         if not perspectives:
             return DebateResult(
@@ -142,20 +157,29 @@ class InternalDebate:
         critics = [p for p in perspectives if p.role == DebateRole.CRITIC]
         advocates = [p for p in perspectives if p.role == DebateRole.ADVOCATE]
 
-        counters = await asyncio.gather(
-            *(
-                self._generate_counterargument(critic, advocate, query)
-                for critic in critics
-                for advocate in advocates
+        failures: list[Exception] = []
+
+        def counter(
+            critic: Perspective, advocate: Perspective
+        ) -> Callable[[Halt], Awaitable[str | None]]:
+            return lambda _halt: self._generate_counterargument(
+                critic, advocate, query, failures
             )
+
+        counters = await run_fanout(
+            [counter(critic, advocate) for critic in critics for advocate in advocates]
         )
         counterarguments.extend(c for c in counters if c)
 
         # Find agreements and disagreements
         if len(perspectives) >= 2:
             agreements, disagreements = await self._find_agreements_disagreements(
-                perspectives, query
+                perspectives, query, failures
             )
+
+        asked = len(counters) + (len(perspectives) >= 2)
+        if failures and len(failures) == asked:
+            raise failures[-1]  # nothing was debated: word overlap is no verdict
 
         return DebateRound(
             round_number=round_num,
@@ -170,6 +194,7 @@ class InternalDebate:
         critic: Perspective,
         target: Perspective,
         query: str,
+        failures: list[Exception] | None = None,
     ) -> str | None:
         """Generate counterargument from critic to target."""
         prompt = f"""As {critic.persona_name}, critically respond to:
@@ -187,6 +212,7 @@ Provide a concise counterargument (1-2 sentences) challenging the main claim."""
                 )
             except Exception as e:
                 logger.error(f"Error generating counterargument: {e}")
+                _note_failure(e, failures)
                 return None
 
         # Mock for testing
@@ -196,6 +222,7 @@ Provide a concise counterargument (1-2 sentences) challenging the main claim."""
         self,
         perspectives: list[Perspective],
         query: str,
+        failures: list[Exception] | None = None,
     ) -> tuple:
         """Analyze perspectives for agreements and disagreements.
 
@@ -207,6 +234,7 @@ Provide a concise counterargument (1-2 sentences) challenging the main claim."""
                 return await self._analyze_agreement_llm(perspectives, query)
             except Exception as e:
                 logger.warning(f"LLM agreement analysis failed, using fallback: {e}")
+                _note_failure(e, failures)
 
         return self._analyze_agreement_heuristic(perspectives)
 

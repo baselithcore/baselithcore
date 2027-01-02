@@ -16,11 +16,17 @@ import pytest
 from baselith.core.config.workflows import WorkflowsConfig
 from baselith.core.orchestration.autonomy import AutonomyLevel, AutonomyPolicy
 from baselith.core.orchestration.checkpoint import InMemoryCheckpointStore
+from baselith.core.orchestration.contract import (
+    AgentContract,
+    Capabilities,
+    ContractValidator,
+)
 from baselith.core.orchestration.hooks import (
     RedactArgs,
     ToolHookEvent,
     ToolHookRegistry,
 )
+from baselith.core.orchestration.limits import LoopBudget, LoopLimits
 from baselith.core.workflows import nodes_http
 from baselith.core.workflows.builder import NodeType, WorkflowNode
 from baselith.core.workflows.catalog import WorkflowCatalog
@@ -205,3 +211,45 @@ class TestPolicyResolution:
         assert (
             node_category(WorkflowNode(id="s", type=NodeType.START, label="s")) is None
         )
+
+
+class TestWithoutAnAutonomyLevel:
+    """With approval off, hooks still decide and nothing else is asked of a node."""
+
+    async def test_a_hook_refuses_the_call(
+        self, world: _World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _configure(monkeypatch, "")
+        registry = ToolHookRegistry()
+
+        async def refuse(event: ToolHookEvent) -> None:
+            raise PermissionError("policy says no")
+
+        registry.register("pre", "workflow_http", refuse)
+        result = await world.executor().execute(
+            _chain(_http("POST")), gate_context={"tool_hooks": registry}
+        )
+        assert result.status is ExecutionStatus.FAILED
+        assert "policy says no" in (result.error or "")
+        assert world.requests == []
+
+    async def test_policy_contract_and_budget_stay_opt_in(
+        self, world: _World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _configure(monkeypatch, "")
+        contract = AgentContract(
+            name="reader",
+            version="1.0.0",
+            identity="reads",
+            capabilities=Capabilities(allowed_tools=["read"]),
+        )
+        gate = {
+            "autonomy_policy": AutonomyPolicy(level=AutonomyLevel.SUPERVISED),
+            "contract_validator": ContractValidator(contract),
+            "loop_budget": LoopBudget(LoopLimits(max_tool_calls=0)),
+        }
+        result = await world.executor().execute(
+            _chain(_http("POST")), gate_context=gate
+        )
+        assert result.status is ExecutionStatus.COMPLETED, result.error
+        assert len(world.requests) == 1

@@ -297,6 +297,11 @@ Every action runs through `invoke_action(connector, action, params)`:
 - It records an audit event: `TOOL_INVOKE`, resource `connector:<name>`, the
   current user and tenant, and the outcome. Parameters are never logged,
   because they may carry personal data.
+- Called as a tool, through one of the bridges below, its outcome is on the tool
+  call's own event and not on a second one. The resource is then `<name>.<action>`,
+  the name tool contracts, hooks and this event already use for it; `connector`,
+  `connector_action` and `error` are in its `details`. To find every action of a
+  connector, match `resource = connector:<name>` **or** `details.connector = <name>`.
 
 Two bridges adapt that path:
 
@@ -319,6 +324,10 @@ equal to the string `"destructive"` everywhere), so a standalone typed `Agent`
 [Agent › Safe defaults](agent.md#safe-defaults-for-a-standalone-run)) — still
 runs it. Write `category="destructive"` on the `ActionSpec` to have such an
 agent refuse the action without an approval policy.
+
+An action may also name the scope a caller acting by delegation must hold,
+`required_scope="tickets:write"`: see
+[Tools that need a scope](orchestration.md#tool-required-scope).
 
 ## DORA register
 

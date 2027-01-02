@@ -11,6 +11,7 @@ Current services:
   fan-out of run events over Redis pub/sub, so any replica can serve any
   run's SSE feed, plus a log of recent progress (24 h,
   ``BASELITH_RUN_EVENTS_LOG_TTL_SECONDS``) a reconnecting feed catches up from.
+  It also carries cancels and stops to the process that executes a run.
 * **Prompt sync** (``BASELITH_PROMPT_SYNC=postgres``) — durable prompt
   catalog: write-through Postgres backend + per-replica refresh loop, so
   runtime label promotion reaches every replica.
@@ -49,22 +50,15 @@ _BOOT_REPORT_BUDGET = 30.0
 
 async def _start_run_events_bridge(app: Any) -> None:
     """Start the cross-replica run-events bridge when it is configured."""
-    if os.environ.get("BASELITH_RUN_EVENTS_BRIDGE", "").strip().lower() != "redis":
+    # Asked here too: a deployment without the bridge must not load its module.
+    if not os.environ.get("BASELITH_RUN_EVENTS_BRIDGE", "").strip():
         return
     try:
-        from baselith.core.config.orchestration import get_orchestration_config
-        from baselith.core.orchestration.run_event_log import configured_log_ttl
         from baselith.core.orchestration.run_events_bridge import (
-            RedisRunEventsBridge,
+            start_configured_bridge,
         )
 
-        # The feeds read a run's checkpoint first: without a store nobody
-        # could read the log.
-        checkpointed = get_orchestration_config().checkpoint_enabled
-        app.state.run_events_bridge = RedisRunEventsBridge(
-            log_ttl_seconds=configured_log_ttl() if checkpointed else 0
-        )
-        await app.state.run_events_bridge.start()
+        app.state.run_events_bridge = await start_configured_bridge()
     except Exception as exc:
         logger.warning("run_events_bridge_start_failed: %s", exc)
 

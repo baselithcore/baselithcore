@@ -7,17 +7,20 @@ therefore per plugin and driven by activation: the runtime hooks call
 :func:`register_plugin_mcp_tools` as each plugin comes up (at startup or via
 hot reload) and :func:`unregister_plugin_mcp_tools` when it is disabled.
 
-Each handler is wrapped so a call that races a disable is refused instead of
-running against a plugin that has already shut down.
+Each handler is wrapped so that it runs on behalf of its plugin, whose declared
+permissions then apply to it, and so that a call that races a disable is refused
+instead of running against a plugin that has already shut down.
 """
 
 from __future__ import annotations
 
 import functools
+import inspect
 from collections.abc import Callable, Coroutine
 from typing import TYPE_CHECKING, Any
 
 from baselith.core.observability.logging import get_logger
+from baselith.core.orchestration._categories import UNDECLARED_DESTRUCTIVE
 
 if TYPE_CHECKING:
     from baselith.core.mcp.server import MCPServer
@@ -31,17 +34,55 @@ class PluginToolUnavailableError(RuntimeError):
     """Raised when a plugin tool is called after its plugin was disabled."""
 
 
-def _guarded(plugin: Any, tool_name: str, handler: ToolHandler) -> ToolHandler:
-    @functools.wraps(handler)
-    async def _call(**arguments: Any) -> Any:
+def bind_plugin_tool(
+    plugin: Any, tool_name: str, handler: Callable[..., Any]
+) -> Callable[..., Any]:
+    """``handler``, run on behalf of ``plugin`` and only while it is active.
+
+    Whoever calls the tool (an MCP client, a workflow node) is not the plugin, so
+    without the binding a secret or a host the plugin never declared was checked
+    against nobody.
+
+    Args:
+        plugin: The plugin that offers the tool.
+        tool_name: The tool, for the refusal.
+        handler: Its handler; a coroutine function stays one.
+
+    Returns:
+        The handler to register. Raises :class:`PluginToolUnavailableError` once
+        the plugin is disabled.
+    """
+    from baselith.core.context import bound_to_plugin
+    from baselith.core.orchestration.governed_call import current_tool_call
+
+    plugin_name = plugin.metadata.name
+    bound = bound_to_plugin(handler, plugin_name)
+
+    def _enter() -> None:
         if not plugin.is_initialized():
             raise PluginToolUnavailableError(
                 f"Tool {tool_name!r} is unavailable: plugin "
-                f"{plugin.metadata.name!r} is not active"
+                f"{plugin_name!r} is not active"
             )
-        return await handler(**arguments)
+        record = current_tool_call()
+        if record is not None:
+            record.note(plugin=plugin_name)
 
-    return _call
+    if inspect.iscoroutinefunction(handler):
+
+        @functools.wraps(handler)
+        async def _async(*args: Any, **kwargs: Any) -> Any:
+            _enter()
+            return await bound(*args, **kwargs)
+
+        return _async
+
+    @functools.wraps(handler)
+    def _sync(*args: Any, **kwargs: Any) -> Any:
+        _enter()
+        return bound(*args, **kwargs)
+
+    return _sync
 
 
 def register_plugin_mcp_tools(server: MCPServer, plugin: Any) -> list[str]:
@@ -82,9 +123,10 @@ def register_plugin_mcp_tools(server: MCPServer, plugin: Any) -> list[str]:
                 name=name,
                 description=tool_def.get("description") or "",
                 input_schema=tool_def.get("input_schema") or {},
-                handler=_guarded(plugin, name, handler),
+                handler=bind_plugin_tool(plugin, name, handler),
                 # Undeclared tools are gated as destructive (fail-safe).
-                category=tool_def.get("category", "destructive"),
+                category=tool_def.get("category", UNDECLARED_DESTRUCTIVE),
+                required_scope=tool_def.get("required_scope"),
             )
         except Exception as exc:
             logger.error(
@@ -107,6 +149,7 @@ def unregister_plugin_mcp_tools(server: MCPServer, names: list[str]) -> None:
 
 __all__ = [
     "PluginToolUnavailableError",
+    "bind_plugin_tool",
     "register_plugin_mcp_tools",
     "unregister_plugin_mcp_tools",
 ]

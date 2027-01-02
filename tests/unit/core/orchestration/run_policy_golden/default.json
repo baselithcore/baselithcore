@@ -1,0 +1,26 @@
+{
+  "policy": {
+    "name": "default",
+    "limits": {
+      "max_iterations": null,
+      "max_tool_calls": null,
+      "budget_usd": null,
+      "max_tokens": null,
+      "max_seconds": null
+    },
+    "autonomy": null,
+    "allowed_tools": null,
+    "denied_tools": [],
+    "declared_tools_only": false,
+    "plugin_permissions_enforced": false,
+    "fail_closed": [],
+    "strict": false
+  },
+  "run_defaults": {
+    "max_iterations": 25,
+    "max_tool_calls": 50,
+    "budget_usd": 0.5,
+    "max_tokens": 400000,
+    "max_seconds": 600.0
+  }
+}

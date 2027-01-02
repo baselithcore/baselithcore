@@ -42,9 +42,11 @@ class AttemptContext:
     Attributes:
         goal: The termination condition, verbatim.
         attempt: 1-based attempt number.
-        lessons: Rendered feed-forward lessons ("" on the first attempt).
-        last_evidence: Verifier output of the previous attempt ("" on the
-            first attempt).
+        lessons: Feed-forward lessons, sealed as data ("" on the first
+            attempt).
+        last_evidence: Raw verifier output of the previous attempt ("" on
+            the first attempt). Text from outside: an actor that puts it in a
+            prompt seals it first (``tool_output.wrap_untrusted``).
         last_fingerprint: Failure fingerprint of the previous attempt.
     """
 
@@ -162,6 +164,11 @@ class EngineeredLoop:
         Returns:
             The terminal :class:`LoopOutcome`. Never raises on ordinary
             failure — losing is a documented outcome, not an exception.
+
+        Raises:
+            Exception: What the actor or the verifier raised to pause or end
+                the run: a pending approval, a lost lease, an administrator's
+                stop, a spent budget. Another attempt would work past it.
         """
         from baselith.core.orchestration.limits import BudgetExceededError
 
@@ -193,6 +200,10 @@ class EngineeredLoop:
             try:
                 await self._act(context)
             except Exception as exc:  # a failed attempt is data, not a crash
+                from baselith.core.orchestration.run_failure import steers_run
+
+                if steers_run(exc):
+                    raise
                 logger.warning("Loop attempt %d raised: %s", attempt, exc)
                 last_evidence = f"Error: actor raised {type(exc).__name__}: {exc}"
             else:

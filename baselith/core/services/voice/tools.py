@@ -24,6 +24,13 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 
+def _reason(exc: Exception) -> str:
+    """What the client reads: a validation message in full, a provider's error by its kind."""
+    from baselith.core.orchestration.run_failure import failure_text
+
+    return failure_text(exc, within="baselith.core.services.voice")
+
+
 def register_voice_tools(server: MCPServer) -> None:
     """
     Register voice tools with an MCP server.
@@ -101,7 +108,7 @@ def register_voice_tools(server: MCPServer) -> None:
             }
         except Exception as e:
             logger.error("voice_tool_error", tool="tts", error=str(e))
-            return {"status": "error", "error": str(e)}
+            return {"status": "error", "error": _reason(e)}
 
     @server.tool(
         name="speech_to_text",
@@ -154,7 +161,7 @@ def register_voice_tools(server: MCPServer) -> None:
             }
         except Exception as e:
             logger.error("voice_tool_error", tool="stt", error=str(e))
-            return {"status": "error", "error": str(e)}
+            return {"status": "error", "error": _reason(e)}
 
     @server.tool(
         name="list_voices",

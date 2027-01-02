@@ -134,4 +134,4 @@ async def test_a_sync_tool_that_raises_fails_the_node() -> None:
     result = await WorkflowExecutor(tools={"blk": blocking}).execute(_workflow(), "x")
 
     assert result.status is ExecutionStatus.FAILED
-    assert "bad input" in (result.error or "")
+    assert result.error == "ValueError"

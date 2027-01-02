@@ -26,7 +26,8 @@ class CorrectionResult:
         original: The raw response before any corrections.
         corrected: The final output after the correction loop.
         corrections_made: Number of successful repair iterations performed.
-        is_valid: Whether the final response passed internal validation.
+        is_valid: ``False`` when the review could not be carried out: the
+            model failed, so nobody checked ``corrected``.
     """
 
     original: str
@@ -121,6 +122,11 @@ Corrected response:"""
 
         Returns:
             CorrectionResult with original and corrected response
+
+        Raises:
+            Exception: What pauses or ends the run (a spent budget, an
+                administrator's stop); any other failure of the model is
+                reported as ``is_valid=False``.
         """
         if not self.llm_service:
             return CorrectionResult(
@@ -132,6 +138,7 @@ Corrected response:"""
 
         current = response
         corrections = 0
+        reviewed = True
 
         for _ in range(self.max_corrections):
             prompt = self.CORRECTION_PROMPT.format(response=current)
@@ -151,12 +158,17 @@ Corrected response:"""
                     break
 
             except Exception as e:
+                from baselith.core.orchestration.run_failure import steers_run
+
+                if steers_run(e):
+                    raise
                 logger.warning(f"Self-correction failed: {e}")
+                reviewed = False
                 break
 
         return CorrectionResult(
             original=response,
             corrected=current,
             corrections_made=corrections,
-            is_valid=True,
+            is_valid=reviewed,
         )

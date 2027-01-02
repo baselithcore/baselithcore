@@ -307,7 +307,7 @@ class TestHuggingFaceProviderGenerateStream:
         provider = _local(monkeypatch, generate)
         pieces = []
 
-        with pytest.raises(LLMProviderError, match="out of memory"):
+        with pytest.raises(LLMProviderError, match="RuntimeError"):
             async with asyncio.timeout(5):
                 async for text, _ in provider.generate_stream("why?", "m"):
                     pieces.append(text)

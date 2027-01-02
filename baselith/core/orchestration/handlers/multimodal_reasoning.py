@@ -20,6 +20,7 @@ from baselith.core.orchestration.run_failure import (
     ERROR_CODE_KEY,
     INVALID_REQUEST,
     failure_code,
+    failure_text,
     steers_run,
 )
 from baselith.core.reasoning.tot.engine import TreeOfThoughtsAsync
@@ -153,7 +154,7 @@ class MultiModalReasoningHandler(BaseFlowHandler):
             if steers_run(e):
                 raise
             logger.error(f"Error in MultiModalReasoningHandler: {e}", exc_info=True)
-            return self._error_response(str(e), failure_code(e))
+            return self._error_response(failure_text(e), failure_code(e))
 
     async def _extract_images(self, context: dict[str, Any]) -> list[ImageContent]:
         """

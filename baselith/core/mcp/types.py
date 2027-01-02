@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
+from baselith.core.orchestration._categories import UNDECLARED_DESTRUCTIVE
+
 
 class MCPMessageType(str, Enum):
     """MCP JSON-RPC message types."""
@@ -34,7 +36,7 @@ class MCPTool:
     description: str
     input_schema: dict[str, Any]
     handler: Callable[..., Coroutine[Any, Any, Any]] | None = None
-    category: str = "destructive"
+    category: str = UNDECLARED_DESTRUCTIVE
     # Optional JSON Schema for the tool's structured result (2025-06-18). When
     # set, tools/call returns `structuredContent` validated against it.
     output_schema: dict[str, Any] | None = None
@@ -43,6 +45,8 @@ class MCPTool:
     # Return a durable task handle instead of blocking, when the client opted
     # into the tasks extension (io.modelcontextprotocol/tasks).
     long_running: bool = False
+    # The scope a caller acting by delegation needs to run the tool.
+    required_scope: str | None = None
     # Compiled JSON Schema validators, built once at registration so the
     # tools/call hot path skips re-parsing the schemas per invocation.
     validator: Any = field(default=None, compare=False, repr=False)

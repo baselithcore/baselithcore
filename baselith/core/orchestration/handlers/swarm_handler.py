@@ -59,6 +59,7 @@ from baselith.core.orchestration.handlers.swarm_execution import (
 from baselith.core.orchestration.run_failure import (
     ERROR_CODE_KEY,
     failure_code,
+    failure_text,
     steers_run,
 )
 from baselith.core.swarm.colony import Colony
@@ -243,7 +244,10 @@ class SwarmHandler(SubtaskExecutionMixin, ColonyScopeMixin, BaseFlowHandler):
             if steers_run(e):
                 raise  # a pause, a lost lease or a spent budget: the mixin's call
             logger.error(f"Error in SwarmHandler: {e}", exc_info=True)
-            return {**self._error_response(str(e)), ERROR_CODE_KEY: failure_code(e)}
+            return {
+                **self._error_response(failure_text(e)),
+                ERROR_CODE_KEY: failure_code(e),
+            }
         finally:
             for agent_id in dynamic_agent_ids:
                 self._colony.unregister_agent(agent_id)

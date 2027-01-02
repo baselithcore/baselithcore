@@ -851,9 +851,12 @@ an index seek. A single `SELECT MIN(seq), MAX(seq)` returns the same two numbers
 but SQLite answers it by scanning the table: measured on 300,000 rows in an
 in-memory SQLite, the read went from 5.5 ms to 0.005 ms per group commit.
 
-The tool path has three members of `AuditEventType`. `TOOL_INVOKE`
-(`tool.invoke`) and `TOOL_BLOCKED` (`tool.blocked`) are written by the
-orchestration enforcement chokepoint, one per gated tool call.
+The tool path has four members of `AuditEventType`. `TOOL_INVOKE`
+(`tool.invoke`) and `TOOL_BLOCKED` (`tool.blocked`) record a tool call, one per
+call, when it ends: `details` carry `outcome`, `duration_ms` and `run_id`.
+`TOOL_START` (`tool.start`) is written before a call that can have an effect, and
+shares its `details.call_id` (see
+[Audit Trail](audit-trail.md#tool-invocations-toolinvoke-toolblocked)).
 `TOOL_HOOK_GRANT` (`tool.hook_grant`) is written by the tool-hook registry the
 first time it resolves whether a plugin's hooks may read argument and result
 views, and each time that answer changes: `resource` is the plugin, `action`
@@ -865,7 +868,9 @@ and no tenant and hands it to `AuditLogger.log_event`, which does not fill
 in the request-bound identity the way `log` does. A run has two:
 `RUN_CANCEL` (`run.cancel`) and `RUN_MESSAGE` (`run.message`), one per request to
 stop it or to [tell it something](orchestration.md#a-message-from-the-user), refused
-ones included; the message's id and length are recorded, its text is not. The full list of events
+ones included; the message's id and length are recorded, its text is not.
+`RUN_STOP` (`run.stop`) records each change to
+[what must not run](orchestration.md#stopping-everything-a-tenant-or-an-agent). The full list of events
 and their sources is in
 [Audit Trail › What gets recorded](audit-trail.md#what-gets-recorded).
 

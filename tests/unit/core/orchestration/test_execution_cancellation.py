@@ -92,10 +92,11 @@ async def test_ordinary_errors_still_return_a_structured_result() -> None:
     orchestrator = _Orchestrator(_Handler(ValueError("boom")), store)
     result = await orchestrator.process("do it", {}, "qa", run_id="run-z")
     assert result["error"] is True
-    assert "boom" in result["response"]
+    assert (result["error_code"], result["run_id"]) == ("run_failed", "run-z")
+    assert result["response"] == "Error processing request: ValueError"
     checkpoint = await store.load("run-z")
     assert checkpoint.status == STATUS_FAILED
-    assert "boom" in (checkpoint.error or "")
+    assert checkpoint.error == "run_failed: ValueError"
 
 
 async def test_a_second_cancellation_does_not_lose_the_record() -> None:

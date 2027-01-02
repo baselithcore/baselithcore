@@ -206,7 +206,10 @@ structured output (`structured.py`).
   (`baselith.core.context.get_current_user_id()`), the same gate and booking also
   apply to that identity's [budget](#identity-usd-cost-budgets): tenant
   **and** identity budgets both enforce.
-- Both helpers **fail open on infrastructure errors**: a quota-store outage
+- Both helpers **fail open on infrastructure errors** by default (with
+  `ORCHESTRATOR_TENANT_BUDGET_ON_ERROR=closed`, which the `enterprise-secure`
+  [profile](orchestration.md#run-policy) sets, the check before a call raises
+  `CostBudgetUnavailableError` and the call is not made): a quota-store outage
   degrades to unmetered service with a warning, never to an outage of its
   own. The budget rejection itself (`CostBudgetExceededError`) always
   propagates. On the generation path the LLM span records

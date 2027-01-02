@@ -90,15 +90,21 @@ class LessonLog:
     def render(self) -> str:
         """Render the retained lessons as feed-forward context.
 
+        A lesson quotes what a command printed, so the lines are sealed as
+        data: text planted in a test log must not read as an instruction.
+
         Returns:
             One line per lesson (most recent ``max_lessons``), empty string
             when nothing has been recorded yet.
         """
+        from baselith.core.orchestration.tool_output import wrap_untrusted
+
         kept = self._lessons[-self.max_lessons :]
         if not kept:
             return ""
         header = "Previous attempts failed. Do not repeat these approaches:"
-        return "\n".join([header, *(lesson.render() for lesson in kept)])
+        lines = "\n".join(lesson.render() for lesson in kept)
+        return f"{header}\n{wrap_untrusted(lines, source='lessons')}"
 
     def clear(self) -> None:
         """Drop every recorded lesson."""

@@ -37,8 +37,12 @@ from baselith.core.services.llm._telemetry import (
     report_tokens_to_middleware,
 )
 from baselith.core.services.llm.cost_control import estimate_tokens_async
-from baselith.core.services.llm.errors import LLMRefusalError
-from baselith.core.services.llm.exceptions import BudgetExceededError, LLMProviderError
+from baselith.core.services.llm.errors import LLMRefusalError, safe_error_text
+from baselith.core.services.llm.exceptions import (
+    BudgetExceededError,
+    LLMProviderError,
+    describe_exception,
+)
 from baselith.core.services.llm.fallback_runtime import maybe_run_with_fallback
 from baselith.core.services.llm.model_capabilities import configured_max_tokens
 from baselith.core.services.llm.rate_limit import acquire_llm_call_slot
@@ -453,9 +457,10 @@ async def generate_response(
             span.set_attribute("gen_ai.baselith.error", str(e))
             raise
         except Exception as e:
-            span.set_attribute("gen_ai.baselith.error", str(e))
-            logger.error(f"Error generating response: {e}")
-            raise LLMProviderError(f"Generation failed: {e}") from e
+            detail = safe_error_text(e)
+            span.set_attribute("gen_ai.baselith.error", detail)
+            logger.error(f"Error generating response: {describe_exception(e)}")
+            raise LLMProviderError(f"Generation failed: {detail}") from e
 
 
 __all__ = ["generate_response"]

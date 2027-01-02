@@ -96,7 +96,7 @@ async def initialize_plugin(plugin: Plugin, config: dict[str, Any]) -> None:
     deadline = asyncio.timeout(limit)
     cause: BaseException | None = None
     try:
-        with plugin_init_scope():
+        with plugin_init_scope(plugin.metadata.name):
             async with deadline:
                 await plugin.initialize(config)
     except asyncio.CancelledError as exc:

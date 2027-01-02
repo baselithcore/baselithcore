@@ -21,7 +21,7 @@ from baselith.core.security.bounded_body import (
 
 from ..models import ScrapedPage
 from ..utils import get_pinned_url_for_host
-from .base import BaseFetcher, FetchError
+from .base import BaseFetcher, FetchError, reason_of
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -208,7 +208,7 @@ class HttpxFetcher(BaseFetcher):
         except httpx.ConnectError as e:
             raise FetchError(
                 url=url,
-                message=f"Connection failed: {e}",
+                message=f"Connection failed: {reason_of(e)}",
                 cause=e,
             ) from e
 
@@ -223,7 +223,7 @@ class HttpxFetcher(BaseFetcher):
         except Exception as e:
             raise FetchError(
                 url=url,
-                message=str(e),
+                message=reason_of(e),
                 cause=e,
             ) from e
 

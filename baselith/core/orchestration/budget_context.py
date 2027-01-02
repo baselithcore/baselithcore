@@ -27,10 +27,13 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from types import MappingProxyType
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.limits import LoopBudget, LoopLimits
+
+if TYPE_CHECKING:
+    from baselith.core.orchestration.run_policy import RunPolicy
 
 logger = get_logger(__name__)
 
@@ -100,7 +103,8 @@ def standalone_budget(
     * otherwise, with ``limits``, a fresh budget is created and bound as the
       ambient one for the duration of the block, so every LLM call inside it
       is charged through :func:`charge_llm_cost`;
-    * ``limits=None`` binds nothing — the explicit opt-out.
+    * ``limits=None`` binds nothing — the explicit opt-out — unless the run
+      policy sets ceilings, which then hold.
 
     With ``enforce_own=True`` (a caller's *explicit* caps, e.g.
     ``Agent(loop_limits=LoopLimits(budget_usd=0.05))``) and an ambient budget
@@ -127,6 +131,12 @@ def standalone_budget(
         finally:
             _active_budget.reset(child_token)
         return
+    if ambient is None and limits is None:
+        from baselith.core.orchestration.run_policy_scope import effective_run_policy
+
+        # Opting out of the default caps is not opting out of the policy's.
+        policy = effective_run_policy()
+        limits = policy.limits if policy.caps_loop else None
     if ambient is not None or limits is None:
         yield ambient
         return
@@ -173,9 +183,14 @@ class RequestGate:
 
     @property
     def autonomy_policy(self) -> Any | None:
-        """The :class:`~baselith.core.orchestration.autonomy.AutonomyPolicy` in force."""
+        """The :class:`~baselith.core.orchestration.autonomy.AutonomyPolicy` in force.
+
+        Under the run policy's level, when that has one.
+        """
+        from baselith.core.orchestration.run_policy_scope import narrow_autonomy
+
         policy = self._context.get("autonomy_policy")
-        return policy if policy is not None else self._policy
+        return narrow_autonomy(policy if policy is not None else self._policy)
 
     @property
     def human_intervention(self) -> Any | None:
@@ -191,6 +206,24 @@ class RequestGate:
     def contract_validator(self) -> Any | None:
         """The request's tool contract, which an agent built inside it inherits."""
         return self._context.get("contract_validator")
+
+    @property
+    def tool_hooks(self) -> Any | None:
+        """The request's own hook registry, when it has one."""
+        return self._context.get("tool_hooks")
+
+    @property
+    def run_policy(self) -> RunPolicy:
+        """The policy in force: the run's, and the plugin's at work."""
+        from baselith.core.orchestration.run_policy_scope import effective_run_policy
+
+        return effective_run_policy()
+
+    @property
+    def run_id(self) -> str | None:
+        """The run the request belongs to: its own id, else the checkpoint's."""
+        run_id = self._context.get("run_id") or getattr(self.checkpoint, "run_id", None)
+        return run_id if isinstance(run_id, str) and run_id else None
 
 
 _request_gate: ContextVar[RequestGate | None] = ContextVar(
@@ -232,6 +265,45 @@ def deactivate_request_gate(token: Token) -> None:
 def get_request_gate() -> RequestGate | None:
     """The ambient request gate, or ``None`` outside an orchestrated request."""
     return _request_gate.get()
+
+
+def with_request_controls(
+    context: dict[str, Any], *, approvals: bool = False
+) -> dict[str, Any]:
+    """Add to a gate context what the enclosing request imposes on it.
+
+    The one place a runtime running inside a request (an agent, a parallel
+    executor, a workflow, a browser task) reads the request's controls. Each used
+    to read its own subset, and a tool the request forbade ran through the
+    runtime that had forgotten to ask.
+
+    Only what the runtime does not carry itself is filled: one built with its own
+    contract or hook registry answers to that one.
+
+    Args:
+        context: The runtime's own gate context; updated in place.
+        approvals: Also take the autonomy policy, the approval channel and the
+            checkpoint. Off for a runtime that has a policy of its own, whose
+            approvals must not move to the request's channel.
+
+    Returns:
+        ``context``.
+    """
+    gate = get_request_gate()
+    if gate is None:
+        return context
+    inherited = {
+        "contract_validator": gate.contract_validator,
+        "tool_hooks": gate.tool_hooks,
+    }
+    if approvals:
+        inherited["autonomy_policy"] = gate.autonomy_policy
+        inherited["human_intervention"] = gate.human_intervention
+        inherited["checkpoint"] = gate.checkpoint
+    for key, value in inherited.items():
+        if value is not None and context.get(key) is None:
+            context[key] = value
+    return context
 
 
 def charge_llm_cost(

@@ -8,7 +8,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from baselith.core.mcp.completion import CompletionHandlerMixin
-from baselith.core.mcp.errors import MCPProtocolError
+from baselith.core.mcp.errors import MCPProtocolError, internal_error_text
 from baselith.core.mcp.modern import (
     MODERN_PROTOCOL_VERSION,
     REMOVED_IN_MODERN,
@@ -196,7 +196,7 @@ class MessageHandlerMixin(
             return self._error_response(msg_id, code, str(e), data=e.data)
         except Exception as e:
             logger.exception(f"MCP handler error: method={method}, error={e}")
-            return self._error_response(msg_id, -32603, str(e))
+            return self._error_response(msg_id, -32603, internal_error_text(e))
         finally:
             if meta_token is not None:
                 request_meta.reset(meta_token)

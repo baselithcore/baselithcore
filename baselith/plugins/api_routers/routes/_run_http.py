@@ -332,7 +332,7 @@ async def cancel_over_http(
     except RunExecutingElsewhereError as exc:
         raise _conflict(
             "run_executing_elsewhere",
-            f"Run '{run_id}' is executing on another replica{unreachable_hint}.",
+            f"Run '{run_id}' is executing in another process{unreachable_hint}.",
         ) from exc
     except CheckpointConflictError as exc:
         raise _conflict(

@@ -50,6 +50,7 @@ from baselith.core.services.llm.errors import (
     is_context_overflow,
     map_provider_exception,
     retry_after_from_exception,
+    safe_error_text,
 )
 from baselith.core.services.llm.exceptions import LLMProviderError, describe_exception
 from baselith.core.services.llm.providers._gemini_client import gemini_http_options
@@ -186,7 +187,7 @@ def map_gemini_exception(exc: BaseException, *, action: str = "") -> LLMProvider
     if isinstance(exc, LLMProviderError):
         return exc
     names = frozenset(cls.__name__ for cls in type(exc).__mro__)
-    message = f"{f'Gemini {action}'.strip()} error: {describe_exception(exc)}"
+    message = f"{f'Gemini {action}'.strip()} error: {safe_error_text(exc)}"
     code = getattr(exc, "code", None)
     if "APIError" in names and isinstance(code, int) and not isinstance(code, bool):
         if code == 429:

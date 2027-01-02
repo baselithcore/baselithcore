@@ -6,12 +6,49 @@ the intent router that picks the handler for a request.
 
 from __future__ import annotations
 
-from typing import Literal
+import logging
+from types import MappingProxyType
+from typing import Final, Literal, Self
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings
 
 from baselith.core.config.overrides import overridable
+
+logger = logging.getLogger(__name__)
+
+RunProfile = Literal["default", "enterprise-secure", "long-running"]
+OnError = Literal["open", "closed"]
+AutonomyName = Literal["supervised", "semi_autonomous", "fully_autonomous"]
+
+#: What a profile changes. A number the operator sets wins over the profile's.
+_PROFILE_NUMBERS: Final = MappingProxyType(
+    {
+        "long-running": MappingProxyType(
+            {
+                "loop_max_iterations": 200,
+                "loop_max_tool_calls": 500,
+                "loop_budget_usd": 10.0,
+                "loop_max_tokens": 4_000_000,
+                "loop_max_seconds": 14_400.0,
+            }
+        )
+    }
+)
+#: Protections a profile sets, each at its strictest: a setting beside it that
+#: says otherwise is looser.
+_PROFILE_PROTECTIONS: Final = MappingProxyType(
+    {
+        "enterprise-secure": MappingProxyType(
+            {
+                "autonomy_level": "supervised",
+                "tool_ledger_on_error": "closed",
+                "moderation_on_error": "closed",
+                "tenant_budget_on_error": "closed",
+            }
+        )
+    }
+)
 
 
 class RouterConfig(BaseSettings):
@@ -46,11 +83,71 @@ class OrchestrationConfig(BaseSettings):
         default=0.6, description="Minimum confidence for LLM classification"
     )
 
+    # == Run policy: one profile, and what may be set beside it ==
+    run_profile: RunProfile = Field(
+        default="default",
+        description="The policy every run starts under: 'default' (the caps below "
+        "are defaults a caller may exceed), 'enterprise-secure' (they are "
+        "ceilings; supervised; a tool without a category is refused; plugin "
+        "permissions are enforced; a ledger, moderation or tenant budget that "
+        "cannot answer stops the work) or 'long-running' (higher caps, which are "
+        "ceilings). An unknown name stops the start.",
+    )
+    run_policy_strict: bool = Field(
+        default=False,
+        description="Refuse a policy value wider than the one above it (tenant, "
+        "plugin, agent) instead of ignoring it with a warning.",
+    )
+    autonomy_level: AutonomyName = Field(
+        default="supervised",
+        description="Autonomy level of a chat request, and of any orchestrator "
+        "built without a policy of its own. 'supervised' asks for approval of "
+        "every tool that is not read-only; 'semi_autonomous' of the destructive, "
+        "external and self-modifying ones; 'fully_autonomous' of none. Under "
+        "'enterprise-secure' it is always 'supervised'.",
+    )
+    tool_ledger_on_error: OnError = Field(
+        default="open",
+        description="When the tool ledger cannot be reached: 'open' makes the call "
+        "unrecorded, 'closed' does not make a call that has effects (a tool "
+        "declared idempotent still runs).",
+    )
+    moderation_on_error: OnError = Field(
+        default="open",
+        description="When configured content moderation, or the input taxonomy, "
+        "cannot answer: 'open' serves the request unchecked, 'closed' refuses it "
+        "with the code provider_unavailable.",
+    )
+    tenant_budget_on_error: OnError = Field(
+        default="open",
+        description="When the tenant's spend cannot be read: 'open' makes the "
+        "model call, 'closed' refuses it with the code provider_unavailable.",
+    )
+
     # == Agent-loop runtime caps (defaults for ``LoopLimits``) ==
     # These are the production-safe ceilings every request inherits. Both can
     # be disabled with 0 for a deployment that really wants an unbounded loop,
     # and either can still be overridden per request by constructing
     # ``LoopLimits`` explicitly.
+    loop_max_iterations: int = Field(
+        default=25,
+        ge=1,
+        description="Iterations of one orchestrated request. Profile "
+        "'long-running' sets 200.",
+    )
+    loop_max_tool_calls: int = Field(
+        default=50,
+        ge=0,
+        description="Tool calls of one orchestrated request. Profile "
+        "'long-running' sets 500.",
+    )
+    loop_budget_usd: float = Field(
+        default=0.50,
+        ge=0,
+        allow_inf_nan=False,
+        description="Dollars one orchestrated request may spend on model calls. "
+        "Profile 'long-running' sets 10.",
+    )
     loop_max_tokens: int = Field(
         default=400_000,
         ge=0,
@@ -313,6 +410,31 @@ class OrchestrationConfig(BaseSettings):
         "category) waits for the calls before it and holds back the ones after "
         "it. Off, every call of a turn overlaps.",
     )
+
+    @model_validator(mode="after")
+    def _apply_profile(self) -> Self:
+        """Fill in what the profile sets and the operator did not.
+
+        Written past ``model_fields_set``, so what the operator chose can still
+        be told from what the profile did.
+        """
+        given = self.model_fields_set
+        for name, value in _PROFILE_NUMBERS.get(self.run_profile, {}).items():
+            if name not in given:
+                self.__dict__[name] = value
+        for name, strictest in _PROFILE_PROTECTIONS.get(self.run_profile, {}).items():
+            asked = getattr(self, name)
+            if name in given and asked != strictest:
+                message = (
+                    f"ORCHESTRATOR_{name.upper()}={asked} is looser than the "
+                    f"{self.run_profile} profile ({strictest})"
+                )
+                if self.run_policy_strict:
+                    raise ValueError(message)
+                logger.warning(f"{message}: ignored")
+            self.__dict__[name] = strictest
+        return self
+
     # == LLM-summarised history compaction (native agent loop) ==
     compaction_summarize: bool = Field(
         default=False,

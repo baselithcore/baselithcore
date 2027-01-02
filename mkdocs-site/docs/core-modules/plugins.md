@@ -622,6 +622,11 @@ catalog entity name stays the registry name either way.
 legacy one, so an old manifest keeps resolving its class while the schema stays
 `extra="forbid"` for everything else.
 
+`runtime:` lowers what a run may do while the plugin is at work (loop caps, autonomy
+level, tools). `from_model()` carries it as `.runtime`. It can only narrow the
+deployment's [run policy](orchestration.md#run-policy). See
+[Packaging › runtime](../plugins/packaging.md#runtime).
+
 #### Vendor extensions: the `x-` namespace
 
 A fail-closed schema has exactly as many legal keys as the core understands, so

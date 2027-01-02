@@ -10,10 +10,12 @@ left alone.
 from __future__ import annotations
 
 from collections.abc import Iterator
+from contextlib import nullcontext
 
 import pytest
 
 from baselith.core.context import reset_plugin_context, set_plugin_context
+from baselith.core.plugins import permission_runtime
 from baselith.core.plugins.access import (
     SecretNotPermittedError,
     ToolNotPermittedError,
@@ -23,6 +25,7 @@ from baselith.core.plugins.access import (
 )
 from baselith.core.plugins.permission_runtime import set_permissions_resolver
 from baselith.core.plugins.permissions import parse_permissions
+from baselith.core.security import secrets, ssrf
 from baselith.core.security.secrets import get_secret
 
 
@@ -121,14 +124,26 @@ class TestToolAccess:
         with _AsPlugin("other"):
             check_tool_permitted("search")  # unknown plugin: not migrated
 
-    def test_a_broken_resolver_does_not_break_the_tool_path(self, monkeypatch):
-        monkeypatch.setenv("BASELITH_PLUGIN_PERMISSIONS", "enforce")
+    @pytest.mark.parametrize(
+        ("mode", "refused"), [("enforce", True), ("warn", False), ("off", False)]
+    )
+    def test_a_declaration_that_cannot_be_read_is_not_an_absent_one(
+        self, monkeypatch, mode, refused
+    ):
+        monkeypatch.setenv("BASELITH_PLUGIN_PERMISSIONS", mode)
 
         def boom(name):
             raise RuntimeError("registry is down")
 
         set_permissions_resolver(boom)
-        with _AsPlugin():
+        expected = pytest.raises(ToolNotPermittedError) if refused else nullcontext()
+        with _AsPlugin(), expected:
+            check_tool_permitted("search")
+
+    def test_a_mistyped_mode_enforces(self, monkeypatch):
+        monkeypatch.setenv("BASELITH_PLUGIN_PERMISSIONS", "enfroce")
+        _declare(tools=["other"])
+        with _AsPlugin(), pytest.raises(ToolNotPermittedError):
             check_tool_permitted("search")
 
 
@@ -254,5 +269,18 @@ class TestGuardInstallation:
 
         install_plugin_guards(_Registry())
         uninstall_plugin_guards()
+        assert permission_runtime._RESOLVER is None
+        assert ssrf._EGRESS_GUARD is None
+        assert secrets._SECRET_GUARD is None
+
+    @pytest.mark.parametrize("mode", ["enforce", "warn", "off"])
+    def test_without_a_resolver_only_enforce_refuses(self, monkeypatch, mode):
+        """Nobody can say what the plugin declared: where that matters, refuse."""
+        monkeypatch.setenv("BASELITH_PLUGIN_PERMISSIONS", mode)
         with _AsPlugin():
-            check_tool_permitted("anything")
+            if mode == "enforce":
+                with pytest.raises(ToolNotPermittedError):
+                    check_tool_permitted("anything")
+            else:
+                check_tool_permitted("anything")
+        check_tool_permitted("anything")  # core traffic is never gated

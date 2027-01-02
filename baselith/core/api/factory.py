@@ -401,12 +401,12 @@ def create_app() -> FastAPI:
     if get_mcp_config().mcp_http_transport_enabled:
         from baselith.core.mcp.http_transport import create_mcp_http_router
         from baselith.core.mcp.tools import create_mcp_server_with_tools
-        from baselith.core.orchestration.autonomy import AutonomyPolicy
 
-        # Fail-closed autonomy gate: HTTP carries no human-approval channel,
-        # so side-effecting tool categories are rejected at the default
-        # (SUPERVISED) level instead of executing unsupervised.
-        mcp_server = create_mcp_server_with_tools(autonomy_policy=AutonomyPolicy())
+        # Fail-closed autonomy gate: HTTP carries no human-approval channel, so
+        # side-effecting tool categories are rejected at the default level
+        # (supervised) instead of executing unsupervised. MCP_AUTONOMY_LEVEL
+        # decides the level here as it does over stdio.
+        mcp_server = create_mcp_server_with_tools()
         # Plugins activate later, in the lifespan: the runtime hooks find the
         # server here and register each plugin's tools as it comes up.
         app.state.mcp_server = mcp_server

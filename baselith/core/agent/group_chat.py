@@ -166,6 +166,10 @@ Write your reasoning FIRST, then answer with JSON in this exact key order:
                     return participant
             logger.warning("group_chat_manager_unknown_speaker name=%s", name)
         except Exception as exc:
+            from baselith.core.orchestration.run_failure import steers_run
+
+            if steers_run(exc):
+                raise  # a spent budget is not a manager that cannot choose
             logger.warning("group_chat_manager_failed error=%s", exc)
         return await self._fallback.select(participants, topic, transcript)
 

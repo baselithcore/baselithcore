@@ -14,6 +14,7 @@ from collections.abc import Callable, Coroutine
 from typing import Any, get_type_hints
 
 from baselith.core.observability.logging import get_logger
+from baselith.core.orchestration._categories import UNDECLARED_DESTRUCTIVE
 
 from .types import MCPPrompt, MCPResource, MCPResourceTemplate, MCPTool
 
@@ -72,10 +73,11 @@ class RegistrationMixin:
         description: str,
         input_schema: dict[str, Any],
         handler: Callable[..., Coroutine[Any, Any, Any]],
-        category: str = "destructive",
+        category: str = UNDECLARED_DESTRUCTIVE,
         output_schema: dict[str, Any] | None = None,
         icons: list[dict[str, Any]] | None = None,
         long_running: bool = False,
+        required_scope: str | None = None,
     ) -> None:
         """
         Register a tool with the MCP server.
@@ -95,7 +97,15 @@ class RegistrationMixin:
             long_running: Return a durable task handle instead of blocking, for
                 clients that declared the ``io.modelcontextprotocol/tasks``
                 extension. Clients that did not still get the plain result.
+            required_scope: The scope a caller acting by delegation needs.
+
+        Raises:
+            ValueError: A tool of that name is registered already. Replacing it
+                would answer its callers with another tool, under another
+                category; withdraw it first (:meth:`unregister_tool`).
         """
+        if name in self._tools:
+            raise ValueError(f"an MCP tool named {name!r} is already registered")
         # `x-mcp-header` constraints are enforced here, not at call time: a
         # tool advertised with an invalid annotation would be excluded by every
         # conforming client, so failing at registration is the honest moment.
@@ -113,6 +123,7 @@ class RegistrationMixin:
             output_schema=output_schema,
             icons=icons,
             long_running=long_running,
+            required_scope=required_scope,
             validator=self._compile_schema(input_schema),
             output_validator=self._compile_schema(output_schema),
         )
@@ -139,8 +150,9 @@ class RegistrationMixin:
         name: str | None = None,
         description: str = "",
         input_schema: dict[str, Any] | None = None,
-        category: str = "destructive",
+        category: str = UNDECLARED_DESTRUCTIVE,
         output_schema: dict[str, Any] | None = None,
+        required_scope: str | None = None,
     ) -> Callable[
         [Callable[..., Coroutine[Any, Any, Any]]],
         Callable[..., Coroutine[Any, Any, Any]],
@@ -170,6 +182,7 @@ class RegistrationMixin:
                 func,
                 category=category,
                 output_schema=output_schema,
+                required_scope=required_scope,
             )
             return func
 

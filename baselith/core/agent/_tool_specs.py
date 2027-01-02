@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 
 from baselith.core.agent._strict_tools import strict_tool_parameters
 from baselith.core.orchestration.tool_output import UNTRUSTED_OUTPUT_SYSTEM_RULE
-from baselith.core.reasoning.react_native import infer_tool_parameters
+from baselith.core.reasoning.tool_parameters import infer_tool_parameters
 from baselith.core.services.llm.tool_calling import LLMToolSpec
 
 if TYPE_CHECKING:  # pragma: no cover - typing only

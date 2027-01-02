@@ -5,8 +5,7 @@ observation": the enforcement chokepoint, argument validation, the idempotency
 ledger, the timeout and retry policy, and the consecutive-failure circuit
 breaker. The pieces that surround the call itself live in
 :mod:`baselith.core.reasoning.react_tool_gate`, and the checkpoint/ledger wrapper that
-decides between executing and replaying in :mod:`baselith.core.reasoning.react_ledger`
-(module size cap).
+decides between executing and replaying in :mod:`baselith.core.reasoning.react_ledger`.
 
 Mixed into :class:`baselith.core.reasoning.react.ReActAgent`; not useful standalone.
 """
@@ -16,7 +15,6 @@ from __future__ import annotations
 import asyncio
 import inspect
 import time
-from collections.abc import Awaitable, Callable
 from functools import partial
 from typing import Any
 
@@ -24,6 +22,11 @@ from baselith.core.observability.logging import get_logger
 from baselith.core.orchestration.durable_fanout import (
     concurrent_steps_allowed,
     run_durable_fanout,
+)
+from baselith.core.orchestration.governed_call import (
+    NOT_MADE,
+    ToolCallRecord,
+    note_outcome,
 )
 from baselith.core.orchestration.tool_effects import (
     OUTCOME_UNKNOWN_NOTE,
@@ -36,6 +39,7 @@ from baselith.core.reasoning.react_failure import (
     control_flow_errors,
     failure_observation,
     lost_answer,
+    unknown_tool_message,
 )
 from baselith.core.reasoning.react_ledger import ToolLedgerMixin, observation_is_error
 from baselith.core.reasoning.react_tool_gate import (
@@ -59,31 +63,6 @@ logger = get_logger(__name__)
 #: Models emit a handful per turn; the bound is there so a pathological fan-out
 #: cannot open an unbounded number of sockets or thread-pool slots at once.
 MAX_PARALLEL_TOOL_CALLS = 8
-
-
-def _unknown_tool_message(name: str, tools: dict[str, ToolDefinition]) -> str:
-    """Runtime narration for a tool the model invented.
-
-    ``name`` is whatever the model wrote, so it is tool-adjacent content being
-    interpolated into a string that lands outside the untrusted envelope; its
-    markers are neutralised. The registered names are the operator's own and
-    need no scrubbing.
-    """
-    return (
-        f"Error: unknown tool '{escape_untrusted_markers(name)}'. "
-        f"Available tools: {list(tools)}"
-    )
-
-
-async def _run_unit(
-    run: Callable[[ToolDefinition, dict[str, Any], dict[str, Any]], Awaitable[str]],
-    tool: ToolDefinition,
-    kwargs: dict[str, Any],
-    run_kwargs: dict[str, Any],
-    _halt: Halt,
-) -> str:
-    """Adapt one call of a plain overlapped turn to a fan-out unit."""
-    return await run(tool, kwargs, run_kwargs)
 
 
 class ToolExecutionMixin(ToolLedgerMixin):
@@ -151,9 +130,18 @@ class ToolExecutionMixin(ToolLedgerMixin):
         Only the approved invocations overlap, bounded so a wide fan-out cannot
         swamp the tool backends.
         """
-        if not calls:
-            return []
+        # One audit record per call, written when it ends (see ``governed_call``).
+        records = [ToolCallRecord() for _ in calls]
+        try:
+            return await self._run_turn(calls, records) if calls else []
+        finally:
+            for record in records:
+                record.abandon(NOT_MADE)
 
+    async def _run_turn(
+        self, calls: list[tuple[str, dict[str, Any]]], records: list[ToolCallRecord]
+    ) -> list[str]:
+        """Gate the turn's calls in order, then run the approved ones."""
         observations: list[str | None] = [None] * len(calls)
         # (index, tool, model kwargs, kwargs to run with): the model's kwargs
         # key the ledger and the checkpoint, the run kwargs reach the tool.
@@ -162,7 +150,7 @@ class ToolExecutionMixin(ToolLedgerMixin):
         for index, (name, arguments) in enumerate(calls):
             tool = self._tools.get(name)
             if tool is None:
-                observations[index] = _unknown_tool_message(name, self._tools)
+                observations[index] = unknown_tool_message(name, self._tools)
                 continue
             kwargs = dict(arguments)
             # Reject malformed arguments before the gate: a call the model got
@@ -173,7 +161,9 @@ class ToolExecutionMixin(ToolLedgerMixin):
                 continue
             # Propagates ApprovalPendingError / BudgetExceededError, which must
             # abort the turn before any later tool in it executes.
-            gated = await self._enforce_tool_gates(tool, args=kwargs)
+            gated = await self._enforce_tool_gates(
+                tool, args=kwargs, record=records[index]
+            )
             if isinstance(gated, str):
                 observations[index] = gated
                 continue
@@ -204,41 +194,43 @@ class ToolExecutionMixin(ToolLedgerMixin):
                     overlapped = await run_durable_fanout(
                         self._checkpoint,
                         [
-                            partial(self._invoke_durable_unit, *call[1:], drawn_, gate)
+                            partial(
+                                self._invoke_unit,
+                                *call[1:],
+                                drawn_,
+                                gate,
+                                records[call[0]],
+                            )
                             for call, drawn_ in group
                         ],
                     )
                     for (call, _), observation in zip(group, overlapped, strict=True):
                         observations[call[0]] = observation
             elif self._checkpoint is not None:
-                # Durable mode runs the turn sequentially by default: the
-                # checkpoint's replay cursor must assign the same key to the
-                # same call on every pass, and concurrent per-step saves would
-                # interleave version bumps in the store. Correctness of resume
-                # beats intra-turn latency here.
+                # Durable mode runs the turn sequentially by default: concurrent
+                # per-step saves would interleave version bumps in the store.
                 for index, tool, kwargs, run_kwargs in runnable:
                     observations[index] = await self._invoke_tool(
-                        tool, (), kwargs, run_kwargs=run_kwargs
+                        tool,
+                        (),
+                        kwargs,
+                        run_kwargs=run_kwargs,
+                        record=records[index],
                     )
             else:
                 gate = asyncio.Semaphore(MAX_PARALLEL_TOOL_CALLS)
-
-                async def _run(
-                    tool: ToolDefinition,
-                    kwargs: dict[str, Any],
-                    run_kwargs: dict[str, Any],
-                ) -> str:
-                    async with gate:
-                        return await self._invoke_tool(
-                            tool, (), kwargs, run_kwargs=run_kwargs
-                        )
-
                 # A hard failure of one call cancels the others and waits for them.
                 for calls_ in overlap_groups(runnable, lambda call: call[1]):
                     results = await run_fanout(
                         [
-                            partial(_run_unit, _run, tool, kw, run_kw)
-                            for _, tool, kw, run_kw in calls_
+                            partial(
+                                self._invoke_unit,
+                                *call[1:],
+                                None,
+                                gate,
+                                records[call[0]],
+                            )
+                            for call in calls_
                         ]
                     )
                     for (index, *_), observation in zip(calls_, results, strict=True):
@@ -246,18 +238,25 @@ class ToolExecutionMixin(ToolLedgerMixin):
 
         return [o if o is not None else "" for o in observations]
 
-    async def _invoke_durable_unit(
+    async def _invoke_unit(
         self,
         tool: ToolDefinition,
         kwargs: dict[str, Any],
         run_kwargs: dict[str, Any],
         occurrence: int | None,
         gate: asyncio.Semaphore,
+        record: ToolCallRecord,
         _halt: Halt,
     ) -> str:
-        """One call of an overlapped durable turn (``_halt`` is unused)."""
+        """One call of an overlapped turn (``_halt`` is unused)."""
         return await self._invoke_tool(
-            tool, (), kwargs, run_kwargs=run_kwargs, occurrence=occurrence, gate=gate
+            tool,
+            (),
+            kwargs,
+            run_kwargs=run_kwargs,
+            occurrence=occurrence,
+            gate=gate,
+            record=record,
         )
 
     def _effective_tool_timeout(self) -> float | None:
@@ -292,21 +291,22 @@ class ToolExecutionMixin(ToolLedgerMixin):
             return None
 
     async def _enforce_tool_gates(
-        self, tool: ToolDefinition, args: Any | None = None
+        self,
+        tool: ToolDefinition,
+        args: Any | None = None,
+        record: ToolCallRecord | None = None,
     ) -> str | ArgumentRewrite | None:
         """Push one invocation through the single enforcement chokepoint.
 
-        Delegates to :func:`baselith.core.orchestration.enforcement.enforce_tool_invocation`
-        rather than re-checking contract / autonomy / budget by hand. That is
-        the whole point: every control the chokepoint gains — plugin capability
-        checks, the tool rate limit, veto-capable pre-hooks, the audit trail —
-        now applies to the ReAct loop too, instead of only to orchestrated
-        handlers.
+        Delegates to the chokepoint (:func:`~baselith.core.orchestration.governed_call.gate_call`)
+        rather than re-checking contract / autonomy / budget by hand, so every
+        control it gains applies to the ReAct loop too.
 
         Args:
             tool: The tool about to run.
             args: Its arguments, hashed (never stored raw) into the audit
                 record and the pre-hook event.
+            record: Holds the audit record until the call ends.
 
         Returns:
             An error-observation string when the call is denied — the loop
@@ -319,16 +319,18 @@ class ToolExecutionMixin(ToolLedgerMixin):
             BudgetExceededError: A per-request cap was hit (fail-closed).
         """
         from baselith.core.orchestration.autonomy import ApprovalPendingError
-        from baselith.core.orchestration.enforcement import enforce_tool_invocation
+        from baselith.core.orchestration.governed_call import gate_call
         from baselith.core.orchestration.limits import BudgetExceededError
 
         try:
-            rewritten = await enforce_tool_invocation(
+            rewritten = await gate_call(
                 build_gate_context(self),
                 tool.name,
                 tool.normalized_category(),
                 args=args,
                 accepts_rewrite=True,
+                record=record,
+                required_scope=tool.required_scope,
             )
         except (ApprovalPendingError, BudgetExceededError):
             # Fail-closed by design: the run pauses durably, or aborts.
@@ -341,8 +343,7 @@ class ToolExecutionMixin(ToolLedgerMixin):
         """Track the consecutive-failure streak; return an escalation message
         when the configured cap is crossed, else None.
 
-        Body in :func:`baselith.core.reasoning.react_tool_gate.note_tool_outcome`
-        (extracted for the module size cap).
+        Body in :func:`baselith.core.reasoning.react_tool_gate.note_tool_outcome`.
         """
         return note_tool_outcome(self, observation)
 
@@ -367,30 +368,33 @@ class ToolExecutionMixin(ToolLedgerMixin):
         """
         tool = self._tools.get(name)
         if tool is None:
-            return _unknown_tool_message(name, self._tools)
+            return unknown_tool_message(name, self._tools)
 
         if validate_schema:
             invalid = invalid_arguments_message(tool, kwargs)
             if invalid is not None:
                 return invalid
 
-        gated = await self._enforce_tool_gates(tool, args=kwargs or list(args))
+        record = ToolCallRecord()
+        gated = await self._enforce_tool_gates(
+            tool, args=kwargs or list(args), record=record
+        )
         if isinstance(gated, str):
             return gated
-        if isinstance(gated, ArgumentRewrite):
-            # The gate saw ``kwargs`` when there were any, else the positional
-            # list, and hands back the same shape redacted.
-            if kwargs and isinstance(gated.args, dict):
-                return await self._invoke_tool(
-                    tool, args, kwargs, run_kwargs=gated.args
-                )
-            if not kwargs and isinstance(gated.args, list):
-                return await self._invoke_tool(
-                    tool, args, kwargs, run_args=tuple(gated.args)
-                )
-            # Never fall back to the unredacted arguments.
-            return shape_denial(tool.name)
-        return await self._invoke_tool(tool, args, kwargs)
+        invoke = partial(self._invoke_tool, tool, args, kwargs, record=record)
+        try:
+            if isinstance(gated, ArgumentRewrite):
+                # The gate saw ``kwargs`` when there were any, else the positional
+                # list, and hands back the same shape redacted.
+                if kwargs and isinstance(gated.args, dict):
+                    return await invoke(run_kwargs=gated.args)
+                if not kwargs and isinstance(gated.args, list):
+                    return await invoke(run_args=tuple(gated.args))
+                # Never fall back to the unredacted arguments.
+                return shape_denial(tool.name)
+            return await invoke()
+        finally:
+            record.abandon(NOT_MADE)
 
     async def _invoke_tool_uncheckpointed(
         self, tool: ToolDefinition, args: tuple[Any, ...], kwargs: dict[str, Any]
@@ -405,10 +409,9 @@ class ToolExecutionMixin(ToolLedgerMixin):
         calls in order and then overlap only the invocations.
         """
         name = tool.name
-        # This method's error strings are runtime narration and therefore live
-        # OUTSIDE the untrusted envelope. ``safe_name`` is what keeps that
-        # trusted region trusted; what the tool said about its own failure is
-        # bounded, scanned and sealed by ``_failure_observation``.
+        # These error strings live OUTSIDE the untrusted envelope: ``safe_name``
+        # keeps that region trusted, and what the tool said is sealed by
+        # ``failure_observation``.
         safe_name = escape_untrusted_markers(name)
         started = time.perf_counter()
         retries = self._tool_retries if tool.may_repeat else 0
@@ -426,6 +429,7 @@ class ToolExecutionMixin(ToolLedgerMixin):
         async def _finish(
             observation: str, ok: bool, effect: EffectState, raw: Any = None
         ) -> str:
+            note_outcome(ok, effect, raw)
             await dispatch_post_hook(
                 self,
                 tool,

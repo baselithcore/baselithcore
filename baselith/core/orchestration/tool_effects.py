@@ -35,6 +35,7 @@ from baselith.core.orchestration.call_keys import derive_call_key
 from baselith.core.orchestration.idempotency import (
     ToolCallInFlight,
     ToolLedger,
+    ToolLedgerUnavailable,
     ToolOutcome,
     ToolOutcomeUnknown,
     claim_call,
@@ -190,8 +191,9 @@ class EffectClaim:
     Attributes:
         key: The ledger key to settle once the call ends; ``None`` when nothing
             records it (no ledger, or one that could not be reached).
-        held: Set when the call must **not** run: its recorded outcome, or the
-            unresolved state of an earlier attempt.
+        held: Set when the call must **not** run: its recorded outcome, the
+            unresolved state of an earlier attempt, or ``unavailable`` when the
+            ledger could not be asked and the run policy refuses that.
     """
 
     key: str | None = None
@@ -233,10 +235,12 @@ async def claim_effect(
     if ledger is None:
         return EffectClaim()
     key = derive_call_key(run_id, tool, args, occurrence, tenant_id=tenant_id)
+    claimed = False
     try:
         held = await claim_call(
             ledger, key, run_id=run_id, tool=tool, legacy_key=legacy_key
         )
+        claimed = held is None
         if held is None and block_repeats and occurrence and not idempotent:
             held = await _unresolved_twin(
                 ledger, run_id, tool, args, occurrence, tenant_id
@@ -249,12 +253,32 @@ async def claim_effect(
             # Whoever held it is gone, or is still at work and will write its own
             # outcome over this. Either way it is a question for a person.
             await _mark_unknown(ledger, key, "interrupted before its outcome was known")
-    except Exception as exc:  # ledger trouble must not block the call
+    except Exception as exc:
         logger.warning(f"tool_ledger_begin_failed tool={tool} error={exc!r}")
-        return EffectClaim()
+        if idempotent or not _stops_without_ledger():
+            return EffectClaim()  # ledger trouble does not block the call
+        if claimed:
+            # Ours, and not used: free it if the ledger can, or the retry this
+            # refusal asks for would find a call in flight.
+            await settle_effect(ledger, key, "failed", "refused", tool=tool)
+        return EffectClaim(key=key, held=ToolOutcome(status="unavailable"))
     if held is not None and idempotent and not held.is_replayable:
         return EffectClaim(key=key)
     return EffectClaim(key=key, held=held)
+
+
+def _stops_without_ledger() -> bool:
+    """Whether the run policy refuses a call nobody can record; says so if it does."""
+    from baselith.core.orchestration.governed_call import current_tool_call
+    from baselith.core.orchestration.run_policy import TOOL_LEDGER
+    from baselith.core.orchestration.run_policy_scope import fails_closed
+
+    if not fails_closed(TOOL_LEDGER):
+        return False
+    record = current_tool_call()
+    if record is not None:
+        record.note("refused", ledger="unavailable")
+    return True
 
 
 async def _unresolved_twin(
@@ -283,6 +307,8 @@ def refusal_for(tool: str, held: ToolOutcome, key: str = "") -> ToolCallInFlight
     """The reason a held, unresolved call is not run, as an exception."""
     if held.status == "unknown":
         return ToolOutcomeUnknown(tool, key)
+    if held.status == "unavailable":
+        return ToolLedgerUnavailable(tool, key)
     return ToolCallInFlight(tool, key)
 
 

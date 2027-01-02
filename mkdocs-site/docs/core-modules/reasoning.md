@@ -94,6 +94,9 @@ result = await self_corrector.correct(response)
 print(result.corrected)
 ```
 
+`result.is_valid` is `False` when the model failed during the review: the text is the best
+one so far, and nobody checked it. A spent budget is raised.
+
 !!! tip "Pattern Combination"
     You can combine patterns:
     ```python
@@ -457,8 +460,8 @@ whole loop, a fresh run id (32 hex characters, one per `run` call, the same on
 the `pre` and `post` event of every call in it) and, when the agent carries a
 non-empty string `name` attribute (the class does not define one) and nothing
 else names the agent, that name as the agent id. A checkpoint's `run_id` and a
-host scope always win, and nothing is generated for them. The generated id is
-for hook events only: it never reaches a ledger, a checkpoint, an audit record
+host scope always win, and nothing is generated for them. The generated id names
+the run in hook events and audit records: it never reaches a ledger, a checkpoint
 or an approval request, and `ReActResult` does not carry it. See
 [Orchestration › Runs nobody named](orchestration.md#generated-run-identity).
 
@@ -583,12 +586,15 @@ Both loop variants bound their resource use on long runs:
   conversation whose `tool_use` has no answering `tool_result`, so
   `compact_message_history()` shortens the *contents* of older blocks
   (`TextBlock.text`, `ToolResultBlock.content`) rather than removing anything.
-  Four things are left alone: a message the user sent
+  Four things are left alone: what the user wrote, in any turn, including
   [while the run was working](orchestration.md#a-message-from-the-user) (the text
-  loop's pass spares it as well), a `ToolUseBlock` (it carries the correlation id
+  loop's pass spares such a message as well), a `ToolUseBlock` (it carries the correlation id
   its result is paired by), any message holding a `ThinkingBlock` (so
   compaction starts after it and the oldest thinking blocks survive), and index
-  `0` — the task itself, which the model would otherwise be left guessing at.
+  `0` — the task itself, which the model would otherwise be left guessing at. An
+  excerpt that ends inside an untrusted-output envelope closes it again
+  (`cut_enveloped` in `baselith/core/orchestration/tool_output.py`), so the turns after
+  it do not read as tool output.
 - **Compaction strips later thinking blocks** — a thinking block's signature
   covers every message before it, so rewriting an older turn invalidates every
   thinking block after it, and current models reject such a request. When a
@@ -637,10 +643,12 @@ Both loop variants bound their resource use on long runs:
   The text-parsed loop does not summarise.
 - **Recovery when the provider says it is too long** — the budget above is an estimate,
   and `BASELITH_REACT_HISTORY_MAX_TOKENS` may be larger than the model's window. When the
-  provider refuses the request with `LLMContextOverflowError`, the native loop shortens
-  the conversation and sends it again, at most three times
-  (`baselith/core/reasoning/overflow_recovery.py`). It never sends the same conversation
-  twice: when nothing more can be saved the error is raised. Details:
+  provider refuses the request with `LLMContextOverflowError`, both loops shorten
+  the conversation and send it again, at most three times
+  (`baselith/core/reasoning/overflow_recovery.py`; no tool runs again). They never send the
+  same conversation twice: when nothing more can be saved the run ends with
+  `error="llm_error"`. `ReActResult.history_shortened` counts the times and
+  `ReActResult.user_text_cut` says whether something the user wrote was left out. Details:
   [Agent › A conversation too long for the model](agent.md#a-conversation-too-long-for-the-model).
 - **Budget-aware tool timeout** — inside an orchestrated request the
   effective per-tool timeout is `min(tool_timeout, LoopBudget remaining
@@ -867,13 +875,18 @@ without starting from zero. The granularity is **one LLM call**:
 
 `[EXECUTE]…[/EXECUTE]` in a thought runs model-written code in the sandbox, so
 each run passes through the enforcement chokepoint
-(`enforce_tool_invocation(..., "execute_code", "mutating", args={"code": …})`):
+(`governed_call(..., "execute_code", "mutating", ..., args={"code": …})`):
 contract, tool pre-hooks, autonomy approval, budget and audit apply as for any
 other tool, in the chokepoint's order. When a pre-hook had personal data masked
 in the arguments, the sandbox runs the masked `code`, never the original. The
 hook event takes its `agent_id` and `run_id` from the enforcement context (then
 from the ambient [`hook_run_scope`](orchestration.md#hook-run-scope), when one
-is bound); no `post` event is dispatched for a sandbox run. The
+is bound). Code that exits with an error is recorded as a failure, and its output starts
+with `Error: the script exited with code N`. An approval the run must wait for, a spent
+budget, a lost lease or an administrator's stop leaves the search instead of becoming a
+thought. In a durable run the model's proposal is recorded before its scripts run, and
+each script goes through the tool ledger: a resumed search runs the very script that was
+approved, once. The
 orchestration context is passed as `solve(..., enforcement_context=…)` (the
 `reasoning_agent` plugin does); with none, the default `SUPERVISED` policy
 applies and, with no approval channel, the execution is refused and the thought

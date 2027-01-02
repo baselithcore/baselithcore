@@ -182,7 +182,10 @@ class TestEveryFailureIsReported:
                     service, prompt="p", model="llama3.2", json_mode=False
                 )
         message = str(excinfo.value)
-        assert "503" in message and "Connection refused" in message
+        assert "ollama:llama3.2 (LLMServerError (HTTP 503))" in message
+        assert "openai:gpt-4o-mini (LLMProviderError)" in message
+        # Which stage failed and how; what an upstream wrote stays in the log.
+        assert "Connection refused" not in message
 
     async def test_streaming_error_names_each_stage(self):
         """The regression: the local stage's refusal used to be the only clue."""

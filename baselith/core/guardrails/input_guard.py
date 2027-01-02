@@ -16,7 +16,7 @@ outage.
 
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
 from baselith.core.observability.logging import get_logger
@@ -112,11 +112,14 @@ class InputClassification:
             ``GuardrailsConfig.allowed_topics`` defines a topical rail.
         confidence: Model self-reported confidence, clamped to [0.0, 1.0].
         reason: The model's reasoning (or a fail-open marker).
+        available: False when the classifier gave no usable answer, and the
+            intent is only the fail-open default.
     """
 
     intent: Literal["in_scope", "out_of_scope", "jailbreak", "harmful"]
     confidence: float
     reason: str
+    available: bool = True
 
 
 class InputGuard:
@@ -363,6 +366,7 @@ class InputGuard:
             intent="in_scope",
             confidence=0.0,
             reason="classification unavailable (fail-open)",
+            available=False,
         )
         try:
             from baselith.core.services.llm import get_llm_service
@@ -381,7 +385,8 @@ class InputGuard:
             logger.warning(f"Input taxonomy classification failed open: {e}")
             return fail_open
 
-        if intent not in _TAXONOMY_INTENTS:
+        # ``str``: a list or an object is not hashable, and the lookup would raise.
+        if str(intent) not in _TAXONOMY_INTENTS:
             logger.warning(f"Input taxonomy returned unknown intent: {intent!r}")
             return fail_open
         if intent == "out_of_scope" and not self.config.allowed_topics:
@@ -390,7 +395,7 @@ class InputGuard:
                 "Input taxonomy returned out_of_scope without allowed_topics; "
                 "coercing to in_scope"
             )
-            return fail_open
+            return replace(fail_open, available=True)
         return InputClassification(
             intent=intent,
             confidence=min(1.0, max(0.0, confidence)),

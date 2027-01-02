@@ -18,7 +18,9 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 from ._scope import build_scope, render_value
+from ._untrusted import render_prompt, seal
 from .builder import WorkflowEdge, WorkflowNode
+from .errors import NodeDataError
 
 if TYPE_CHECKING:
     from .executor import ExecutionContext, WorkflowExecutor
@@ -73,7 +75,7 @@ def _parse_json(node: WorkflowNode, text: str) -> Any:
     try:
         return json.loads(candidate)
     except ValueError as exc:
-        raise ValueError(
+        raise NodeDataError(
             f"{node.type.value.upper()} node {node.id!r}: the model did not return valid JSON"
         ) from exc
 
@@ -114,7 +116,7 @@ async def _complete(
         try:
             jsonschema.validate(data, schema)
         except jsonschema.ValidationError as exc:
-            raise ValueError(
+            raise NodeDataError(
                 f"LLM node {node.id!r}: answer violates its schema: {exc.message}"
             ) from exc
         return data
@@ -135,15 +137,25 @@ async def handle_llm(
         schema: A JSON Schema; the answer is requested in that shape,
             validated, and returned parsed. Implies ``json``.
 
+    What a tool, a request, a search or a snippet returned is marked as data in
+    both texts (see :mod:`baselith.core.workflows._untrusted`).
+
     Returns:
         The reply text, or the parsed JSON when ``json`` or ``schema`` is set.
     """
-    scope = build_scope(context)
-    prompt = _text(render_value(node.config.get("prompt"), scope))
+    prompt, quotes = _prompt_text(node.config.get("prompt"), context)
     if not prompt:
         raise ValueError(f"LLM node {node.id!r} needs a config['prompt']")
     system_raw = node.config.get("system")
-    system = _text(render_value(system_raw, scope)) if system_raw else None
+    system, system_quotes = (
+        _prompt_text(system_raw, context) if system_raw else (None, False)
+    )
+    if quotes or system_quotes:
+        from baselith.core.orchestration.tool_output import (
+            UNTRUSTED_OUTPUT_SYSTEM_RULE,
+        )
+
+        system = "\n\n".join(filter(None, [system, UNTRUSTED_OUTPUT_SYSTEM_RULE]))
     return await _complete(
         _llm(executor),
         node,
@@ -152,6 +164,13 @@ async def handle_llm(
         schema=node.config.get("schema"),
         want_json=bool(node.config.get("json")),
     )
+
+
+def _prompt_text(value: Any, context: ExecutionContext) -> tuple[str, bool]:
+    """A configured prompt as text, and whether it quotes outside content."""
+    rendered, outside = render_prompt(value, context)
+    text = _text(rendered)
+    return (seal(text) if outside and not isinstance(value, str) else text), outside
 
 
 def _categories(node: WorkflowNode) -> list[dict[str, Any]]:

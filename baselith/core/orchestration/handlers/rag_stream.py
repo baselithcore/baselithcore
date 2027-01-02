@@ -25,7 +25,8 @@ from typing import Any
 from baselith.core.orchestration.handlers.rag import (
     RAG_NOT_FOUND_MESSAGE,
     StandardRagHandler,
-    build_rag_user_prompt_async,
+    _history_of,
+    build_rag_sources,
     rag_system_prompt,
     user_memories_of,
 )
@@ -137,17 +138,33 @@ class StandardRagStreamHandler:
         context["sources"] = sources
 
         about_user = user_memories_of(context)
+        from baselith.core.orchestration.handlers.rag_fitting import RagRequest
+        from baselith.core.reasoning.overflow_recovery import OverflowRetry
         from baselith.core.services.llm._closing import closing_stream
+        from baselith.core.services.llm.errors import LLMContextOverflowError
 
-        answer = self._rag.llm_service.generate_response_stream(
-            prompt=await build_rag_user_prompt_async(
-                context_text, query, context.get("history_text", ""), about_user
-            ),
-            system_prompt=rag_system_prompt(about_user),
+        retry = OverflowRetry(
+            RagRequest(results, context_text, query, _history_of(context), about_user),
+            RagRequest.shorter,
         )
-        async with closing_stream(answer):
-            async for chunk in answer:
-                yield chunk
+        started = False
+        while True:
+            answer = self._rag.llm_service.generate_response_stream(
+                prompt=await retry.request.prompt(),
+                system_prompt=rag_system_prompt(about_user),
+            )
+            try:
+                async with closing_stream(answer):
+                    async for chunk in answer:
+                        started = True
+                        yield chunk
+                return
+            except LLMContextOverflowError as refusal:
+                if started:
+                    raise  # text already shown cannot be taken back
+                retry.shorten(refusal)
+                # Cite what the model reads, not what was left out.
+                context["sources"] = build_rag_sources(retry.request.results)
 
 
 __all__ = ["StandardRagStreamHandler"]

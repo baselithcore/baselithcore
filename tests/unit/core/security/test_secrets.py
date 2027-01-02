@@ -1,6 +1,9 @@
 """Unit tests for pluggable secret resolution."""
 
 import importlib.metadata
+import os
+import subprocess
+import sys
 
 import pytest
 from pydantic import SecretStr
@@ -122,6 +125,13 @@ class TestFactoryAndRegistry:
         assert isinstance(provider, SecretsProvider)
         assert provider.get_secret("anything").get_secret_value() == "dummy"
 
+    def test_a_registration_is_logged_by_name(self, caplog, monkeypatch):
+        monkeypatch.setattr("baselith.core.security.secrets._PROVIDER_FACTORIES", {})
+        with caplog.at_level("DEBUG", logger="baselith.core.security.secrets"):
+            register_secrets_provider("acme-vault", lambda: EnvSecretsProvider())
+        (message,) = [r.getMessage() for r in caplog.records]
+        assert "provider" in message and "'acme-vault'" in message
+
 
 class _FakeDist:
     def __init__(self, name):
@@ -192,7 +202,7 @@ class TestEntryPointDiscovery:
 
     @pytest.mark.parametrize("builtin", ["env", "file", "ENV"])
     def test_builtins_cannot_be_registered(self, builtin):
-        with pytest.raises(ValueError, match="built-in"):
+        with pytest.raises(ValueError, match=r"built-in \(env, file\)"):
             register_secrets_provider(builtin, _StaticProvider)
 
     @pytest.mark.parametrize(
@@ -251,6 +261,7 @@ class TestEntryPointDiscovery:
         with pytest.raises(ValueError, match="Ambiguous") as info:
             get_secrets_provider()
         assert "pkg-a" in str(info.value) and "pkg-b" in str(info.value)
+        assert "register_secrets_provider()" in str(info.value)  # the way out
 
     def test_unknown_backend_lists_discovered(self, monkeypatch, entry_points):
         installed, _ = entry_points
@@ -264,6 +275,7 @@ class TestEntryPointDiscovery:
         assert "['env', 'file']" in message
         assert "['local-test']" in message
         assert "['aws-sm', 'gcp-sm']" in message
+        assert "fix SECRETS_BACKEND" in message
 
     def test_failure_is_not_cached(self, monkeypatch, entry_points):
         """A failed build leaves no provider behind, so nothing reads env."""
@@ -292,8 +304,13 @@ class TestEntryPointDiscovery:
     def test_registered_bad_return_names_backend_and_type(self, monkeypatch):
         register_secrets_provider("broken", lambda: 42)
         monkeypatch.setenv("SECRETS_BACKEND", "broken")
-        with pytest.raises(TypeError, match="registered backend 'broken' returned int"):
+        with pytest.raises(TypeError) as info:
             get_secrets_provider()
+        message = str(info.value)
+        assert "registered backend 'broken' returned int" in message
+        # What a provider author has to implement, spelled as in the code.
+        assert "SecretsProvider (get_secret(name) -> " in message
+        assert "SecretStr | None" in message
 
 
 class TestFileProviderContract:
@@ -319,6 +336,39 @@ class TestFileProviderContract:
         assert FileSecretsProvider(tmp_path).get_secret("PW").get_secret_value() == (
             "pässwörd€"
         )
+
+    def test_utf8_whatever_the_locale_says(self, tmp_path):
+        """A container with a Latin-1 or C locale must read the same secret."""
+        (tmp_path / "PW").write_bytes("pässwörd€".encode())
+        here = FileSecretsProvider(tmp_path).get_secret("PW").get_secret_value()
+        script = (
+            "import sys; from baselith.core.security.secrets import "
+            "FileSecretsProvider as P; "
+            "print(ascii(P(sys.argv[1]).get_secret('PW').get_secret_value()))"
+        )
+        read = subprocess.run(
+            [sys.executable, "-c", script, str(tmp_path)],
+            env={
+                **os.environ,
+                "PYTHONPATH": os.pathsep.join(p for p in sys.path if p),
+                "LC_ALL": "C",
+                "PYTHONUTF8": "0",
+                "PYTHONCOERCECLOCALE": "0",
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert read.stdout.strip() == ascii(here) == ascii("pässwörd€")
+
+    def test_lowercase_fallback_on_any_filesystem(self, tmp_path, monkeypatch):
+        """macOS finds a file under either case, so ask for the name instead."""
+        files = {"db_password": "from-lowercase"}
+        monkeypatch.setattr(
+            FileSecretsProvider, "_read", staticmethod(lambda p: files.get(p.name))
+        )
+        secret = FileSecretsProvider(tmp_path).get_secret("DB_PASSWORD")
+        assert secret.get_secret_value() == "from-lowercase"
 
     def test_precedence_dir_then_file_var_then_env(self, tmp_path, monkeypatch):
         external = tmp_path / "external"
@@ -357,7 +407,7 @@ class TestFileProviderContract:
             if r.name == "baselith.core.security.secrets"
         ]
         assert messages
-        assert all(reason in m for m in messages)
+        assert all("could not read" in m and reason in m for m in messages)
         assert not any(str(tmp_path) in m or "DB_PASSWORD" in m for m in messages)
 
 

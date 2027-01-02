@@ -24,16 +24,14 @@ from baselith.core.orchestration.checkpoint_scope import (
     current_checkpoint,
     durable_step,
 )
-from baselith.core.orchestration.enforcement import (
-    enforce_iteration,
-    enforce_tool_invocation,
-)
+from baselith.core.orchestration.enforcement import enforce_iteration
+from baselith.core.orchestration.governed_call import governed_call
 from baselith.core.orchestration.handlers.swarm_agents import (
     VirtualAgentSpec,
     gather_memory_context,
     resolve_agent_persona,
 )
-from baselith.core.orchestration.run_failure import steers_run
+from baselith.core.orchestration.run_failure import failure_text, steers_run
 from baselith.core.swarm.colony import Colony
 from baselith.core.swarm.types import AgentProfile, Task, TaskPriority
 from baselith.core.utils.fanout import Halt, run_fanout
@@ -110,7 +108,7 @@ class SubtaskExecutionMixin:
                 return {
                     "task": task_def["description"],
                     "agent": None,
-                    "result": f"Error: {exc!s}",
+                    "result": f"Error: {failure_text(exc)}",
                     "success": False,
                 }
 
@@ -134,12 +132,25 @@ class SubtaskExecutionMixin:
         original_query: str,
         context: dict[str, Any] | None,
     ) -> dict[str, Any]:
-        """Auction one sub-task to a capable agent and run it."""
-        # Each sub-task is one iteration + one tool call of the request.
+        """Gate one sub-task and run it: one iteration, one tool call."""
         capability = task_def.get("capability", "analysis")
         enforce_iteration(context)
-        await enforce_tool_invocation(context, f"swarm_subtask:{capability}")
+        return await governed_call(
+            context,
+            f"swarm_subtask:{capability}",
+            "read_only",
+            lambda _args: self._auction(task_def, capability, original_query, context),
+            accepts_rewrite=False,
+        )
 
+    async def _auction(
+        self,
+        task_def: dict[str, Any],
+        capability: str,
+        original_query: str,
+        context: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        """Auction one sub-task to a capable agent and run it."""
         task = Task(
             description=task_def["description"],
             required_capabilities=[capability],

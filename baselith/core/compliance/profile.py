@@ -27,7 +27,7 @@ from typing import Any
 
 from baselith.core.compliance.profile_sources import registered_profile_sources
 from baselith.core.observability.logging import get_logger
-from baselith.core.utils.env_flags import env_bool
+from baselith.core.utils.env_flags import FALSE_VALUES, TRUE_VALUES, env_bool
 
 logger = get_logger(__name__)
 
@@ -335,32 +335,33 @@ def evaluate_profile(profile: ComplianceProfile | str | None = None) -> ProfileR
     """Check the running configuration against a profile.
 
     ``profile`` defaults to ``BASELITH_COMPLIANCE_PROFILE``. An unknown name
-    falls back to :attr:`ComplianceProfile.OFF` with a warning rather than
-    raising — a typo in a profile name must not take the service down, but it
-    must not silently read as "compliant" either.
+    falls back to :attr:`ComplianceProfile.OFF` with a warning: it must not
+    silently read as "compliant". :func:`enforce_profile` refuses it in strict
+    mode.
     """
+    raw = _requested_profile(profile)
+    try:
+        resolved = ComplianceProfile(raw)
+    except ValueError:
+        logger.warning(
+            "unknown_compliance_profile",
+            extra={"value": raw, "known": [p.value for p in ComplianceProfile]},
+        )
+        resolved = ComplianceProfile.OFF
+    return ProfileReport(profile=resolved, requirements=requirements_for(resolved))
+
+
+def _requested_profile(profile: ComplianceProfile | str | None) -> str:
+    """The name asked for, normalised; an unset or empty one means ``off``."""
     import os
 
-    raw = (
-        profile
-        if profile is not None
-        else os.getenv("BASELITH_COMPLIANCE_PROFILE", ComplianceProfile.OFF.value)
-    )
-    if isinstance(raw, ComplianceProfile):
-        resolved = raw
-    else:
-        try:
-            resolved = ComplianceProfile(str(raw).strip().lower())
-        except ValueError:
-            logger.warning(
-                "unknown_compliance_profile",
-                extra={
-                    "value": raw,
-                    "known": [p.value for p in ComplianceProfile],
-                },
-            )
-            resolved = ComplianceProfile.OFF
-    return ProfileReport(profile=resolved, requirements=requirements_for(resolved))
+    if isinstance(profile, ComplianceProfile):
+        return profile.value
+    raw = os.getenv("BASELITH_COMPLIANCE_PROFILE", "") if profile is None else profile
+    return str(raw).strip().lower() or ComplianceProfile.OFF.value
+
+
+_STRICT_ENV_VAR = "BASELITH_COMPLIANCE_PROFILE_STRICT"
 
 
 class ComplianceProfileError(RuntimeError):
@@ -374,13 +375,62 @@ class ComplianceProfileError(RuntimeError):
         self.report = report
 
 
+class UnknownComplianceProfileError(ComplianceProfileError):
+    """Raised in strict mode when the configured name is no known profile.
+
+    A :class:`ComplianceProfileError`, so what stops a start on a gap stops it
+    on this too: strict mode with a misspelled profile used to check nothing.
+    """
+
+    def __init__(self, name: str) -> None:
+        known = ", ".join(p.value for p in ComplianceProfile)
+        RuntimeError.__init__(
+            self, f"Unknown compliance profile {name!r}; expected one of: {known}"
+        )
+        self.report = ProfileReport(profile=ComplianceProfile.OFF)
+
+
+class ComplianceStrictModeError(ComplianceProfileError):
+    """Raised when a profile is set and its strict switch holds an unknown word.
+
+    Whoever mistyped ``true`` asked for a start that refuses, and reading it as
+    "not strict" gave them one that only warns.
+    """
+
+    def __init__(self, value: str) -> None:
+        accepted = ", ".join(sorted(TRUE_VALUES | FALSE_VALUES))
+        RuntimeError.__init__(
+            self, f"{_STRICT_ENV_VAR}={value[:40]!r} is not one of: {accepted}"
+        )
+        self.report = ProfileReport(profile=ComplianceProfile.OFF)
+
+
+def _strict_mode() -> bool:
+    import os
+
+    value = os.getenv(_STRICT_ENV_VAR, "").strip().lower()
+    if value and value not in TRUE_VALUES | FALSE_VALUES:
+        raise ComplianceStrictModeError(value)
+    return env_bool(_STRICT_ENV_VAR, False)
+
+
 def enforce_profile(profile: ComplianceProfile | str | None = None) -> ProfileReport:
     """Evaluate the profile and log — or raise, in strict mode — on any gap.
 
     Strict mode is ``BASELITH_COMPLIANCE_PROFILE_STRICT=true``. Use it in
     regulated deployments where starting up mis-configured is worse than not
     starting at all.
+
+    Raises:
+        ComplianceStrictModeError: A profile is set, and the value that should
+            say whether it is strict is not a boolean.
+        UnknownComplianceProfileError: Strict mode, and the name is unknown.
+        ComplianceProfileError: Strict mode, and the configuration has a gap.
     """
+    requested = _requested_profile(profile)
+    strict = requested != ComplianceProfile.OFF.value and _strict_mode()
+    if strict and requested not in {p.value for p in ComplianceProfile}:
+        raise UnknownComplianceProfileError(requested)
     report = evaluate_profile(profile)
     if report.profile is ComplianceProfile.OFF or report.satisfied:
         if report.profile is not ComplianceProfile.OFF:
@@ -405,7 +455,6 @@ def enforce_profile(profile: ComplianceProfile | str | None = None) -> ProfileRe
             gap.actual,
             gap.why,
         )
-    strict = env_bool("BASELITH_COMPLIANCE_PROFILE_STRICT", False)
     if strict:
         raise ComplianceProfileError(report)
     return report
@@ -416,6 +465,7 @@ __all__ = [
     "ComplianceProfileError",
     "ProfileReport",
     "Requirement",
+    "UnknownComplianceProfileError",
     "enforce_profile",
     "evaluate_profile",
     "requirements_for",

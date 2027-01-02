@@ -31,6 +31,8 @@ class AuditEventType(str, Enum):
     AGENT_ERROR = "agent.error"
 
     # Tool invocations (emitted from the orchestration enforcement chokepoint)
+    # TOOL_START: a call that can have an effect was allowed and is about to be made.
+    TOOL_START = "tool.start"
     TOOL_INVOKE = "tool.invoke"
     TOOL_BLOCKED = "tool.blocked"
     # First resolution of whether a plugin's tool hooks may read argument and
@@ -44,6 +46,9 @@ class AuditEventType(str, Enum):
     # An operator asked to stop a run (live, paused or orphaned). Emitted by
     # baselith.core.orchestration.run_cancel with the authenticated principal.
     RUN_CANCEL = "run.cancel"
+    # An administrator stopped every run, a tenant's or an agent's, or lifted such
+    # a stop. Emitted by baselith.core.orchestration.run_stops.
+    RUN_STOP = "run.stop"
     # A user added a message to a run they started. Emitted by
     # baselith.core.orchestration.run_messages; never carries the text.
     RUN_MESSAGE = "run.message"

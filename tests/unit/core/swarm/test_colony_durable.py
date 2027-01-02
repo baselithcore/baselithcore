@@ -122,7 +122,7 @@ async def test_a_failed_task_is_not_recorded_and_runs_again() -> None:
     task = [Task(description="only", required_capabilities=["research"])]
     with bind_checkpoint(await _manager(store)):
         first = await _colony(0.9, 0.6).execute_batch(task, flaky)
-    assert list(first.failed.values()) == ["transient"]
+    assert list(first.failed.values()) == ["RuntimeError"]
 
     task = [Task(description="only", required_capabilities=["research"])]
     with bind_checkpoint(await _manager(store)):
@@ -155,3 +155,30 @@ async def test_without_a_checkpoint_the_batch_is_unchanged() -> None:
     tasks = _tasks()
     batch = await _colony(0.9, 0.6).execute_batch(tasks, work)
     assert sorted(batch.completed.values()) == ["a1", "a2"]
+
+
+async def test_a_batch_pauses_only_once_the_other_tasks_have_finished() -> None:
+    from baselith.core.orchestration.autonomy import ApprovalPendingError
+    from baselith.core.orchestration.checkpoint import STATUS_AWAITING_APPROVAL
+
+    store = InMemoryCheckpointStore()
+    finished: list[str] = []
+    asked = asyncio.Event()
+
+    async def work(task: Task, _agent: AgentProfile) -> str:
+        if task.description == "survey":
+            await manager.await_approval("send", "destructive")
+            asked.set()
+            raise ApprovalPendingError("send", "destructive", "colony-run")
+        await asked.wait()
+        await asyncio.sleep(0)
+        finished.append(task.description)
+        return "summary"
+
+    manager = await _manager(store)
+    with bind_checkpoint(manager), pytest.raises(ApprovalPendingError):
+        await _colony(0.9, 0.5).execute_batch(_tasks(), work)
+    assert finished == ["summarise"]
+    # Its recorded step says "running"; the run must still be found as paused.
+    stored = await store.load("colony-run")
+    assert stored is not None and stored.status == STATUS_AWAITING_APPROVAL

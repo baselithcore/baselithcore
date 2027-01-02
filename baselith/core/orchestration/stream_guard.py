@@ -133,6 +133,13 @@ def _output_moderation_active() -> bool:
     return moderation.get_guardrails_config().moderation_enabled
 
 
+class ModerationUnavailableError(ConnectionError):
+    """A streamed answer could not be checked, and the run policy refuses that.
+
+    A ``ConnectionError``: the run fails with ``provider_unavailable``.
+    """
+
+
 async def moderate_stream(
     chunks: AsyncIterator[str],
     interval: int = MODERATION_CHECK_INTERVAL,
@@ -149,8 +156,11 @@ async def moderate_stream(
     streaming. A phrase of up to ``overlap`` characters is always inside one
     window whole; a judgement that needs more context than the window holds is
     not made on the stream (the non-streaming path still moderates the whole
-    answer). Moderator failures are fail-open, and the layer is a no-op unless
-    ``BASELITH_MODERATION_OUTPUT`` and a moderation provider are configured.
+    answer). Moderator failures are fail-open unless the run policy fails closed.
+    Then no text leaves before a check has covered it: it is released ``interval``
+    characters at a time, and the end of the answer is checked too, which by
+    default it is not. The layer is a no-op unless ``BASELITH_MODERATION_OUTPUT``
+    and a moderation provider are configured.
     """
     if not _output_moderation_active():
         async for chunk in chunks:
@@ -158,40 +168,61 @@ async def moderate_stream(
         return
 
     from baselith.core.guardrails import moderation
+    from baselith.core.orchestration.guard_pipeline import (
+        moderation_fails_closed,
+        moderation_missing,
+    )
 
     moderator = moderation.get_moderator()
+    if moderator is None and moderation_missing():
+        raise ModerationUnavailableError("no moderator could be built")
     if moderator is None:
         async for chunk in chunks:
             yield chunk
         return
 
+    closed = moderation_fails_closed()
+
+    async def _flagged(text: str) -> bool:
+        try:
+            verdict = await moderator.moderate(text)
+        except Exception as exc:
+            if moderation_fails_closed():
+                raise ModerationUnavailableError(type(exc).__name__) from exc
+            logger.warning(
+                "stream_moderation_unavailable_fail_open", extra={"error": str(exc)}
+            )
+            return False
+        if verdict is None or not verdict.flagged:
+            return False
+        logger.warning(
+            "stream_blocked_by_moderation",
+            extra={
+                "provider": verdict.provider,
+                "categories": sorted(verdict.categories),
+            },
+        )
+        return True
+
     window = ""
     fresh = 0
+    held = ""  # what no check has covered yet, when nothing may leave unchecked
     async for chunk in chunks:
         window += chunk
         fresh += len(chunk)
+        if closed:
+            held, chunk = held + chunk, ""
         if fresh >= interval:
             fresh = 0
-            try:
-                verdict = await moderator.moderate(window)
-            except Exception as exc:
-                logger.warning(
-                    "stream_moderation_unavailable_fail_open",
-                    extra={"error": str(exc)},
-                )
-                verdict = None
-            if verdict is not None and verdict.flagged:
-                logger.warning(
-                    "stream_blocked_by_moderation",
-                    extra={
-                        "provider": verdict.provider,
-                        "categories": sorted(verdict.categories),
-                    },
-                )
+            if await _flagged(window):
                 yield _MODERATION_ABORT_MARKER
                 return
             window = window[-overlap:] if overlap > 0 else ""
-        yield chunk
+            chunk, held = held + chunk, ""
+        if chunk:
+            yield chunk
+    if held:
+        yield _MODERATION_ABORT_MARKER if await _flagged(window) else held
 
 
 def _open_key_block(text: str) -> int | None:
@@ -345,6 +376,7 @@ __all__ = [
     "MAX_TOKEN_HOLD",
     "MODERATION_CHECK_INTERVAL",
     "MODERATION_OVERLAP",
+    "ModerationUnavailableError",
     "guard_stream",
     "moderate_stream",
 ]

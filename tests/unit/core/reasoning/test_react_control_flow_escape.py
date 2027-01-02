@@ -25,6 +25,8 @@ from baselith.core.orchestration.checkpoint import (
 from baselith.core.orchestration.checkpoint_errors import CheckpointConflictError
 from baselith.core.orchestration.idempotency import InMemoryToolLedger
 from baselith.core.orchestration.limits import BudgetExceededError, LoopBudget
+from baselith.core.orchestration.run_control import RunStoppedError
+from baselith.core.orchestration.run_failure import steers_run
 from baselith.core.reasoning.react import ReActAgent, ToolDefinition
 
 pytestmark = pytest.mark.unit
@@ -47,7 +49,19 @@ CASES = [
         CheckpointConflictError,
         id="checkpoint-conflict",
     ),
+    pytest.param(
+        lambda: RunStoppedError("stopped by an administrator"),
+        RunStoppedError,
+        id="run-stopped",
+    ),
 ]
+
+
+@pytest.mark.parametrize(("make", "expected"), CASES)
+def test_it_is_never_taken_for_a_model_outage(
+    make: Callable[[], BaseException], expected: type[BaseException]
+) -> None:
+    assert steers_run(make())
 
 
 def _agent(fn: Callable[..., object], *, category: str, **kwargs: object) -> ReActAgent:

@@ -548,6 +548,10 @@ except AllProvidersFailedError as exc:
         # e.g. ("local", True, "chain_deadline_exceeded")
 ```
 
+`attempt.error` is the type of the error and its HTTP status, such as
+`RateLimitError (HTTP 429)`. The provider's own message goes to the log only: it can
+quote a prompt or a credential.
+
 ### Runtime wiring
 
 The chain is wired into `LLMService.generate_response()` via

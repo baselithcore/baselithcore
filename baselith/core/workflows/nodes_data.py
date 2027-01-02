@@ -16,8 +16,10 @@ from baselith.core.utils.fanout import Halt, run_fanout
 
 from ._scope import RESERVED_NAMES, TemplateError, build_scope, render_value
 from ._scope import resolve_path as _resolve
+from ._untrusted import Provenance, nested_input
 from .builder import WorkflowDefinition, WorkflowNode
 from .durable import current_node_scope
+from .errors import NodeFailedError
 
 if TYPE_CHECKING:
     from .executor import ExecutionContext, WorkflowExecutor
@@ -118,7 +120,8 @@ async def handle_iteration(
         concurrency: Items in flight at once (1-16, default 1).
         max_items: Refuse longer lists (default 500, ceiling 10000).
         on_error: ``"fail"`` (default) stops at the first failed item;
-            ``"continue"`` records ``{"error": ...}`` for it and moves on.
+            ``"continue"`` records ``{"error": ...}`` for it and moves on. A
+            spent budget ends the node either way.
 
     Returns:
         The nested outputs, in item order.
@@ -132,7 +135,9 @@ async def handle_iteration(
     from .executor import ExecutionStatus
 
     config = node.config
-    items = render_value(config.get("items", "{{ output }}"), build_scope(context))
+    source = config.get("items", "{{ output }}")
+    items = render_value(source, build_scope(context))
+    outside = Provenance(context).mentions_outside(source)
     if not isinstance(items, list):
         raise ValueError(f"ITERATION node {node.id!r}: items must resolve to a list")
     cap = min(
@@ -159,18 +164,22 @@ async def handle_iteration(
             if make_scope is not None
             else None
         )
-        result = await executor.execute(
-            sub,
-            initial_input=item,
-            checkpoint=scope,
-            gate_context=context.gate_context,
-        )
+        with nested_input(outside):
+            result = await executor.execute(
+                sub,
+                initial_input=item,
+                checkpoint=scope,
+                gate_context=context.gate_context,
+            )
         if result.status is ExecutionStatus.COMPLETED:
             return result.output
         message = f"item {index} failed: {result.error or result.status.value}"
-        if on_error == "continue":
+        capped = result.error_code == "budget_exceeded"  # the next would fail too
+        if on_error == "continue" and not capped:
             return {"error": message}
-        raise RuntimeError(f"ITERATION node {node.id!r}: {message}")
+        raise NodeFailedError(
+            f"ITERATION node {node.id!r}: {message}", code=result.error_code
+        )
 
     if concurrency == 1:
         return [await _one(i, item) for i, item in enumerate(items)]

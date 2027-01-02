@@ -15,7 +15,7 @@ from baselith.core.security.ssrf import SsrfError, assert_url_safe_async
 
 from ..models import ScrapedPage
 from ..utils import _scraper_policy, check_ssrf_safe
-from .base import BaseFetcher, FetchError
+from .base import BaseFetcher, FetchError, reason_of
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -186,7 +186,7 @@ class PlaywrightFetcher(BaseFetcher):
                 ) from e
             raise FetchError(
                 url=url,
-                message=error_msg,
+                message=reason_of(e),
                 cause=e,
             ) from e
 

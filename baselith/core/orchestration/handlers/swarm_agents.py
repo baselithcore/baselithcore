@@ -266,11 +266,28 @@ async def gather_memory_context(
                 query=description
             )
             if graph_results:
-                memory_context += "\n## Entity Relationships\n" + "\n".join(
+                # Extracted from stored text, so sealed like the memories.
+                from baselith.core.orchestration.tool_output import (
+                    UNTRUSTED_OUTPUT_SYSTEM_RULE,
+                    sanitize_tool_output,
+                    wrap_untrusted,
+                )
+
+                relations = "\n".join(
                     f"- {r['source']} {r['relation']} {r['target']}"
                     for r in graph_results
                 )
+                rule = "" if memories else f"{UNTRUSTED_OUTPUT_SYSTEM_RULE}\n"
+                memory_context += f"\n## Entity Relationships\n{rule}" + (
+                    wrap_untrusted(
+                        sanitize_tool_output(relations, source="graph"), source="graph"
+                    )
+                )
     except Exception as e:
+        from baselith.core.orchestration.run_failure import steers_run
+
+        if steers_run(e):
+            raise
         logger.warning(f"Memory retrieval failed during sub-task execution: {e}")
     return memory_context
 

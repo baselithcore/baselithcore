@@ -27,6 +27,7 @@ those gaps while keeping the old behaviour one explicit argument away:
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Final
 
 from baselith.core.observability.logging import get_logger
@@ -101,9 +102,12 @@ def default_loop_limits(max_iterations: int) -> LoopLimits:
     Returns:
         LoopLimits: The caps to bind.
     """
-    from baselith.core.orchestration.limits import DEFAULT_MAX_ITERATIONS, LoopLimits
+    from baselith.core.orchestration.limits import LoopLimits
 
-    return LoopLimits(max_iterations=max(DEFAULT_MAX_ITERATIONS, max_iterations))
+    limits = LoopLimits()
+    if limits.max_iterations >= max_iterations:
+        return limits
+    return replace(limits, max_iterations=max_iterations)
 
 
 def shared_loop_limits() -> LoopLimits:
@@ -121,8 +125,14 @@ def shared_loop_limits() -> LoopLimits:
         LoopLimits: The caps to bind.
     """
     from baselith.core.orchestration.limits import LoopLimits
+    from baselith.core.orchestration.run_policy_scope import effective_run_policy
 
-    return LoopLimits(max_iterations=_UNBOUNDED_COUNT, max_tool_calls=_UNBOUNDED_COUNT)
+    lifted = LoopLimits(
+        max_iterations=_UNBOUNDED_COUNT, max_tool_calls=_UNBOUNDED_COUNT
+    )
+    # Where the policy caps the counters the sum is what it caps: said by the
+    # profile, so not worth the warning a hand-built budget gets.
+    return lifted.narrow(effective_run_policy().limits)
 
 
 #: Effectively no cap on a counter (cost caps still apply).
@@ -177,11 +187,6 @@ def ambient_gate_for(agent: Any) -> RequestGate | None:
     return gate
 
 
-#: Tool names already named in an undeclared-category warning (once per process).
-_WARNED_UNDECLARED: set[str] = set()
-_MAX_WARNED_UNDECLARED: Final[int] = 1000
-
-
 def note_undeclared_category(definition: ToolDefinition) -> None:
     """Say once that the request's policy cannot gate a tool nobody declared.
 
@@ -194,10 +199,10 @@ def note_undeclared_category(definition: ToolDefinition) -> None:
     Args:
         definition: The resolved tool, left at the default category.
     """
-    if definition.name in _WARNED_UNDECLARED:
+    from baselith.core.orchestration._categories import first_undeclared
+
+    if not first_undeclared(definition.name):
         return
-    if len(_WARNED_UNDECLARED) < _MAX_WARNED_UNDECLARED:
-        _WARNED_UNDECLARED.add(definition.name)
     logger.warning(
         "agent_tool_undeclared_category_not_gated",
         extra={

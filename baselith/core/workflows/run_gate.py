@@ -16,7 +16,9 @@ and this module builds what the run then carries:
 * the run's identity (``run_id``, ``tenant_id``, an ``agent_id`` naming the
   workflow) for the hook events, the audit trail and the approval request.
 
-Unset (the default) nothing here does anything and a run is exactly what it was.
+Unset (the default) nothing here does anything and a run is exactly what it was,
+unless the run policy caps the level (the ``enterprise-secure`` profile): its level
+then holds, and the run is given the same channel to ask on.
 """
 
 from __future__ import annotations
@@ -30,7 +32,7 @@ from .node_gate import node_category
 
 if TYPE_CHECKING:
     from baselith.core.config.workflows import WorkflowsConfig
-    from baselith.core.orchestration.autonomy import AutonomyLevel
+    from baselith.core.orchestration.autonomy import AutonomyLevel, AutonomyPolicy
 
 logger = get_logger(__name__)
 
@@ -67,6 +69,17 @@ def autonomy_level(config: WorkflowsConfig) -> AutonomyLevel | None:
         return AutonomyLevel.SUPERVISED
 
 
+def _approval_policy(config: WorkflowsConfig) -> AutonomyPolicy | None:
+    """The configured level under the run policy's, or the one of the two there is."""
+    from baselith.core.orchestration.autonomy import AutonomyPolicy
+    from baselith.core.orchestration.run_policy_scope import narrow_autonomy
+
+    level = autonomy_level(config)
+    return narrow_autonomy(
+        None if level is None else AutonomyPolicy(level=level), source="workflows"
+    )
+
+
 def _categories(workflow: WorkflowDefinition, depth: int = 0) -> set[str]:
     """Every category a node of ``workflow`` (or a nested one) is gated under."""
     found: set[str] = set()
@@ -95,12 +108,9 @@ def gate_needs_checkpoint(
     nodes the level never holds, or one with approval off, runs as it always
     did.
     """
-    level = autonomy_level(config)
-    if level is None:
+    policy = _approval_policy(config)
+    if policy is None:
         return False
-    from baselith.core.orchestration.autonomy import AutonomyPolicy
-
-    policy = AutonomyPolicy(level=level)
     return any(policy.requires_approval(c) for c in _categories(workflow))
 
 
@@ -112,7 +122,7 @@ def run_gate_kwargs(
 ) -> dict[str, Any]:
     """Keyword arguments for ``WorkflowExecutor.execute``: the run's gate, or none.
 
-    Empty while ``WORKFLOWS_AUTONOMY_LEVEL`` is unset, so the executor is called
+    Empty while nothing asks for approval, so the executor is called
     exactly as before (a duck-typed executor that predates ``gate_context``
     keeps working).
 
@@ -125,14 +135,13 @@ def run_gate_kwargs(
     Returns:
         ``{}`` or ``{"gate_context": {...}}``.
     """
-    level = autonomy_level(config)
-    if level is None:
+    policy = _approval_policy(config)
+    if policy is None:
         return {}
-    from baselith.core.orchestration.autonomy import AutonomyPolicy
     from baselith.core.orchestration.hook_identity import ambient_tenant
 
     gate: dict[str, Any] = {
-        "autonomy_policy": AutonomyPolicy(level=level),
+        "autonomy_policy": policy,
         # Always present: the chokepoint treats an empty context as "no gate".
         "tenant_id": ambient_tenant(),
         "run_id": run_id,

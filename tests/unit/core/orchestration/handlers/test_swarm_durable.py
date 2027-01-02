@@ -67,11 +67,6 @@ def _dumps(value: Any) -> str:
 def _no_budget(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sh, "enforce_iteration", lambda ctx: None)
 
-    async def _noop(ctx: Any, name: str) -> None:
-        return None
-
-    monkeypatch.setattr(sh, "enforce_tool_invocation", _noop)
-
 
 def _handler(llm: _LLM) -> SwarmHandler:
     return SwarmHandler(llm_service=llm, colony_config=SwarmConfig())

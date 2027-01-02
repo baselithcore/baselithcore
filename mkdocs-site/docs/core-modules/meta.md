@@ -104,12 +104,17 @@ personas, plus a `devils_advocate` critic when `include_devil_advocate=True`.
 Roles (`DebateRole.ADVOCATE` / `CRITIC` / `SYNTHESIZER`) are auto-assigned from
 each persona's name.
 
+A persona whose model call fails is left out of the list. When every one fails, the last
+error is raised. A spent budget or an administrator's stop is raised at once.
+
 ### The Debate
 
 `InternalDebate(max_rounds=3, consensus_threshold=0.7)` drives the rounds via
 `run(perspectives, query)`, returning a `DebateResult`. Each round generates
 arguments, critic-to-advocate counterarguments, and extracts agreements /
-disagreements. The loop stops early on consensus or stagnation.
+disagreements. The loop stops early on consensus or stagnation. A round survives one
+failed call; when every call of a round fails, the last error is raised, because there was
+no debate to report. A spent budget or an administrator's stop is raised at once.
 
 Internals:
 

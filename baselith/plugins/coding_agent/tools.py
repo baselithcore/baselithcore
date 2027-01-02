@@ -11,6 +11,7 @@ from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
 
 from baselith.core.observability.logging import get_logger
+from baselith.core.orchestration.run_failure import steers_run
 
 from .agent import CodingAgent
 from .types import CodingResult
@@ -83,6 +84,8 @@ def build_coding_tool_definitions() -> list[dict[str, Any]]:
             )
             return _payload(result, "fixed_code")
         except Exception as exc:
+            if steers_run(exc):
+                raise  # a spent budget, a pause or a stop ends the caller's run
             logger.error(
                 "coding_tool_error", tool="fix_code", error_type=type(exc).__name__
             )
@@ -97,6 +100,8 @@ def build_coding_tool_definitions() -> list[dict[str, Any]]:
             )
             return _payload(result, "generated_code")
         except Exception as exc:
+            if steers_run(exc):
+                raise  # a spent budget, a pause or a stop ends the caller's run
             logger.error(
                 "coding_tool_error", tool="generate_code", error_type=type(exc).__name__
             )
@@ -111,6 +116,8 @@ def build_coding_tool_definitions() -> list[dict[str, Any]]:
             )
             return _payload(result, "test_code")
         except Exception as exc:
+            if steers_run(exc):
+                raise  # a spent budget, a pause or a stop ends the caller's run
             logger.error(
                 "coding_tool_error",
                 tool="generate_tests",
@@ -123,6 +130,8 @@ def build_coding_tool_definitions() -> list[dict[str, Any]]:
             explanation = await get_coding_agent().explain_code(code, language=language)
             return {"status": "success", "explanation": explanation}
         except Exception as exc:
+            if steers_run(exc):
+                raise  # a spent budget, a pause or a stop ends the caller's run
             logger.error(
                 "coding_tool_error", tool="explain_code", error_type=type(exc).__name__
             )
@@ -137,6 +146,8 @@ def build_coding_tool_definitions() -> list[dict[str, Any]]:
             )
             return _payload(result, "refactored_code")
         except Exception as exc:
+            if steers_run(exc):
+                raise  # a spent budget, a pause or a stop ends the caller's run
             logger.error(
                 "coding_tool_error", tool="refactor_code", error_type=type(exc).__name__
             )

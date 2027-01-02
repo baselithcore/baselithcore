@@ -28,7 +28,15 @@ from baselith.core.services.llm._telemetry import (
     report_tokens_to_middleware,
 )
 from baselith.core.services.llm.cost_control import estimate_tokens_async
-from baselith.core.services.llm.exceptions import BudgetExceededError, LLMProviderError
+from baselith.core.services.llm.errors import (
+    LLMContextOverflowError,
+    neutral_error_text,
+)
+from baselith.core.services.llm.exceptions import (
+    BudgetExceededError,
+    LLMProviderError,
+    describe_exception,
+)
 from baselith.core.services.llm.model_capabilities import configured_max_tokens
 from baselith.core.services.llm.rate_limit import acquire_llm_call_slot
 
@@ -160,9 +168,13 @@ async def stream_response(
             if not isinstance(e, Exception):
                 span.set_attribute("gen_ai.baselith.error", "cancelled")
                 raise
-            span.set_attribute("gen_ai.baselith.error", str(e))
-            logger.error(f"Error in streaming generation: {e}")
-            raise LLMProviderError(f"Streaming failed: {e}") from e
+            if isinstance(e, LLMContextOverflowError):
+                span.set_attribute("gen_ai.baselith.error", "context_overflow")
+                raise  # its type is what tells the caller to send less
+            detail = neutral_error_text(e)
+            span.set_attribute("gen_ai.baselith.error", detail)
+            logger.error(f"Error in streaming generation: {describe_exception(e)}")
+            raise LLMProviderError(f"Streaming failed: {detail}") from e
 
 
 __all__ = ["stream_response"]

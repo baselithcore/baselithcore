@@ -114,17 +114,15 @@ def ambient_job_meta() -> dict[str, Any]:
             f"Ambient principal unreadable, enqueued as holding nothing: {exc}"
         )
     try:
-        from baselith.core.services.llm.policy import (
-            get_bound_llm_policy,
-            policy_as_meta,
-            resolve_active_llm_policy,
-        )
+        from baselith.core.services.llm.policy import job_llm_policy, policy_as_meta
 
-        policy = policy_as_meta(resolve_active_llm_policy() or get_bound_llm_policy())
-        if policy:
+        if policy := policy_as_meta(job_llm_policy()):
             meta["llm_policy"] = policy
     except Exception as exc:
         logger.debug(f"Ambient LLM policy unavailable: {exc}")
+    from baselith.core.orchestration.run_policy_scope import run_policy_as_meta
+
+    meta["run_policy"] = run_policy_as_meta()
     return meta
 
 
@@ -134,12 +132,13 @@ def _describe(func: Callable) -> str:
 
 
 def _merge_meta(meta: dict[str, Any] | None) -> dict[str, Any]:
-    """Ambient context under an explicit *meta* — the caller wins, except for who acts.
+    """Ambient context under an explicit *meta* — the caller wins, except for its caps.
 
     ``principal`` is the cap a job runs under, so it is never taken from the
     caller: the ambient one is kept, and a caller that supplies one where none is
     bound has it dropped. A plugin that forwards request-derived ``meta`` must not
-    be able to shed (or forge) the identity the work was enqueued under.
+    be able to shed (or forge) the identity the work was enqueued under. The run
+    policy is the other cap, and is kept for the same reason.
     """
     ambient = ambient_job_meta()
     merged = dict(ambient)
@@ -148,6 +147,7 @@ def _merge_meta(meta: dict[str, Any] | None) -> dict[str, Any]:
         merged["principal"] = ambient["principal"]
     else:
         merged.pop("principal", None)
+    merged["run_policy"] = ambient["run_policy"]
     return merged
 
 

@@ -145,4 +145,5 @@ async def test_flow_handler_reports_failure_as_error_result():
     result = await handler.handle("hello", {})
 
     assert result["error"] is True
-    assert "tool exploded" in result["response"]
+    assert "failed: RuntimeError" in result["response"]
+    assert "tool exploded" not in str(result)

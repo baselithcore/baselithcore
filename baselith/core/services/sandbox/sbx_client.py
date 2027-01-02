@@ -8,6 +8,8 @@ import asyncio
 
 from baselith.core.observability.logging import get_logger
 
+from ._logs import host_failure
+
 logger = get_logger(__name__)
 
 
@@ -132,4 +134,4 @@ class SbxClient:
 
         except Exception as e:
             logger.error(f"Error running sbx command: {e}")
-            return ("", str(e), 1)
+            return ("", host_failure(e), 1)

@@ -95,8 +95,10 @@ from baselith.core.orchestration.run_failure import (
     RUN_ERROR_CODE_KEY,
     RUN_FAILED,
     failure_code,
+    failure_text,
     result_error_code,
 )
+from baselith.core.orchestration.run_policy_scope import resume_run_policy
 
 logger = get_logger(__name__)
 
@@ -362,6 +364,7 @@ async def stream_with_loop_controls(
 
             get_run_control().attach(manager)
             if resume:
+                resume_run_policy(manager.checkpoint.inputs)
                 # Bound around each step, never across a ``yield``: the consumer
                 # is another context, and what it is handed must not carry it.
                 run_principal = resumed_principal(
@@ -425,7 +428,7 @@ async def stream_with_loop_controls(
         yield str(exc)
     except Exception as exc:
         code = context[RUN_ERROR_CODE_KEY] = failure_code(exc)
-        reason = f"{code}: {exc}"
+        reason = f"{code}: {failure_text(exc)}"
         if manager is not None:
             try:
                 await asyncio.shield(manager.fail(reason))
